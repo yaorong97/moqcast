@@ -1,0 +1,260 @@
+# 当前媒体传输与数据包格式
+
+本文档描述 MoqCast MVP 当前已经实现的媒体传输格式。
+
+一句话概括：当前媒体不是直接传标准 MOQT 帧，而是在 WebTransport 单向 stream 上承载 MoqCast 私有 `MQC1` object framing；每个 object 的 payload 是 WebCodecs 编码后的媒体字节。当前 Web Demo 已实现视频，payload 是 VP8 `EncodedVideoChunk` 的裸字节。
+
+## 传输层
+
+当前媒体层使用 WebTransport：
+
+```text
+Web Publisher  -- WebTransport uni stream -->  Relay
+Web Subscriber <-- WebTransport uni stream --  Relay
+```
+
+默认媒体 endpoint：
+
+```text
+https://127.0.0.1:4443/moq
+```
+
+连接 URL：
+
+```text
+publisher:  https://127.0.0.1:4443/moq?token=<mcdev-token>
+subscriber: https://127.0.0.1:4443/moq?role=subscriber&track=camera%2Fmain%2Fvideo&token=<mcdev-token>
+```
+
+当前 Relay 行为：
+
+- Publisher 连接后，Relay 接收客户端创建的 WebTransport unidirectional stream。
+- Subscriber 连接后，Relay 主动打开一条 WebTransport unidirectional stream 下发媒体。
+- Relay 从 publisher stream 中读取对象，按 track 分发给订阅同一 track 的 subscriber。
+- Relay 对直播 fanout 复用收到的原始 stream frame，避免 decode 后再 re-encode。
+- Relay 缓存每个 track 的 latest group：关键帧开启 group，后续同 group delta 追加进缓存。
+- 新 subscriber 连接时，Relay 会先重放订阅 track 的 latest group，再继续下发实时对象。
+- Relay 当前会对媒体 URL 中的 token 做最小 dev 校验：token 必须以 `mcdev.` 开头。
+- MVP Relay 当前只允许一个活跃 publisher；publisher 断开后会清理对应 namespace 的 replay group。
+
+当前还没有真实 MOQT `ANNOUNCE`、`SUBSCRIBE`、`OBJECT` 控制语义，订阅语义仍通过 WebTransport URL query 表达。
+
+## Relay Stats
+
+Relay 当前提供本地 JSON stats endpoint：
+
+```http
+GET http://127.0.0.1:4444/stats
+```
+
+响应包含：
+
+- publisher/subscriber 总连接数和当前活跃数。
+- ingest object/bytes。
+- fanout object/bytes。
+- replay object/bytes。
+- dropped subscriber 数。
+- 每个 replay group 的 namespace、track、group_id、objects、payload_bytes。
+
+## Stream Frame
+
+WebTransport 单向 stream 是字节流。为了在字节流中切出一个个媒体 object，当前 MVP 在每个 object 前加 4 字节长度前缀。
+
+所有整数均为 big-endian。
+
+| 字段 | 长度 | 说明 |
+| --- | ---: | --- |
+| `object_len` | 4 | 后续 `MQC1` object 的字节长度 |
+| `object` | N | 一个完整 MoqCast `MQC1` object |
+
+伪代码：
+
+```text
+stream_frame = u32_be(object_len) || mqc1_object_bytes
+```
+
+Relay 使用 `StreamFrameDecoder` 处理半包和粘包：
+
+1. 不足 4 字节时继续缓存。
+2. 读出 `object_len`。
+3. 当前 buffer 不足 `4 + object_len` 时继续缓存。
+4. object 完整后调用 `MediaObject::decode_wire`。
+
+单个 stream frame 当前最大为 `16 * 1024 * 1024` 字节。
+
+## MQC1 Object
+
+`MQC1` object 是当前 MoqCast MVP 的私有媒体对象格式。它负责描述 track、group/object/sequence、时间戳、payload 类型和 payload 字节。
+
+固定头长度是 56 字节。
+
+| 偏移 | 字段 | 长度 | 类型 | 当前含义 |
+| ---: | --- | ---: | --- | --- |
+| 0 | `magic` | 4 | bytes | 固定 ASCII `MQC1` |
+| 4 | `priority` | 1 | u8 | 对象优先级 |
+| 5 | `payload_kind` | 1 | u8 | payload 类型 |
+| 6 | `track_len` | 2 | u16 | UTF-8 track 名称长度 |
+| 8 | `group_id` | 8 | u64 | group ID |
+| 16 | `object_id` | 8 | u64 | group 内 object ID |
+| 24 | `sequence` | 8 | u64 | track 内单调递增序号 |
+| 32 | `timestamp_us` | 8 | u64 | object 时间戳，微秒 |
+| 40 | `duration_us` | 8 | u64 | duration，未知时为 `u64::MAX` |
+| 48 | `payload_len` | 4 | u32 | payload 字节数 |
+| 52 | `reserved` | 4 | u32 | 保留字段，当前写 0 |
+| 56 | `track` | N | bytes | UTF-8 track 名称 |
+| 56 + N | `payload` | M | bytes | 编码后的媒体或元数据 payload |
+
+伪代码：
+
+```text
+mqc1_object =
+  "MQC1"
+  || u8(priority)
+  || u8(payload_kind)
+  || u16_be(track_len)
+  || u64_be(group_id)
+  || u64_be(object_id)
+  || u64_be(sequence)
+  || u64_be(timestamp_us)
+  || u64_be(duration_us_or_u64_max)
+  || u32_be(payload_len)
+  || u32_be(0)
+  || utf8(track)
+  || payload
+```
+
+长度校验：
+
+```text
+object_len == 56 + track_len + payload_len
+```
+
+## 枚举值
+
+### priority
+
+| 值 | 名称 | 说明 |
+| ---: | --- | --- |
+| 1 | `audio` | 音频对象，当前未使用 |
+| 2 | `video_keyframe` | 视频关键帧对象 |
+| 3 | `video_delta` | 视频 delta frame 对象 |
+| 4 | `metadata` | 元数据对象，当前未使用 |
+
+### payload_kind
+
+| 值 | 名称 | 当前 payload |
+| ---: | --- | --- |
+| 1 | `encoded_video_chunk` | WebCodecs `EncodedVideoChunk` 字节，当前是 VP8 |
+| 2 | `encoded_audio_batch` | 预留给音频 batch，尚未实现 |
+| 3 | `metadata_json` | 预留给 JSON 元数据，尚未实现 |
+
+## 当前视频包格式
+
+当前 Web Demo 的视频链路：
+
+```text
+MediaStreamTrack(VideoFrame)
+  -> WebCodecs VideoEncoder(codec="vp8")
+  -> EncodedVideoChunk
+  -> chunk.copyTo(payload)
+  -> MQC1 object(payload_kind=encoded_video_chunk)
+  -> stream frame(u32 length prefix)
+  -> WebTransport unidirectional stream
+```
+
+当前具体配置：
+
+| 项 | 值 |
+| --- | --- |
+| codec | `vp8` |
+| width | 1280 |
+| height | 720 |
+| fps | 30 |
+| bitrate | 1,500,000 bps |
+| latencyMode | `realtime` |
+| keyframe interval | 约 2000 ms |
+| track | `camera/main/video` |
+| payload_kind | `encoded_video_chunk` |
+
+关键帧映射：
+
+```text
+EncodedVideoChunk.type == "key"
+  -> priority = video_keyframe
+  -> group_id += 1
+  -> object_id = 0
+```
+
+Delta frame 映射：
+
+```text
+EncodedVideoChunk.type == "delta"
+  -> priority = video_delta
+  -> group_id 不变
+  -> object_id += 1
+```
+
+所有视频 chunk 都会递增：
+
+```text
+sequence += 1
+```
+
+`timestamp_us` 当前使用发布端 wall-clock 时间：
+
+```text
+(performance.timeOrigin + performance.now()) * 1000
+```
+
+观看端用它估算链路延迟：
+
+```text
+now_ms - timestamp_us / 1000
+```
+
+观看端传给 `VideoDecoder` 的 `EncodedVideoChunk.timestamp` 当前使用：
+
+```text
+sequence * duration_us
+```
+
+这样做是为了让解码时间戳保持单调，同时把 `MQC1.timestamp_us` 留给链路延迟观测。
+
+## 当前接收和解码
+
+观看端接收流程：
+
+```text
+WebTransport incomingUnidirectionalStreams
+  -> 读取字节流
+  -> 按 u32 object_len 切出 object
+  -> 校验 MQC1 fixed header 和长度
+  -> 如果 payload_kind == encoded_video_chunk:
+       等待 video_keyframe
+       构造 EncodedVideoChunk
+       VideoDecoder.decode()
+       decoder output VideoFrame
+       canvas.drawImage(frame)
+```
+
+如果观看端先收到 delta frame，会丢弃并继续等待关键帧。Relay 已实现 latest group 缓存，新 subscriber 连接后会先收到订阅 track 的当前 group，避免只重放旧关键帧导致参考帧缺失。
+
+## 当前限制
+
+- 这不是完整 MOQT wire format，只是 MoqCast MVP 私有 object framing。
+- object 中没有 namespace，namespace 当前由 Relay 内部固定为 `tenant/demo/room/live_123/publisher/web_publisher`。
+- 还没有真正的 publish/subscribe 控制消息。
+- track 级订阅过滤当前通过 URL query 的 `track` 参数实现，尚未使用 MOQT subscribe 控制帧。
+- token 只有 dev 前缀校验，尚未校验签名、过期时间和权限。
+- 音频 payload_kind 已预留但尚未实现。
+- payload 没有 codec config；codec 来自信令 `selected.video_codec`，当前 Web Demo 固定 VP8。
+- 没有加密封装、FEC、重传、乱序处理或 jitter buffer。
+
+## 后续演进方向
+
+MVP 下一步应优先补：
+
+- Relay token 签名校验、权限校验和 namespace 绑定。
+- 音频 Opus object。
+- 与真实 MOQT draft 对齐的控制帧和 object 语义。
+- 明确 capture timestamp、encode timestamp、send timestamp、receive timestamp、paint timestamp 的 QoE 时间模型。

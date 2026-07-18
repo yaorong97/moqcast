@@ -1,0 +1,15 @@
+[package]
+name = "moqcast-transport"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+moqcast-core = { path = "../moqcast-core" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+moqcast-core = { path = "../moqcast-core" }

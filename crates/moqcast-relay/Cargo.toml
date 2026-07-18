@@ -1,0 +1,25 @@
+[package]
+name = "moqcast-relay"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+moqcast-core = { path = "../moqcast-core" }
+moqcast-transport = { path = "../moqcast-transport" }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tower-http.workspace = true
+wtransport.workspace = true
+
+[[bin]]
+name = "moqcast-relay-node"
+path = "src/bin/node.rs"

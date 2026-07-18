@@ -1,0 +1,218 @@
+//! In-memory relay primitives for the Web MVP.
+
+use moqcast_core::{Namespace, ObjectPriority, TrackName};
+use moqcast_transport::{MediaObject, StreamFrameDecoder, TransportError};
+use std::collections::HashMap;
+
+const MAX_REPLAY_OBJECTS_PER_TRACK: usize = 180;
+const MAX_REPLAY_BYTES_PER_TRACK: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct RelayCatalog {
+    latest_groups: HashMap<(String, TrackName), ReplayGroup>,
+    object_counts: HashMap<(String, TrackName), u64>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ReplayGroup {
+    group_id: u64,
+    payload_bytes: usize,
+    objects: Vec<MediaObject>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReplayGroupStats {
+    pub namespace: String,
+    pub track: String,
+    pub group_id: u64,
+    pub objects: usize,
+    pub payload_bytes: usize,
+}
+
+impl RelayCatalog {
+    pub fn ingest_object(&mut self, namespace: &Namespace, object: MediaObject) {
+        let key = (namespace.as_moq_path(), object.header.track.clone());
+        *self.object_counts.entry(key.clone()).or_default() += 1;
+
+        if object.header.priority == ObjectPriority::VideoKeyframe {
+            self.latest_groups.insert(
+                key,
+                ReplayGroup {
+                    group_id: object.header.group_id,
+                    payload_bytes: object.payload.len(),
+                    objects: vec![object],
+                },
+            );
+            return;
+        }
+
+        if let Some(group) = self.latest_groups.get_mut(&key) {
+            if group.group_id == object.header.group_id {
+                group.payload_bytes += object.payload.len();
+                group.objects.push(object);
+                trim_replay_group(group);
+            }
+        }
+    }
+
+    pub fn ingest_stream_chunk(
+        &mut self,
+        namespace: &Namespace,
+        decoder: &mut StreamFrameDecoder,
+        chunk: &[u8],
+    ) -> Result<usize, TransportError> {
+        let objects = decoder.push(chunk)?;
+        let count = objects.len();
+        for object in objects {
+            self.ingest_object(namespace, object);
+        }
+        Ok(count)
+    }
+
+    pub fn latest_keyframe(
+        &self,
+        namespace: &Namespace,
+        track: &TrackName,
+    ) -> Option<&MediaObject> {
+        self.latest_groups
+            .get(&(namespace.as_moq_path(), track.clone()))
+            .and_then(|group| group.objects.first())
+    }
+
+    pub fn latest_group(&self, namespace: &Namespace, track: &TrackName) -> Vec<MediaObject> {
+        self.latest_groups
+            .get(&(namespace.as_moq_path(), track.clone()))
+            .map(|group| group.objects.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn object_count(&self, namespace: &Namespace, track: &TrackName) -> u64 {
+        self.object_counts
+            .get(&(namespace.as_moq_path(), track.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn replay_group_stats(&self) -> Vec<ReplayGroupStats> {
+        let mut stats = self
+            .latest_groups
+            .iter()
+            .map(|((namespace, track), group)| ReplayGroupStats {
+                namespace: namespace.clone(),
+                track: track.0.clone(),
+                group_id: group.group_id,
+                objects: group.objects.len(),
+                payload_bytes: group.payload_bytes,
+            })
+            .collect::<Vec<_>>();
+        stats.sort_by(|left, right| {
+            left.namespace
+                .cmp(&right.namespace)
+                .then_with(|| left.track.cmp(&right.track))
+        });
+        stats
+    }
+
+    pub fn clear_namespace(&mut self, namespace: &Namespace) -> usize {
+        let namespace_path = namespace.as_moq_path();
+        let before = self.latest_groups.len();
+        self.latest_groups
+            .retain(|(cached_namespace, _), _| cached_namespace != &namespace_path);
+        before - self.latest_groups.len()
+    }
+}
+
+fn trim_replay_group(group: &mut ReplayGroup) {
+    while group.objects.len() > 1
+        && (group.objects.len() > MAX_REPLAY_OBJECTS_PER_TRACK
+            || group.payload_bytes > MAX_REPLAY_BYTES_PER_TRACK)
+    {
+        let removed = group.objects.remove(1);
+        group.payload_bytes = group.payload_bytes.saturating_sub(removed.payload.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moqcast_core::{MediaObjectHeader, PayloadKind, RoomId, UserId};
+
+    #[test]
+    fn ingest_stream_chunk_updates_counts_and_replay_group_cache() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("live_123".to_string()),
+            publisher_id: UserId("user_1".to_string()),
+        };
+        let track = TrackName("camera/main/video".to_string());
+        let keyframe = MediaObject {
+            header: MediaObjectHeader {
+                track: track.clone(),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timestamp_us: 10,
+                duration_us: Some(33_333),
+                priority: ObjectPriority::VideoKeyframe,
+                payload_kind: PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1, 2, 3],
+        };
+        let delta = MediaObject {
+            header: MediaObjectHeader {
+                track: track.clone(),
+                group_id: 1,
+                object_id: 1,
+                sequence: 2,
+                timestamp_us: 43_343,
+                duration_us: Some(33_333),
+                priority: ObjectPriority::VideoDelta,
+                payload_kind: PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![4, 5, 6],
+        };
+
+        let mut frame = keyframe.encode_stream_frame().expect("encode keyframe");
+        frame.extend(delta.encode_stream_frame().expect("encode delta"));
+        let mut catalog = RelayCatalog::default();
+        let mut decoder = StreamFrameDecoder::default();
+        let ingested = catalog
+            .ingest_stream_chunk(&namespace, &mut decoder, &frame)
+            .expect("ingest stream frame");
+
+        assert_eq!(ingested, 2);
+        assert_eq!(catalog.object_count(&namespace, &track), 2);
+        assert!(catalog.latest_keyframe(&namespace, &track).is_some());
+        assert_eq!(catalog.latest_group(&namespace, &track).len(), 2);
+        assert_eq!(catalog.replay_group_stats()[0].objects, 2);
+    }
+
+    #[test]
+    fn clear_namespace_removes_replay_groups_but_keeps_counts() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("live_123".to_string()),
+            publisher_id: UserId("user_1".to_string()),
+        };
+        let track = TrackName("camera/main/video".to_string());
+        let object = MediaObject {
+            header: MediaObjectHeader {
+                track: track.clone(),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timestamp_us: 10,
+                duration_us: Some(33_333),
+                priority: ObjectPriority::VideoKeyframe,
+                payload_kind: PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1, 2, 3],
+        };
+        let mut catalog = RelayCatalog::default();
+        catalog.ingest_object(&namespace, object);
+
+        assert_eq!(catalog.clear_namespace(&namespace), 1);
+        assert!(catalog.latest_group(&namespace, &track).is_empty());
+        assert_eq!(catalog.object_count(&namespace, &track), 1);
+    }
+}
