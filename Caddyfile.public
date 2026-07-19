@@ -1,0 +1,24 @@
+{
+  auto_https off
+}
+
+:443 {
+  tls /certs/fullchain.pem /certs/privkey.pem
+
+  handle /v1/* {
+    reverse_proxy signaling:8080
+  }
+
+  handle /healthz {
+    reverse_proxy signaling:8080
+  }
+
+  handle /relay-stats {
+    rewrite * /stats
+    reverse_proxy relay:4444
+  }
+
+  handle {
+    reverse_proxy web:80
+  }
+}

@@ -1,0 +1,42 @@
+services:
+  signaling:
+    build:
+      context: .
+      dockerfile: Dockerfile.signaling
+    environment:
+      MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
+      MOQCAST_MEDIA_ENDPOINT: ${MOQCAST_MEDIA_ENDPOINT:-https://127.0.0.1:4443/moq}
+      MOQCAST_MEDIA_CERTIFICATE_HASH: ${MOQCAST_MEDIA_CERTIFICATE_HASH:-}
+      MOQCAST_WEB_ORIGIN: ${MOQCAST_WEB_ORIGIN:-http://127.0.0.1:5173}
+    ports:
+      - "8080:8080/tcp"
+
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile.relay
+    environment:
+      MOQCAST_RELAY_ADDR: 0.0.0.0:4443
+      MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
+      MOQCAST_RELAY_CERT_PEM: /certs/moqcast-relay.cert.pem
+      MOQCAST_RELAY_KEY_PEM: /certs/moqcast-relay.key.pem
+      MOQCAST_WEB_ORIGIN: ${MOQCAST_WEB_ORIGIN:-http://127.0.0.1:5173}
+    volumes:
+      - ./dev-certs:/certs
+    ports:
+      - "4443:4443/udp"
+      - "4444:4444/tcp"
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web-demo/Dockerfile
+    environment:
+      MOQCAST_SIGNALING_BASE_URL: ${MOQCAST_SIGNALING_BASE_URL:-http://127.0.0.1:8080}
+      MOQCAST_SIGNALING_WS_URL: ${MOQCAST_SIGNALING_WS_URL:-ws://127.0.0.1:8080/v1/ws}
+      MOQCAST_RELAY_STATS_URL: ${MOQCAST_RELAY_STATS_URL:-http://127.0.0.1:4444/stats}
+    ports:
+      - "5173:80/tcp"
+    depends_on:
+      - signaling
+      - relay

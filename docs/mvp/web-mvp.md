@@ -7,8 +7,8 @@ Web MVP 的目标是用最小闭环验证 MoqCast 主链路：Web 发布端、We
 - 目标浏览器：Chrome / Edge 最新版。
 - 操作系统：macOS 和 Windows 至少各验证一次。
 - 场景：单房间、单发布者、多观看者。
-- 视频：720p、30fps，MVP 使用 VP8 先跑通浏览器端转发和解码。
-- 音频：48kHz，优先 Opus。
+- 视频：720p、30fps，MVP 使用 VP8 先跑通浏览器端转发和解码；默认视频码率按公网演示调到 1Mbps。
+- 音频：48kHz Opus，当前使用 one EncodedAudioChunk -> one object 的 MVP 映射。
 - 主链路：HTTPS 信令 + WebSocket 事件 + WebTransport 媒体。
 - 不考虑 WebRTC 降级。
 
@@ -20,12 +20,14 @@ Web MVP 的目标是用最小闭环验证 MoqCast 主链路：Web 发布端、We
 - WebTransport 连接和错误状态机。
 - WebTransport publish/subscribe 最小互通。
 - 视频 encoded chunk 到 MoQ object 的映射。
+- 音频 encoded chunk 到 MoQ object 的映射。
 - 发布端关键帧间隔控制。
 - Relay 缓存最近关键帧 group。
 - Relay 按 track 订阅过滤。
 - 观看端等待关键帧和 decoder 错误恢复。
 - QoE 面板：首帧、估算延迟、发送/接收码率、丢帧、解码失败、编码/解码/绘制 FPS。
 - Relay stats 面板：活跃连接、ingest、fanout、replay、缓存 group。
+- 发布端公网低延迟保护：监控 WebTransport 写入耗时和待发送对象数，拥塞时优先丢弃过期视频 delta object，保留音频和视频关键帧。
 
 ## 状态机
 
@@ -85,13 +87,30 @@ delta frame: 跟随当前 group
 9. 实现 subscribe object 读取和 WebCodecs 解码播放。已完成。
 10. 补 QoE 采集、Relay stats 和日志面板。已完成。
 11. 新观看者 latest group 重放，避免从 delta frame 起播。已完成。
+12. 增加发布端 backpressure 指标和 delta object 丢弃保护。已完成。
+
+## 公网低延迟保护
+
+当前 Web MVP 仍然使用 WebTransport 可靠单向 stream。可靠 stream 在公网丢包时会发生队头阻塞，因此 MVP 增加了应用层媒体感知保护：
+
+- 关键帧间隔：1s，降低新观看者起播和错误恢复等待时间。
+- 发布端使用 `writer.write()` p50/p95、pending object/bytes 和 object age 计算 Normal / Guarded / Congested / Severe 状态。
+- 发布端拥塞时优先跳过普通视频 delta object；音频 object 和视频关键帧不参与主动 delta 丢弃。
+- 发布端根据拥塞状态在 720p30 1.2Mbps、720p30 1.0Mbps、720p24 700kbps、720p15 400kbps 之间自动切换；降级快，升级慢，切换后强制关键帧。
+- Relay 已增加 per-subscriber live fanout 队列隔离：慢观看者队列超限时优先丢弃旧视频 delta；如果 10s 内累计 12 次 slow strike，会自动断开该观看者。
+- Web Demo 已展示发布端拥塞状态、写入耗时、待发送队列、delta 丢弃原因，以及 Relay 侧队列丢弃、慢观看者和慢观看断开计数。
+
+这个策略不是完整拥塞控制。它的目标是防止公网弱网时可靠 stream 队列持续堆积，把“延迟越来越大”控制成“必要时牺牲部分视频流畅度”。
+
+完整状态见 [../congestion-control.md](../congestion-control.md)。
 
 ## MVP 已知后续项
 
-- 音频 Opus encoded chunk / batch 到 MoqCast object 的映射尚未实现。
+- 音频播放当前使用 AudioDecoder + AudioBufferSourceNode 排队播放，尚未实现低延迟 AudioWorklet jitter/playout。
 - 观看端还没有独立 jitter buffer，目前依赖 WebCodecs 解码队列和关键帧等待。
 - 当前是 MoqCast 私有 `MQC1` object framing，尚未替换为真实 MOQT 控制帧。
 - 当前 Relay 为单节点、单房间、单活跃发布者模型。
+- 拥塞控制仍缺少 subscriber QoE 反馈、请求关键帧、动态分辨率、FEC/NACK 和真正的可丢弃 QUIC datagram 媒体通道。
 
 ## 本地联调命令
 

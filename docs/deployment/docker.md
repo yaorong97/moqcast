@@ -1,0 +1,218 @@
+# Docker 部署方案
+
+本文记录 MoqCast MVP 的 Docker 化方案，分为本地 Docker Compose 测试和公网 Docker Compose 部署。
+
+## 镜像拆分
+
+MVP 拆成 3 个业务镜像：
+
+| 镜像 | Dockerfile | 运行内容 | 暴露端口 |
+|---|---|---|---|
+| `moqcast-web` | [apps/web-demo/Dockerfile](../../apps/web-demo/Dockerfile) | Nginx 托管 Web Demo 静态文件 | `80/tcp` |
+| `moqcast-signaling` | [Dockerfile.signaling](../../Dockerfile.signaling) | Axum 信令 REST + WebSocket | `8080/tcp` |
+| `moqcast-relay` | [Dockerfile.relay](../../Dockerfile.relay) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
+
+本地测试使用 [docker-compose.local.yml](../../docker-compose.local.yml)。
+
+公网部署使用 [docker-compose.public.yml](../../docker-compose.public.yml)，并额外使用 Caddy 做 HTTPS 入口：
+
+- `443/tcp`：前端页面、信令 REST、WebSocket、Relay stats 反向代理。
+- `443/udp`：Relay WebTransport / QUIC 媒体入口。
+
+## 前端运行时配置
+
+前端镜像启动时会生成 `/env.js`，因此同一个镜像可以用于本地和公网，不需要为了换域名重新构建。
+
+可配置环境变量：
+
+| 变量 | 本地示例 | 公网示例 |
+|---|---|---|
+| `MOQCAST_SIGNALING_BASE_URL` | `http://127.0.0.1:8080` | `https://moq.example.com` |
+| `MOQCAST_SIGNALING_WS_URL` | `ws://127.0.0.1:8080/v1/ws` | `wss://moq.example.com/v1/ws` |
+| `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | `https://moq.example.com/relay-stats` |
+
+## 本地 Docker Compose
+
+本地 compose 用于快速验证容器构建和进程启动。
+
+复制环境文件：
+
+```bash
+cp .env.local.example .env.local
+```
+
+启动：
+
+```bash
+docker compose --env-file .env.local -f docker-compose.local.yml up --build
+```
+
+访问：
+
+```text
+http://127.0.0.1:5173
+```
+
+注意：本地 compose 默认前端是 `http`，`getUserMedia` 在 `127.0.0.1` 属于浏览器允许的安全上下文，可以采集摄像头和麦克风。
+
+### 本地 WebTransport 证书
+
+Relay 首次启动时会在 `dev-certs/` 生成自签证书，并在日志里打印 SHA-256：
+
+```text
+MoqCast relay certificate SHA-256 bytes: [...]
+```
+
+把这个字节数组填到 `.env.local`：
+
+```env
+MOQCAST_MEDIA_CERTIFICATE_HASH=12,34,56,...
+```
+
+然后重启信令容器：
+
+```bash
+docker compose --env-file .env.local -f docker-compose.local.yml up -d signaling
+```
+
+这样信令响应会带上 `media_certificate_hash`，Web Demo 创建 WebTransport 时会使用 `serverCertificateHashes` 校验证书。
+
+如果你本地已经把 Relay 证书加入系统信任，也可以不填这个变量。
+
+## 公网 Docker Compose
+
+公网部署建议使用一台 VPS 或云主机，因为 Relay 需要公网 UDP。确认安全组/防火墙放行：
+
+| 端口 | 协议 | 用途 |
+|---|---|---|
+| `80` | TCP | 可选，用于证书签发或跳转 |
+| `443` | TCP | Web 前端、信令 REST、WebSocket |
+| `443` | UDP | WebTransport / HTTP3 / QUIC 媒体 |
+
+准备环境文件：
+
+```bash
+cp .env.public.example .env.public
+```
+
+编辑：
+
+```env
+MOQCAST_PUBLIC_DOMAIN=moq.example.com
+MOQCAST_IMAGE_REGISTRY=ghcr.io/your-org
+MOQCAST_IMAGE_TAG=latest
+```
+
+准备证书：
+
+```text
+deploy/certs/fullchain.pem
+deploy/certs/privkey.pem
+```
+
+启动：
+
+```bash
+docker compose --env-file .env.public -f docker-compose.public.yml up -d
+```
+
+访问：
+
+```text
+https://moq.example.com
+```
+
+公网模式不建议继续用 localhost 自签证书。WebTransport 在浏览器里对证书校验非常敏感，公网测试优先使用真实域名证书。
+
+## 镜像托管推荐
+
+### 推荐 1：GHCR
+
+GitHub Container Registry 适合这个项目的默认托管方案：
+
+- 代码在 GitHub 时，GitHub Actions 构建和推送最自然。
+- 可以使用 `ghcr.io/<owner>/moqcast-web`、`ghcr.io/<owner>/moqcast-signaling`、`ghcr.io/<owner>/moqcast-relay`。
+- 支持 public/private package，适合 demo 和后续私有测试。
+
+公网 compose 默认也按 GHCR 写：
+
+```env
+MOQCAST_IMAGE_REGISTRY=ghcr.io/your-org
+```
+
+官方文档：<https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry>
+
+### 推荐 2：Docker Hub
+
+Docker Hub 适合手动操作和最通用的 Docker 环境：
+
+- 拉取体验最普遍。
+- 对第三方机器或客户环境更熟悉。
+- 免费额度和匿名拉取限制需要留意。
+
+示例：
+
+```env
+MOQCAST_IMAGE_REGISTRY=docker.io/your-name
+```
+
+官方文档：<https://docs.docker.com/docker-hub/repos/>
+
+### 推荐 3：阿里云 ACR
+
+如果公网测试服务器主要在中国大陆，阿里云 ACR 更稳：
+
+- 国内拉取速度通常更好。
+- 适合后续部署到阿里云 ECS、ACK。
+- 镜像命名会带地域 registry 地址。
+
+示例：
+
+```env
+MOQCAST_IMAGE_REGISTRY=registry.cn-hangzhou.aliyuncs.com/your-namespace
+```
+
+官方文档：<https://www.alibabacloud.com/help/en/acr/>
+
+## 构建和推送镜像
+
+本地手动构建示例：
+
+```bash
+export MOQCAST_IMAGE_REGISTRY=ghcr.io/your-org
+export MOQCAST_IMAGE_TAG=latest
+
+docker build -f apps/web-demo/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG .
+docker build -f Dockerfile.signaling -t $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG .
+docker build -f Dockerfile.relay -t $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG .
+
+docker push $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG
+docker push $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG
+docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
+```
+
+后续建议补 GitHub Actions：
+
+- push 到 `main` 时构建 3 个镜像。
+- tag 使用 commit SHA 和 `latest`。
+- 发布到 GHCR。
+
+## Docker 平台选择
+
+可以托管前端和信令的平台很多，但 Relay 需要公网 UDP，这会筛掉不少平台。
+
+| 平台 | 前端 | 信令 | Relay WebTransport | 结论 |
+|---|---|---|---|---|
+| VPS / 云主机 + Docker Compose | 可以 | 可以 | 可以 | MVP 公网测试首选 |
+| Fly.io | 可以 | 可以 | 可评估 | 支持 UDP，但部署模型需要单独适配 |
+| Railway | 可以 | 可以 | 不推荐 | 公网 UDP 能力不适合作为默认方案 |
+| Render | 可以 | 可以 | 不推荐 | 更适合 HTTP 服务，不适合当前 Relay |
+
+当前建议先用 VPS / 云主机 + Docker Compose。等链路稳定后，再评估 Fly.io 或 Kubernetes。
+
+## 当前限制
+
+- 公网 compose 假设 `443/tcp` 和 `443/udp` 可以同时绑定在同一台机器上。
+- Caddy 当前使用已有证书文件，没有自动申请证书。
+- Relay stats 通过 `/relay-stats` 暴露，公网测试够用；生产环境需要加鉴权或只内网访问。
+- 当前媒体仍走可靠 WebTransport stream，弱网下仍可能受队头阻塞影响。

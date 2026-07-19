@@ -139,6 +139,7 @@ pub struct CreateSessionResponse {
     pub endpoint: String,
     pub namespace: Namespace,
     pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media_certificate_hash: Option<Vec<u8>>,
     pub selected: SelectedCapabilities,
 }
@@ -150,16 +151,4 @@ pub struct SelectedCapabilities {
     pub object_format: String,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrackCatalogEntry {
-    pub namespace: Namespace,
-    pub track: TrackName,
-    pub kind: TrackKind,
-    pub codec: String,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub fps: Option<u32>,
-    pub bitrate_bps: Option<u32>,
 }

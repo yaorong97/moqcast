@@ -11,5 +11,3 @@ moqcast-core = { path = "../moqcast-core" }
 serde.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-moqcast-core = { path = "../moqcast-core" }

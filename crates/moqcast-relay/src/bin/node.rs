@@ -5,13 +5,19 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
-use moqcast_core::{Namespace, RoomId, TrackName, UserId};
+use moqcast_core::{Namespace, ObjectPriority, RoomId, TrackName, UserId};
 use moqcast_relay::RelayCatalog;
 use moqcast_transport::{encode_stream_frame, StreamFrameDecoder};
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, Mutex},
+    sync::{Mutex, Notify},
 };
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
@@ -19,6 +25,11 @@ use wtransport::{
     tls::{Identity, Sha256DigestFmt},
     Endpoint, ServerConfig,
 };
+
+const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 64;
+const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
+const SUBSCRIBER_SLOW_STRIKE_LIMIT: u32 = 12;
+const SUBSCRIBER_SLOW_STRIKE_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
 #[command(name = "moqcast-relay-node")]
@@ -138,15 +149,21 @@ async fn main() -> anyhow::Result<()> {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum SessionRole {
+enum MediaTokenRole {
     Publisher,
     Subscriber,
 }
 
 #[derive(Debug)]
 struct SessionParams {
-    role: SessionRole,
+    token: DevMediaToken,
     track: Option<TrackName>,
+}
+
+#[derive(Debug, Clone)]
+struct DevMediaToken {
+    role: MediaTokenRole,
+    namespace: Namespace,
 }
 
 #[derive(Default)]
@@ -171,12 +188,162 @@ struct RelayStats {
     replay_objects: u64,
     replay_bytes: u64,
     dropped_subscribers: u64,
+    queued_fanout_objects: u64,
+    subscriber_queue_dropped_delta: u64,
+    subscriber_queue_dropped_non_delta: u64,
+    slow_subscribers: u64,
+    slow_subscriber_disconnects: u64,
 }
 
 #[derive(Clone)]
 struct SubscriberHandle {
-    tx: mpsc::Sender<Arc<[u8]>>,
-    track: TrackName,
+    queue: Arc<SubscriberQueue>,
+    track: Option<TrackName>,
+}
+
+struct SubscriberQueue {
+    inner: Mutex<SubscriberQueueInner>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct SubscriberQueueInner {
+    frames: VecDeque<QueuedFrame>,
+    bytes: usize,
+    closed: bool,
+    slow_strikes: u32,
+    first_slow_strike_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct QueuedFrame {
+    frame: Arc<[u8]>,
+    priority: ObjectPriority,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct QueuePushResult {
+    queued: bool,
+    dropped_delta: u64,
+    dropped_non_delta: u64,
+    marked_slow: bool,
+    disconnect: bool,
+}
+
+impl SubscriberQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SubscriberQueueInner::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    async fn push(&self, frame: Arc<[u8]>, priority: ObjectPriority) -> QueuePushResult {
+        let mut inner = self.inner.lock().await;
+        let mut result = QueuePushResult::default();
+        if inner.closed {
+            result.marked_slow = true;
+            result.disconnect = true;
+            if priority == ObjectPriority::VideoDelta {
+                result.dropped_delta += 1;
+            } else {
+                result.dropped_non_delta += 1;
+            }
+            return result;
+        }
+
+        while queue_exceeds_limits(&inner, frame.len()) {
+            if remove_oldest_delta(&mut inner) {
+                result.dropped_delta += 1;
+            } else {
+                break;
+            }
+        }
+
+        if queue_exceeds_limits(&inner, frame.len()) {
+            result.marked_slow = true;
+            result.disconnect = record_slow_strike(&mut inner);
+            if priority == ObjectPriority::VideoDelta {
+                result.dropped_delta += 1;
+            } else {
+                result.dropped_non_delta += 1;
+            }
+            return result;
+        }
+
+        inner.bytes += frame.len();
+        inner.frames.push_back(QueuedFrame { frame, priority });
+        result.queued = true;
+        drop(inner);
+        self.notify.notify_one();
+        result
+    }
+
+    async fn pop(&self) -> Option<QueuedFrame> {
+        loop {
+            if let Some(frame) = self.try_pop().await {
+                return Some(frame);
+            }
+            if self.is_closed().await {
+                return None;
+            }
+            self.notify.notified().await;
+        }
+    }
+
+    async fn try_pop(&self) -> Option<QueuedFrame> {
+        let mut inner = self.inner.lock().await;
+        let frame = inner.frames.pop_front()?;
+        inner.bytes = inner.bytes.saturating_sub(frame.frame.len());
+        Some(frame)
+    }
+
+    async fn close(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.closed = true;
+        inner.frames.clear();
+        inner.bytes = 0;
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
+    async fn is_closed(&self) -> bool {
+        self.inner.lock().await.closed
+    }
+}
+
+fn queue_exceeds_limits(inner: &SubscriberQueueInner, incoming_bytes: usize) -> bool {
+    inner.frames.len() >= SUBSCRIBER_QUEUE_MAX_OBJECTS
+        || inner.bytes.saturating_add(incoming_bytes) > SUBSCRIBER_QUEUE_MAX_BYTES
+}
+
+fn remove_oldest_delta(inner: &mut SubscriberQueueInner) -> bool {
+    let Some(index) = inner
+        .frames
+        .iter()
+        .position(|frame| frame.priority == ObjectPriority::VideoDelta)
+    else {
+        return false;
+    };
+    if let Some(removed) = inner.frames.remove(index) {
+        inner.bytes = inner.bytes.saturating_sub(removed.frame.len());
+        return true;
+    }
+    false
+}
+
+fn record_slow_strike(inner: &mut SubscriberQueueInner) -> bool {
+    let now = Instant::now();
+    match inner.first_slow_strike_at {
+        Some(first) if now.duration_since(first) <= SUBSCRIBER_SLOW_STRIKE_WINDOW => {
+            inner.slow_strikes += 1;
+        }
+        _ => {
+            inner.first_slow_strike_at = Some(now);
+            inner.slow_strikes = 1;
+        }
+    }
+    inner.slow_strikes >= SUBSCRIBER_SLOW_STRIKE_LIMIT
 }
 
 #[derive(serde::Serialize)]
@@ -192,6 +359,11 @@ struct RelayStatsResponse {
     replay_objects: u64,
     replay_bytes: u64,
     dropped_subscribers: u64,
+    queued_fanout_objects: u64,
+    subscriber_queue_dropped_delta: u64,
+    subscriber_queue_dropped_non_delta: u64,
+    slow_subscribers: u64,
+    slow_subscriber_disconnects: u64,
     replay_groups: Vec<moqcast_relay::ReplayGroupStats>,
 }
 
@@ -241,6 +413,11 @@ async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsR
         replay_objects: stats.replay_objects,
         replay_bytes: stats.replay_bytes,
         dropped_subscribers: stats.dropped_subscribers,
+        queued_fanout_objects: stats.queued_fanout_objects,
+        subscriber_queue_dropped_delta: stats.subscriber_queue_dropped_delta,
+        subscriber_queue_dropped_non_delta: stats.subscriber_queue_dropped_non_delta,
+        slow_subscribers: stats.slow_subscribers,
+        slow_subscriber_disconnects: stats.slow_subscriber_disconnects,
         replay_groups,
     })
 }
@@ -252,18 +429,27 @@ impl SessionParams {
         let token = params
             .get("token")
             .ok_or_else(|| anyhow::anyhow!("missing media token"))?;
-        validate_dev_token(token)?;
+        let token = parse_dev_token(token)?;
 
-        let role = if params.get("role").map(String::as_str) == Some("subscriber") {
-            SessionRole::Subscriber
+        if params.get("role").map(String::as_str) == Some("subscriber") {
+            if !matches!(token.role, MediaTokenRole::Subscriber) {
+                return Err(anyhow::anyhow!(
+                    "subscriber connection requires subscriber token"
+                ));
+            }
         } else {
-            SessionRole::Publisher
-        };
+            if !matches!(token.role, MediaTokenRole::Publisher) {
+                return Err(anyhow::anyhow!(
+                    "publisher connection requires publisher token"
+                ));
+            }
+        }
+
         let track = params
             .get("track")
             .map(|track| TrackName(percent_decode(track)));
 
-        Ok(Self { role, track })
+        Ok(Self { token, track })
     }
 }
 
@@ -278,12 +464,53 @@ fn query_params(query: &str) -> HashMap<String, String> {
         .collect()
 }
 
-fn validate_dev_token(token: &str) -> anyhow::Result<()> {
-    if token.starts_with("mcdev.") {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("invalid dev media token"))
+fn parse_dev_token(token: &str) -> anyhow::Result<DevMediaToken> {
+    let body = token
+        .strip_prefix("mcdev.")
+        .ok_or_else(|| anyhow::anyhow!("invalid dev media token prefix"))?;
+    let fields = body
+        .split(';')
+        .filter_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            Some((key, value))
+        })
+        .collect::<HashMap<_, _>>();
+
+    let role = match fields.get("role").copied() {
+        Some("publisher") => MediaTokenRole::Publisher,
+        Some("subscriber") => MediaTokenRole::Subscriber,
+        Some(role) => return Err(anyhow::anyhow!("invalid dev token role: {role}")),
+        None => return Err(anyhow::anyhow!("missing dev token role")),
+    };
+    let tenant_id = fields
+        .get("tenant")
+        .ok_or_else(|| anyhow::anyhow!("missing dev token tenant"))?;
+    let room_id = fields
+        .get("room")
+        .ok_or_else(|| anyhow::anyhow!("missing dev token room"))?;
+    let publisher_id = fields
+        .get("publisher")
+        .ok_or_else(|| anyhow::anyhow!("missing dev token publisher"))?;
+    let session_id = fields
+        .get("session")
+        .ok_or_else(|| anyhow::anyhow!("missing dev token session"))?;
+
+    if tenant_id.is_empty()
+        || room_id.is_empty()
+        || publisher_id.is_empty()
+        || session_id.is_empty()
+    {
+        return Err(anyhow::anyhow!("dev token contains empty required field"));
     }
+
+    Ok(DevMediaToken {
+        role,
+        namespace: Namespace {
+            tenant_id: (*tenant_id).to_string(),
+            room_id: RoomId((*room_id).to_string()),
+            publisher_id: UserId((*publisher_id).to_string()),
+        },
+    })
 }
 
 fn percent_decode(input: &str) -> String {
@@ -313,11 +540,11 @@ async fn handle_connection(
     state: Arc<RelayState>,
     session: SessionParams,
 ) -> anyhow::Result<()> {
-    if matches!(session.role, SessionRole::Subscriber) {
-        return handle_subscriber(connection, state, session.track).await;
+    if matches!(session.token.role, MediaTokenRole::Subscriber) {
+        return handle_subscriber(connection, state, session.token.namespace, session.track).await;
     }
 
-    let namespace = demo_namespace();
+    let namespace = session.token.namespace;
     {
         let mut stats = state.stats.lock().await;
         stats.publisher_connections += 1;
@@ -361,18 +588,25 @@ async fn handle_publisher_connection(
     state: Arc<RelayState>,
     namespace: Namespace,
 ) -> anyhow::Result<()> {
-    let recv_stream = connection.accept_uni().await?;
-    handle_publisher_stream(recv_stream, state, namespace).await
+    let connection_guard = connection;
+    let recv_stream = connection_guard.accept_uni().await?;
+    let result = handle_publisher_stream(recv_stream, state, namespace).await;
+    drop(connection_guard);
+    result
 }
 
 async fn handle_subscriber(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
+    namespace: Namespace,
     track: Option<TrackName>,
 ) -> anyhow::Result<()> {
-    let mut send_stream = connection.open_uni().await?.await?;
-    let track = track.unwrap_or_else(|| TrackName("camera/main/video".to_string()));
-    let (tx, mut rx) = mpsc::channel::<Arc<[u8]>>(256);
+    let connection_guard = connection;
+    let mut send_stream = connection_guard.open_uni().await?.await?;
+    let replay_track = track
+        .clone()
+        .unwrap_or_else(|| TrackName("camera/main/video".to_string()));
+    let queue = Arc::new(SubscriberQueue::new());
     let subscriber_id = {
         let mut next = state.next_subscriber_id.lock().await;
         let id = *next;
@@ -382,25 +616,22 @@ async fn handle_subscriber(
     state.subscribers.lock().await.insert(
         subscriber_id,
         SubscriberHandle {
-            tx,
+            queue: Arc::clone(&queue),
             track: track.clone(),
         },
     );
-    println!(
-        "Relay subscriber {subscriber_id} connected, track={}",
-        track.0
-    );
+    let track_label = track.as_ref().map(|track| track.0.as_str()).unwrap_or("*");
+    println!("Relay subscriber {subscriber_id} connected, track={track_label}");
     {
         let mut stats = state.stats.lock().await;
         stats.subscriber_connections += 1;
         stats.active_subscribers += 1;
     }
 
-    let namespace = demo_namespace();
     let replay_frames = {
         let catalog = state.catalog.lock().await;
         catalog
-            .latest_group(&namespace, &track)
+            .latest_group(&namespace, &replay_track)
             .into_iter()
             .filter_map(|object| {
                 object
@@ -425,28 +656,22 @@ async fn handle_subscriber(
         }
     }
 
-    while let Some(frame) = rx.recv().await {
-        if let Err(error) = send_stream.write_all(frame.as_ref()).await {
+    while let Some(queued) = queue.pop().await {
+        if let Err(error) = send_stream.write_all(queued.frame.as_ref()).await {
             warn!(subscriber_id, %error, "subscriber stream write failed");
             break;
         }
     }
 
     state.subscribers.lock().await.remove(&subscriber_id);
+    queue.close().await;
     {
         let mut stats = state.stats.lock().await;
         stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
     }
     println!("Relay subscriber {subscriber_id} disconnected");
+    drop(connection_guard);
     Ok(())
-}
-
-fn demo_namespace() -> Namespace {
-    Namespace {
-        tenant_id: "demo".to_string(),
-        room_id: RoomId("live_123".to_string()),
-        publisher_id: UserId("web_publisher".to_string()),
-    }
 }
 
 async fn handle_publisher_stream(
@@ -485,7 +710,13 @@ async fn handle_publisher_stream(
         }
 
         for decoded in frames {
-            broadcast_frame(&state, decoded.object.header.track, decoded.frame).await;
+            broadcast_frame(
+                &state,
+                decoded.object.header.track,
+                decoded.object.header.priority,
+                decoded.frame,
+            )
+            .await;
         }
 
         total_objects += ingested;
@@ -524,37 +755,77 @@ async fn handle_publisher_stream(
     Ok(())
 }
 
-async fn broadcast_frame(state: &Arc<RelayState>, track: TrackName, frame: Vec<u8>) {
+async fn broadcast_frame(
+    state: &Arc<RelayState>,
+    track: TrackName,
+    priority: ObjectPriority,
+    frame: Vec<u8>,
+) {
     let subscribers = state.subscribers.lock().await.clone();
-    let mut stale = Vec::new();
     let frame: Arc<[u8]> = Arc::from(frame);
     let mut delivered = 0_u64;
+    let mut dropped_delta = 0_u64;
+    let mut dropped_non_delta = 0_u64;
+    let mut slow = 0_u64;
+    let mut disconnects = Vec::new();
 
     for (subscriber_id, subscriber) in subscribers {
-        if subscriber.track != track {
+        if subscriber
+            .track
+            .as_ref()
+            .is_some_and(|wanted| wanted != &track)
+        {
             continue;
         }
-        if subscriber.tx.try_send(frame.clone()).is_err() {
-            stale.push(subscriber_id);
-        } else {
+        let result = subscriber.queue.push(frame.clone(), priority).await;
+        if result.queued {
             delivered += 1;
+        }
+        dropped_delta += result.dropped_delta;
+        dropped_non_delta += result.dropped_non_delta;
+        if result.marked_slow {
+            slow += 1;
+        }
+        if result.disconnect {
+            disconnects.push((subscriber_id, Arc::clone(&subscriber.queue)));
         }
     }
 
-    if delivered > 0 {
+    if !disconnects.is_empty() {
+        let removed = {
+            let mut subscribers = state.subscribers.lock().await;
+            disconnects
+                .iter()
+                .filter_map(|(subscriber_id, _)| {
+                    subscribers
+                        .remove(subscriber_id)
+                        .map(|subscriber| (*subscriber_id, subscriber.queue))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (subscriber_id, queue) in removed {
+            queue.close().await;
+            warn!(
+                subscriber_id,
+                "disconnecting slow subscriber after repeated queue pressure"
+            );
+        }
+    }
+
+    if delivered > 0
+        || dropped_delta > 0
+        || dropped_non_delta > 0
+        || slow > 0
+        || !disconnects.is_empty()
+    {
         let mut stats = state.stats.lock().await;
         stats.fanout_objects += delivered;
         stats.fanout_bytes += delivered * frame.len() as u64;
-    }
-
-    if !stale.is_empty() {
-        let dropped = stale.len() as u64;
-        let mut subscribers = state.subscribers.lock().await;
-        for subscriber_id in stale {
-            subscribers.remove(&subscriber_id);
-        }
-        let mut stats = state.stats.lock().await;
-        stats.dropped_subscribers += dropped;
+        stats.queued_fanout_objects += delivered;
+        stats.subscriber_queue_dropped_delta += dropped_delta;
+        stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
+        stats.slow_subscribers += slow;
+        stats.slow_subscriber_disconnects += disconnects.len() as u64;
     }
 }
 
@@ -587,4 +858,32 @@ async fn load_or_generate_identity(
         "generated relay self-signed identity"
     );
     Ok(identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dev_media_token_fields() {
+        let token = parse_dev_token(
+            "mcdev.role=publisher;tenant=demo;room=live_123;publisher=web_pub;session=abc",
+        )
+        .expect("parse token");
+
+        assert!(matches!(token.role, MediaTokenRole::Publisher));
+        assert_eq!(token.namespace.tenant_id, "demo");
+        assert_eq!(token.namespace.room_id.0, "live_123");
+        assert_eq!(token.namespace.publisher_id.0, "web_pub");
+    }
+
+    #[test]
+    fn rejects_role_mismatch_between_url_and_token() {
+        let error = SessionParams::parse(
+            "/moq?role=subscriber&token=mcdev.role=publisher;tenant=demo;room=live_123;publisher=web_pub;session=abc",
+        )
+        .expect_err("reject role mismatch");
+
+        assert!(error.to_string().contains("subscriber token"));
+    }
 }

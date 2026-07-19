@@ -1,0 +1,11 @@
+.git
+.DS_Store
+target
+**/target
+node_modules
+**/node_modules
+dist
+**/dist
+dev-certs
+deploy/certs
+*.log

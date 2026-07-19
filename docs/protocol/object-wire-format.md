@@ -2,7 +2,7 @@
 
 本文档描述 MoqCast MVP 当前已经实现的媒体传输格式。
 
-一句话概括：当前媒体不是直接传标准 MOQT 帧，而是在 WebTransport 单向 stream 上承载 MoqCast 私有 `MQC1` object framing；每个 object 的 payload 是 WebCodecs 编码后的媒体字节。当前 Web Demo 已实现视频，payload 是 VP8 `EncodedVideoChunk` 的裸字节。
+一句话概括：当前媒体不是直接传标准 MOQT 帧，而是在 WebTransport 单向 stream 上承载 MoqCast 私有 `MQC1` object framing；每个 object 的 payload 是 WebCodecs 编码后的媒体字节。当前 Web Demo 已实现视频和音频，视频 payload 是 VP8 `EncodedVideoChunk` 的裸字节，音频 payload 是一个 8 字节 `MCA1` config header 加 Opus `EncodedAudioChunk` 字节。
 
 ## 传输层
 
@@ -23,7 +23,7 @@ https://127.0.0.1:4443/moq
 
 ```text
 publisher:  https://127.0.0.1:4443/moq?token=<mcdev-token>
-subscriber: https://127.0.0.1:4443/moq?role=subscriber&track=camera%2Fmain%2Fvideo&token=<mcdev-token>
+subscriber: https://127.0.0.1:4443/moq?role=subscriber&token=<mcdev-token>
 ```
 
 当前 Relay 行为：
@@ -31,6 +31,7 @@ subscriber: https://127.0.0.1:4443/moq?role=subscriber&track=camera%2Fmain%2Fvid
 - Publisher 连接后，Relay 接收客户端创建的 WebTransport unidirectional stream。
 - Subscriber 连接后，Relay 主动打开一条 WebTransport unidirectional stream 下发媒体。
 - Relay 从 publisher stream 中读取对象，按 track 分发给订阅同一 track 的 subscriber。
+- Subscriber 如果不带 `track` query 参数，Relay 会下发所有 track；Web Demo 当前用这个模式同时接收音频和视频。
 - Relay 对直播 fanout 复用收到的原始 stream frame，避免 decode 后再 re-encode。
 - Relay 缓存每个 track 的 latest group：关键帧开启 group，后续同 group delta 追加进缓存。
 - 新 subscriber 连接时，Relay 会先重放订阅 track 的 latest group，再继续下发实时对象。
@@ -135,7 +136,7 @@ object_len == 56 + track_len + payload_len
 
 | 值 | 名称 | 说明 |
 | ---: | --- | --- |
-| 1 | `audio` | 音频对象，当前未使用 |
+| 1 | `audio` | 音频对象 |
 | 2 | `video_keyframe` | 视频关键帧对象 |
 | 3 | `video_delta` | 视频 delta frame 对象 |
 | 4 | `metadata` | 元数据对象，当前未使用 |
@@ -145,7 +146,7 @@ object_len == 56 + track_len + payload_len
 | 值 | 名称 | 当前 payload |
 | ---: | --- | --- |
 | 1 | `encoded_video_chunk` | WebCodecs `EncodedVideoChunk` 字节，当前是 VP8 |
-| 2 | `encoded_audio_batch` | 预留给音频 batch，尚未实现 |
+| 2 | `encoded_audio_batch` | WebCodecs `EncodedAudioChunk` 字节，当前是 Opus |
 | 3 | `metadata_json` | 预留给 JSON 元数据，尚未实现 |
 
 ## 当前视频包格式
@@ -220,6 +221,45 @@ sequence * duration_us
 
 这样做是为了让解码时间戳保持单调，同时把 `MQC1.timestamp_us` 留给链路延迟观测。
 
+## 当前音频包格式
+
+当前 Web Demo 的音频链路：
+
+```text
+MediaStreamTrack(AudioData)
+  -> WebCodecs AudioEncoder(codec="opus")
+  -> EncodedAudioChunk
+  -> MCA1 config header + chunk.copyTo(payload)
+  -> MQC1 object(payload_kind=encoded_audio_batch, priority=audio)
+  -> stream frame(u32 length prefix)
+  -> WebTransport unidirectional stream
+```
+
+当前具体配置：
+
+| 项 | 值 |
+| --- | --- |
+| codec | `opus` |
+| sampleRate | 48000 |
+| channels | 2 |
+| bitrate | 64,000 bps |
+| track | `microphone/main/audio` |
+| payload_kind | `encoded_audio_batch` |
+
+当前音频 MVP 是 one `EncodedAudioChunk` -> one object。实际 `sampleRate` 和 `channels` 会根据发布端第一帧 `AudioData` 动态配置；表格中的 48kHz / 2ch 是信令期望值，不强制要求麦克风必须输出完全相同参数。
+
+音频 payload 内部格式：
+
+| 偏移 | 字段 | 长度 | 类型 | 当前含义 |
+| ---: | --- | ---: | --- | --- |
+| 0 | `magic` | 4 | bytes | 固定 ASCII `MCA1` |
+| 4 | `sample_rate` | 2 | u16 | AudioEncoder/AudioDecoder 使用的采样率 |
+| 6 | `channels` | 1 | u8 | 声道数 |
+| 7 | `reserved` | 1 | u8 | 保留字段，当前写 0 |
+| 8 | `chunk` | N | bytes | Opus `EncodedAudioChunk` 字节 |
+
+字段名仍叫 `encoded_audio_batch`，是为了给后续多个 audio packet 合包保留语义空间。
+
 ## 当前接收和解码
 
 观看端接收流程：
@@ -235,6 +275,11 @@ WebTransport incomingUnidirectionalStreams
        VideoDecoder.decode()
        decoder output VideoFrame
        canvas.drawImage(frame)
+  -> 如果 payload_kind == encoded_audio_batch:
+       构造 EncodedAudioChunk
+       AudioDecoder.decode()
+       decoder output AudioData
+       AudioBufferSourceNode 排队播放
 ```
 
 如果观看端先收到 delta frame，会丢弃并继续等待关键帧。Relay 已实现 latest group 缓存，新 subscriber 连接后会先收到订阅 track 的当前 group，避免只重放旧关键帧导致参考帧缺失。
@@ -246,8 +291,8 @@ WebTransport incomingUnidirectionalStreams
 - 还没有真正的 publish/subscribe 控制消息。
 - track 级订阅过滤当前通过 URL query 的 `track` 参数实现，尚未使用 MOQT subscribe 控制帧。
 - token 只有 dev 前缀校验，尚未校验签名、过期时间和权限。
-- 音频 payload_kind 已预留但尚未实现。
-- payload 没有 codec config；codec 来自信令 `selected.video_codec`，当前 Web Demo 固定 VP8。
+- 音频播放当前使用 AudioBufferSourceNode 排队，尚未实现低延迟 AudioWorklet jitter/playout。
+- payload 没有 codec config；codec 来自信令 `selected.video_codec` / `selected.audio_codec`，当前 Web Demo 固定 VP8 + Opus。
 - 没有加密封装、FEC、重传、乱序处理或 jitter buffer。
 
 ## 后续演进方向
@@ -255,6 +300,6 @@ WebTransport incomingUnidirectionalStreams
 MVP 下一步应优先补：
 
 - Relay token 签名校验、权限校验和 namespace 绑定。
-- 音频 Opus object。
+- 低延迟音频 jitter/playout 和 A/V 同步。
 - 与真实 MOQT draft 对齐的控制帧和 object 语义。
 - 明确 capture timestamp、encode timestamp、send timestamp、receive timestamp、paint timestamp 的 QoE 时间模型。

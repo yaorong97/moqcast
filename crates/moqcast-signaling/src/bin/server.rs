@@ -11,11 +11,10 @@ use axum::{
 use clap::Parser;
 use moqcast_core::CreateSessionRequest;
 use moqcast_signaling::SessionService;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{info, warn};
-use wtransport::tls::Certificate;
 
 #[derive(Debug, Parser)]
 #[command(name = "moqcast-signaling-server")]
@@ -30,19 +29,15 @@ struct Args {
     )]
     media_endpoint: String,
 
+    #[arg(long, env = "MOQCAST_MEDIA_CERTIFICATE_HASH")]
+    media_certificate_hash: Option<String>,
+
     #[arg(
         long,
         env = "MOQCAST_WEB_ORIGIN",
         default_value = "https://127.0.0.1:5173"
     )]
     web_origin: String,
-
-    #[arg(
-        long,
-        env = "MOQCAST_MEDIA_CERT_PEM",
-        default_value = "dev-certs/moqcast-relay.cert.pem"
-    )]
-    media_cert_pem: PathBuf,
 }
 
 #[derive(Clone)]
@@ -60,12 +55,17 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let media_certificate_hash = load_media_certificate_hash(&args.media_cert_pem).await?;
+    let media_certificate_hash = args
+        .media_certificate_hash
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(parse_certificate_hash)
+        .transpose()?;
     let state = AppState {
-        session_service: Arc::new(SessionService::new(
-            args.media_endpoint,
+        session_service: Arc::new(SessionService {
+            media_endpoint: args.media_endpoint,
             media_certificate_hash,
-        )),
+        }),
     };
 
     let cors = CorsLayer::new()
@@ -87,93 +87,107 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn load_media_certificate_hash(path: &PathBuf) -> anyhow::Result<Option<Vec<u8>>> {
-    if !path.exists() {
-        warn!(
-            path = %path.display(),
-            "media certificate not found; WebTransport self-signed hash will be omitted"
-        );
-        return Ok(None);
-    }
-
-    let certificate = Certificate::load_pemfile(path).await?;
-    let hash = certificate.hash();
-    let bytes = hash.as_ref().to_vec();
-    info!(
-        path = %path.display(),
-        hash = ?bytes,
-        "loaded media certificate hash"
-    );
-    Ok(Some(bytes))
-}
-
 async fn healthz() -> &'static str {
     "ok"
+}
+
+fn parse_certificate_hash(input: &str) -> anyhow::Result<Vec<u8>> {
+    let trimmed = input.trim();
+
+    if trimmed.starts_with('[') {
+        let bytes = trimmed
+            .trim_matches(|value| value == '[' || value == ']')
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                value
+                    .parse::<u8>()
+                    .map_err(|error| anyhow::anyhow!("invalid certificate hash byte: {error}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ensure_sha256_hash(&bytes)?;
+        return Ok(bytes);
+    }
+
+    if trimmed.contains(',') {
+        let bytes = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                value
+                    .parse::<u8>()
+                    .map_err(|error| anyhow::anyhow!("invalid certificate hash byte: {error}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ensure_sha256_hash(&bytes)?;
+        return Ok(bytes);
+    }
+
+    let hex = trimmed
+        .chars()
+        .filter(|value| value.is_ascii_hexdigit())
+        .collect::<String>();
+    if hex.len() != 64 {
+        anyhow::bail!("certificate hash must be 32 bytes or 64 hex characters");
+    }
+
+    let mut bytes = Vec::with_capacity(32);
+    for index in (0..hex.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&hex[index..index + 2], 16)?);
+    }
+    ensure_sha256_hash(&bytes)?;
+    Ok(bytes)
+}
+
+fn ensure_sha256_hash(bytes: &[u8]) -> anyhow::Result<()> {
+    if bytes.len() != 32 {
+        anyhow::bail!("certificate hash must be 32 bytes");
+    }
+    Ok(())
 }
 
 async fn create_session(
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> impl IntoResponse {
-    let response = state.session_service.create_session(request).await;
+    let response = state.session_service.create_session(request);
     Json(response)
 }
 
-async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_socket(socket, state))
+async fn ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(handle_socket)
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
-    let snapshot = match serde_json::to_string(&state.session_service.snapshot_event().await) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            warn!(%error, "failed to serialize room snapshot");
-            return;
-        }
-    };
-    if socket.send(Message::Text(snapshot)).await.is_err() {
+async fn handle_socket(mut socket: WebSocket) {
+    let snapshot = r#"{"type":"room.snapshot","tracks":[]}"#;
+    if socket
+        .send(Message::Text(snapshot.to_string()))
+        .await
+        .is_err()
+    {
         return;
     }
 
-    let mut events = state.session_service.subscribe_events();
-    loop {
-        tokio::select! {
-            message = socket.recv() => {
-                let Some(message) = message else {
+    while let Some(message) = socket.recv().await {
+        match message {
+            Ok(Message::Text(text)) => {
+                info!(%text, "received signaling ws message");
+                if socket.send(Message::Text(text)).await.is_err() {
                     break;
-                };
-                match message {
-                    Ok(Message::Text(text)) => {
-                        info!(%text, "received signaling ws message");
-                        if socket.send(Message::Text(text)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Message::Close(_)) => break,
-                    Ok(Message::Ping(payload)) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        warn!(%error, "websocket error");
-                        break;
-                    }
                 }
             }
-            event = events.recv() => {
-                match event {
-                    Ok(event) => match serde_json::to_string(&event) {
-                        Ok(payload) => {
-                            if socket.send(Message::Text(payload)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) => warn!(%error, "failed to serialize signaling event"),
-                    },
-                    Err(error) => warn!(%error, "signaling event stream lagged or closed"),
+            Ok(Message::Close(_)) => break,
+            Ok(Message::Ping(payload)) => {
+                if socket.send(Message::Pong(payload)).await.is_err() {
+                    break;
                 }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, "websocket error");
+                break;
             }
         }
     }

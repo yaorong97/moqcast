@@ -24,20 +24,6 @@ button:hover {
   border-color: #2b7a78;
 }
 
-button:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
-}
-
-select {
-  min-height: 38px;
-  border: 1px solid #b8c7ce;
-  border-radius: 6px;
-  background: #ffffff;
-  color: #172026;
-  font: inherit;
-}
-
 .shell {
   width: min(1120px, calc(100vw - 32px));
   margin: 32px auto;
@@ -72,44 +58,22 @@ h1 {
 
 .stage {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 280px;
+  grid-template-columns: minmax(0, 1fr) 280px;
   gap: 16px;
   margin-top: 24px;
 }
 
-.video-pane {
-  display: grid;
-  gap: 8px;
-}
-
-.video-pane span {
-  color: #53676f;
-  font-size: 13px;
-}
-
-video,
-canvas {
+video {
   width: 100%;
   aspect-ratio: 16 / 9;
   border-radius: 8px;
   background: #0f171b;
-  object-fit: contain;
 }
 
 aside {
   display: grid;
   align-content: start;
   gap: 10px;
-}
-
-.field {
-  display: grid;
-  gap: 6px;
-}
-
-.field span {
-  color: #53676f;
-  font-size: 12px;
 }
 
 dl {
@@ -128,8 +92,7 @@ dd {
   font-size: 14px;
 }
 
-.metrics,
-.relay-grid {
+.metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
@@ -137,7 +100,6 @@ dd {
 }
 
 .metrics div,
-.relay-grid div,
 .logs {
   border: 1px solid #d4dee2;
   border-radius: 8px;
@@ -145,39 +107,16 @@ dd {
   padding: 14px;
 }
 
-.metrics span,
-.relay-grid span {
+.metrics span {
   display: block;
   color: #53676f;
   font-size: 12px;
 }
 
-.metrics strong,
-.relay-grid strong {
+.metrics strong {
   display: block;
   margin-top: 4px;
   font-size: 20px;
-}
-
-.relay-panel {
-  margin-top: 18px;
-}
-
-.relay-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.relay-heading h2 {
-  margin: 0;
-  font-size: 18px;
-}
-
-.relay-heading span {
-  color: #53676f;
-  font-size: 13px;
 }
 
 .logs {
@@ -190,8 +129,7 @@ dd {
 
 @media (max-width: 820px) {
   .stage,
-  .metrics,
-  .relay-grid {
+  .metrics {
     grid-template-columns: 1fr;
   }
 
@@ -200,3 +138,4 @@ dd {
     flex-direction: column;
   }
 }
+

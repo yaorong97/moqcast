@@ -1,23 +1,12 @@
-# Rust
 /target/
-
-# Node / Web
-node_modules/
-dist/
-.vite/
-
-# Local development certificates and secrets
-/dev-certs/
-*.pem
-
-# Logs
+/node_modules/
+**/node_modules/
+/dist/
+**/dist/
+/.DS_Store
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-
-# OS / editor
-.DS_Store
-.idea/
-.vscode/
+/dev-certs/
+/deploy/certs/
+.env
+.env.local
+.env.public
