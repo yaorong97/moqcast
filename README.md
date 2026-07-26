@@ -12,7 +12,7 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体传输方案�
 
 ## 当前工程状态
 
-当前已启动 Web MVP 工程骨架：
+当前已推进到 Web MVP 的可联通阶段，已经具备：
 
 - `crates/moqcast-core`：session、namespace、track、capability、object header 等公共类型。
 - `crates/moqcast-transport`：WebTransport/QUIC/MOQT 适配边界。
@@ -23,6 +23,17 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体传输方案�
 - `docs/protocol/signaling.md`：JSON 信令协议草案。
 - `docs/congestion-control.md`：公网低延迟拥塞控制方案、已完成项和未完成项。
 - `docs/deployment/docker.md`：Docker 本地测试、公网部署和镜像托管方案。
+
+当前已经接入的关键闭环：
+
+- Web 发布 / 观看。
+- WebTransport 可靠 stream + 视频 delta datagram 的 partial reliability 路径。
+- Signaling session 鉴权 token 签发与校验，支持 dev token 和签名 token。
+- 持久 room registry 的 JSON 快照。
+- Relay 直接向控制面上报 adaptation signal。
+- QoE 上报、关键帧请求、Relay stats 和 Web 端面板。
+
+现在的状态可以概括为：Web MVP 主链路已经跑通，拥塞保护、控制面和部分 partial reliability 已经接上，接下来主要是公网验证和协议收尾，不是从零搭主干了。
 
 本阶段主链路只考虑 WebTransport + WebCodecs + MOQT，不考虑降级到 WebRTC。
 

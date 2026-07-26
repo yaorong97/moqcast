@@ -2,7 +2,7 @@
 
 本文记录 MoqCast MVP 的公网低延迟拥塞控制方案、当前代码已经实现的能力、尚未实现的能力和后续迭代顺序。
 
-最后更新：2026-07-19。
+最后更新：2026-07-26。
 
 ## 当前结论
 
@@ -17,7 +17,7 @@
 - Relay 侧隔离慢观看者。
 - 当前优先低延迟，不追求每个视频 delta object 必达。
 
-当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合 stats。还没有做到“完整自适应传输”：没有 datagram/partial reliability，没有观看端 QoE 反馈闭环，也没有服务端驱动的 profile 协商。
+当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了三块：session 鉴权 token、持久 room registry 的 JSON 快照、Relay 直接向控制面上报 adaptation signal，以及视频 delta 的 WebTransport datagram 传输。还没有做到“完整自适应传输”：服务端驱动的 profile 协商和更完整的恢复/repair 机制仍未补齐。
 
 ## 当前实现状态总表
 
@@ -30,28 +30,31 @@
 | Web Publisher | delta 丢弃 | 已完成 | 只主动丢普通视频 delta，保留音频和关键帧 |
 | Web Publisher | 动态 fps/bitrate profile | 已完成 | 720p 下按状态切换 30fps/24fps/15fps 和 1.2Mbps/1.0Mbps/700kbps/400kbps |
 | Web Publisher | profile 切换后关键帧 | 已完成 | 切换编码参数后强制下一帧关键帧 |
-| Web Publisher | 动态分辨率 | 未完成 | 暂无 540p/360p 输出 |
-| Web Publisher | audio only profile | 未完成 | 严重弱网下还不会自动切音频模式 |
+| Web Publisher | 动态分辨率 | 本阶段不做 | 继续保持 720p，先不引入 canvas/constraints 缩放 |
+| Web Publisher | audio only profile | 本阶段不做 | 暂不做自动切音频模式 |
 | Relay | per-subscriber live queue | 已完成 | 每个观看者独立队列，慢观看者不阻塞其他人 |
 | Relay | 队列超限丢旧 delta | 已完成 | 优先删除最旧视频 delta |
 | Relay | slow subscriber 自动断开 | 已完成 | 10s 内 12 次 slow strike 后断开 |
 | Relay | 聚合 stats | 已完成 | 暴露 ingest/fanout/replay/drop/slow 等聚合指标 |
-| Relay | per-track stats | 未完成 | 还没有每个 track 的 ingest/fanout/drop 明细 |
-| Relay | per-subscriber stats | 未完成 | 还没有每个 subscriber 的队列、丢弃和 slow strike 明细 |
+| Relay | per-track stats | 已完成 | 暴露每个 track 的 ingest/fanout/drop/slow 明细 |
+| Relay | per-subscriber stats | 已完成 | 暴露每个 subscriber 的队列、丢弃和 slow strike 明细 |
 | Subscriber | QoE 面板 | 已完成 | Web Demo 本地展示接收、解码、绘制等指标 |
-| Subscriber | QoE 周期上报 | 未完成 | 观看端指标还没有通过信令/控制通道上报 |
-| Subscriber | 请求关键帧 | 未完成 | 解码失败或新观看者恢复时不能主动请求关键帧 |
-| Transport | WebTransport reliable stream | 已完成 | 媒体 object 走可靠单向 stream |
-| Transport | WebTransport datagram | 未完成 | 视频 delta 还没有走可丢弃 datagram |
-| Control | adaptation request | 未完成 | Relay 还不能给 Publisher 发降级/升级建议 |
+| Subscriber | QoE 周期上报 | 已完成 | 观看端通过信令周期上报 receive/decode/paint/latency/error 和 Relay 队列压力摘要 |
+| Subscriber | 请求关键帧 | 已完成 | 新观看者、等待关键帧、解码失败时通过信令请求发布端立即出关键帧 |
+| Transport | WebTransport reliable stream | 已完成 | 音频、关键帧和回退 object 走可靠单向 stream |
+| Transport | WebTransport datagram | 已完成 | 视频 delta 已接入 datagram 优先路径，失败时回退可靠 stream |
+| Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE 和 Relay 队列压力摘要，并节流触发保守降级建议 |
+| Control | Relay direct adaptation signal | 进行中 | Relay 已可直接向控制面上报压力，协议和阈值还在收尾验证 |
 | Control | profile 协商 | 未完成 | 信令还没有返回服务端允许 profile |
+| Control | session auth / registry persistence | 进行中 | token 鉴权和持久 room registry 已接入，仍需继续验证部署行为 |
 
 ## 代码落点
 
 | 文件 | 已落地内容 |
 |---|---|
-| [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts) | 发布端拥塞指标、状态机、delta 丢弃、动态视频 profile、Relay stats 展示 |
-| [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、stats API |
+| [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts) | 发布端拥塞指标、状态机、delta 丢弃、动态视频 profile、Relay stats 明细展示、关键帧请求 |
+| [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、聚合和明细 stats API |
+| [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs) | 房间级 MVP WebSocket 广播，维护内存 track catalog，定向转发关键帧请求，按 room/publisher/track 聚合 Subscriber QoE 并定向生成 adaptation request |
 | [crates/moqcast-relay/src/lib.rs](../crates/moqcast-relay/src/lib.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
 | [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | `MQC1` object framing 和 stream frame decoder |
 
@@ -212,77 +215,105 @@ UI 已展示：
 
 Web Demo 已在 Relay stats 面板展示这些指标。
 
+### 8. Per-Track / Per-Subscriber 明细 Stats
+
+位置：
+
+- [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs)
+- [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts)
+
+已实现：
+
+- Relay stats 增加 `track_stats`。
+- Relay stats 增加 `subscriber_stats`。
+- 每个 track 展示 ingest objects/bytes、fanout objects/bytes、队列丢弃和 slow 次数。
+- 每个 subscriber 展示订阅 track、连接时长、当前队列 object/bytes、累计入队、delta 丢弃、非 delta 丢弃、slow strike 和 slow events。
+- Web Demo 在 Relay Stats 面板展示 track 和 subscriber 明细。
+
+### 9. 请求关键帧
+
+位置：
+
+- [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs)
+- [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts)
+
+已实现：
+
+- 信令 WebSocket 从单连接 echo 升级为 MVP 广播。
+- WebSocket 连接按 `tenant_id + room_id` 做房间隔离，并记录 `role`、`publisher_id`、`session_id`。
+- Publisher WebSocket 连接后广播 `track.published`，Signaling 服务端会写入内存 track catalog，Subscriber 可以通过 `room.snapshot` 或后续事件更新 track catalog。
+- Publisher 主动停止时广播 `track.unpublished`；如果 Publisher WebSocket 直接断开，Signaling 服务端会自动清理该 publisher 的所有 track 并广播 `track.unpublished` 和 `session.closed`。
+- Subscriber 在加入、等待关键帧、VideoDecoder 错误、视频 object 解码异常时发送带 `publisher_id` 的 `video.keyframe.request`。
+- 请求最小间隔 1.5s，避免连续错误刷屏。
+- Signaling 服务端将 `video.keyframe.request` 定向给目标 Publisher，Publisher 收到后设置 `forceNextKeyframe`，下一帧强制关键帧。
+- UI 展示已发送关键帧请求数和发布端收到请求数。
+
+### 10. Subscriber QoE 上报和 Adaptation Request
+
+位置：
+
+- [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts)
+- [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs)
+
+已实现：
+
+- Subscriber 每 2s 通过信令发送带 `publisher_id` 的 `subscriber.qoe.report`。
+- QoE 字段包含 receive bitrate、decode FPS、paint FPS、latency、decode errors、waiting for keyframe。
+- QoE 字段额外包含当前 track 的 Relay delta 丢弃、slow subscriber，以及当前 subscriber 队列 objects/bytes/slow strikes 摘要。
+- Signaling 服务端按 room/publisher/track 保留最近 8s QoE 样本。
+- 严重问题样本会立即触发 `publisher.adaptation.request`；普通拥塞需要达到当前活跃观看者的一半。
+- 触发条件包含高延迟、低绘制 FPS、低解码 FPS、接收码率过低、持续等待关键帧、解码错误或 Relay 队列压力。
+- 每个 room/publisher/track 的 QoE 建议最小触发间隔 6s，避免连续降级。
+- Signaling 服务端将 `publisher.adaptation.request` 定向给目标 Publisher。
+- Publisher 对 QoE 建议只做保守降级，每次最多降一级，避免来回抖动。
+- Publisher 本地仍保留 5s 最小执行间隔，避免广播重复或多端抖动导致频繁重配编码器。
+- UI 展示 QoE 上报、QoE 接收、QoE 建议和远端压力状态。
+
 ## 未完成
 
 ### 1. 真实 WebTransport Datagram / Partial Reliability
 
-未完成：
+进行中：
 
-- 视频 delta 仍走可靠 stream。
-- 可靠 stream 在公网丢包时仍可能出现队头阻塞。
-- 当前只是应用层提前丢弃，还没有真正避免 QUIC stream 内重传阻塞。
-
-后续目标：
-
-- 视频 delta object 支持 WebTransport datagram。
+- 视频 delta 已优先走 WebTransport datagram。
 - 音频和关键帧继续走可靠 stream。
-- datagram 不可用时回退到可靠 stream + 应用层丢弃。
+- datagram 不可用或过大时会回退到可靠 stream。
+- 观看端已接入 datagram 接收循环。
+
+还要继续补：
+
+- 端到端压测 datagram 丢失时的首帧和连续播放表现。
+- 继续收敛 datagram 与 reliable stream 的统计和告警语义。
 
 ### 2. 分辨率动态缩放
 
-未完成：
+本阶段不做：
 
 - 当前 profile 都保持 1280x720。
 - 只动态调整 fps 和 bitrate。
 - 还没有 540p / 360p 缩放。
 
-后续目标：
+后续如需继续降低弱网码率，再评估：
 
 - 使用中间 canvas 或采集 constraints 做缩放。
 - 增加 `p540_mid`、`p360_low`。
 - 严重拥塞时支持 `audio_only`。
 
-### 3. Subscriber QoE 反馈闭环
+### 3. 更完整的 Subscriber QoE 反馈闭环
 
-未完成：
+进行中：
 
-- 观看端还没有周期性上报 QoE。
-- Relay 还不会基于 subscriber QoE 汇总向 publisher 发 adaptation request。
-- 发布端 profile 切换只基于本地写入和队列信号。
+- 当前 QoE 已由 Signaling 服务端按 room/publisher/track 做 MVP 内存聚合，`publisher.adaptation.request` 已定向给目标 Publisher。
+- 当前 Relay 队列压力已经可以直接向控制面上报 adaptation signal。
+- Signaling 已接入 session 鉴权 token，并支持持久 room registry 的 JSON 快照。
+- 发布端只做保守降级，QoE 恢复后的升级仍依赖本地稳定状态。
 
-后续目标：
+还要继续补：
 
-- subscriber 上报 receive bitrate、decode FPS、paint FPS、latency、buffer、decode errors。
-- Relay 聚合 slow subscriber 和 fanout 队列。
-- Relay 向 publisher 发 profile 建议。
+- 继续验证控制面直接信号的阈值、节流和房间隔离。
+- QoE 指标补充 jitter buffer、音频播放队列、渲染掉帧。
 
-### 4. 请求关键帧
-
-未完成：
-
-- 观看端解码失败后只能等待后续关键帧。
-- Relay/subscriber 还不能主动请求 publisher 立即出关键帧。
-
-后续目标：
-
-- 增加 `video.keyframe.request` 控制消息。
-- 新观看者、解码错误、恢复时触发关键帧请求。
-
-### 5. Per-Track / Per-Subscriber 明细 Stats
-
-未完成：
-
-- 当前 Relay stats 仍以全局聚合为主。
-- 没有每个 track 的 ingest/fanout/drop。
-- 没有每个 subscriber 的队列长度、队列 bytes、丢弃数、slow strike。
-
-后续目标：
-
-- 增加 per-track stats。
-- 增加 per-subscriber stats。
-- Web Demo 展示慢 subscriber 和热点 track。
-
-### 6. 服务端允许 Profile 协商
+### 4. 服务端允许 Profile 协商
 
 未完成：
 
@@ -295,7 +326,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - Relay 或控制面可以限制最大 profile。
 - Subscriber 可以声明 `max_profile` 或 `latency_target_ms`。
 
-### 7. 更完整的拥塞控制算法
+### 5. 更完整的拥塞控制算法
 
 未完成：
 
@@ -313,20 +344,17 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 优先顺序：
 
-1. **Per-track / per-subscriber stats**
-   先把 Relay 侧真实瓶颈暴露出来，方便公网压测。
+1. **完成这次补丁的收尾验证**
+   先跑通 token、registry persistence、Relay control signal 和 datagram 的端到端验证。
 
-2. **Subscriber QoE 上报**
-   让 Relay/Publisher 能看到观看端实际体验，而不是只看发送端写入耗时。
+2. **收紧控制面语义**
+   让 Relay direct adaptation signal 的阈值、节流和上报格式稳定下来。
 
-3. **请求关键帧**
-   解决弱网恢复、解码失败、新观看者起播时的恢复速度。
+3. **补 profile 协商**
+   把服务端允许 profile 真正回给发布端。
 
-4. **动态分辨率 profile**
-   加 `540p` / `360p` / `audio_only`，比继续只调 720p 码率更有效。
-
-5. **WebTransport datagram**
-   让视频 delta 真正摆脱可靠 stream 队头阻塞。
+4. **继续做公网压测**
+   重点看 datagram 的收益、首帧稳定性和弱网表现。
 
 ## MVP 边界
 
@@ -339,10 +367,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 如果要进入更接近生产的公网环境，至少需要补齐：
 
-- 观看端 QoE 周期上报。
-- Relay 按 track/subscriber 暴露明细 stats。
-- 请求关键帧控制消息。
-- 动态分辨率和 audio only profile。
+- session 鉴权/持久 room registry，以及 Relay/控制面直接输出 adaptation signal。
 - 视频 delta datagram 或其他 partial reliability 通道。
 
 ## 验证状态
@@ -351,4 +376,4 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 - `cargo fmt --check`：通过。
 - `cargo check`：通过。
-- `npm run build`：未通过，原因是当前 `apps/web-demo` 没有安装 `node_modules`，`tsc` 不存在。
+- `npm run build`：通过。

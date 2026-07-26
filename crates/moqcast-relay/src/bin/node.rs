@@ -193,12 +193,27 @@ struct RelayStats {
     subscriber_queue_dropped_non_delta: u64,
     slow_subscribers: u64,
     slow_subscriber_disconnects: u64,
+    tracks: HashMap<String, RelayTrackStats>,
+}
+
+#[derive(Default, Clone, serde::Serialize)]
+struct RelayTrackStats {
+    track: String,
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    queued_fanout_objects: u64,
+    subscriber_queue_dropped_delta: u64,
+    subscriber_queue_dropped_non_delta: u64,
+    slow_subscribers: u64,
 }
 
 #[derive(Clone)]
 struct SubscriberHandle {
     queue: Arc<SubscriberQueue>,
     track: Option<TrackName>,
+    connected_at: Instant,
 }
 
 struct SubscriberQueue {
@@ -213,6 +228,10 @@ struct SubscriberQueueInner {
     closed: bool,
     slow_strikes: u32,
     first_slow_strike_at: Option<Instant>,
+    queued_objects: u64,
+    dropped_delta: u64,
+    dropped_non_delta: u64,
+    slow_events: u64,
 }
 
 #[derive(Clone)]
@@ -244,10 +263,13 @@ impl SubscriberQueue {
         if inner.closed {
             result.marked_slow = true;
             result.disconnect = true;
+            inner.slow_events += 1;
             if priority == ObjectPriority::VideoDelta {
                 result.dropped_delta += 1;
+                inner.dropped_delta += 1;
             } else {
                 result.dropped_non_delta += 1;
+                inner.dropped_non_delta += 1;
             }
             return result;
         }
@@ -255,6 +277,7 @@ impl SubscriberQueue {
         while queue_exceeds_limits(&inner, frame.len()) {
             if remove_oldest_delta(&mut inner) {
                 result.dropped_delta += 1;
+                inner.dropped_delta += 1;
             } else {
                 break;
             }
@@ -262,17 +285,21 @@ impl SubscriberQueue {
 
         if queue_exceeds_limits(&inner, frame.len()) {
             result.marked_slow = true;
+            inner.slow_events += 1;
             result.disconnect = record_slow_strike(&mut inner);
             if priority == ObjectPriority::VideoDelta {
                 result.dropped_delta += 1;
+                inner.dropped_delta += 1;
             } else {
                 result.dropped_non_delta += 1;
+                inner.dropped_non_delta += 1;
             }
             return result;
         }
 
         inner.bytes += frame.len();
         inner.frames.push_back(QueuedFrame { frame, priority });
+        inner.queued_objects += 1;
         result.queued = true;
         drop(inner);
         self.notify.notify_one();
@@ -310,6 +337,32 @@ impl SubscriberQueue {
     async fn is_closed(&self) -> bool {
         self.inner.lock().await.closed
     }
+
+    async fn snapshot(&self) -> SubscriberQueueSnapshot {
+        let inner = self.inner.lock().await;
+        SubscriberQueueSnapshot {
+            queued_objects: inner.frames.len(),
+            queued_bytes: inner.bytes,
+            slow_strikes: inner.slow_strikes,
+            total_queued_objects: inner.queued_objects,
+            dropped_delta: inner.dropped_delta,
+            dropped_non_delta: inner.dropped_non_delta,
+            slow_events: inner.slow_events,
+            closed: inner.closed,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SubscriberQueueSnapshot {
+    queued_objects: usize,
+    queued_bytes: usize,
+    slow_strikes: u32,
+    total_queued_objects: u64,
+    dropped_delta: u64,
+    dropped_non_delta: u64,
+    slow_events: u64,
+    closed: bool,
 }
 
 fn queue_exceeds_limits(inner: &SubscriberQueueInner, incoming_bytes: usize) -> bool {
@@ -365,6 +418,23 @@ struct RelayStatsResponse {
     slow_subscribers: u64,
     slow_subscriber_disconnects: u64,
     replay_groups: Vec<moqcast_relay::ReplayGroupStats>,
+    track_stats: Vec<RelayTrackStats>,
+    subscriber_stats: Vec<SubscriberStatsResponse>,
+}
+
+#[derive(serde::Serialize)]
+struct SubscriberStatsResponse {
+    subscriber_id: u64,
+    track: String,
+    connected_seconds: u64,
+    queued_objects: usize,
+    queued_bytes: usize,
+    slow_strikes: u32,
+    total_queued_objects: u64,
+    dropped_delta: u64,
+    dropped_non_delta: u64,
+    slow_events: u64,
+    closed: bool,
 }
 
 async fn run_stats_server(addr: SocketAddr, web_origin: String, state: Arc<RelayState>) {
@@ -401,6 +471,31 @@ async fn run_stats_server(addr: SocketAddr, web_origin: String, state: Arc<Relay
 async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsResponse> {
     let stats = state.stats.lock().await.clone();
     let replay_groups = state.catalog.lock().await.replay_group_stats();
+    let subscribers = state.subscribers.lock().await.clone();
+    let mut subscriber_stats = Vec::with_capacity(subscribers.len());
+    for (subscriber_id, subscriber) in subscribers {
+        let snapshot = subscriber.queue.snapshot().await;
+        subscriber_stats.push(SubscriberStatsResponse {
+            subscriber_id,
+            track: subscriber
+                .track
+                .as_ref()
+                .map(|track| track.0.clone())
+                .unwrap_or_else(|| "*".to_string()),
+            connected_seconds: subscriber.connected_at.elapsed().as_secs(),
+            queued_objects: snapshot.queued_objects,
+            queued_bytes: snapshot.queued_bytes,
+            slow_strikes: snapshot.slow_strikes,
+            total_queued_objects: snapshot.total_queued_objects,
+            dropped_delta: snapshot.dropped_delta,
+            dropped_non_delta: snapshot.dropped_non_delta,
+            slow_events: snapshot.slow_events,
+            closed: snapshot.closed,
+        });
+    }
+    subscriber_stats.sort_by_key(|subscriber| subscriber.subscriber_id);
+    let mut track_stats = stats.tracks.values().cloned().collect::<Vec<_>>();
+    track_stats.sort_by(|left, right| left.track.cmp(&right.track));
     Json(RelayStatsResponse {
         publisher_connections: stats.publisher_connections,
         subscriber_connections: stats.subscriber_connections,
@@ -419,6 +514,8 @@ async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsR
         slow_subscribers: stats.slow_subscribers,
         slow_subscriber_disconnects: stats.slow_subscriber_disconnects,
         replay_groups,
+        track_stats,
+        subscriber_stats,
     })
 }
 
@@ -618,6 +715,7 @@ async fn handle_subscriber(
         SubscriberHandle {
             queue: Arc::clone(&queue),
             track: track.clone(),
+            connected_at: Instant::now(),
         },
     );
     let track_label = track.as_ref().map(|track| track.0.as_str()).unwrap_or("*");
@@ -710,6 +808,12 @@ async fn handle_publisher_stream(
         }
 
         for decoded in frames {
+            record_track_ingest(
+                &state,
+                &decoded.object.header.track,
+                decoded.frame.len() as u64,
+            )
+            .await;
             broadcast_frame(
                 &state,
                 decoded.object.header.track,
@@ -753,6 +857,19 @@ async fn handle_publisher_stream(
         decoder.buffered_len()
     );
     Ok(())
+}
+
+async fn record_track_ingest(state: &Arc<RelayState>, track: &TrackName, bytes: u64) {
+    let mut stats = state.stats.lock().await;
+    let track_stats = stats
+        .tracks
+        .entry(track.0.clone())
+        .or_insert_with(|| RelayTrackStats {
+            track: track.0.clone(),
+            ..RelayTrackStats::default()
+        });
+    track_stats.ingested_objects += 1;
+    track_stats.ingested_bytes += bytes;
 }
 
 async fn broadcast_frame(
@@ -826,6 +943,19 @@ async fn broadcast_frame(
         stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
         stats.slow_subscribers += slow;
         stats.slow_subscriber_disconnects += disconnects.len() as u64;
+        let track_stats = stats
+            .tracks
+            .entry(track.0.clone())
+            .or_insert_with(|| RelayTrackStats {
+                track: track.0.clone(),
+                ..RelayTrackStats::default()
+            });
+        track_stats.fanout_objects += delivered;
+        track_stats.fanout_bytes += delivered * frame.len() as u64;
+        track_stats.queued_fanout_objects += delivered;
+        track_stats.subscriber_queue_dropped_delta += dropped_delta;
+        track_stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
+        track_stats.slow_subscribers += slow;
     }
 }
 

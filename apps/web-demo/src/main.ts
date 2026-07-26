@@ -61,6 +61,40 @@ type SignalingEvent =
       type: "session.closed";
       session_id: string;
       role: "publisher" | "subscriber";
+    }
+  | {
+      type: "video.keyframe.request";
+      track: string;
+      publisher_id?: string;
+      reason: string;
+      requested_by?: string;
+    }
+  | {
+      type: "subscriber.qoe.report";
+      session_id?: string;
+      publisher_id?: string;
+      track: string;
+      receive_kbps: number;
+      decode_fps: number;
+      paint_fps: number;
+      latency_ms?: number;
+      decode_errors: number;
+      waiting_for_keyframe: boolean;
+      relay_track_dropped_delta?: number;
+      relay_track_slow_subscribers?: number;
+      relay_subscriber_queued_objects?: number;
+      relay_subscriber_queued_bytes?: number;
+      relay_subscriber_slow_strikes?: number;
+    }
+  | {
+      type: "publisher.adaptation.request";
+      publisher_id: string;
+      track: string;
+      target_state: CongestionState;
+      reason: string;
+      sample_count: number;
+      bad_sample_count: number;
+      severe_sample_count: number;
     };
 
 type EncodedObjectHeader = {
@@ -106,6 +140,30 @@ type RelayStatsResponse = {
   subscriber_queue_dropped_non_delta?: number;
   slow_subscribers?: number;
   slow_subscriber_disconnects?: number;
+  track_stats?: Array<{
+    track: string;
+    ingested_objects: number;
+    ingested_bytes: number;
+    fanout_objects: number;
+    fanout_bytes: number;
+    queued_fanout_objects: number;
+    subscriber_queue_dropped_delta: number;
+    subscriber_queue_dropped_non_delta: number;
+    slow_subscribers: number;
+  }>;
+  subscriber_stats?: Array<{
+    subscriber_id: number;
+    track: string;
+    connected_seconds: number;
+    queued_objects: number;
+    queued_bytes: number;
+    slow_strikes: number;
+    total_queued_objects: number;
+    dropped_delta: number;
+    dropped_non_delta: number;
+    slow_events: number;
+    closed: boolean;
+  }>;
   replay_groups: Array<{
     namespace: string;
     track: string;
@@ -117,6 +175,7 @@ type RelayStatsResponse = {
 
 const state: {
   clientState: ClientState;
+  sessionRole?: "publisher" | "subscriber";
   localStream?: MediaStream;
   session?: SessionResponse;
   socket?: WebSocket;
@@ -177,6 +236,16 @@ const state: {
   videoProfile: VideoProfileId;
   videoProfileSince: number;
   forceNextKeyframe: boolean;
+  keyframeRequestsSent: number;
+  keyframeRequestsReceived: number;
+  lastKeyframeRequestAt?: number;
+  qoeReportsSent: number;
+  qoeReportsReceived: number;
+  qoeAdaptationRequestsReceived: number;
+  lastQoeReportAt?: number;
+  lastRemoteAdaptationAt?: number;
+  remoteCongestionState?: CongestionState;
+  remoteCongestionReason?: string;
   lastEncodedObjectBytes?: number;
   metricsSample: MetricsSample;
   derived: DerivedMetrics;
@@ -228,6 +297,11 @@ const state: {
   videoProfile: "p720_mid",
   videoProfileSince: performance.now(),
   forceNextKeyframe: false,
+  keyframeRequestsSent: 0,
+  keyframeRequestsReceived: 0,
+  qoeReportsSent: 0,
+  qoeReportsReceived: 0,
+  qoeAdaptationRequestsReceived: 0,
   metricsSample: makeMetricsSample(),
   derived: {
     encodeFps: 0,
@@ -345,6 +419,9 @@ const DEFAULT_VIDEO_PROFILE: VideoProfileId = "p720_mid";
 const PROFILE_DOWNGRADE_HOLD_MS = 2_000;
 const PROFILE_UPGRADE_HOLD_MS = 20_000;
 const PROFILE_MIN_SWITCH_INTERVAL_MS = 5_000;
+const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 1_500;
+const QOE_REPORT_INTERVAL_MS = 2_000;
+const QOE_ADAPTATION_MIN_INTERVAL_MS = 5_000;
 const AUDIO_CODEC = "opus";
 const AUDIO_SAMPLE_RATE = 48000;
 const AUDIO_CHANNELS = 2;
@@ -369,6 +446,25 @@ function signalingWebSocketUrl(baseUrl: string) {
   return url.toString();
 }
 
+function signalingWebSocketSessionUrl(baseUrl: string) {
+  const url = new URL(baseUrl);
+  const namespace = state.session?.namespace;
+  if (namespace) {
+    url.searchParams.set("tenant_id", namespace.tenant_id);
+    url.searchParams.set("room_id", namespace.room_id);
+  }
+  if (state.sessionRole) {
+    url.searchParams.set("role", state.sessionRole);
+  }
+  if (state.session?.namespace.publisher_id) {
+    url.searchParams.set("publisher_id", state.session.namespace.publisher_id);
+  }
+  if (state.session?.session_id) {
+    url.searchParams.set("session_id", state.session.session_id);
+  }
+  return url.toString();
+}
+
 function wallClockTimestampUs() {
   return Math.round((performance.timeOrigin + performance.now()) * 1000);
 }
@@ -383,6 +479,10 @@ function videoProfileById(id: VideoProfileId) {
 
 function videoProfileIndex(id: VideoProfileId) {
   return VIDEO_PROFILES.findIndex((profile) => profile.id === id);
+}
+
+function selectedTrackEntry() {
+  return state.availableTracks.find((track) => track.track === state.selectedTrack);
 }
 
 function log(message: string) {
@@ -545,6 +645,7 @@ async function createSession(role: "publisher" | "subscriber") {
   }
 
   state.session = (await response.json()) as SessionResponse;
+  state.sessionRole = role;
   log(
     `信令 session 创建成功：${state.session.session_id}，媒体端点 ${state.session.endpoint}`,
   );
@@ -555,11 +656,16 @@ async function createSession(role: "publisher" | "subscriber") {
 
 function connectSignalingSocket() {
   state.socket?.close();
-  const socket = new WebSocket(SIGNALING_WS_URL);
+  const socket = new WebSocket(signalingWebSocketSessionUrl(SIGNALING_WS_URL));
   state.socket = socket;
 
   socket.addEventListener("open", () => {
     log("WebSocket 信令已连接。");
+    if (state.sessionRole === "publisher") {
+      announcePublishedTracks();
+    } else if (state.sessionRole === "subscriber") {
+      requestKeyframe("subscriber_join");
+    }
   });
   socket.addEventListener("message", (event) => {
     log(`信令事件：${event.data}`);
@@ -589,7 +695,94 @@ async function closeSignalingSession() {
     log(`信令 session 关闭请求失败：${String(error)}`);
   } finally {
     state.session = undefined;
+    state.sessionRole = undefined;
   }
+}
+
+function sendSignalingEvent(event: unknown) {
+  const socket = state.socket;
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  socket.send(JSON.stringify(event));
+  return true;
+}
+
+function announcePublishedTracks() {
+  const videoProfile = currentVideoProfile();
+  const tracks: TrackCatalogEntry[] = [
+    {
+      namespace: state.session?.namespace ?? {
+        tenant_id: "demo",
+        room_id: "live_123",
+        publisher_id: currentUserId(),
+      },
+      track: "camera/main/video",
+      kind: "video",
+      codec: VIDEO_CODEC,
+      width: videoProfile.width,
+      height: videoProfile.height,
+      fps: videoProfile.fps,
+      bitrate_bps: videoProfile.bitrateBps,
+    },
+    {
+      namespace: state.session?.namespace ?? {
+        tenant_id: "demo",
+        room_id: "live_123",
+        publisher_id: currentUserId(),
+      },
+      track: "microphone/main/audio",
+      kind: "audio",
+      codec: AUDIO_CODEC,
+    },
+  ];
+  for (const track of tracks) {
+    sendSignalingEvent({
+      type: "track.published",
+      track,
+    });
+  }
+  log("已广播发布 track catalog。");
+}
+
+function announceUnpublishedTracks() {
+  if (state.sessionRole !== "publisher" || !state.session) {
+    return;
+  }
+  const namespace = state.session.namespace;
+  const tracks: TrackCatalogEntry[] = [
+    {
+      namespace,
+      track: "camera/main/video",
+      kind: "video",
+      codec: VIDEO_CODEC,
+    },
+    {
+      namespace,
+      track: "microphone/main/audio",
+      kind: "audio",
+      codec: AUDIO_CODEC,
+    },
+  ];
+  for (const track of tracks) {
+    sendSignalingEvent({
+      type: "track.unpublished",
+      track,
+    });
+  }
+  log("已广播取消发布 track catalog。");
+}
+
+function closeSignalingSocket() {
+  const socket = state.socket;
+  if (!socket) {
+    return;
+  }
+  if (state.sessionRole === "publisher" && socket.readyState === WebSocket.OPEN) {
+    announceUnpublishedTracks();
+  }
+  socket.close();
+  state.socket = undefined;
 }
 
 function handleSignalingEvent(data: string) {
@@ -624,6 +817,24 @@ function handleSignalingEvent(data: string) {
     }
     if (event.type === "session.closed") {
       log(`信令 session 已关闭：${event.session_id} (${event.role})`);
+      return;
+    }
+    if (event.type === "video.keyframe.request") {
+      if (state.clientState === "publishing") {
+        state.forceNextKeyframe = true;
+        state.keyframeRequestsReceived += 1;
+        log(`收到关键帧请求：${event.track} (${event.reason})，下一帧将强制关键帧。`);
+        scheduleMetricsRender();
+      }
+      return;
+    }
+    if (event.type === "subscriber.qoe.report") {
+      handleQoeReport(event);
+      return;
+    }
+    if (event.type === "publisher.adaptation.request") {
+      handleAdaptationRequest(event);
+      return;
     }
   } catch {
     // Echoed dev messages may not be signaling JSON.
@@ -980,6 +1191,7 @@ function ensureVideoDecoder() {
     error: (error) => {
       state.decodeErrors += 1;
       state.waitingForKeyframe = true;
+      requestKeyframe("decoder_error");
       try {
         state.videoDecoder?.close();
       } catch {
@@ -1171,6 +1383,7 @@ function decodeVideoObject(object: ReturnType<typeof decodeMoqcastObjectHeader>)
     state.waitingForKeyframe = false;
   }
   if (state.waitingForKeyframe) {
+    requestKeyframe("waiting_for_keyframe");
     return;
   }
 
@@ -1187,8 +1400,146 @@ function decodeVideoObject(object: ReturnType<typeof decodeMoqcastObjectHeader>)
   } catch (error) {
     state.decodeErrors += 1;
     state.waitingForKeyframe = true;
+    requestKeyframe("decode_exception");
     log(`视频 object 解码失败：${String(error)}`);
   }
+}
+
+function requestKeyframe(reason: string) {
+  if (state.sessionRole !== "subscriber") {
+    return;
+  }
+  const socket = state.socket;
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const now = performance.now();
+  if (state.lastKeyframeRequestAt && now - state.lastKeyframeRequestAt < KEYFRAME_REQUEST_MIN_INTERVAL_MS) {
+    return;
+  }
+  state.lastKeyframeRequestAt = now;
+  state.keyframeRequestsSent += 1;
+  const track = selectedTrackEntry();
+  if (
+    !sendSignalingEvent({
+      type: "video.keyframe.request",
+      track: state.selectedTrack,
+      publisher_id: track?.namespace.publisher_id,
+      reason,
+      requested_by: state.session?.session_id,
+    })
+  ) {
+    return;
+  }
+  log(`已请求发布端发送关键帧：${state.selectedTrack} (${reason})`);
+  scheduleMetricsRender();
+}
+
+function maybeSendQoeReport() {
+  if (state.sessionRole !== "subscriber" || state.clientState !== "subscribing") {
+    return;
+  }
+  const socket = state.socket;
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const now = performance.now();
+  if (state.lastQoeReportAt && now - state.lastQoeReportAt < QOE_REPORT_INTERVAL_MS) {
+    return;
+  }
+  updateDerivedMetrics();
+  state.lastQoeReportAt = now;
+  state.qoeReportsSent += 1;
+  const track = selectedTrackEntry();
+  const relayPressure = relayPressureForSelectedTrack();
+  sendSignalingEvent({
+    type: "subscriber.qoe.report",
+    session_id: state.session?.session_id,
+    publisher_id: track?.namespace.publisher_id,
+    track: state.selectedTrack,
+    receive_kbps: Number(state.derived.receiveKbps.toFixed(1)),
+    decode_fps: Number(state.derived.decodeFps.toFixed(1)),
+    paint_fps: Number(state.derived.paintFps.toFixed(1)),
+    latency_ms: state.lastLatencyMs,
+    decode_errors: state.decodeErrors,
+    waiting_for_keyframe: state.waitingForKeyframe,
+    relay_track_dropped_delta: relayPressure.trackDroppedDelta,
+    relay_track_slow_subscribers: relayPressure.trackSlowSubscribers,
+    relay_subscriber_queued_objects: relayPressure.subscriberQueuedObjects,
+    relay_subscriber_queued_bytes: relayPressure.subscriberQueuedBytes,
+    relay_subscriber_slow_strikes: relayPressure.subscriberSlowStrikes,
+  });
+  scheduleMetricsRender();
+}
+
+function relayPressureForSelectedTrack() {
+  const stats = state.relayStats;
+  const trackStats = stats?.track_stats?.find((track) => track.track === state.selectedTrack);
+  const subscriberStats = stats?.subscriber_stats
+    ?.filter((subscriber) => subscriber.track === state.selectedTrack)
+    .sort((left, right) => {
+      if (right.slow_strikes !== left.slow_strikes) {
+        return right.slow_strikes - left.slow_strikes;
+      }
+      if (right.queued_bytes !== left.queued_bytes) {
+        return right.queued_bytes - left.queued_bytes;
+      }
+      return right.queued_objects - left.queued_objects;
+    })[0];
+  return {
+    trackDroppedDelta: trackStats?.subscriber_queue_dropped_delta ?? 0,
+    trackSlowSubscribers: trackStats?.slow_subscribers ?? 0,
+    subscriberQueuedObjects: subscriberStats?.queued_objects ?? 0,
+    subscriberQueuedBytes: subscriberStats?.queued_bytes ?? 0,
+    subscriberSlowStrikes: subscriberStats?.slow_strikes ?? 0,
+  };
+}
+
+function handleQoeReport(event: Extract<SignalingEvent, { type: "subscriber.qoe.report" }>) {
+  if (state.sessionRole === "publisher" && state.clientState === "publishing") {
+    state.qoeReportsReceived += 1;
+  }
+  scheduleMetricsRender();
+}
+
+function handleAdaptationRequest(event: Extract<SignalingEvent, { type: "publisher.adaptation.request" }>) {
+  if (state.sessionRole !== "publisher" || state.clientState !== "publishing") {
+    return;
+  }
+  if (event.publisher_id !== state.session?.namespace.publisher_id) {
+    return;
+  }
+  if (event.track !== "camera/main/video") {
+    return;
+  }
+  const now = performance.now();
+  if (state.lastRemoteAdaptationAt && now - state.lastRemoteAdaptationAt < QOE_ADAPTATION_MIN_INTERVAL_MS) {
+    scheduleMetricsRender();
+    return;
+  }
+  state.lastRemoteAdaptationAt = now;
+  state.qoeAdaptationRequestsReceived += 1;
+  applyRemoteCongestionSuggestion(event.target_state, event.reason);
+  scheduleMetricsRender();
+}
+
+function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: string) {
+  if (!state.videoEncoder) {
+    return;
+  }
+  const currentIndex = videoProfileIndex(state.videoProfile);
+  const desiredIndex = videoProfileIndex(desiredProfileForCongestion(targetState));
+  if (currentIndex < 0 || desiredIndex <= currentIndex) {
+    return;
+  }
+  const nextProfile = VIDEO_PROFILES[currentIndex + 1];
+  if (!nextProfile) {
+    return;
+  }
+  state.remoteCongestionState = targetState;
+  state.remoteCongestionReason = reason;
+  applyVideoProfile(nextProfile, "downgrade");
+  log(`根据服务端 QoE 聚合建议降级：${congestionLabel(targetState)} (${reason})。`);
 }
 
 function appendBytes(left: Uint8Array, right: Uint8Array<ArrayBufferLike>): Uint8Array {
@@ -1203,6 +1554,7 @@ function appendBytes(left: Uint8Array, right: Uint8Array<ArrayBufferLike>): Uint
 
 async function stopMediaPipeline(stopTracks: boolean) {
   state.clientState = "closed";
+  closeSignalingSocket();
   await closeSignalingSession();
 
   try {
@@ -1294,8 +1646,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.mediaTransport?.close({ closeCode: 0, reason: "client stop" });
   state.mediaTransport = undefined;
 
-  state.socket?.close();
-  state.socket = undefined;
+  closeSignalingSocket();
 
   if (stopTracks) {
     state.localStream?.getTracks().forEach((track) => track.stop());
@@ -1323,6 +1674,16 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.videoProfile = DEFAULT_VIDEO_PROFILE;
   state.videoProfileSince = performance.now();
   state.forceNextKeyframe = false;
+  state.keyframeRequestsSent = 0;
+  state.keyframeRequestsReceived = 0;
+  state.lastKeyframeRequestAt = undefined;
+  state.qoeReportsSent = 0;
+  state.qoeReportsReceived = 0;
+  state.qoeAdaptationRequestsReceived = 0;
+  state.lastQoeReportAt = undefined;
+  state.lastRemoteAdaptationAt = undefined;
+  state.remoteCongestionState = undefined;
+  state.remoteCongestionReason = undefined;
   state.receiveBufferedBytes = 0;
   state.waitingForKeyframe = true;
   state.audioPlayheadTime = undefined;
@@ -1518,7 +1879,7 @@ function applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade
   }
 }
 
-function videoEncoderConfig(profile: VideoProfile) {
+function videoEncoderConfig(profile: VideoProfile): VideoEncoderConfig {
   return {
     codec: VIDEO_CODEC,
     width: profile.width,
@@ -1909,6 +2270,12 @@ function render() {
         <div><span>丢弃对象</span><strong id="droppedObjects">0</strong></div>
         <div><span>丢弃 Delta</span><strong id="droppedVideoDeltaObjects">0</strong></div>
         <div><span>丢弃原因</span><strong id="dropReasons">--</strong></div>
+        <div><span>关键帧请求</span><strong id="keyframeRequestsSent">0</strong></div>
+        <div><span>收到请求</span><strong id="keyframeRequestsReceived">0</strong></div>
+        <div><span>QoE 上报</span><strong id="qoeReportsSent">0</strong></div>
+        <div><span>QoE 接收</span><strong id="qoeReportsReceived">0</strong></div>
+        <div><span>QoE 建议</span><strong id="qoeAdaptationRequestsReceived">0</strong></div>
+        <div><span>远端压力</span><strong id="remoteCongestion">--</strong></div>
       </section>
 
       <section class="relay-panel">
@@ -1931,6 +2298,16 @@ function render() {
           <div><span>队列丢关键</span><strong id="relayQueueDroppedNonDelta">0</strong></div>
           <div><span>慢观看者</span><strong id="relaySlowSubscribers">0</strong></div>
           <div><span>慢观看断开</span><strong id="relaySlowSubscriberDisconnects">0</strong></div>
+        </div>
+        <div class="relay-details">
+          <div>
+            <h3>Track 明细</h3>
+            <div id="relayTrackStats" class="detail-list">等待 track</div>
+          </div>
+          <div>
+            <h3>Subscriber 明细</h3>
+            <div id="relaySubscriberStats" class="detail-list">等待 subscriber</div>
+          </div>
         </div>
       </section>
 
@@ -2090,6 +2467,17 @@ function updateMetrics() {
   updateText("#droppedObjects", String(state.droppedObjects));
   updateText("#droppedVideoDeltaObjects", String(state.droppedVideoDeltaObjects));
   updateText("#dropReasons", dropReasonText());
+  updateText("#keyframeRequestsSent", String(state.keyframeRequestsSent));
+  updateText("#keyframeRequestsReceived", String(state.keyframeRequestsReceived));
+  updateText("#qoeReportsSent", String(state.qoeReportsSent));
+  updateText("#qoeReportsReceived", String(state.qoeReportsReceived));
+  updateText("#qoeAdaptationRequestsReceived", String(state.qoeAdaptationRequestsReceived));
+  updateText(
+    "#remoteCongestion",
+    state.remoteCongestionState
+      ? `${congestionLabel(state.remoteCongestionState)} / ${state.remoteCongestionReason ?? "--"}`
+      : "--",
+  );
 }
 
 function updateRelayStats() {
@@ -2114,12 +2502,62 @@ function updateRelayStats() {
   updateText("#relayQueueDroppedNonDelta", String(stats.subscriber_queue_dropped_non_delta ?? 0));
   updateText("#relaySlowSubscribers", String(stats.slow_subscribers ?? 0));
   updateText("#relaySlowSubscriberDisconnects", String(stats.slow_subscriber_disconnects ?? 0));
+  updateHtml("#relayTrackStats", relayTrackStatsHtml(stats));
+  updateHtml("#relaySubscriberStats", relaySubscriberStatsHtml(stats));
+}
+
+function relayTrackStatsHtml(stats: RelayStatsResponse) {
+  const tracks = stats.track_stats ?? [];
+  if (!tracks.length) {
+    return `<p>等待 track</p>`;
+  }
+  return tracks
+    .map(
+      (track) => `
+        <p>
+          <strong>${escapeHtml(track.track)}</strong>
+          ingest ${track.ingested_objects} / ${formatBytes(track.ingested_bytes)}，
+          fanout ${track.fanout_objects} / ${formatBytes(track.fanout_bytes)}，
+          drop delta ${track.subscriber_queue_dropped_delta}，
+          slow ${track.slow_subscribers}
+        </p>
+      `,
+    )
+    .join("");
+}
+
+function relaySubscriberStatsHtml(stats: RelayStatsResponse) {
+  const subscribers = stats.subscriber_stats ?? [];
+  if (!subscribers.length) {
+    return `<p>等待 subscriber</p>`;
+  }
+  return subscribers
+    .map(
+      (subscriber) => `
+        <p>
+          <strong>#${subscriber.subscriber_id}</strong>
+          ${escapeHtml(subscriber.track)}，
+          queue ${subscriber.queued_objects} / ${formatBytes(subscriber.queued_bytes)}，
+          slow strikes ${subscriber.slow_strikes}，
+          drop delta ${subscriber.dropped_delta}，
+          ${subscriber.connected_seconds}s
+        </p>
+      `,
+    )
+    .join("");
 }
 
 function updateText(selector: string, value: string) {
   const element = document.querySelector<HTMLElement>(selector);
   if (element && element.textContent !== value) {
     element.textContent = value;
+  }
+}
+
+function updateHtml(selector: string, value: string) {
+  const element = document.querySelector<HTMLElement>(selector);
+  if (element && element.innerHTML !== value) {
+    element.innerHTML = value;
   }
 }
 
@@ -2141,16 +2579,17 @@ function formatBytes(value: number) {
 }
 
 function dropReasonText() {
-  const entries: Array<[string, number]> = [
+  const entries = [
     ["writer", state.dropReasons.writer_missing],
     ["pending", state.dropReasons.pending_limit],
     ["age", state.dropReasons.object_age],
     ["slow", state.dropReasons.writer_slow],
-  ].filter(([, count]) => count > 0);
-  if (!entries.length) {
+  ] satisfies Array<[string, number]>;
+  const activeEntries = entries.filter(([, count]) => count > 0);
+  if (!activeEntries.length) {
     return "--";
   }
-  return entries.map(([reason, count]) => `${reason}:${count}`).join(" / ");
+  return activeEntries.map(([reason, count]) => `${reason}:${count}`).join(" / ");
 }
 
 function replayGroupText(stats: RelayStatsResponse) {
@@ -2172,5 +2611,6 @@ render();
 void fetchRelayStats();
 window.setInterval(() => {
   void fetchRelayStats();
+  maybeSendQoeReport();
   updateMetrics();
 }, 1000);
