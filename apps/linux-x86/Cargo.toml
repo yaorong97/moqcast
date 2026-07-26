@@ -1,0 +1,28 @@
+[package]
+name = "moqcast-linux-x86"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "moqcast-linux-watch"
+path = "src/main.rs"
+
+[[bin]]
+name = "moqcast-linux-publish"
+path = "src/bin/publish.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+moqcast-client = { path = "../../crates/moqcast-client" }
+moqcast-core = { path = "../../crates/moqcast-core" }
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.23"
+gstreamer-app = "0.23"

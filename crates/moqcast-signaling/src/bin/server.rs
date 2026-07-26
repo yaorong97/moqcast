@@ -42,6 +42,16 @@ struct Args {
     #[arg(long, env = "MOQCAST_MEDIA_CERTIFICATE_HASH")]
     media_certificate_hash: Option<String>,
 
+    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
+    media_token_secret: Option<String>,
+
+    #[arg(
+        long,
+        env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS",
+        default_value_t = 3600
+    )]
+    media_token_ttl_seconds: u64,
+
     #[arg(
         long,
         env = "MOQCAST_WEB_ORIGIN",
@@ -361,6 +371,8 @@ async fn main() -> anyhow::Result<()> {
         session_service: Arc::new(SessionService {
             media_endpoint: args.media_endpoint,
             media_certificate_hash,
+            token_secret: args.media_token_secret,
+            token_ttl_seconds: args.media_token_ttl_seconds,
         }),
         sessions: Arc::new(Mutex::new(SessionRegistry::default())),
         events: broadcast::channel(256).0,

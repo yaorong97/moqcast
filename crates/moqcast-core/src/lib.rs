@@ -104,6 +104,9 @@ pub struct CreateSessionRequest {
     pub tenant_id: String,
     pub room_id: RoomId,
     pub user_id: UserId,
+    /// Subscriber sessions bind their media token to the publisher they want to watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_publisher_id: Option<UserId>,
     pub capabilities: ClientCapabilities,
 }
 

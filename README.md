@@ -23,6 +23,7 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体传输方案�
 - `docs/protocol/signaling.md`：JSON 信令协议草案。
 - `docs/congestion-control.md`：公网低延迟拥塞控制方案、已完成项和未完成项。
 - `docs/deployment/docker.md`：Docker 本地测试、公网部署和镜像托管方案。
+- `docs/platforms/linux-x86.md`：x86_64 Ubuntu 原生客户端公共层与观看端说明。
 
 当前已经接入的关键闭环：
 
