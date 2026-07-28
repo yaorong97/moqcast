@@ -1,43 +1,32 @@
-version: "1.0"
 name: moqcast-tag
-displayName: moqcast-tag
+displayName: 'moqcast-tag'
 triggers:
-  trigger: auto
   push:
-    tags:
-      prefix:
-        - v
+    - matchType: PRECISE
+      branch: main
+commitMessage: ''
 stages:
   - stage:
-      name: verify
-      displayName: verify
-      strategy: naturally
-      trigger: auto
+      name: verify-stage
+      displayName: 'verify'
+      failFast: false
       steps:
-        - step: build@golang
+        - step: golangbuild@1
           name: verify
-          displayName: verify
-          commands:
-            - sh scripts/release/gitee-go-build.sh ci
+          displayName: 'verify'
+          inputs:
+            golangVersion: 1.24
+            goals: |
+              sh scripts/release/gitee-go-build.sh ci
   - stage:
-      name: bundle
-      displayName: bundle
-      strategy: naturally
-      trigger: auto
+      name: bundle-stage
+      displayName: 'bundle'
+      failFast: false
       steps:
-        - step: build@golang
+        - step: golangbuild@1
           name: bundle
-          displayName: bundle
-          commands:
-            - sh scripts/release/gitee-go-build.sh bundle
-  - stage:
-      name: package-deb
-      displayName: package-deb
-      strategy: naturally
-      trigger: auto
-      steps:
-        - step: build@golang
-          name: package-deb
-          displayName: package-deb
-          commands:
-            - sh scripts/release/gitee-go-build.sh deb
+          displayName: 'bundle'
+          inputs:
+            golangVersion: 1.24
+            goals: |
+              sh scripts/release/gitee-go-build.sh bundle

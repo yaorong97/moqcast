@@ -1,23 +1,24 @@
-version: "1.0"
 name: moqcast-branch
-displayName: moqcast-branch
+displayName: 'moqcast-branch'
 triggers:
-  trigger: auto
   push:
-    branches:
-      prefix:
-        - feature/
-        - fix/
-        - chore/
+    - matchType: PREFIX
+      branch: feature/
+    - matchType: PREFIX
+      branch: fix/
+    - matchType: PREFIX
+      branch: chore/
+commitMessage: ''
 stages:
   - stage:
-      name: verify
-      displayName: verify
-      strategy: naturally
-      trigger: auto
+      name: verify-stage
+      displayName: 'verify'
+      failFast: false
       steps:
-        - step: build@golang
-          name: branch-check
-          displayName: branch-check
-          commands:
-            - sh scripts/release/gitee-go-build.sh ci
+        - step: golangbuild@1
+          name: verify
+          displayName: 'verify'
+          inputs:
+            golangVersion: 1.24
+            goals: |
+              sh scripts/release/gitee-go-build.sh ci
