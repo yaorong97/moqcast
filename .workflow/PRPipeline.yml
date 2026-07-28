@@ -1,0 +1,21 @@
+version: "1.0"
+name: moqcast-pr
+displayName: moqcast-pr
+triggers:
+  trigger: auto
+  pullRequest:
+    branches:
+      precise:
+        - main
+stages:
+  - stage:
+      name: verify
+      displayName: verify
+      strategy: naturally
+      trigger: auto
+      steps:
+        - step: build@golang
+          name: pr-check
+          displayName: pr-check
+          commands:
+            - sh scripts/release/gitee-go-build.sh ci

@@ -451,6 +451,7 @@ async fn run_stats_server(addr: SocketAddr, web_origin: String, state: Arc<Relay
         }
     };
     let app = Router::new()
+        .route("/healthz", get(healthz_handler))
         .route("/stats", get(stats_handler))
         .with_state(state);
     let app = if let Some(cors) = cors {
@@ -466,6 +467,10 @@ async fn run_stats_server(addr: SocketAddr, web_origin: String, state: Arc<Relay
         }
         Err(error) => error!(%error, %addr, "failed to bind relay stats server"),
     }
+}
+
+async fn healthz_handler() -> &'static str {
+    "ok"
 }
 
 async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsResponse> {

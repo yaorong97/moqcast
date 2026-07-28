@@ -1,0 +1,32 @@
+version: "1.0"
+name: moqcast-main
+displayName: moqcast-main
+triggers:
+  trigger: auto
+  push:
+    branches:
+      precise:
+        - main
+stages:
+  - stage:
+      name: verify
+      displayName: verify
+      strategy: naturally
+      trigger: auto
+      steps:
+        - step: build@golang
+          name: verify
+          displayName: verify
+          commands:
+            - sh scripts/release/gitee-go-build.sh ci
+  - stage:
+      name: bundle
+      displayName: bundle
+      strategy: naturally
+      trigger: auto
+      steps:
+        - step: build@golang
+          name: bundle
+          displayName: bundle
+          commands:
+            - sh scripts/release/gitee-go-build.sh bundle

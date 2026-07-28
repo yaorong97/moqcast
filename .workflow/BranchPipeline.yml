@@ -1,0 +1,23 @@
+version: "1.0"
+name: moqcast-branch
+displayName: moqcast-branch
+triggers:
+  trigger: auto
+  push:
+    branches:
+      prefix:
+        - feature/
+        - fix/
+        - chore/
+stages:
+  - stage:
+      name: verify
+      displayName: verify
+      strategy: naturally
+      trigger: auto
+      steps:
+        - step: build@golang
+          name: branch-check
+          displayName: branch-check
+          commands:
+            - sh scripts/release/gitee-go-build.sh ci

@@ -45,11 +45,7 @@ struct Args {
     #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
     media_token_secret: Option<String>,
 
-    #[arg(
-        long,
-        env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS",
-        default_value_t = 3600
-    )]
+    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS", default_value_t = 3600)]
     media_token_ttl_seconds: u64,
 
     #[arg(
