@@ -6,27 +6,27 @@ triggers:
       branch: main
 commitMessage: ''
 stages:
-  - stage:
-      name: verify-stage
-      displayName: 'verify'
-      failFast: false
-      steps:
-        - step: golangbuild@1
-          name: verify
-          displayName: 'verify'
-          inputs:
-            golangVersion: 1.24
-            goals: |
-              sh scripts/release/gitee-go-build.sh ci
-  - stage:
-      name: bundle-stage
-      displayName: 'bundle'
-      failFast: false
-      steps:
-        - step: golangbuild@1
-          name: bundle
-          displayName: 'bundle'
-          inputs:
-            golangVersion: 1.24
-            goals: |
-              sh scripts/release/gitee-go-build.sh bundle
+  - name: verify-stage
+    displayName: 'verify'
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: build@golang
+        name: verify
+        displayName: 'verify'
+        golangVersion: '1.24'
+        commands:
+          - sh scripts/release/gitee-go-build.sh ci
+  - name: bundle-stage
+    displayName: 'bundle'
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: build@golang
+        name: bundle
+        displayName: 'bundle'
+        golangVersion: '1.24'
+        commands:
+          - sh scripts/release/gitee-go-build.sh bundle
