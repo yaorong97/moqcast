@@ -21,6 +21,9 @@ mod linux {
     const DEFAULT_AUDIO_DURATION_US: u64 = 20_000;
     const DEFAULT_VIDEO_DURATION_US: u64 = 33_333;
     const PLAYOUT_MAX_QUEUE_US: u64 = 80_000;
+    const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
+    const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
+    const DEBUG_PREFIX_LEN: usize = 12;
 
     #[derive(Debug, Parser)]
     #[command(name = "moqcast-linux-watch")]
@@ -166,6 +169,18 @@ mod linux {
         }
 
         fn push_video(&mut self, header: &MediaObjectHeader, payload: &[u8]) -> Result<()> {
+            if should_debug_media(header.sequence, VIDEO_DEBUG_LOG_INTERVAL) {
+                println!(
+                    "watch video object seq={} group={} object={} priority={:?} bytes={} duration_us={:?} prefix={}",
+                    header.sequence,
+                    header.group_id,
+                    header.object_id,
+                    header.priority,
+                    payload.len(),
+                    header.duration_us,
+                    hex_prefix(payload)
+                );
+            }
             self.video.push(
                 header.timestamp_us,
                 header.duration_us.unwrap_or(DEFAULT_VIDEO_DURATION_US),
@@ -175,6 +190,17 @@ mod linux {
 
         fn push_audio(&mut self, header: &MediaObjectHeader, payload: &[u8]) -> Result<()> {
             let audio = decode_audio_payload(payload)?;
+            if should_debug_media(header.sequence, AUDIO_DEBUG_LOG_INTERVAL) {
+                println!(
+                    "watch audio object seq={} bytes={} duration_us={:?} config={}Hz/{}ch packet_prefix={}",
+                    header.sequence,
+                    payload.len(),
+                    header.duration_us,
+                    audio.config.sample_rate,
+                    audio.config.channels,
+                    hex_prefix(audio.packet)
+                );
+            }
             let needs_reconfigure = match self.audio.as_ref() {
                 Some((configured, _)) => *configured != audio.config,
                 None => true,
@@ -210,12 +236,11 @@ mod linux {
             let queue = element("queue", "moqcast_video_queue")?;
             queue.set_property("max-size-time", PLAYOUT_MAX_QUEUE_US * 1_000);
             queue.set_property_from_str("leaky", "downstream");
-            let parser = element("vp8parse", "moqcast_vp8_parser")?;
             let decoder = element("vp8dec", "moqcast_vp8_decoder")?;
             let convert = element("videoconvert", "moqcast_video_convert")?;
             let sink = element("autovideosink", "moqcast_video_sink")?;
             sink.set_property("sync", false);
-            Self::assemble(source, &[queue, parser, decoder, convert, sink])
+            Self::assemble(source, &[queue, decoder, convert, sink])
         }
 
         fn audio(config: AudioConfig) -> Result<Self> {
@@ -228,22 +253,23 @@ mod linux {
             let queue = element("queue", "moqcast_audio_queue")?;
             queue.set_property("max-size-time", PLAYOUT_MAX_QUEUE_US * 1_000);
             queue.set_property_from_str("leaky", "downstream");
+            let parser = element("opusparse", "moqcast_opus_parser")?;
             let decoder = element("opusdec", "moqcast_opus_decoder")?;
             let convert = element("audioconvert", "moqcast_audio_convert")?;
             let resample = element("audioresample", "moqcast_audio_resample")?;
             let sink = element("autoaudiosink", "moqcast_audio_sink")?;
             sink.set_property("sync", true);
-            Self::assemble(source, &[queue, decoder, convert, resample, sink])
+            Self::assemble(source, &[queue, parser, decoder, convert, resample, sink])
         }
 
         fn assemble(source: gst_app::AppSrc, downstream: &[gst::Element]) -> Result<Self> {
             let pipeline = gst::Pipeline::new();
-            pipeline.add(source.upcast_ref())?;
+            pipeline.add(source.upcast_ref::<gst::Element>())?;
             for element in downstream {
                 pipeline.add(element)?;
             }
             let mut elements = Vec::with_capacity(downstream.len() + 1);
-            elements.push(source.upcast_ref());
+            elements.push(source.upcast_ref::<gst::Element>());
             elements.extend(downstream.iter());
             gst::Element::link_many(elements)?;
             pipeline
@@ -285,6 +311,19 @@ mod linux {
         fn drop(&mut self) {
             let _ = self.pipeline.set_state(gst::State::Null);
         }
+    }
+
+    fn should_debug_media(sequence: u64, interval: u64) -> bool {
+        sequence < 5 || sequence % interval == 0
+    }
+
+    fn hex_prefix(bytes: &[u8]) -> String {
+        bytes
+            .iter()
+            .take(DEBUG_PREFIX_LEN)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn appsrc(name: &str, caps: &gst::Caps) -> Result<gst_app::AppSrc> {

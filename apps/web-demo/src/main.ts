@@ -216,6 +216,8 @@ const state: {
   decodedAudioFrames: number;
   playedAudioFrames: number;
   lastAudioConfig?: string;
+  lastVideoDebug?: string;
+  lastAudioDebug?: string;
   sentObjects: number;
   sentBytes: number;
   droppedObjects: number;
@@ -426,6 +428,9 @@ const AUDIO_CODEC = "opus";
 const AUDIO_SAMPLE_RATE = 48000;
 const AUDIO_CHANNELS = 2;
 const AUDIO_PAYLOAD_CONFIG_LEN = 8;
+const MEDIA_DEBUG_PREFIX_LEN = 12;
+const VIDEO_DEBUG_LOG_INTERVAL = 30;
+const AUDIO_DEBUG_LOG_INTERVAL = 50;
 
 function firstConfiguredValue(...values: Array<string | undefined>) {
   for (const value of values) {
@@ -489,6 +494,25 @@ function log(message: string) {
   state.logs.unshift(`[${new Date().toLocaleTimeString()}] ${message}`);
   state.logs = state.logs.slice(0, 80);
   render();
+}
+
+function debugMedia(message: string) {
+  log(message);
+  console.debug(`[MoqCast media] ${message}`);
+}
+
+function shouldDebugMedia(sequence: number, interval: number) {
+  return sequence < 5 || sequence % interval === 0;
+}
+
+function hexPrefix(bytes: Uint8Array, length = MEDIA_DEBUG_PREFIX_LEN) {
+  return Array.from(bytes.slice(0, length))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join(" ");
+}
+
+function mediaObjectDebugSummary(object: ReturnType<typeof decodeMoqcastObjectHeader>) {
+  return `track=${object.track} kind=${object.payloadKind} priority=${object.priority} seq=${object.sequence} ts=${object.timestampUs} dur=${object.durationUs ?? "none"} bytes=${object.payloadLen} prefix=${hexPrefix(object.payload)}`;
 }
 
 function makeMetricsSample(): MetricsSample {
@@ -1147,7 +1171,18 @@ async function readObjectStream(stream: ReadableStream<Uint8Array>) {
       state.receivedObjects += 1;
       state.receivedBytes += object.byteLength;
       state.lastReceivedTrack = header.track;
-      state.lastLatencyMs = Math.max(0, Math.round(performance.now() + performance.timeOrigin - header.timestampUs / 1000));
+      state.lastLatencyMs = Math.max(
+        0,
+        Math.round(performance.now() + performance.timeOrigin - header.timestampUs / 1000),
+      );
+      if (
+        (header.payloadKind === "encoded_video_chunk" &&
+          shouldDebugMedia(header.sequence, VIDEO_DEBUG_LOG_INTERVAL)) ||
+        (header.payloadKind === "encoded_audio_batch" &&
+          shouldDebugMedia(header.sequence, AUDIO_DEBUG_LOG_INTERVAL))
+      ) {
+        debugMedia(`收到 object：${mediaObjectDebugSummary(header)} latency_ms=${state.lastLatencyMs}`);
+      }
       decodeMediaObject(header);
       buffer = buffer.slice(4 + objectLen);
       state.receiveBufferedBytes = buffer.byteLength;
@@ -1198,7 +1233,7 @@ function ensureVideoDecoder() {
         // Decoder may already be closed by the browser after an error.
       }
       state.videoDecoder = undefined;
-      log(`VideoDecoder 错误：${error.message}`);
+      log(`VideoDecoder 错误：${error.message}；last=${state.lastVideoDebug ?? "none"}`);
     },
   });
 
@@ -1209,6 +1244,7 @@ function ensureVideoDecoder() {
     optimizeForLatency: true,
   });
   state.videoDecoder = decoder;
+  debugMedia(`VideoDecoder configured codec=${VIDEO_CODEC} ${VIDEO_WIDTH}x${VIDEO_HEIGHT}`);
   return decoder;
 }
 
@@ -1243,7 +1279,7 @@ function ensureAudioDecoder(config: AudioCodecConfig) {
         // Decoder may already be closed by the browser after an error.
       }
       state.audioDecoder = undefined;
-      log(`AudioDecoder 错误：${error.message}`);
+      log(`AudioDecoder 错误：${error.message}；last=${state.lastAudioDebug ?? "none"}`);
     },
   });
 
@@ -1254,6 +1290,7 @@ function ensureAudioDecoder(config: AudioCodecConfig) {
   });
   state.audioDecoder = decoder;
   state.audioDecoderConfig = config;
+  debugMedia(`AudioDecoder configured codec=${config.codec} rate=${config.sampleRate} channels=${config.numberOfChannels}`);
   return decoder;
 }
 
@@ -1261,6 +1298,10 @@ function decodeAudioObject(object: ReturnType<typeof decodeMoqcastObjectHeader>)
   try {
     const { config, chunk } = decodeAudioPayload(object.payload);
     state.lastAudioConfig = `${config.sampleRate} Hz / ${config.numberOfChannels} ch`;
+    state.lastAudioDebug = `${mediaObjectDebugSummary(object)} audio_config=${config.sampleRate}/${config.numberOfChannels} chunk_bytes=${chunk.byteLength} chunk_prefix=${hexPrefix(chunk)}`;
+    if (shouldDebugMedia(object.sequence, AUDIO_DEBUG_LOG_INTERVAL)) {
+      debugMedia(`音频 decode input：${state.lastAudioDebug}`);
+    }
     const decoder = ensureAudioDecoder(config);
     decoder.decode(
       new EncodedAudioChunk({
@@ -1272,7 +1313,7 @@ function decodeAudioObject(object: ReturnType<typeof decodeMoqcastObjectHeader>)
     );
   } catch (error) {
     state.audioDecodeErrors += 1;
-    log(`音频 object 解码失败：${String(error)}`);
+    log(`音频 object 解码失败：${String(error)}；last=${state.lastAudioDebug ?? mediaObjectDebugSummary(object)}`);
   }
 }
 
@@ -1339,6 +1380,11 @@ function playDecodedAudio(audioData: AudioData) {
     source.start(startAt);
     state.audioPlayheadTime = startAt + buffer.duration;
     state.playedAudioFrames += 1;
+    if (shouldDebugMedia(state.playedAudioFrames, AUDIO_DEBUG_LOG_INTERVAL)) {
+      debugMedia(
+        `音频播放：played=${state.playedAudioFrames} frames=${audioData.numberOfFrames} rate=${audioData.sampleRate} channels=${audioData.numberOfChannels} duration_ms=${Math.round(buffer.duration * 1000)} start_delay_ms=${Math.round((startAt - audioContext.currentTime) * 1000)} active=${state.activeAudioSources.size}`,
+      );
+    }
   } finally {
     audioData.close();
   }
@@ -1379,8 +1425,13 @@ function decodeVideoObject(object: ReturnType<typeof decodeMoqcastObjectHeader>)
   if (object.payloadKind !== "encoded_video_chunk") {
     return;
   }
+  state.lastVideoDebug = mediaObjectDebugSummary(object);
+  if (shouldDebugMedia(object.sequence, VIDEO_DEBUG_LOG_INTERVAL)) {
+    debugMedia(`视频 decode input：${state.lastVideoDebug} waiting=${state.waitingForKeyframe}`);
+  }
   if (object.priority === "video_keyframe") {
     state.waitingForKeyframe = false;
+    debugMedia(`收到视频关键帧：${state.lastVideoDebug}`);
   }
   if (state.waitingForKeyframe) {
     requestKeyframe("waiting_for_keyframe");
@@ -1401,7 +1452,7 @@ function decodeVideoObject(object: ReturnType<typeof decodeMoqcastObjectHeader>)
     state.decodeErrors += 1;
     state.waitingForKeyframe = true;
     requestKeyframe("decode_exception");
-    log(`视频 object 解码失败：${String(error)}`);
+    log(`视频 object 解码失败：${String(error)}；last=${state.lastVideoDebug ?? "none"}`);
   }
 }
 
