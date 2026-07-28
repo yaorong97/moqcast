@@ -10,15 +10,15 @@ triggers:
       branch: chore/
 commitMessage: ''
 stages:
-  - stage:
-      name: verify-stage
-      displayName: 'verify'
-      failFast: false
-      steps:
-        - step: golangbuild@1
-          name: verify
-          displayName: 'verify'
-          inputs:
-            golangVersion: 1.24
-            goals: |
-              sh scripts/release/gitee-go-build.sh ci
+  - name: verify-stage
+    displayName: 'verify'
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: build@golang
+        name: verify
+        displayName: 'verify'
+        golangVersion: '1.24'
+        commands:
+          - sh scripts/release/gitee-go-build.sh ci
