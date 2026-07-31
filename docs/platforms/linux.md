@@ -55,14 +55,13 @@ flowchart LR
 - session 请求支持 `target_publisher_id`，Subscriber token 能绑定到要观看的发布者；旧 Web 请求可省略该字段，保持兼容。
 - `apps/linux`：`moqcast-linux-watch`，接收 VP8 视频和 Opus 音频 object，以 GStreamer `appsrc` 保留 object/编码帧边界并播放。
 - Opus payload 会解析当前私有 `MCA1` 小头，按每个 object 的 sample rate/channel 配置 `audio/x-opus` caps；音频 pipeline 的队列上限为 80ms，超出时丢弃旧数据以保护实时性。
-- `moqcast-linux-publish`：V4L2 摄像头通过 `v4l2src -> vp8enc -> appsink` 采集和编码，麦克风通过 `autoaudiosrc -> opusenc -> appsink` 采集和编码；两条轨进入同一个有界发送队列。每个 VP8 encoded frame 映射成一个 MoqCast video object，关键帧开启新的 group，delta frame 优先走 datagram；每个 Opus packet 会封装为与 Web 一致的 `MCA1` 音频 object。
+- `moqcast-linux-publish`：由 TOML 配置文件驱动发布端。配置文件可定义视频采集节点、音频采集节点、编码类型、编码器节点、分辨率、帧率和码率；默认视频链路是 `v4l2src -> decodebin -> videoconvert -> vp8enc -> appsink`，默认音频链路是 `pulsesrc -> audioconvert -> audioresample -> opusenc -> appsink`。每个 encoded frame / packet 会映射成一个 MoqCast object。
 - TLS 默认使用 Ubuntu 系统根证书；`--insecure` 仅供本地自签名 Relay 调试，公网禁止使用。
 
 当前尚未实现：
 
-- Linux 摄像头/麦克风采集和发布。下一步应采用 GStreamer Rust bindings，通过 `v4l2src` / PipeWire、硬件优先 H.264/VP8 encoder 取得保留时间戳的 encoded frame，再调用 `Publisher::send`。
 - 独立 jitter buffer、跨音视频 pipeline 的统一 A/V 时钟、关键帧请求和重连状态机；当前是协议互通验证客户端，不是量产播放器。
-- H.264 codec config（SPS/PPS/AVCC 与 Annex-B）协商。嵌入式产品主线应转到 H.264 + Opus，VP8 仅用于先与 Web MVP 互通。
+- H.264 codec config（SPS/PPS/AVCC 与 Annex-B）协商仍然比较初级；嵌入式产品主线应转到硬件优先的 H.264 + Opus，VP8 仅用于先与 Web MVP 互通。
 
 ## Ubuntu 安装
 
@@ -81,43 +80,58 @@ rustup toolchain install stable
 
 ## 本地运行
 
-先启动已有的 Signaling、Relay 与 Web 发布端。发布端的 `publisher_id` 在 Web Demo 的 track catalog 或日志中可见。
+观看端也改成了配置文件驱动。默认配置文件在 [apps/linux/config/watch.toml](/Users/yaorong/workspace/moqcast/apps/linux/config/watch.toml:1)。
+
+最常改的字段：
+
+- `session.publisher_id`：要观看的发布者 ID。
+- `video.track` / `audio.track`：订阅的 track 名称。
+- `video.codec` / `audio.codec`：观看端期望的编码类型。
+- `video.decoder_factory` / `audio.decoder_factory`：显式指定解码器节点。
+- `video.sink.factory` / `audio.sink.factory`：播放输出节点，例如 `autovideosink`、`kmssink`、`alsasink`。
+
+先启动已有的 Signaling、Relay 与 Web 发布端，再运行：
 
 ```bash
 cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
-  --publisher-id web_abc123 \
-  --insecure
+  --config apps/linux/config/watch.toml
 ```
 
-只验证视频时增加 `--no-audio`。
+配置文件路径可以在运行时自由指定；发布端和观看端都统一使用 `--config <path>`。
 
 ## 本地发布
 
-Linux 发布端使用 V4L2 摄像头和 GStreamer `vp8enc` 发布视频，默认也采集麦克风并使用 `opusenc` 发布音频，用于与 Web MVP 的 VP8/Opus 路径直接互通：
+Linux 发布端现在优先通过配置文件描述媒体节点和编码参数。默认配置文件在 [apps/linux/config/publish.toml](/Users/yaorong/workspace/moqcast/apps/linux/config/publish.toml:1)。
+
+最常改的字段：
+
+- `video.source.factory` 和 `video.source.properties`：视频采集节点，例如 `v4l2src`、后续也可以换成板卡自带源节点。
+- `audio.source.factory` 和 `audio.source.properties`：音频采集节点，例如 `pulsesrc`、`alsasrc`。
+- `video.encoding.codec` / `audio.encoding.codec`：编码类型；当前视频支持 `vp8`、`h264`，音频支持 `opus`。
+- `video.encoding.width` / `height` / `fps` / `bitrate_bps`：视频编码分辨率、帧率和码率。
+- `video.encoding.encoder_factory` / `audio.encoding.encoder_factory`：显式指定编码器节点，便于切换到硬件编码器。
+
+启动时直接传配置文件：
 
 ```bash
 cargo run -p moqcast-linux --bin moqcast-linux-publish -- \
-  --device /dev/video0 \
-  --user-id linux_camera_01 \
-  --width 1280 --height 720 --fps 30 --bitrate-bps 1000000 \
-  --insecure
+  --config apps/linux/config/publish.toml
 ```
+
+如果你只是要切换设备和编码参数，通常只需要复制一份配置文件再改 TOML，不需要改命令行或源码。
 
 进程会输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会结束 stream、撤销 track catalog 并关闭媒体连接。发布端会持续消费控制事件；`video.keyframe.request` 与 adaptation request 的实际编码器控制仍待补齐。
 
-仅发布视频时增加 `--no-audio`。音频输入由 `autoaudiosrc` 选择系统默认设备；设备选择、回声消除和 PipeWire portal 接入会在产品化阶段独立补齐。
+仅发布视频时，把配置文件里的 `audio.enabled` 改为 `false`。音频输入节点、设备选择、回声消除和 PipeWire portal 接入会在产品化阶段继续补齐。
 
 公网真实证书场景：
 
 ```bash
 cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
-  --signaling-url https://signal.example.com/ \
-  --tenant-id demo \
-  --room-id live_123 \
-  --publisher-id camera_01
+  --config /path/to/watch-public.toml
 ```
 
-这里的 `--signaling-url` 目前需要能够访问 `POST /v1/session`。若公网入口把信令和 WebTransport 分到不同域名，信令响应中的 `endpoint` 仍是唯一的媒体目标，客户端不会自行猜测 Relay 地址。
+这里的配置文件里应把 `session.signaling_url`、`tenant_id`、`room_id`、`publisher_id` 改成公网值。若公网入口把信令和 WebTransport 分到不同域名，信令响应中的 `endpoint` 仍是唯一的媒体目标，客户端不会自行猜测 Relay 地址。
 
 ## 公共层边界
 
@@ -136,7 +150,7 @@ Android 后续直接复用 `moqcast-client`，只替换外层为 Kotlin/JNI + Ca
 
 - `vp8enc`、`opusenc`、`v4l2src`、`pulsesrc`/`alsasrc` 是否在目标系统可用。
 - 默认视频链路 `v4l2src -> decodebin -> videoconvert -> vp8enc -> appsink` 是否能在目标 arm64 CPU 预算内跑满。
-- 默认音频源 `pulse` 在部分嵌入式系统上可能不可用，届时应切到 `--audio-source alsa` 或 `--audio-source auto`。
+- 默认音频源 `pulsesrc` 在部分嵌入式系统上可能不可用，届时应直接在配置文件里切到 `alsasrc` 或其他平台节点。
 - 纯软件 `vp8enc` 只适合作为互通验证基线；若目标是长期运行的嵌入式发布端，应优先切到硬件 H.264/VP8 编码器。
 
 建议在目标 arm64 主机上至少完成以下检查：

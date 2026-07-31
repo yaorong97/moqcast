@@ -2,11 +2,12 @@
 //!
 //! `moqcast-client` owns signaling and WebTransport. This Linux shell uses
 //! GStreamer `appsrc` so each MoqCast object remains one encoded frame at the
-//! decoder boundary; a pipe would lose those object boundaries.
+//! decoder boundary. A TOML config file describes session, subscribed tracks,
+//! decoder selection, and playout sinks.
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use anyhow::{anyhow, Context, Result};
+    use anyhow::{anyhow, bail, Context, Result};
     use clap::Parser;
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -16,10 +17,13 @@ mod linux {
         AudioCodecCapability, ClientCapabilities, MediaObjectHeader, PayloadKind, SessionRole,
         TrackName, VideoCodecCapability,
     };
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
+    const DEFAULT_CONFIG_PATH: &str = "apps/linux/config/watch.toml";
     const AUDIO_PAYLOAD_CONFIG_LEN: usize = 8;
-    const DEFAULT_AUDIO_DURATION_US: u64 = 20_000;
-    const DEFAULT_VIDEO_DURATION_US: u64 = 33_333;
     const PLAYOUT_MAX_QUEUE_US: u64 = 80_000;
     const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
     const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
@@ -28,27 +32,104 @@ mod linux {
     #[derive(Debug, Parser)]
     #[command(name = "moqcast-linux-watch")]
     struct Args {
-        #[arg(long, default_value = "http://127.0.0.1:8080/")]
-        signaling_url: reqwest::Url,
+        #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
+    }
 
-        #[arg(long, default_value = "demo")]
+    #[derive(Debug, Deserialize)]
+    struct WatchConfig {
+        session: SessionConfig,
+        video: VideoWatchConfig,
+        #[serde(default)]
+        audio: Option<AudioWatchConfig>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct SessionConfig {
+        signaling_url: String,
         tenant_id: String,
-
-        #[arg(long, default_value = "live_123")]
         room_id: String,
-
-        #[arg(long, default_value = "linux_viewer")]
         user_id: String,
-
-        #[arg(long)]
         publisher_id: String,
-
-        /// Accept the local Relay's self-signed certificate. Never use in public deployment.
-        #[arg(long, default_value_t = false)]
+        #[serde(default)]
         insecure: bool,
+    }
 
-        #[arg(long, default_value_t = false)]
-        no_audio: bool,
+    #[derive(Debug, Deserialize)]
+    struct VideoWatchConfig {
+        #[serde(default = "default_video_enabled")]
+        enabled: bool,
+        #[serde(default = "default_video_track")]
+        track: String,
+        #[serde(default = "default_video_codec")]
+        codec: String,
+        #[serde(default)]
+        decoder_factory: Option<String>,
+        #[serde(default)]
+        decoder_properties: BTreeMap<String, toml::Value>,
+        #[serde(default = "default_video_sink")]
+        sink: ElementNodeConfig,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct AudioWatchConfig {
+        #[serde(default = "default_audio_enabled")]
+        enabled: bool,
+        #[serde(default = "default_audio_track")]
+        track: String,
+        #[serde(default = "default_audio_codec")]
+        codec: String,
+        #[serde(default)]
+        decoder_factory: Option<String>,
+        #[serde(default)]
+        decoder_properties: BTreeMap<String, toml::Value>,
+        #[serde(default = "default_audio_sink")]
+        sink: ElementNodeConfig,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ElementNodeConfig {
+        factory: String,
+        #[serde(default)]
+        properties: BTreeMap<String, toml::Value>,
+    }
+
+    fn default_video_enabled() -> bool {
+        true
+    }
+
+    fn default_audio_enabled() -> bool {
+        true
+    }
+
+    fn default_video_track() -> String {
+        "camera/main/video".to_string()
+    }
+
+    fn default_audio_track() -> String {
+        "microphone/main/audio".to_string()
+    }
+
+    fn default_video_codec() -> String {
+        "vp8".to_string()
+    }
+
+    fn default_audio_codec() -> String {
+        "opus".to_string()
+    }
+
+    fn default_video_sink() -> ElementNodeConfig {
+        ElementNodeConfig {
+            factory: "autovideosink".to_string(),
+            properties: BTreeMap::new(),
+        }
+    }
+
+    fn default_audio_sink() -> ElementNodeConfig {
+        ElementNodeConfig {
+            factory: "autoaudiosink".to_string(),
+            properties: BTreeMap::new(),
+        }
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,35 +146,80 @@ mod linux {
     #[tokio::main]
     pub async fn run() -> Result<()> {
         let args = Args::parse();
-        let mut config = NativeClientConfig::new(args.signaling_url);
-        config.allow_insecure_certificate = args.insecure;
-        let client = NativeClient::new(config);
+        let config = load_config(&args.config)?;
+
+        let signaling_url = reqwest::Url::parse(&config.session.signaling_url)
+            .context("invalid session.signaling_url")?;
+        let mut client_config = NativeClientConfig::new(signaling_url);
+        client_config.allow_insecure_certificate = config.session.insecure;
+        let client = NativeClient::new(client_config);
         let session = client
             .create_session(SessionRequest {
                 role: SessionRole::Subscriber,
-                tenant_id: args.tenant_id,
-                room_id: args.room_id,
-                user_id: args.user_id,
-                target_publisher_id: Some(args.publisher_id),
-                capabilities: capabilities(),
+                tenant_id: config.session.tenant_id.clone(),
+                room_id: config.session.room_id.clone(),
+                user_id: config.session.user_id.clone(),
+                target_publisher_id: Some(config.session.publisher_id.clone()),
+                capabilities: capabilities(&config),
             })
             .await?;
 
-        let mut video = client
-            .connect_subscriber(&session, "camera/main/video")
-            .await?;
-        let mut player = MediaPlayer::new()?;
-        println!("connected to video track; waiting for a keyframe");
-
-        if args.no_audio {
-            run_video(&mut video, &mut player).await
-        } else {
-            let mut audio = client
-                .connect_subscriber(&session, "microphone/main/audio")
-                .await?;
-            println!("connected to audio track; waiting for Opus packets");
-            run_audio_video(&mut video, &mut audio, &mut player).await
+        let mut player = MediaPlayer::new(&config)?;
+        if !config.video.enabled {
+            bail!("video.enabled=false is not supported; the watch client requires a video track");
         }
+        let mut video = client
+            .connect_subscriber(&session, &config.video.track)
+            .await?;
+        println!(
+            "connected to video track {} codec={}; waiting for a keyframe",
+            config.video.track,
+            normalized_video_codec(&config.video)
+        );
+
+        if audio_enabled(&config) {
+            let audio_track = audio_track(&config)?;
+            let mut audio = client.connect_subscriber(&session, audio_track).await?;
+            println!(
+                "connected to audio track {} codec={}; waiting for audio packets",
+                audio_track,
+                normalized_audio_codec(audio_config_ref(&config)?)
+            );
+            run_audio_video(&mut video, &mut audio, &mut player).await
+        } else {
+            run_video(&mut video, &mut player).await
+        }
+    }
+
+    fn load_config(path: &Path) -> Result<WatchConfig> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("read watch config {}", path.display()))?;
+        let config: WatchConfig =
+            toml::from_str(&raw).with_context(|| format!("parse TOML {}", path.display()))?;
+        validate_config(&config)?;
+        Ok(config)
+    }
+
+    fn validate_config(config: &WatchConfig) -> Result<()> {
+        if config.session.publisher_id.trim().is_empty() {
+            bail!("session.publisher_id must not be empty");
+        }
+        if !config.video.enabled {
+            bail!("video.enabled must be true");
+        }
+        if config.video.track.trim().is_empty() {
+            bail!("video.track must not be empty");
+        }
+        ensure_supported_video_codec(&config.video)?;
+
+        if let Some(audio) = config.audio.as_ref().filter(|audio| audio.enabled) {
+            if audio.track.trim().is_empty() {
+                bail!("audio.track must not be empty");
+            }
+            ensure_supported_audio_codec(audio)?;
+        }
+
+        Ok(())
     }
 
     async fn run_video(video: &mut Subscriber, player: &mut MediaPlayer) -> Result<()> {
@@ -130,41 +256,59 @@ mod linux {
         }
     }
 
-    fn capabilities() -> ClientCapabilities {
+    fn capabilities(config: &WatchConfig) -> ClientCapabilities {
+        let mut tracks = vec![TrackName(config.video.track.clone())];
+        let mut audio_codecs = Vec::new();
+
+        if let Some(audio) = config.audio.as_ref().filter(|audio| audio.enabled) {
+            tracks.push(TrackName(audio.track.clone()));
+            audio_codecs.push(AudioCodecCapability {
+                codec: normalized_audio_codec(audio),
+                sample_rate: 48_000,
+                channels: 2,
+            });
+        }
+
         ClientCapabilities {
             transports: vec!["webtransport".to_string()],
             moq_draft: "draft-18".to_string(),
             object_formats: vec!["encoded-frame".to_string()],
             video_codecs: vec![VideoCodecCapability {
-                codec: "vp8".to_string(),
+                codec: normalized_video_codec(&config.video),
                 width: 1280,
                 height: 720,
                 fps: 30,
                 bitrate_bps: 1_000_000,
             }],
-            audio_codecs: vec![AudioCodecCapability {
-                codec: "opus".to_string(),
-                sample_rate: 48_000,
-                channels: 2,
-            }],
-            tracks: vec![
-                TrackName("camera/main/video".to_string()),
-                TrackName("microphone/main/audio".to_string()),
-            ],
+            audio_codecs,
+            tracks,
         }
     }
 
     struct MediaPlayer {
         video: AppSrcPipeline,
         audio: Option<(AudioConfig, AppSrcPipeline)>,
+        audio_sink: Option<ElementNodeConfig>,
+        audio_decoder_factory: Option<String>,
+        audio_decoder_properties: BTreeMap<String, toml::Value>,
     }
 
     impl MediaPlayer {
-        fn new() -> Result<Self> {
+        fn new(config: &WatchConfig) -> Result<Self> {
             gst::init().context("initialize GStreamer")?;
             Ok(Self {
-                video: AppSrcPipeline::video()?,
+                video: AppSrcPipeline::video(&config.video)?,
                 audio: None,
+                audio_sink: config.audio.as_ref().map(|audio| audio.sink.clone()),
+                audio_decoder_factory: config
+                    .audio
+                    .as_ref()
+                    .and_then(|audio| audio.decoder_factory.clone()),
+                audio_decoder_properties: config
+                    .audio
+                    .as_ref()
+                    .map(|audio| audio.decoder_properties.clone())
+                    .unwrap_or_default(),
             })
         }
 
@@ -183,7 +327,7 @@ mod linux {
             }
             self.video.push(
                 header.timestamp_us,
-                header.duration_us.unwrap_or(DEFAULT_VIDEO_DURATION_US),
+                header.duration_us.unwrap_or(33_333),
                 payload,
             )
         }
@@ -206,20 +350,35 @@ mod linux {
                 None => true,
             };
             if needs_reconfigure {
-                self.audio = Some((audio.config, AppSrcPipeline::audio(audio.config)?));
+                let sink = self
+                    .audio_sink
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("audio sink config is missing"))?;
+                self.audio = Some((
+                    audio.config,
+                    AppSrcPipeline::audio(
+                        audio.config,
+                        sink,
+                        self.audio_decoder_factory.as_deref(),
+                        &self.audio_decoder_properties,
+                    )?,
+                ));
                 println!(
-                    "configured Opus playout: {} Hz / {} channels",
+                    "configured audio playout: {} Hz / {} channels",
                     audio.config.sample_rate, audio.config.channels
                 );
             }
             let (_, pipeline) = self.audio.as_mut().expect("audio pipeline is initialized");
             pipeline.push(
                 header.timestamp_us,
-                header.duration_us.unwrap_or(DEFAULT_AUDIO_DURATION_US),
+                header.duration_us.unwrap_or(20_000),
                 audio.packet,
             )
         }
     }
+
+    #[derive(Clone)]
+    struct ElementNodeConfigClone(ElementNodeConfig);
 
     struct AppSrcPipeline {
         pipeline: gst::Pipeline,
@@ -228,22 +387,24 @@ mod linux {
     }
 
     impl AppSrcPipeline {
-        fn video() -> Result<Self> {
-            let source = appsrc(
-                "moqcast_video_source",
-                &gst::Caps::builder("video/x-vp8").build(),
-            )?;
+        fn video(config: &VideoWatchConfig) -> Result<Self> {
+            let source = appsrc("moqcast_video_source", &video_caps(config))?;
             let queue = element("queue", "moqcast_video_queue")?;
             queue.set_property("max-size-time", PLAYOUT_MAX_QUEUE_US * 1_000);
             queue.set_property_from_str("leaky", "downstream");
-            let decoder = element("vp8dec", "moqcast_vp8_decoder")?;
+            let decoder = build_video_decoder(config)?;
             let convert = element("videoconvert", "moqcast_video_convert")?;
-            let sink = element("autovideosink", "moqcast_video_sink")?;
+            let sink = build_node_element(&config.sink, "moqcast_video_sink")?;
             sink.set_property("sync", false);
             Self::assemble(source, &[queue, decoder, convert, sink])
         }
 
-        fn audio(config: AudioConfig) -> Result<Self> {
+        fn audio(
+            config: AudioConfig,
+            sink_config: &ElementNodeConfig,
+            decoder_factory: Option<&str>,
+            decoder_properties: &BTreeMap<String, toml::Value>,
+        ) -> Result<Self> {
             let caps = gst::Caps::builder("audio/x-opus")
                 .field("rate", config.sample_rate as i32)
                 .field("channels", config.channels as i32)
@@ -253,11 +414,11 @@ mod linux {
             let queue = element("queue", "moqcast_audio_queue")?;
             queue.set_property("max-size-time", PLAYOUT_MAX_QUEUE_US * 1_000);
             queue.set_property_from_str("leaky", "downstream");
-            let parser = element("opusparse", "moqcast_opus_parser")?;
-            let decoder = element("opusdec", "moqcast_opus_decoder")?;
+            let parser = element("opusparse", "moqcast_audio_parser")?;
+            let decoder = build_audio_decoder(decoder_factory, decoder_properties)?;
             let convert = element("audioconvert", "moqcast_audio_convert")?;
             let resample = element("audioresample", "moqcast_audio_resample")?;
-            let sink = element("autoaudiosink", "moqcast_audio_sink")?;
+            let sink = build_node_element(sink_config, "moqcast_audio_sink")?;
             sink.set_property("sync", true);
             Self::assemble(source, &[queue, parser, decoder, convert, resample, sink])
         }
@@ -310,6 +471,113 @@ mod linux {
     impl Drop for AppSrcPipeline {
         fn drop(&mut self) {
             let _ = self.pipeline.set_state(gst::State::Null);
+        }
+    }
+
+    fn audio_enabled(config: &WatchConfig) -> bool {
+        matches!(config.audio.as_ref(), Some(audio) if audio.enabled)
+    }
+
+    fn audio_track(config: &WatchConfig) -> Result<&str> {
+        config
+            .audio
+            .as_ref()
+            .filter(|audio| audio.enabled)
+            .map(|audio| audio.track.as_str())
+            .ok_or_else(|| anyhow!("audio is not enabled"))
+    }
+
+    fn audio_config_ref(config: &WatchConfig) -> Result<&AudioWatchConfig> {
+        config
+            .audio
+            .as_ref()
+            .filter(|audio| audio.enabled)
+            .ok_or_else(|| anyhow!("audio is not enabled"))
+    }
+
+    fn normalized_video_codec(config: &VideoWatchConfig) -> String {
+        config.codec.trim().to_ascii_lowercase()
+    }
+
+    fn normalized_audio_codec(config: &AudioWatchConfig) -> String {
+        config.codec.trim().to_ascii_lowercase()
+    }
+
+    fn ensure_supported_video_codec(config: &VideoWatchConfig) -> Result<()> {
+        match normalized_video_codec(config).as_str() {
+            "vp8" | "h264" => Ok(()),
+            other => bail!("unsupported video codec '{other}', expected vp8 or h264"),
+        }
+    }
+
+    fn ensure_supported_audio_codec(config: &AudioWatchConfig) -> Result<()> {
+        match normalized_audio_codec(config).as_str() {
+            "opus" => Ok(()),
+            other => bail!("unsupported audio codec '{other}', expected opus"),
+        }
+    }
+
+    fn build_video_decoder(config: &VideoWatchConfig) -> Result<gst::Element> {
+        let codec = normalized_video_codec(config);
+        let factory = config
+            .decoder_factory
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or(match codec.as_str() {
+                "vp8" => "vp8dec".to_string(),
+                "h264" => "avdec_h264".to_string(),
+                other => bail!("unsupported video codec '{other}'"),
+            });
+        let decoder = element(&factory, "moqcast_video_decoder")?;
+        apply_element_properties(&decoder, &config.decoder_properties)?;
+        Ok(decoder)
+    }
+
+    fn build_audio_decoder(
+        decoder_factory: Option<&str>,
+        decoder_properties: &BTreeMap<String, toml::Value>,
+    ) -> Result<gst::Element> {
+        let factory = decoder_factory.unwrap_or("opusdec");
+        let decoder = element(factory, "moqcast_audio_decoder")?;
+        apply_element_properties(&decoder, decoder_properties)?;
+        Ok(decoder)
+    }
+
+    fn build_node_element(config: &ElementNodeConfig, name: &str) -> Result<gst::Element> {
+        let element = element(&config.factory, name)?;
+        apply_element_properties(&element, &config.properties)?;
+        Ok(element)
+    }
+
+    fn apply_element_properties(
+        element: &gst::Element,
+        properties: &BTreeMap<String, toml::Value>,
+    ) -> Result<()> {
+        for (key, value) in properties {
+            let rendered = property_value_as_string(value)?;
+            element.set_property_from_str(key, &rendered);
+        }
+        Ok(())
+    }
+
+    fn property_value_as_string(value: &toml::Value) -> Result<String> {
+        match value {
+            toml::Value::String(value) => Ok(value.clone()),
+            toml::Value::Integer(value) => Ok(value.to_string()),
+            toml::Value::Float(value) => Ok(value.to_string()),
+            toml::Value::Boolean(value) => Ok(value.to_string()),
+            toml::Value::Datetime(value) => Ok(value.to_string()),
+            toml::Value::Array(_) | toml::Value::Table(_) => {
+                bail!("nested arrays/tables are not supported in GStreamer property maps")
+            }
+        }
+    }
+
+    fn video_caps(config: &VideoWatchConfig) -> gst::Caps {
+        match normalized_video_codec(config).as_str() {
+            "vp8" => gst::Caps::builder("video/x-vp8").build(),
+            "h264" => gst::Caps::builder("video/x-h264").build(),
+            _ => gst::Caps::new_empty(),
         }
     }
 

@@ -1,0 +1,27 @@
+[session]
+signaling_url = "http://127.0.0.1:8080/"
+tenant_id = "demo"
+room_id = "live_123"
+user_id = "linux_viewer"
+publisher_id = "web_abc123"
+insecure = false
+
+[video]
+enabled = true
+track = "camera/main/video"
+codec = "vp8"
+
+# decoder_factory = "v4l2slvp8dec"
+
+[video.sink]
+factory = "autovideosink"
+
+[audio]
+enabled = true
+track = "microphone/main/audio"
+codec = "opus"
+
+# decoder_factory = "opusdec"
+
+[audio.sink]
+factory = "autoaudiosink"
