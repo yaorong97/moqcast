@@ -625,6 +625,7 @@ async function createSession(role: "publisher" | "subscriber") {
   state.clientState = "signaling";
   render();
   const videoProfile = currentVideoProfile();
+  const selectedTrack = role === "subscriber" ? selectedTrackEntry() : undefined;
 
   const response = await fetch(`${SIGNALING_BASE_URL}/v1/session`, {
     method: "POST",
@@ -636,6 +637,7 @@ async function createSession(role: "publisher" | "subscriber") {
       tenant_id: "demo",
       room_id: "live_123",
       user_id: currentUserId(),
+      target_publisher_id: selectedTrack?.namespace.publisher_id,
       capabilities: {
         transports: ["webtransport"],
         moq_draft: "draft-18",
