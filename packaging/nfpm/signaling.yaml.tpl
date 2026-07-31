@@ -1,5 +1,5 @@
 name: moqcast-signaling
-arch: amd64
+arch: __ARCH__
 platform: linux
 version: __VERSION__
 section: net

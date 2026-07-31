@@ -1151,7 +1151,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "moqcast-linux-x86"
+name = "moqcast-linux"
 version = "0.1.0"
 dependencies = [
  "anyhow",

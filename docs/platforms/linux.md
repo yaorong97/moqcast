@@ -1,8 +1,40 @@
-# x86 Ubuntu 原生客户端
+# Linux 原生客户端
 
-最后更新：2026-07-26。
+最后更新：2026-07-31。
 
-本文定义 MoqCast 第一个原生客户端落地：x86_64 Ubuntu。它不是把 Web Demo 包进桌面壳，而是验证 Rust 公共客户端层可由 Linux、Android 等原生端复用。
+本文定义 MoqCast 第一个 Linux 原生客户端落地。它不是把 Web Demo 包进桌面壳，而是验证 Rust 公共客户端层可由 Linux、Android 等原生端复用。
+
+当前主验证环境仍然是 Ubuntu 22.04/24.04，但仓库内的 Rust 公共层与 Linux shell 已按多架构整理，默认面向：
+
+- `amd64`
+- `arm64`
+
+其中 `arm64` 当前定义为“支持构建与集成验证”的目标架构，不等同于所有板卡都已经完成实机性能验收。发布端是否能稳定推 `1280x720@30fps`，仍取决于目标 SoC、GStreamer 插件集和是否具备硬件编码路径。
+
+## 构建目标约定
+
+Linux 相关构建统一使用 `LINUX_TARGET` 表示“我要产出哪个 Linux 目标”，而不是隐式跟随当前宿主机架构。当前只定义两档：
+
+- `linux-x64`
+- `linux-arm64`
+
+这两个逻辑目标统一映射到：
+
+- Rust target triple
+- `deb` 包架构名
+- Docker `--platform`
+- 产物目录 `target/<triple>/<profile>`
+
+公共映射入口在 [scripts/release/linux-target.sh](/Users/yaorong/workspace/moqcast/scripts/release/linux-target.sh:1)。后续 arm64 通过 Docker 编译时，容器内外都只需要传 `LINUX_TARGET=linux-arm64`，不需要重复维护另一套架构判断逻辑。
+
+Linux 客户端统一构建入口在 [scripts/release/build-linux-client.sh](/Users/yaorong/workspace/moqcast/scripts/release/build-linux-client.sh:1)：
+
+```bash
+LINUX_TARGET=linux-x64 sh scripts/release/build-linux-client.sh
+LINUX_TARGET=linux-arm64 sh scripts/release/build-linux-client.sh moqcast-linux-publish
+```
+
+这个脚本当前只统一目标架构、Rust target 和产物目录约定；真正的 arm64 sysroot、交叉工具链和 Docker 镜像选择，会在后续 Docker 构建方案里补齐。
 
 ## 当前范围
 
@@ -21,7 +53,7 @@ flowchart LR
 
 - `crates/moqcast-client`：平台无关的创建 session、WebTransport 建连、`MQC1` stream/datagram 编解码、发布/订阅对象收发。
 - session 请求支持 `target_publisher_id`，Subscriber token 能绑定到要观看的发布者；旧 Web 请求可省略该字段，保持兼容。
-- `apps/linux-x86`：`moqcast-linux-watch`，接收 VP8 视频和 Opus 音频 object，以 GStreamer `appsrc` 保留 object/编码帧边界并播放。
+- `apps/linux`：`moqcast-linux-watch`，接收 VP8 视频和 Opus 音频 object，以 GStreamer `appsrc` 保留 object/编码帧边界并播放。
 - Opus payload 会解析当前私有 `MCA1` 小头，按每个 object 的 sample rate/channel 配置 `audio/x-opus` caps；音频 pipeline 的队列上限为 80ms，超出时丢弃旧数据以保护实时性。
 - `moqcast-linux-publish`：V4L2 摄像头通过 `v4l2src -> vp8enc -> appsink` 采集和编码，麦克风通过 `autoaudiosrc -> opusenc -> appsink` 采集和编码；两条轨进入同一个有界发送队列。每个 VP8 encoded frame 映射成一个 MoqCast video object，关键帧开启新的 group，delta frame 优先走 datagram；每个 Opus packet 会封装为与 Web 一致的 `MCA1` 音频 object。
 - TLS 默认使用 Ubuntu 系统根证书；`--insecure` 仅供本地自签名 Relay 调试，公网禁止使用。
@@ -34,7 +66,7 @@ flowchart LR
 
 ## Ubuntu 安装
 
-以 Ubuntu 24.04/22.04 为目标：
+以 Ubuntu 24.04/22.04 为目标。`amd64` 与 `arm64` 都需要同一组 GStreamer 基础开发包；差异主要在运行时插件可用性和编码性能：
 
 ```bash
 sudo apt update
@@ -52,7 +84,7 @@ rustup toolchain install stable
 先启动已有的 Signaling、Relay 与 Web 发布端。发布端的 `publisher_id` 在 Web Demo 的 track catalog 或日志中可见。
 
 ```bash
-cargo run -p moqcast-linux-x86 --bin moqcast-linux-watch -- \
+cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
   --publisher-id web_abc123 \
   --insecure
 ```
@@ -64,7 +96,7 @@ cargo run -p moqcast-linux-x86 --bin moqcast-linux-watch -- \
 Linux 发布端使用 V4L2 摄像头和 GStreamer `vp8enc` 发布视频，默认也采集麦克风并使用 `opusenc` 发布音频，用于与 Web MVP 的 VP8/Opus 路径直接互通：
 
 ```bash
-cargo run -p moqcast-linux-x86 --bin moqcast-linux-publish -- \
+cargo run -p moqcast-linux --bin moqcast-linux-publish -- \
   --device /dev/video0 \
   --user-id linux_camera_01 \
   --width 1280 --height 720 --fps 30 --bitrate-bps 1000000 \
@@ -78,7 +110,7 @@ cargo run -p moqcast-linux-x86 --bin moqcast-linux-publish -- \
 公网真实证书场景：
 
 ```bash
-cargo run -p moqcast-linux-x86 --bin moqcast-linux-watch -- \
+cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
   --signaling-url https://signal.example.com/ \
   --tenant-id demo \
   --room-id live_123 \
@@ -94,9 +126,29 @@ cargo run -p moqcast-linux-x86 --bin moqcast-linux-watch -- \
 | `moqcast-core` | 跨端领域模型、session/track/object 类型 | HTTP、QUIC、平台媒体 API |
 | `moqcast-transport` | `MQC1` object 与 stream frame 编解码 | socket 生命周期、编解码 |
 | `moqcast-client` | signaling session、token URL、WebTransport、可靠 stream/datagram 选择 | GStreamer、Camera、MediaCodec、渲染 |
-| `apps/linux-x86` | CLI、GStreamer 管线、Linux 生命周期 | 重复实现 MoqCast 协议 |
+| `apps/linux` | CLI、GStreamer 管线、Linux 生命周期 | 重复实现 MoqCast 协议 |
 
 Android 后续直接复用 `moqcast-client`，只替换外层为 Kotlin/JNI + CameraX/MediaCodec/AudioTrack；不要复制 token、媒体 object 和拥塞优先级逻辑。
+
+## arm64 说明
+
+当前代码路径没有 `target_arch = "x86_64"` 绑定；Rust 公共层、信令、WebTransport 和 GStreamer Rust binding 均按 Linux 通用方式接入。因此 arm64 适配的主要风险不在协议层，而在运行环境：
+
+- `vp8enc`、`opusenc`、`v4l2src`、`pulsesrc`/`alsasrc` 是否在目标系统可用。
+- 默认视频链路 `v4l2src -> decodebin -> videoconvert -> vp8enc -> appsink` 是否能在目标 arm64 CPU 预算内跑满。
+- 默认音频源 `pulse` 在部分嵌入式系统上可能不可用，届时应切到 `--audio-source alsa` 或 `--audio-source auto`。
+- 纯软件 `vp8enc` 只适合作为互通验证基线；若目标是长期运行的嵌入式发布端，应优先切到硬件 H.264/VP8 编码器。
+
+建议在目标 arm64 主机上至少完成以下检查：
+
+```bash
+cargo check -p moqcast-linux --bin moqcast-linux-publish
+gst-inspect-1.0 vp8enc
+gst-inspect-1.0 opusenc
+gst-inspect-1.0 v4l2src
+gst-inspect-1.0 pulsesrc
+gst-inspect-1.0 alsasrc
+```
 
 ## 下一步顺序
 

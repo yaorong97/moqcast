@@ -49,19 +49,27 @@ ensure_rust
 
 cd "$ROOT_DIR"
 
-case "${1:-ci}" in
+MODE=${1:-ci}
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$MODE" in
   ci)
     sh scripts/release/ci-check.sh
     ;;
+  linux-client)
+    sh scripts/release/build-linux-client.sh "$@"
+    ;;
   bundle)
-    sh scripts/release/build-server-bundle.sh "${2:-}"
+    sh scripts/release/build-server-bundle.sh "${1:-}"
     ;;
   deb)
     ensure_nfpm
-    sh scripts/release/build-debs.sh "${2:-}"
+    sh scripts/release/build-debs.sh "${1:-}"
     ;;
   *)
-    echo "usage: $0 [ci|bundle|deb] [version]" >&2
+    echo "usage: $0 [ci|linux-client|bundle|deb] [args]" >&2
     exit 1
     ;;
 esac

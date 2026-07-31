@@ -31,10 +31,17 @@
 sh scripts/release/build-server-bundle.sh
 ```
 
+如需显式指定目标架构：
+
+```bash
+LINUX_TARGET=linux-x64 sh scripts/release/build-server-bundle.sh
+LINUX_TARGET=linux-arm64 sh scripts/release/build-server-bundle.sh
+```
+
 输出：
 
 ```text
-artifacts/release/moqcast-server-<version>.tar.gz
+artifacts/release/moqcast-server-<version>-<arch>.tar.gz
 ```
 
 发布包内容包括：
@@ -56,12 +63,24 @@ artifacts/release/moqcast-server-<version>.tar.gz
 sh scripts/release/build-debs.sh v0.1.0
 ```
 
+Linux 相关构建统一使用 `LINUX_TARGET` 表示目标架构。当前约定：
+
+- `linux-x64` -> Rust `x86_64-unknown-linux-gnu` -> `deb` `amd64`
+- `linux-arm64` -> Rust `aarch64-unknown-linux-gnu` -> `deb` `arm64`
+
+例如：
+
+```bash
+LINUX_TARGET=linux-x64 sh scripts/release/build-debs.sh v0.1.0
+LINUX_TARGET=linux-arm64 sh scripts/release/build-debs.sh v0.1.0
+```
+
 输出：
 
 ```text
-artifacts/packages/out/moqcast-signaling_<version>_amd64.deb
-artifacts/packages/out/moqcast-relay_<version>_amd64.deb
-artifacts/packages/out/moqcast-web_<version>_amd64.deb
+artifacts/packages/out/moqcast-signaling_<version>_<arch>.deb
+artifacts/packages/out/moqcast-relay_<version>_<arch>.deb
+artifacts/packages/out/moqcast-web_<version>_<arch>.deb
 ```
 
 `deb` 的用途是“正式版本下载和安装”，不是在线 `apt repo`。
@@ -131,13 +150,13 @@ sh scripts/release/build-server-bundle.sh
 把 `tar.gz` 上传到目标机器后执行：
 
 ```bash
-sudo sh /path/to/install-from-tar.sh /path/to/moqcast-server-<version>.tar.gz
+sudo sh /path/to/install-from-tar.sh /path/to/moqcast-server-<version>-<arch>.tar.gz
 ```
 
 也可以先解压包，从包里直接执行：
 
 ```bash
-sudo sh scripts/install-from-tar.sh /path/to/moqcast-server-<version>.tar.gz
+sudo sh scripts/install-from-tar.sh /path/to/moqcast-server-<version>-<arch>.tar.gz
 ```
 
 安装脚本会：
@@ -207,10 +226,13 @@ relay 已新增标准 `healthz`，方便 systemd、部署脚本和反向代理�
 统一入口脚本是：
 
 - [scripts/release/gitee-go-build.sh](/Users/yaorong/workspace/moqcast/scripts/release/gitee-go-build.sh:1)
+- [scripts/release/build-linux-client.sh](/Users/yaorong/workspace/moqcast/scripts/release/build-linux-client.sh:1)
+- [scripts/release/linux-target.sh](/Users/yaorong/workspace/moqcast/scripts/release/linux-target.sh:1)
 
 执行模式：
 
 - `ci`：格式检查、clippy、test、前端 build
+- `linux-client`：构建 Linux 客户端，目标架构由 `LINUX_TARGET` 决定
 - `bundle`：构建统一发布包，供 `main` 部署
 - `deb`：构建 3 个 `deb`，供 tag 发版
 

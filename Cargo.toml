@@ -5,7 +5,7 @@ members = [
   "crates/moqcast-client",
   "crates/moqcast-signaling",
   "crates/moqcast-relay",
-  "apps/linux-x86",
+  "apps/linux",
 ]
 resolver = "2"
 

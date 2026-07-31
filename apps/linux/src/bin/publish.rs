@@ -1,4 +1,4 @@
-//! x86 Ubuntu V4L2 camera publisher for the current MoqCast Web MVP.
+//! Linux native V4L2 camera publisher for the current MoqCast Web MVP.
 //!
 //! GStreamer owns capture and VP8 encoding. `appsink` exposes one encoded
 //! frame per sample, which is mapped to one MoqCast object by `moqcast-client`.

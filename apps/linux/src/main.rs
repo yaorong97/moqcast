@@ -1,4 +1,4 @@
-//! x86 Ubuntu watch client for the current MoqCast Web MVP.
+//! Linux native watch client for the current MoqCast Web MVP.
 //!
 //! `moqcast-client` owns signaling and WebTransport. This Linux shell uses
 //! GStreamer `appsrc` so each MoqCast object remains one encoded frame at the
