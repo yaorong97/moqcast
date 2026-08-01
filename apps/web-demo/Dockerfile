@@ -2,7 +2,7 @@ FROM node:22-alpine AS builder
 
 WORKDIR /app
 COPY apps/web-demo/package*.json ./
-RUN npm install
+RUN npm ci
 COPY apps/web-demo ./
 RUN npm run build
 

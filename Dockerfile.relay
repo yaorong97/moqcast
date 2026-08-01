@@ -3,6 +3,7 @@ FROM rust:1.80-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY apps/linux ./apps/linux
 RUN cargo build --release --bin moqcast-relay-node
 
 FROM debian:bookworm-slim AS runtime

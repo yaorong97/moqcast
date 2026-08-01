@@ -4,37 +4,46 @@
 
 本文定义 MoqCast 第一个 Linux 原生客户端落地。它不是把 Web Demo 包进桌面壳，而是验证 Rust 公共客户端层可由 Linux、Android 等原生端复用。
 
-当前主验证环境仍然是 Ubuntu 22.04/24.04，但仓库内的 Rust 公共层与 Linux shell 已按多架构整理，默认面向：
-
-- `amd64`
-- `arm64`
-
-其中 `arm64` 当前定义为“支持构建与集成验证”的目标架构，不等同于所有板卡都已经完成实机性能验收。发布端是否能稳定推 `1280x720@30fps`，仍取决于目标 SoC、GStreamer 插件集和是否具备硬件编码路径。
+当前验证与发布环境为 Ubuntu 22.04/24.04 `amd64`。客户端安装包只构建和发布 `amd64`；没有维护 arm64 的交叉编译、打包或实机验证流程。
 
 ## 构建目标约定
 
-Linux 相关构建统一使用 `LINUX_TARGET` 表示“我要产出哪个 Linux 目标”，而不是隐式跟随当前宿主机架构。当前只定义两档：
-
-- `linux-x64`
-- `linux-arm64`
-
-这两个逻辑目标统一映射到：
+客户端发行包默认使用 `linux-x64`，它映射到：
 
 - Rust target triple
 - `deb` 包架构名
 - Docker `--platform`
 - 产物目录 `target/<triple>/<profile>`
 
-公共映射入口在 [scripts/release/linux-target.sh](/Users/yaorong/workspace/moqcast/scripts/release/linux-target.sh:1)。后续 arm64 通过 Docker 编译时，容器内外都只需要传 `LINUX_TARGET=linux-arm64`，不需要重复维护另一套架构判断逻辑。
+公共映射入口在 [scripts/release/linux-target.sh](/Users/yaorong/workspace/moqcast/scripts/release/linux-target.sh)。`LINUX_TARGET` 仍可作为本地构建参数，但 CI 与 Release 不处理非 amd64 目标。
 
 Linux 客户端统一构建入口在 [scripts/release/build-linux-client.sh](/Users/yaorong/workspace/moqcast/scripts/release/build-linux-client.sh:1)：
 
 ```bash
 LINUX_TARGET=linux-x64 sh scripts/release/build-linux-client.sh
-LINUX_TARGET=linux-arm64 sh scripts/release/build-linux-client.sh moqcast-linux-publish
 ```
 
-这个脚本当前只统一目标架构、Rust target 和产物目录约定；真正的 arm64 sysroot、交叉工具链和 Docker 镜像选择，会在后续 Docker 构建方案里补齐。
+GitHub Actions 和 `.deb` 打包默认固定使用 `linux-x64`，不维护额外平台的构建环境。
+
+## Ubuntu `.deb` 打包与发版
+
+原生客户端可打成一个包含观看端和发布端的 Ubuntu `.deb`：
+
+```bash
+sudo apt install -y pkg-config libssl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+# 安装 nfpm 后：
+LINUX_TARGET=linux-x64 sh scripts/release/build-linux-client-deb.sh 0.1.0
+```
+
+产物为 `artifacts/packages/linux-client/out/moqcast-linux-client_<version>_amd64.deb`，安装后包含：
+
+- `/usr/bin/moqcast-linux-watch`
+- `/usr/bin/moqcast-linux-publish`
+- `/etc/moqcast/linux/{watch,publish}.toml.example`
+
+运行时依赖的 GStreamer 基础工具和常用插件由包管理器自动安装；根据摄像头、音频和硬件编码能力，目标主机仍可能需要额外安装厂商插件。
+
+推送 `v*` tag 时，[Release Ubuntu client](../../.github/workflows/release.yml) 会在 Ubuntu 24.04 构建 amd64 包，并将它上传到 GitHub Release。手动运行工作流可只获取 Actions artifact。
 
 ## 当前范围
 
@@ -65,7 +74,7 @@ flowchart LR
 
 ## Ubuntu 安装
 
-以 Ubuntu 24.04/22.04 为目标。`amd64` 与 `arm64` 都需要同一组 GStreamer 基础开发包；差异主要在运行时插件可用性和编码性能：
+以 Ubuntu 24.04/22.04 `amd64` 为目标：
 
 ```bash
 sudo apt update
@@ -145,27 +154,6 @@ cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
 | `apps/linux` | CLI、GStreamer 管线、Linux 生命周期 | 重复实现 MoqCast 协议 |
 
 Android 后续直接复用 `moqcast-client`，只替换外层为 Kotlin/JNI + CameraX/MediaCodec/AudioTrack；不要复制 token、媒体 object 和拥塞优先级逻辑。
-
-## arm64 说明
-
-当前代码路径没有 `target_arch = "x86_64"` 绑定；Rust 公共层、信令、WebTransport 和 GStreamer Rust binding 均按 Linux 通用方式接入。因此 arm64 适配的主要风险不在协议层，而在运行环境：
-
-- `vp8enc`、`opusenc`、`v4l2src`、`pulsesrc`/`alsasrc` 是否在目标系统可用。
-- 默认视频链路 `v4l2src -> decodebin -> videoconvert -> vp8enc -> appsink` 是否能在目标 arm64 CPU 预算内跑满。
-- 默认音频源 `pulsesrc` 在部分嵌入式系统上可能不可用，届时应直接在配置文件里切到 `alsasrc` 或其他平台节点。
-- `publish.toml` 默认使用 H.264 + Opus。未显式设置 `video.encoding.encoder_factory` 时，发布端按 `v4l2h264enc`、`vaapih264enc`、`nvh264enc`、`vtenc_h264`、`x264enc` 的顺序选择已安装 encoder；启动日志会输出最终选择。最后的 `x264enc` 仅是软件兜底。
-- 插件存在不等于目标设备可实际编码：量产前应在目标机执行 `gst-inspect-1.0 v4l2h264enc vaapih264enc nvh264enc`，在 `publish.toml` 固定已验证的 factory，并采集发布端 CPU、端到端首帧、A/V 偏差和丢帧指标。若硬件驱动初始化失败，显式切换到 `x264enc`，不要依赖运行时静默降级。
-
-建议在目标 arm64 主机上至少完成以下检查：
-
-```bash
-cargo check -p moqcast-linux --bin moqcast-linux-publish
-gst-inspect-1.0 vp8enc
-gst-inspect-1.0 opusenc
-gst-inspect-1.0 v4l2src
-gst-inspect-1.0 pulsesrc
-gst-inspect-1.0 alsasrc
-```
 
 ## 下一步顺序
 

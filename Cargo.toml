@@ -12,7 +12,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://example.com/moqcast"
+repository = "https://github.com/yaorong97/moqcast"
 rust-version = "1.80"
 
 [workspace.dependencies]

@@ -211,11 +211,25 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 ```
 
-后续建议补 GitHub Actions：
+仓库已提供 GitHub Actions 工作流：
 
-- push 到 `main` 时构建 3 个镜像。
-- tag 使用 commit SHA 和 `latest`。
-- 发布到 GHCR。
+- [CI](../../.github/workflows/ci.yml)：Pull Request 和常用分支执行 Rust 与两个前端的校验。
+- [Publish server images](../../.github/workflows/publish-images.yml)：`main` 与 `v*` tag 构建并推送 `web`、`admin`、`signaling`、`relay` 四个镜像到 GHCR；`main` 同时带有 `latest`、提交 SHA 与 `main` 标签。
+- `main` 的镜像推送成功后，如配置了部署 Secrets，会在服务器执行 `docker compose pull` 和 `docker compose up -d --remove-orphans`。
+
+首次部署前，在 GitHub 的 **Settings → Environments → production** 中配置以下 Secrets：
+
+| Secret | 用途 |
+|---|---|
+| `DEPLOY_HOST` | Ubuntu 服务器地址 |
+| `DEPLOY_PORT` | SSH 端口；未设置时使用 `22` |
+| `DEPLOY_USER` | 用于部署的 SSH 用户 |
+| `DEPLOY_SSH_KEY` | 该用户的私钥 |
+| `DEPLOY_PATH` | 服务器上的 Compose 目录，例如 `/opt/moqcast` |
+| `DEPLOY_ENV_FILE_BASE64` | `.env.public` 完整内容的 Base64（例如 `base64 < .env.public | tr -d '\n'`）；镜像 registry 应为 `ghcr.io/<GitHub-owner>`，tag 建议为 `latest` |
+| `GHCR_READ_TOKEN` | 服务器拉取私有 GHCR 包所需、只具 `read:packages` 权限的 token；公开镜像仍可填一个最小权限 token |
+
+服务器需预装 Docker Engine 和 Docker Compose plugin，并事先准备 `${DEPLOY_PATH}/deploy/certs/fullchain.pem` 与 `privkey.pem`。未设置完整 Secrets 时部署 job 会跳过，镜像发布不受影响。
 
 ## Docker 平台选择
 
