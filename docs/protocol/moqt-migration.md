@@ -20,31 +20,33 @@ WebCodecs encoded chunk
   -> WebTransport / QUIC
 ```
 
-## 已落地的基础
+## 已落地的 draft-18 MVP
 
 `crates/moqcast-transport/src/moqt.rs` 已实现并有单元测试覆盖：
 
 - QUIC variable-length integer；
 - 双向单向 control stream 的 `SETUP`，以及未知 Setup Option 忽略；
-- draft-18 格式的 `PUBLISH` 与 `SUBSCRIBE` 请求；
-- `REQUEST_OK`（PUBLISH_OK）与 `SUBSCRIBE_OK`；
+- draft-18 格式的 `PUBLISH` 与 `SUBSCRIBE` 请求，以及 client-even/server-odd 的 request ID 分配；
+- `REQUEST_OK`（PUBLISH_OK）、`SUBSCRIBE_OK`、`REQUEST_ERROR` 与 `PUBLISH_DONE`；
+- draft-18 参数 type-delta 编码、Track Properties KVP 解码，以及不支持参数的明确协议错误；
 - 六段结构化 namespace：`tenant/{id}/room/{id}/publisher/{id}`；
 - 一个 object 一个、带 `FIRST_OBJECT` 标记的 `SUBGROUP_HEADER` stream；
 - type `0x00` 的标准 `OBJECT_DATAGRAM`，用于 video delta；
-- 相对 joining `FETCH`、`FETCH_OK` 与 `FETCH_HEADER`，用于新订阅者请求缓存的最新关键帧组；
+- standalone / relative-joining / absolute-joining `FETCH`、`FETCH_OK` 与 `FETCH_HEADER`，用于请求 Relay 已缓存的范围；
 - 从现有对象优先级映射到 MOQT Publisher Priority（数值越小优先级越高）。
 
 Web、native client 与 Relay 现均在媒体会话开始时建立并保持双向 control stream；`SUBSCRIBE` 仅接收新对象，缓存首帧通过独立 joining `FETCH` 获取。内部运行时已切换为 `moqt`，不再保留 MQC2 编解码或 URL `track` 订阅。
 
-这仍是受控 MVP，不应宣称“任意第三方互操作”：尚未实现完整请求参数/属性、REQUEST_ERROR、PUBLISH_DONE、请求 ID 生命周期、完整的 Fetch range/排序及真正的第三方互通验收。
+这是 draft-18 的 live-media MVP，不包含 discovery、namespace subscriptions、request update、relay-to-relay forwarding、对象属性和认证 token alias 等可选/扩展能力。它不应被表述为“任意第三方实现已经互通”：在发布互通声明前仍须运行外部实现的 publish/subscribe/FETCH 验收。
 
 ## 实施顺序
 
 1. **控制流**：已完成。Web 与 native client 为每条发布 track 打开 bidirectional request stream，发送 `PUBLISH`；Relay 校验 token 的 namespace 后返回 `REQUEST_OK`。观看端用 `SUBSCRIBE`（而不是 URL query `track`）并读取 `SUBSCRIBE_OK` 给出的 Track Alias。
 2. **可靠媒体流**：已完成。关键帧、音频使用 one-object-per-subgroup stream。每个 data stream 开头是 `SUBGROUP_HEADER`，而不是 4 字节私有长度前缀；Relay 按 alias 识别 track 并原样转发 object payload。
 3. **不可靠视频 delta**：已完成。使用 draft-18 `OBJECT_DATAGRAM`；浏览器仅在小于 session `maxDatagramSize` 时发送，否则可靠回退到 subgroup。
-4. **缓存与首帧**：已完成 MVP。观看端 `SUBSCRIBE_OK` 后发出 relative joining `FETCH`（request 2，关联 subscription request 0），Relay 以 `FETCH_OK` 和 `FETCH_HEADER` stream 返回当前缓存的最新关键帧组。
-5. **完成互操作**：待做。使用一个第三方实现进行 publish/subscribe/FETCH 冒烟验收，并补齐完整控制面语义。
+4. **缓存与首帧**：观看端 `SUBSCRIBE_OK` 后发出 relative joining `FETCH`；Relay 按 request ID 关联订阅，返回 `FETCH_OK` 和标准 `FETCH_HEADER` stream。独立 Fetch 也可在相同会话内请求 Relay 的本地缓存范围。
+5. **请求终止**：native 发布端结束时对每条 `PUBLISH` request stream 写入 `PUBLISH_DONE` 后 FIN；失败请求使用 `REQUEST_ERROR` 返回诊断码和原因。
+6. **完成互操作**：待做。使用一个第三方实现进行 publish/subscribe/FETCH 冒烟验收。
 
 ## 不能省略的互操作验收
 

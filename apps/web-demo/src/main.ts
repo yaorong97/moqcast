@@ -11,6 +11,8 @@ import {
   MOQ_NO_DURATION,
   MOQ_PUBLISH,
   MOQ_REQUEST_OK,
+  MOQ_REQUEST_ERROR,
+  MOQ_PUBLISH_DONE,
   MOQ_SETUP,
   MOQ_SUBGROUP_HEADER,
   MOQ_SUBSCRIBE,
@@ -257,6 +259,9 @@ const state: {
   moqtControlWriter?: WritableStreamDefaultWriter<Uint8Array>;
   moqtControlReader?: ReadableStreamDefaultReader<Uint8Array>;
   moqtPublishedTracks: Map<string, number>;
+  moqtPublishRequests: Map<string, WritableStreamDefaultWriter<Uint8Array>>;
+  moqtSentSubgroupStreams: Map<string, number>;
+  moqtNextRequestId: number;
   moqtSubscribedAlias?: number;
   receivedObjects: number;
   receivedBytes: number;
@@ -356,6 +361,9 @@ const state: {
   audioJitterStats: { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 },
   activeAudioSources: new Set<AudioBufferSourceNode>(),
   moqtPublishedTracks: new Map(),
+  moqtPublishRequests: new Map(),
+  moqtSentSubgroupStreams: new Map(),
+  moqtNextRequestId: 0,
   waitingForKeyframe: true,
   droppedObjects: 0,
   droppedVideoDeltaObjects: 0,
@@ -1241,6 +1249,29 @@ function encodeMoqtSubgroup(header: EncodedObjectHeader, alias: number, payload:
   return new Uint8Array([...prefix, ...app]);
 }
 
+function decodeRequestError(bytes: Uint8Array) {
+  let cursor = readVarint(bytes, 0);
+  if (cursor.value !== BigInt(MOQ_REQUEST_ERROR) || cursor.offset + 2 > bytes.byteLength) {
+    throw new Error("响应既不是 MOQT 成功消息，也不是 REQUEST_ERROR");
+  }
+  const end = cursor.offset + 2 + new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(cursor.offset, false);
+  cursor.offset += 2;
+  cursor = readVarint(bytes, cursor.offset);
+  const code = cursor.value;
+  cursor = readVarint(bytes, cursor.offset);
+  const retryInterval = cursor.value;
+  cursor = readVarint(bytes, cursor.offset);
+  const reasonLength = Number(cursor.value);
+  if (cursor.offset + reasonLength !== end || end !== bytes.byteLength) throw new Error("截断的 MOQT REQUEST_ERROR");
+  const reason = new TextDecoder().decode(bytes.slice(cursor.offset, end));
+  return { code, retryInterval, reason };
+}
+
+function requestErrorText(bytes: Uint8Array) {
+  const error = decodeRequestError(bytes);
+  return `MOQT REQUEST_ERROR code=0x${error.code.toString(16)}${error.reason ? `: ${error.reason}` : ""}`;
+}
+
 function encodeMoqtObjectDatagram(header: EncodedObjectHeader, alias: number, payload: Uint8Array) {
   const subgroup = encodeMoqtSubgroup(header, alias, payload);
   let cursor = readVarint(subgroup, 0);
@@ -1432,7 +1463,7 @@ async function connectPublisherTransport() {
   state.mediaTransport?.close();
 
   const transport = new WebTransport(
-    `${endpoint}?role=subscriber&token=${encodeURIComponent(session.token)}`,
+    `${endpoint}?token=${encodeURIComponent(session.token)}`,
     makeMediaTransportOptions(),
   );
   state.mediaTransport = transport;
@@ -1441,6 +1472,9 @@ async function connectPublisherTransport() {
   state.moqtControlWriter = control.writer;
   state.moqtControlReader = control.reader;
   state.moqtPublishedTracks.clear();
+  state.moqtPublishRequests.clear();
+  state.moqtSentSubgroupStreams.clear();
+  state.moqtNextRequestId = 0;
   void readIncomingDatagrams(transport).catch((error) => log(`发布 datagram 接收循环退出：${String(error)}`));
   log("WebTransport 已连接，等待每条 track 的 MOQT PUBLISH。");
 
@@ -1464,7 +1498,7 @@ async function connectSubscriberTransport() {
 
   state.mediaTransport?.close();
   const transport = new WebTransport(
-    `${endpoint}?token=${encodeURIComponent(session.token)}`,
+    `${endpoint}?role=subscriber&token=${encodeURIComponent(session.token)}`,
     makeMediaTransportOptions(),
   );
   state.mediaTransport = transport;
@@ -1472,9 +1506,11 @@ async function connectSubscriberTransport() {
   const control = await initializeMoqtSession(transport);
   state.moqtControlWriter = control.writer;
   state.moqtControlReader = control.reader;
+  state.moqtNextRequestId = 0;
   const request = await transport.createBidirectionalStream();
   const writer = request.writable.getWriter();
-  await writer.write(encodeRequest(MOQ_SUBSCRIBE, 0, state.selectedTrack));
+  const subscribeRequestId = nextMoqtRequestId();
+  await writer.write(encodeRequest(MOQ_SUBSCRIBE, subscribeRequestId, state.selectedTrack));
   await writer.close();
   state.moqtSubscribedAlias = await readSubscribeOk(request.readable);
   log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${state.moqtSubscribedAlias}）。`);
@@ -1483,7 +1519,7 @@ async function connectSubscriberTransport() {
     log(`观看接收循环退出：${String(error)}`);
   });
   void readIncomingDatagrams(transport).catch((error) => log(`观看 datagram 接收循环退出：${String(error)}`));
-  void requestJoiningFetch(transport, 2, 0).catch((error) => {
+  void requestJoiningFetch(transport, nextMoqtRequestId(), subscribeRequestId).catch((error) => {
     // A just-created live track can legitimately have no cached group yet.
     // Its SUBSCRIBE remains valid and will receive the first new keyframe.
     log(`首帧 joining FETCH 未命中：${String(error)}`);
@@ -1509,6 +1545,15 @@ function handleTransportClosed(transport: WebTransport, message: string) {
     state.clientState = "closed";
     render();
   }
+}
+
+function nextMoqtRequestId() {
+  const requestId = state.moqtNextRequestId;
+  if (!Number.isSafeInteger(requestId) || requestId > Number.MAX_SAFE_INTEGER - 2) {
+    throw new Error("MOQT Request ID exhausted");
+  }
+  state.moqtNextRequestId += 2;
+  return requestId;
 }
 
 async function readIncomingStreams(transport: WebTransport) {
@@ -1597,6 +1642,7 @@ function encodeJoiningFetch(requestId: number, joiningRequestId: number) {
 function decodeFetchOk(bytes: Uint8Array) {
   let cursor = readVarint(bytes, 0);
   if (cursor.value !== BigInt(MOQ_FETCH_OK) || cursor.offset + 2 > bytes.byteLength) {
+    if (cursor.value === BigInt(MOQ_REQUEST_ERROR)) throw new Error(requestErrorText(bytes));
     throw new Error("Relay 未返回 MOQT FETCH_OK");
   }
   const end = cursor.offset + 2 + new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(cursor.offset, false);
@@ -1610,8 +1656,9 @@ function decodeFetchOk(bytes: Uint8Array) {
 }
 
 async function readSubscribeOk(stream: ReadableStream<Uint8Array>) {
-  const bytes = await readCompleteStream(stream);
+  const bytes = await readMoqtControlMessage(stream);
   let cursor = readVarint(bytes, 0);
+  if (cursor.value === BigInt(MOQ_REQUEST_ERROR)) throw new Error(requestErrorText(bytes));
   if (cursor.value !== BigInt(MOQ_SUBSCRIBE_OK)) throw new Error("Relay 未返回 MOQT SUBSCRIBE_OK");
   if (cursor.offset + 2 > bytes.byteLength) throw new Error("截断的 MOQT SUBSCRIBE_OK");
   const bodyEnd = cursor.offset + 2 + new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(cursor.offset, false);
@@ -1621,6 +1668,74 @@ async function readSubscribeOk(stream: ReadableStream<Uint8Array>) {
   cursor = readVarint(bytes, cursor.offset);
   if (cursor.value !== 0n || cursor.offset !== bodyEnd) throw new Error("不支持带参数的 MOQT SUBSCRIBE_OK");
   return alias;
+}
+
+async function readMoqtControlMessage(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader();
+  let bytes: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+  let expectedLength: number | undefined;
+  let handedOff = false;
+  try {
+    while (expectedLength === undefined || bytes.byteLength < expectedLength) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("MOQT response ended before its first control message");
+      bytes = appendBytes(bytes, new Uint8Array(value));
+      if (bytes.byteLength >= 1) {
+        const type = readVarint(bytes, 0);
+        if (bytes.byteLength >= type.offset + 2) {
+          const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(type.offset, false);
+          expectedLength = type.offset + 2 + length;
+        }
+      }
+    }
+    const result = bytes.slice(0, expectedLength);
+    // Leave the subscription response direction alive for PUBLISH_DONE.
+    // Canceling here would send STOP_SENDING and immediately terminate the
+    // draft-18 subscription we have just established.
+    handedOff = true;
+    void drainSubscriptionResponse(reader, bytes.slice(expectedLength));
+    return result;
+  } finally {
+    if (!handedOff) reader.releaseLock();
+  }
+}
+
+async function drainSubscriptionResponse(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  initial: Uint8Array<ArrayBufferLike>,
+) {
+  let buffered: Uint8Array<ArrayBufferLike> = new Uint8Array(initial);
+  try {
+    for (;;) {
+      if (buffered.byteLength >= 1) {
+        const type = readVarint(buffered, 0);
+        if (buffered.byteLength >= type.offset + 2) {
+          const length = new DataView(buffered.buffer, buffered.byteOffset, buffered.byteLength).getUint16(type.offset, false);
+          const end = type.offset + 2 + length;
+          if (buffered.byteLength >= end) {
+            const message = buffered.slice(0, end);
+            buffered = buffered.slice(end);
+            if (type.value === BigInt(MOQ_PUBLISH_DONE)) {
+              log("MOQT PUBLISH_DONE：发布端已结束该订阅。");
+              return;
+            }
+            if (type.value === BigInt(MOQ_REQUEST_ERROR)) {
+              log(`订阅被 MOQT 拒绝：${requestErrorText(message)}`);
+              return;
+            }
+            continue;
+          }
+        }
+      }
+      const { done, value } = await reader.read();
+      if (done) return;
+      buffered = appendBytes(buffered, new Uint8Array(value));
+    }
+  } catch (error) {
+    log(`MOQT subscription response 读取失败：${String(error)}`);
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 async function readCompleteStream(stream: ReadableStream<Uint8Array>) {
@@ -2282,6 +2397,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
     state.audioJitterState = "unsupported";
   }
 
+  await finishMoqtPublishes();
   state.moqtPublishedTracks.clear();
   state.moqtSubscribedAlias = undefined;
   state.mediaTransport?.close({ closeCode: 0, reason: "client stop" });
@@ -2332,6 +2448,26 @@ async function stopMediaPipeline(stopTracks: boolean) {
   log(stopTracks ? "已停止发布/观看并释放设备。" : "已停止发布/观看。");
   state.clientState = stopTracks ? "idle" : "closed";
   render();
+}
+
+async function finishMoqtPublishes() {
+  if (state.moqtPublishRequests.size === 0) return;
+  const reason = new TextEncoder().encode("publisher stopped");
+  const requests = [...state.moqtPublishRequests.entries()];
+  state.moqtPublishRequests.clear();
+  await Promise.allSettled(requests.map(async ([track, writer]) => {
+    const count = state.moqtSentSubgroupStreams.get(track) ?? 0;
+    const doneBody: number[] = [];
+    writeVarint(2n, doneBody); // TRACK_ENDED
+    writeVarint(BigInt(count), doneBody);
+    writeVarint(BigInt(reason.byteLength), doneBody);
+    doneBody.push(...reason);
+    const doneMessage: number[] = [];
+    writeVarint(BigInt(MOQ_PUBLISH_DONE), doneMessage);
+    doneMessage.push((doneBody.length >> 8) & 0xff, doneBody.length & 0xff, ...doneBody);
+    await writer.write(new Uint8Array(doneMessage));
+    await writer.close();
+  }));
 }
 
 function recordDrop(priority: ObjectPriority, reason: DropReason) {
@@ -2570,6 +2706,10 @@ async function sendObject(
       const writer = stream.getWriter();
       await writer.write(frame);
       await writer.close();
+      state.moqtSentSubgroupStreams.set(
+        header.track,
+        (state.moqtSentSubgroupStreams.get(header.track) ?? 0) + 1,
+      );
     }
     const writeMs = performance.now() - writeStartedAt;
     const completedObjectAgeMs = performance.now() - createdAt;
@@ -2599,11 +2739,12 @@ async function encodeMoqtObjectForSend(
     alias = state.moqtPublishedTracks.size;
     const request = await transport.createBidirectionalStream();
     const writer = request.writable.getWriter();
-    await writer.write(encodeRequest(MOQ_PUBLISH, alias * 2, header.track, alias));
-    await writer.close();
-    const response = await readCompleteStream(request.readable);
+    await writer.write(encodeRequest(MOQ_PUBLISH, nextMoqtRequestId(), header.track, alias));
+    const response = await readMoqtControlMessage(request.readable);
     let cursor = readVarint(response, 0);
+    if (cursor.value === BigInt(MOQ_REQUEST_ERROR)) throw new Error(requestErrorText(response));
     if (cursor.value !== BigInt(MOQ_REQUEST_OK)) throw new Error("Relay 未接受 MOQT PUBLISH");
+    state.moqtPublishRequests.set(header.track, writer);
     state.moqtPublishedTracks.set(header.track, alias);
   }
   if (header.priority === "video_delta") {

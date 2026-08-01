@@ -683,15 +683,66 @@ async fn handle_publisher_connection(
     _control_streams: MoqtControlStreams,
 ) -> anyhow::Result<()> {
     let (mut response, mut request_stream) = connection.accept_bi().await?;
-    let request = read_request(&mut request_stream).await?;
+    let (kind, request) = read_request(&mut request_stream).await?;
+    let mut request_ids = std::collections::HashSet::new();
+    if kind != moqt::PUBLISH {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 0,
+                reason: "publisher sessions require PUBLISH".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("publisher opened non-PUBLISH request stream");
+    }
     if request.namespace != namespace {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_UNAUTHORIZED,
+                retry_interval: 0,
+                reason: "PUBLISH namespace does not match authenticated token".into(),
+            })?)
+            .await?;
+        response.finish().await?;
         anyhow::bail!("PUBLISH namespace does not match the authenticated token");
     }
     let track_alias = request
         .track_alias
         .ok_or_else(|| anyhow::anyhow!("PUBLISH has no alias"))?;
+    if request.request_id & 1 != 0 {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 0,
+                reason: "client request IDs must be even".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("invalid PUBLISH request ID");
+    }
+    if !request_ids.insert(request.request_id) {
+        anyhow::bail!("duplicate MOQT request ID {}", request.request_id);
+    }
+    if request
+        .parameters
+        .iter()
+        .any(|parameter| parameter.kind != 0x03)
+        || !request.track_properties.is_empty()
+    {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 0,
+                reason: "PUBLISH parameters or Track Properties are not supported".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("unsupported PUBLISH options");
+    }
     response.write_all(&moqt::encode_publish_ok()?).await?;
     response.finish().await?;
+    let publish_request = tokio::spawn(wait_for_publish_done(request_stream));
     let aliases = Arc::new(Mutex::new(HashMap::from([(
         track_alias,
         request.track.clone(),
@@ -700,16 +751,92 @@ async fn handle_publisher_connection(
 
     let controls = connection.clone();
     let control_aliases = Arc::clone(&aliases);
+    let control_request_ids = Arc::new(Mutex::new(request_ids));
     let control_namespace = namespace.clone();
     tokio::spawn(async move {
         while let Ok((mut response, mut request_stream)) = controls.accept_bi().await {
-            let Ok(request) = read_request(&mut request_stream).await else {
+            let Ok((kind, request)) = read_request(&mut request_stream).await else {
                 continue;
             };
-            let Some(alias) = request.track_alias else {
+            let Some(alias) = (kind == moqt::PUBLISH)
+                .then_some(request.track_alias)
+                .flatten()
+            else {
+                let _ = response
+                    .write_all(
+                        &moqt::encode_request_error(&moqt::RequestError {
+                            code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                            retry_interval: 0,
+                            reason: "publisher sessions accept PUBLISH only".into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                let _ = response.finish().await;
                 continue;
             };
+            if request.request_id & 1 != 0
+                || !control_request_ids.lock().await.insert(request.request_id)
+            {
+                let _ = response
+                    .write_all(
+                        &moqt::encode_request_error(&moqt::RequestError {
+                            code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                            retry_interval: 0,
+                            reason: "invalid or duplicate client request ID".into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                let _ = response.finish().await;
+                continue;
+            }
             if request.namespace != control_namespace {
+                let _ = response
+                    .write_all(
+                        &moqt::encode_request_error(&moqt::RequestError {
+                            code: moqt::REQUEST_ERROR_UNAUTHORIZED,
+                            retry_interval: 0,
+                            reason: "PUBLISH namespace does not match authenticated token".into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                let _ = response.finish().await;
+                continue;
+            }
+            if request
+                .parameters
+                .iter()
+                .any(|parameter| parameter.kind != 0x03)
+                || !request.track_properties.is_empty()
+            {
+                let _ = response
+                    .write_all(
+                        &moqt::encode_request_error(&moqt::RequestError {
+                            code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                            retry_interval: 0,
+                            reason: "PUBLISH parameters or Track Properties are not supported"
+                                .into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                let _ = response.finish().await;
+                continue;
+            }
+            if control_aliases.lock().await.contains_key(&alias) {
+                let _ = response
+                    .write_all(
+                        &moqt::encode_request_error(&moqt::RequestError {
+                            code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                            retry_interval: 0,
+                            reason: "duplicate track alias".into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                let _ = response.finish().await;
                 continue;
             }
             if response
@@ -721,13 +848,35 @@ async fn handle_publisher_connection(
             }
             let _ = response.finish().await;
             control_aliases.lock().await.insert(alias, request.track);
+            tokio::spawn(wait_for_publish_done(request_stream));
         }
     });
+    // Receiving datagrams and unidirectional streams are independent.  Do
+    // not use `select!`: a transient end in one direction must not cancel the
+    // other half of an active PUBLISH subscription.
     let data_connection = connection.clone();
-    let datagram_connection = connection;
-    tokio::select! {
-        result = handle_publisher_data_streams(data_connection, Arc::clone(&state), namespace.clone(), Arc::clone(&aliases)) => result,
-        result = handle_publisher_datagrams(datagram_connection, state, namespace, aliases) => result,
+    let data_state = Arc::clone(&state);
+    let data_namespace = namespace.clone();
+    let data_aliases = Arc::clone(&aliases);
+    let data = tokio::spawn(async move {
+        handle_publisher_data_streams(data_connection, data_state, data_namespace, data_aliases)
+            .await
+    });
+    let datagrams = handle_publisher_datagrams(connection, state, namespace, aliases).await;
+    let _ = publish_request.await;
+    data.abort();
+    let _ = data.await;
+    datagrams
+}
+
+async fn wait_for_publish_done(
+    mut stream: wtransport::stream::RecvStream,
+) -> Option<moqt::PublishDone> {
+    loop {
+        let message = read_control_message(&mut stream).await.ok()?;
+        if let Ok(done) = moqt::decode_publish_done(&message) {
+            return Some(done);
+        }
     }
 }
 
@@ -738,16 +887,60 @@ async fn handle_subscriber(
     _control_streams: MoqtControlStreams,
 ) -> anyhow::Result<()> {
     let (mut response, mut request_stream) = connection.accept_bi().await?;
-    let request = read_request(&mut request_stream).await?;
+    let (kind, request) = read_request(&mut request_stream).await?;
+    if kind != moqt::SUBSCRIBE {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 0,
+                reason: "subscriber sessions require SUBSCRIBE".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("subscriber opened non-SUBSCRIBE request stream");
+    }
     if request.namespace != namespace {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_UNAUTHORIZED,
+                retry_interval: 0,
+                reason: "SUBSCRIBE namespace does not match authenticated token".into(),
+            })?)
+            .await?;
+        response.finish().await?;
         anyhow::bail!("SUBSCRIBE namespace does not match the authenticated token");
     }
+    if request.request_id & 1 != 0 {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 0,
+                reason: "client request IDs must be even".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("invalid SUBSCRIBE request ID");
+    }
     let track = request.track;
+    if request
+        .parameters
+        .iter()
+        .any(|parameter| parameter.kind != 0x03)
+    {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 0,
+                reason: "SUBSCRIBE parameters are not supported".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("unsupported SUBSCRIBE parameters");
+    }
     let track_alias = 1;
     response
         .write_all(&moqt::encode_subscribe_ok(track_alias)?)
         .await?;
-    response.finish().await?;
     let queue = Arc::new(SubscriberQueue::new());
     let subscriber_id = {
         let mut next = state.next_subscriber_id.lock().await;
@@ -776,64 +969,64 @@ async fn handle_subscriber(
     }
 
     // Historical objects are deliberately not sent as part of SUBSCRIBE.
-    // Serve the cached keyframe group only after the subscriber explicitly
-    // asks for the standard joining FETCH associated with request 0.
+    // Each subsequent bidi stream is dispatched by its first request message;
+    // FETCH therefore cannot race with another accept_bi() consumer.
     let fetch_connection = connection.clone();
     let fetch_catalog = Arc::clone(&state);
     let fetch_namespace = namespace.clone();
     let fetch_track = track.clone();
+    let fetch_request_ids = Arc::new(Mutex::new(std::collections::HashSet::from([
+        request.request_id
+    ])));
     tokio::spawn(async move {
-        let Ok((mut response, mut request_stream)) = fetch_connection.accept_bi().await else {
-            return;
-        };
-        let Ok(fetch) = read_all_stream(&mut request_stream)
-            .await
-            .and_then(|bytes| Ok(moqt::decode_joining_fetch(&bytes)?))
-        else {
-            return;
-        };
-        if fetch.joining_request_id != 0 || fetch.joining_start_groups != 0 {
-            return;
-        }
-        let objects = fetch_catalog
-            .catalog
-            .lock()
-            .await
-            .latest_group(&fetch_namespace, &fetch_track);
-        let Some(last) = objects.last() else {
-            return;
-        };
-        let end = moqt::FetchOk {
-            end_of_track: false,
-            end_group_id: last.header.group_id,
-            end_object_id: last.header.object_id.saturating_add(1),
-        };
-        if response
-            .write_all(&moqt::encode_fetch_ok(&end).unwrap_or_default())
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let _ = response.finish().await;
-        let fetched = objects
-            .iter()
-            .filter_map(|object| object.to_subgroup(0).ok())
-            .collect::<Vec<_>>();
-        let Ok(bytes) = moqt::encode_fetch_stream(fetch.request_id, &fetched) else {
-            return;
-        };
-        let Ok(opening) = fetch_connection.open_uni().await else {
-            return;
-        };
-        let Ok(mut stream) = opening.await else {
-            return;
-        };
-        if stream.write_all(&bytes).await.is_ok() {
-            let _ = stream.finish().await;
+        while let Ok((mut response, mut request_stream)) = fetch_connection.accept_bi().await {
+            let Ok(bytes) = read_all_stream(&mut request_stream).await else {
+                continue;
+            };
+            match moqt::decode_fetch(&bytes) {
+                Ok(fetch) => {
+                    let request_id = match &fetch {
+                        moqt::Fetch::Standalone { request_id, .. }
+                        | moqt::Fetch::RelativeJoining { request_id, .. }
+                        | moqt::Fetch::AbsoluteJoining { request_id, .. } => *request_id,
+                    };
+                    if request_id & 1 != 0 || !fetch_request_ids.lock().await.insert(request_id) {
+                        let _ = send_fetch_error(
+                            &mut response,
+                            moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                            "invalid or duplicate client request ID",
+                        )
+                        .await;
+                        continue;
+                    }
+                    let _ = handle_fetch_request(
+                        &fetch_connection,
+                        &fetch_catalog,
+                        &fetch_namespace,
+                        &fetch_track,
+                        &mut response,
+                        fetch,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    let _ = response
+                        .write_all(
+                            &moqt::encode_request_error(&moqt::RequestError {
+                                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                                retry_interval: 0,
+                                reason: "subscriber session accepts FETCH after SUBSCRIBE".into(),
+                            })
+                            .unwrap_or_default(),
+                        )
+                        .await;
+                    let _ = response.finish().await;
+                }
+            }
         }
     });
 
+    let mut sent_streams = 0_u64;
     while let Some(queued) = queue.pop().await {
         if queued.datagram {
             if let Err(error) = connection.send_datagram(queued.frame.as_ref()) {
@@ -849,8 +1042,22 @@ async fn handle_subscriber(
                 break;
             }
             let _ = stream.finish().await;
+            sent_streams += 1;
         }
     }
+
+    // SUBSCRIBE's response direction remains open until the publisher has
+    // stopped all data delivery.  This is the draft-18 PUBLISH_DONE
+    // lifecycle; late-opening subgroup streams are accounted for by the
+    // stream count.
+    let _ = response
+        .write_all(&moqt::encode_publish_done(&moqt::PublishDone {
+            status_code: moqt::PUBLISH_DONE_TRACK_ENDED,
+            stream_count: sent_streams,
+            reason: "subscription ended".into(),
+        })?)
+        .await;
+    let _ = response.finish().await;
 
     state.subscribers.lock().await.remove(&subscriber_id);
     queue.close().await;
@@ -859,6 +1066,214 @@ async fn handle_subscriber(
         stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
     }
     println!("Relay subscriber {subscriber_id} disconnected");
+    Ok(())
+}
+
+async fn handle_fetch_request(
+    connection: &wtransport::Connection,
+    state: &Arc<RelayState>,
+    subscription_namespace: &Namespace,
+    subscription_track: &TrackName,
+    response: &mut wtransport::stream::SendStream,
+    fetch: moqt::Fetch,
+) -> anyhow::Result<()> {
+    let (request_id, namespace, track, start, requested_end) = match fetch {
+        moqt::Fetch::Standalone {
+            request_id,
+            namespace,
+            track,
+            start,
+            end,
+            parameters,
+        } => {
+            if parameters.iter().any(|parameter| parameter.kind != 0x03) {
+                return send_fetch_error(
+                    response,
+                    moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                    "FETCH parameters are not supported",
+                )
+                .await;
+            }
+            (request_id, namespace, track, start, end)
+        }
+        moqt::Fetch::RelativeJoining {
+            request_id,
+            joining_request_id,
+            joining_start_groups,
+            parameters,
+        } => {
+            if parameters.iter().any(|parameter| parameter.kind != 0x03) {
+                return send_fetch_error(
+                    response,
+                    moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                    "FETCH parameters are not supported",
+                )
+                .await;
+            }
+            if joining_request_id != 0 {
+                return send_fetch_error(
+                    response,
+                    moqt::REQUEST_ERROR_INVALID_JOINING_REQUEST_ID,
+                    "unknown joining subscription",
+                )
+                .await;
+            }
+            let latest = state
+                .catalog
+                .lock()
+                .await
+                .largest_location(subscription_namespace, subscription_track);
+            let Some((group_id, object_id)) = latest else {
+                return send_fetch_error(
+                    response,
+                    moqt::REQUEST_ERROR_INVALID_RANGE,
+                    "track has no cached objects",
+                )
+                .await;
+            };
+            let start_group = group_id.saturating_sub(joining_start_groups);
+            (
+                request_id,
+                subscription_namespace.clone(),
+                subscription_track.clone(),
+                moqt::Location {
+                    group_id: start_group,
+                    object_id: 0,
+                },
+                moqt::Location {
+                    group_id,
+                    object_id: object_id.saturating_add(1),
+                },
+            )
+        }
+        moqt::Fetch::AbsoluteJoining {
+            request_id,
+            joining_request_id,
+            joining_start_group,
+            parameters,
+        } => {
+            if parameters.iter().any(|parameter| parameter.kind != 0x03) {
+                return send_fetch_error(
+                    response,
+                    moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                    "FETCH parameters are not supported",
+                )
+                .await;
+            }
+            if joining_request_id != 0 {
+                return send_fetch_error(
+                    response,
+                    moqt::REQUEST_ERROR_INVALID_JOINING_REQUEST_ID,
+                    "unknown joining subscription",
+                )
+                .await;
+            }
+            let latest = state
+                .catalog
+                .lock()
+                .await
+                .largest_location(subscription_namespace, subscription_track);
+            let Some((group_id, object_id)) = latest else {
+                return send_fetch_error(
+                    response,
+                    moqt::REQUEST_ERROR_INVALID_RANGE,
+                    "track has no cached objects",
+                )
+                .await;
+            };
+            (
+                request_id,
+                subscription_namespace.clone(),
+                subscription_track.clone(),
+                moqt::Location {
+                    group_id: joining_start_group,
+                    object_id: 0,
+                },
+                moqt::Location {
+                    group_id,
+                    object_id: object_id.saturating_add(1),
+                },
+            )
+        }
+    };
+    if namespace != *subscription_namespace || track != *subscription_track {
+        return send_fetch_error(
+            response,
+            moqt::REQUEST_ERROR_UNAUTHORIZED,
+            "FETCH track does not match subscription",
+        )
+        .await;
+    }
+    let (objects, largest) = {
+        let catalog = state.catalog.lock().await;
+        (
+            catalog.fetch_range(
+                &namespace,
+                &track,
+                (start.group_id, start.object_id),
+                (requested_end.group_id, requested_end.object_id),
+            ),
+            catalog.largest_location(&namespace, &track),
+        )
+    };
+    let Some((largest_group_id, largest_object_id)) = largest else {
+        return send_fetch_error(
+            response,
+            moqt::REQUEST_ERROR_INVALID_RANGE,
+            "track has no cached objects",
+        )
+        .await;
+    };
+    if start
+        > (moqt::Location {
+            group_id: largest_group_id,
+            object_id: largest_object_id,
+        })
+    {
+        return send_fetch_error(
+            response,
+            moqt::REQUEST_ERROR_INVALID_RANGE,
+            "FETCH starts beyond available objects",
+        )
+        .await;
+    }
+    let end = moqt::FetchOk {
+        end_of_track: false,
+        end_group_id: requested_end.group_id.min(largest_group_id),
+        end_object_id: if requested_end.group_id > largest_group_id
+            || requested_end.object_id > largest_object_id.saturating_add(1)
+        {
+            largest_object_id.saturating_add(1)
+        } else {
+            requested_end.object_id
+        },
+    };
+    response.write_all(&moqt::encode_fetch_ok(&end)?).await?;
+    response.finish().await?;
+    let fetched = objects
+        .iter()
+        .filter_map(|object| object.to_subgroup(0).ok())
+        .collect::<Vec<_>>();
+    let bytes = moqt::encode_fetch_stream(request_id, &fetched)?;
+    let mut stream = connection.open_uni().await?.await?;
+    stream.write_all(&bytes).await?;
+    stream.finish().await?;
+    Ok(())
+}
+
+async fn send_fetch_error(
+    response: &mut wtransport::stream::SendStream,
+    code: u64,
+    reason: &str,
+) -> anyhow::Result<()> {
+    response
+        .write_all(&moqt::encode_request_error(&moqt::RequestError {
+            code,
+            retry_interval: 0,
+            reason: reason.into(),
+        })?)
+        .await?;
+    response.finish().await?;
     Ok(())
 }
 
@@ -1005,10 +1420,37 @@ async fn ingest_and_broadcast_object(
     broadcast_object(state, namespace, object).await;
 }
 
-async fn read_request(stream: &mut wtransport::stream::RecvStream) -> anyhow::Result<Request> {
-    let bytes = read_all_stream(stream).await?;
-    let (_, request) = moqt::decode_request(&bytes)?;
-    Ok(request)
+async fn read_request(
+    stream: &mut wtransport::stream::RecvStream,
+) -> anyhow::Result<(u64, Request)> {
+    let bytes = read_control_message(stream).await?;
+    Ok(moqt::decode_request(&bytes)?)
+}
+
+/// Reads exactly one length-delimited MOQT control message.  A PUBLISH or
+/// SUBSCRIBE request stream stays open after that first message, so waiting
+/// for FIN here would incorrectly turn every established subscription into a
+/// one-shot request.
+async fn read_control_message(
+    stream: &mut wtransport::stream::RecvStream,
+) -> anyhow::Result<Vec<u8>> {
+    let mut first = [0_u8; 1];
+    stream.read_exact(&mut first).await?;
+    let varint_len = 1_usize << (first[0] >> 6);
+    let mut message = first.to_vec();
+    if varint_len > 1 {
+        let mut rest = vec![0_u8; varint_len - 1];
+        stream.read_exact(&mut rest).await?;
+        message.extend_from_slice(&rest);
+    }
+    let mut length = [0_u8; 2];
+    stream.read_exact(&mut length).await?;
+    let body_len = u16::from_be_bytes(length) as usize;
+    message.extend_from_slice(&length);
+    let mut body = vec![0_u8; body_len];
+    stream.read_exact(&mut body).await?;
+    message.extend_from_slice(&body);
+    Ok(message)
 }
 
 async fn read_all_stream(stream: &mut wtransport::stream::RecvStream) -> anyhow::Result<Vec<u8>> {

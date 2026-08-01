@@ -263,23 +263,30 @@ impl NativeConnection {
             endpoint: self.endpoint,
             namespace,
             aliases: std::collections::HashMap::new(),
+            request_ids: moqt::RequestIdAllocator::client(),
+            requests: std::collections::HashMap::new(),
+            data_stream_counts: std::collections::HashMap::new(),
             _control_streams: self.control_streams,
         })
     }
 
     async fn into_subscriber(self, namespace: Namespace, track: &str) -> Result<Subscriber> {
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
+        let mut request_ids = moqt::RequestIdAllocator::client();
+        let subscribe_request_id = request_ids.next()?;
         let subscribe = moqt::Request {
-            request_id: 0,
+            request_id: subscribe_request_id,
             namespace,
             track: TrackName(track.to_string()),
             track_alias: None,
+            parameters: Vec::new(),
+            track_properties: Vec::new(),
         };
         request
             .write_all(&moqt::encode_subscribe(&subscribe)?)
             .await?;
         request.finish().await?;
-        let alias = moqt::decode_subscribe_ok(&read_all_stream(&mut response).await?)?;
+        let alias = moqt::decode_subscribe_ok(&read_control_message(&mut response).await?)?;
         let (tx, rx) = mpsc::channel(RECEIVE_CHANNEL_CAPACITY);
         let connection = self.connection.clone();
         let track = TrackName(track.to_string());
@@ -295,7 +302,10 @@ impl NativeConnection {
             receive_datagrams(datagram_connection, datagram_track, alias, datagram_sender).await
         });
         let fetch_connection = self.connection.clone();
-        tokio::spawn(async move { request_joining_fetch(fetch_connection, 2, 0).await });
+        let fetch_request_id = request_ids.next()?;
+        tokio::spawn(async move {
+            request_joining_fetch(fetch_connection, fetch_request_id, subscribe_request_id).await
+        });
         Ok(Subscriber {
             receiver: rx,
             connection: self.connection,
@@ -310,6 +320,9 @@ pub struct Publisher {
     endpoint: Endpoint<EndpointClient>,
     namespace: Namespace,
     aliases: std::collections::HashMap<TrackName, u64>,
+    request_ids: moqt::RequestIdAllocator,
+    requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
+    data_stream_counts: std::collections::HashMap<TrackName, u64>,
     _control_streams: MoqtControlStreams,
 }
 
@@ -321,7 +334,7 @@ impl Publisher {
         } else {
             let alias = self.aliases.len() as u64;
             self.publish_track(track.clone(), alias).await?;
-            self.aliases.insert(track, alias);
+            self.aliases.insert(track.clone(), alias);
             alias
         };
         if object.header.priority == ObjectPriority::VideoDelta {
@@ -338,25 +351,43 @@ impl Publisher {
             .write_all(&bytes)
             .await
             .context("write MOQT subgroup object")?;
-        stream.finish().await.context("finish MOQT subgroup stream")
+        stream
+            .finish()
+            .await
+            .context("finish MOQT subgroup stream")?;
+        *self.data_stream_counts.entry(track).or_default() += 1;
+        Ok(())
     }
 
-    async fn publish_track(&self, track: TrackName, alias: u64) -> Result<()> {
+    async fn publish_track(&mut self, track: TrackName, alias: u64) -> Result<()> {
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
         request
             .write_all(&moqt::encode_publish(&moqt::Request {
-                request_id: alias * 2,
+                request_id: self.request_ids.next()?,
                 namespace: self.namespace.clone(),
-                track,
+                track: track.clone(),
                 track_alias: Some(alias),
+                parameters: Vec::new(),
+                track_properties: Vec::new(),
             })?)
             .await?;
-        request.finish().await?;
-        moqt::decode_publish_ok(&read_all_stream(&mut response).await?)?;
+        moqt::decode_publish_ok(&read_control_message(&mut response).await?)?;
+        self.requests.insert(track, request);
         Ok(())
     }
 
     pub async fn finish(&mut self) -> Result<()> {
+        for (track, request) in &mut self.requests {
+            let done = moqt::encode_publish_done(&moqt::PublishDone {
+                status_code: moqt::PUBLISH_DONE_TRACK_ENDED,
+                stream_count: self.data_stream_counts.get(track).copied().unwrap_or(0),
+                reason: "publisher finished".into(),
+            })?;
+            request.write_all(&done).await?;
+            request.finish().await?;
+        }
+        self.requests.clear();
+        self.data_stream_counts.clear();
         Ok(())
     }
 
@@ -393,6 +424,10 @@ async fn establish_moqt_session(connection: &Connection) -> Result<MoqtControlSt
 }
 
 async fn read_setup_message(stream: &mut wtransport::stream::RecvStream) -> Result<Vec<u8>> {
+    read_control_message(stream).await
+}
+
+async fn read_control_message(stream: &mut wtransport::stream::RecvStream) -> Result<Vec<u8>> {
     let mut first = [0_u8; 1];
     stream.read_exact(&mut first).await?;
     let varint_len = 1_usize << (first[0] >> 6);

@@ -10,6 +10,7 @@ const MAX_REPLAY_BYTES_PER_TRACK: usize = 2 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct RelayCatalog {
     latest_groups: HashMap<(String, TrackName), ReplayGroup>,
+    cached_objects: HashMap<(String, TrackName), Vec<MediaObject>>,
     object_counts: HashMap<(String, TrackName), u64>,
 }
 
@@ -33,6 +34,10 @@ impl RelayCatalog {
     pub fn ingest_object(&mut self, namespace: &Namespace, object: MediaObject) {
         let key = (namespace.as_moq_path(), object.header.track.clone());
         *self.object_counts.entry(key.clone()).or_default() += 1;
+
+        let cached = self.cached_objects.entry(key.clone()).or_default();
+        cached.push(object.clone());
+        trim_cached_objects(cached);
 
         if object.header.priority == ObjectPriority::VideoKeyframe {
             self.latest_groups.insert(
@@ -79,6 +84,49 @@ impl RelayCatalog {
             .unwrap_or_default()
     }
 
+    /// Returns locally cached objects in the draft-18 half-open Location
+    /// interval `[start, end)`.  `end.object_id == 0` means through the end
+    /// of `end.group_id`, as specified for FETCH ranges.
+    pub fn fetch_range(
+        &self,
+        namespace: &Namespace,
+        track: &TrackName,
+        start: (u64, u64),
+        end: (u64, u64),
+    ) -> Vec<MediaObject> {
+        self.cached_objects
+            .get(&(namespace.as_moq_path(), track.clone()))
+            .map(|objects| {
+                let mut result = objects
+                    .iter()
+                    .filter(|object| {
+                        let location = (object.header.group_id, object.header.object_id);
+                        location >= start
+                            && if end.1 == 0 {
+                                object.header.group_id <= end.0
+                            } else {
+                                location < end
+                            }
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                result.sort_by_key(|object| (object.header.group_id, object.header.object_id));
+                result
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn largest_location(&self, namespace: &Namespace, track: &TrackName) -> Option<(u64, u64)> {
+        self.cached_objects
+            .get(&(namespace.as_moq_path(), track.clone()))
+            .and_then(|objects| {
+                objects
+                    .iter()
+                    .map(|object| (object.header.group_id, object.header.object_id))
+                    .max()
+            })
+    }
+
     pub fn replay_group_stats(&self) -> Vec<ReplayGroupStats> {
         let mut stats = self
             .latest_groups
@@ -104,7 +152,20 @@ impl RelayCatalog {
         let before = self.latest_groups.len();
         self.latest_groups
             .retain(|(cached_namespace, _), _| cached_namespace != &namespace_path);
+        self.cached_objects
+            .retain(|(cached_namespace, _), _| cached_namespace != &namespace_path);
         before - self.latest_groups.len()
+    }
+}
+
+fn trim_cached_objects(objects: &mut Vec<MediaObject>) {
+    let mut bytes = objects
+        .iter()
+        .map(|object| object.payload.len())
+        .sum::<usize>();
+    while objects.len() > MAX_REPLAY_OBJECTS_PER_TRACK || bytes > MAX_REPLAY_BYTES_PER_TRACK {
+        let removed = objects.remove(0);
+        bytes = bytes.saturating_sub(removed.payload.len());
     }
 }
 
