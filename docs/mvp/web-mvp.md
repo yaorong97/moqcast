@@ -121,7 +121,7 @@ delta frame: 跟随当前 group
 
 - 音频播放优先使用带线性重采样的 AudioWorklet jitter buffer（40ms 起播、160ms 上限）；不支持 Worklet 的浏览器仍回退 AudioBufferSourceNode。
 - 观看端还没有独立 jitter buffer，目前依赖 WebCodecs 解码队列和关键帧等待。
-- 当前是 MoqCast 私有 `MQC1` / `MQC2` object framing，尚未替换为真实 MOQT 控制帧。
+- 媒体外层已使用 MOQT PUBLISH/SUBSCRIBE 与 subgroup；标准 OBJECT_DATAGRAM、FETCH 和第三方互操作仍待完成。
 - 当前 Relay 为单节点、每 namespace 单活跃发布者模型；可并发承载多个 tenant / room / publisher namespace，尚未形成多节点 Relay mesh。
 - 拥塞控制仍缺少服务端 profile 协商、FEC/NACK/repair、完整公网压测；动态分辨率和 audio-only profile 本阶段暂不做。
 

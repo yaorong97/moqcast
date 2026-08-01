@@ -56,7 +56,7 @@
 | [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、聚合和明细 stats API |
 | [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs) | 房间级 WebSocket 广播，原子持久 room/track catalog，定向转发关键帧请求，按 room/publisher/track 聚合 Subscriber QoE 并定向生成 adaptation request |
 | [crates/moqcast-relay/src/lib.rs](../crates/moqcast-relay/src/lib.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
-| [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | 兼容 `MQC1` / 默认 `MQC2` object framing 和 stream frame decoder |
+| [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | MOQT PUBLISH/SUBSCRIBE、subgroup 与 opaque application payload 映射 |
 
 ## 已完成
 

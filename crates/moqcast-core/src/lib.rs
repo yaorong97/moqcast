@@ -9,33 +9,25 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const MOQ_DRAFT_VERSION: &str = "draft-18";
-/// Current MoqCast application object mapping. This remains a private wire
-/// mapping until the MOQT control-plane migration is complete.
-pub const MEDIA_OBJECT_FORMAT_MQC2: &str = "moqcast-object-mqc2";
 /// Capability value used by clients carrying encoded media objects.
 pub const ENCODED_FRAME_OBJECT_FORMAT: &str = "encoded-frame";
 
-/// Application media mapping selected during session negotiation. `Mqc2` is
-/// the current compatibility mapping; `Moqt` reserves the stable API branch
-/// for standards-based control frames without making a false interoperability
-/// claim before it is implemented.
+/// Application media mapping selected during session negotiation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaProtocolVersion {
-    Mqc2,
     Moqt,
 }
 
 impl MediaProtocolVersion {
     pub const fn capability(self) -> &'static str {
         match self {
-            Self::Mqc2 => MEDIA_OBJECT_FORMAT_MQC2,
             Self::Moqt => "moqt",
         }
     }
 }
 
-pub const CURRENT_MEDIA_PROTOCOL: MediaProtocolVersion = MediaProtocolVersion::Mqc2;
+pub const CURRENT_MEDIA_PROTOCOL: MediaProtocolVersion = MediaProtocolVersion::Moqt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -284,8 +276,8 @@ pub struct MediaObjectTiming {
 }
 
 impl MediaObjectTiming {
-    /// Maps the legacy single `MQC1.timestamp_us` value onto all lifecycle
-    /// stages. This keeps old objects observable while senders migrate.
+    /// Convenience constructor for callers which only have one wall-clock
+    /// timestamp available for all media lifecycle stages.
     pub const fn legacy(timestamp_us: u64) -> Self {
         Self {
             capture_timestamp_us: timestamp_us,
@@ -349,8 +341,7 @@ pub struct ClientCapabilities {
     pub transports: Vec<String>,
     pub moq_draft: String,
     pub object_formats: Vec<String>,
-    /// Ordered application media mappings supported by the client. Omitted by
-    /// older clients; servers select `mqc2` for backwards compatibility.
+    /// Ordered application media mappings supported by the client.
     #[serde(default)]
     pub media_protocols: Vec<MediaProtocolVersion>,
     pub video_codecs: Vec<VideoCodecCapability>,
@@ -510,11 +501,8 @@ mod tests {
 
     #[test]
     fn current_media_protocol_exposes_its_capability_name() {
-        assert_eq!(CURRENT_MEDIA_PROTOCOL, MediaProtocolVersion::Mqc2);
-        assert_eq!(
-            CURRENT_MEDIA_PROTOCOL.capability(),
-            MEDIA_OBJECT_FORMAT_MQC2
-        );
+        assert_eq!(CURRENT_MEDIA_PROTOCOL, MediaProtocolVersion::Moqt);
+        assert_eq!(CURRENT_MEDIA_PROTOCOL.capability(), "moqt");
     }
 
     #[test]

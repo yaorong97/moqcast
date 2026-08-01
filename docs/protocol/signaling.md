@@ -20,7 +20,7 @@ POST /v1/session
     "transports": ["webtransport"],
     "moq_draft": "draft-18",
     "object_formats": ["encoded-frame"],
-    "media_protocols": ["mqc2"],
+    "media_protocols": ["moqt"],
     "video_codecs": [
       {
         "codec": "avc1.4d0034",
@@ -58,14 +58,14 @@ POST /v1/session
     "transport": "webtransport",
     "moq_draft": "draft-18",
     "object_format": "encoded-frame",
-    "media_protocol": "mqc2",
+    "media_protocol": "moqt",
     "video_codec": "avc1.4d0034",
     "audio_codec": "opus"
   }
 }
 ```
 
-`selected.media_protocol` 是应用媒体映射的显式协商字段。当前稳定值为 `mqc2`；`moqt` 已在 SDK API 中预留，但在真正实现标准 MOQT 控制帧、announce/subscribe 与 group/object 映射前，服务端不会选择它。
+`selected.media_protocol` 是应用媒体映射的显式协商字段。当前唯一支持值为 `moqt`，对应 MOQT draft-18 的内部 PUBLISH/SUBSCRIBE/subgroup profile。
 
 ## 关闭 Session
 
@@ -109,8 +109,8 @@ MVP 当前 WebSocket 行为：
 - 前端主动停止时会调用 `DELETE /v1/session/{session_id}`；如果浏览器刷新、关闭 Tab 或网络中断，WebSocket 断线清理会兜底。
 - Subscriber 可发送 `video.keyframe.request`，服务端按 `publisher_id` 定向给目标 Publisher；缺少 `publisher_id` 时会尝试从 track catalog 反查。
 - Subscriber 每 2s 发送 `subscriber.qoe.report`，其中包含观看端 QoE 和从 Relay stats 轮询得到的队列压力摘要。
-- `receive_latency_ms`、`decode_latency_ms` 与 `paint_latency_ms` 均以 `MQC2.capture_timestamp_us` 为起点；`latency_ms` 保留为旧客户端兼容字段，等同于 receive latency。
-- `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；`audio_playout_latency_ms` 以 `MQC2.capture_timestamp_us` 为起点估算音频进入输出队列时的总延迟；`av_sync_skew_ms` 为视频绘制延迟减音频输出延迟，正值表示视频较音频晚。underflow / dropped 字段为距上次报告的增量 PCM frame 数；`av_sync_corrections` 是客户端在音频明显落后时限频裁剪少量旧 PCM 的计数。视频较慢时客户端不做强制 seek，而由 jitter buffer 与关键帧恢复保持时钟连续。
+- `receive_latency_ms`、`decode_latency_ms` 与 `paint_latency_ms` 均以 `MOQT.capture_timestamp_us` 为起点；`latency_ms` 保留为旧客户端兼容字段，等同于 receive latency。
+- `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；`audio_playout_latency_ms` 以 `MOQT.capture_timestamp_us` 为起点估算音频进入输出队列时的总延迟；`av_sync_skew_ms` 为视频绘制延迟减音频输出延迟，正值表示视频较音频晚。underflow / dropped 字段为距上次报告的增量 PCM frame 数；`av_sync_corrections` 是客户端在音频明显落后时限频裁剪少量旧 PCM 的计数。视频较慢时客户端不做强制 seek，而由 jitter buffer 与关键帧恢复保持时钟连续。
 - Signaling 服务端按 `room + publisher_id + track` 保留最近 8s QoE 样本；严重问题立即触发 adaptation request，普通拥塞需要达到当前活跃样本的一半。
 - Signaling 服务端对每个 `room + publisher_id + track` 的 `publisher.adaptation.request` 做 6s 节流，并定向给目标 Publisher。
 - 当前已经接入 session 鉴权 token、持久 room registry 和 Relay direct adaptation control endpoint；仍属于 MVP 实现，后续需要继续验证公网部署和失败路径。

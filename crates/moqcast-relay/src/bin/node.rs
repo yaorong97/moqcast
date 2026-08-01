@@ -7,7 +7,10 @@ use axum::{
 use clap::Parser;
 use moqcast_core::{verify_media_token, Namespace, ObjectPriority, SessionRole, TrackName};
 use moqcast_relay::RelayCatalog;
-use moqcast_transport::{encode_stream_frame, StreamFrameDecoder};
+use moqcast_transport::{
+    moqt::{self, Request},
+    MediaObject,
+};
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
@@ -161,7 +164,6 @@ async fn main() -> anyhow::Result<()> {
 #[derive(Debug)]
 struct SessionParams {
     token: VerifiedMediaToken,
-    track: Option<TrackName>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,7 +222,8 @@ struct RelayTrackStats {
 struct SubscriberHandle {
     queue: Arc<SubscriberQueue>,
     namespace: Namespace,
-    track: Option<TrackName>,
+    track: TrackName,
+    track_alias: u64,
     connected_at: Instant,
 }
 
@@ -492,11 +495,7 @@ async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsR
         subscriber_stats.push(SubscriberStatsResponse {
             subscriber_id,
             namespace: subscriber.namespace.as_moq_path(),
-            track: subscriber
-                .track
-                .as_ref()
-                .map(|track| track.0.clone())
-                .unwrap_or_else(|| "*".to_string()),
+            track: subscriber.track.0.clone(),
             connected_seconds: subscriber.connected_at.elapsed().as_secs(),
             queued_objects: snapshot.queued_objects,
             queued_bytes: snapshot.queued_bytes,
@@ -564,11 +563,7 @@ impl SessionParams {
             }
         }
 
-        let track = params
-            .get("track")
-            .map(|track| TrackName(percent_decode(track)));
-
-        Ok(Self { token, track })
+        Ok(Self { token })
     }
 }
 
@@ -611,7 +606,7 @@ async fn handle_connection(
     session: SessionParams,
 ) -> anyhow::Result<()> {
     if matches!(session.token.role, SessionRole::Subscriber) {
-        return handle_subscriber(connection, state, session.token.namespace, session.track).await;
+        return handle_subscriber(connection, state, session.token.namespace).await;
     }
 
     let namespace = session.token.namespace;
@@ -665,24 +660,66 @@ async fn handle_publisher_connection(
     state: Arc<RelayState>,
     namespace: Namespace,
 ) -> anyhow::Result<()> {
-    let connection_guard = connection;
-    let recv_stream = connection_guard.accept_uni().await?;
-    let result = handle_publisher_stream(recv_stream, state, namespace).await;
-    drop(connection_guard);
-    result
+    let (mut response, mut request_stream) = connection.accept_bi().await?;
+    let request = read_request(&mut request_stream).await?;
+    if request.namespace != namespace {
+        anyhow::bail!("PUBLISH namespace does not match the authenticated token");
+    }
+    let track_alias = request
+        .track_alias
+        .ok_or_else(|| anyhow::anyhow!("PUBLISH has no alias"))?;
+    response.write_all(&moqt::encode_publish_ok()?).await?;
+    response.finish().await?;
+    let aliases = Arc::new(Mutex::new(HashMap::from([(
+        track_alias,
+        request.track.clone(),
+    )])));
+    info!(namespace = %namespace.as_moq_path(), track = %request.track.0, track_alias, "accepted MOQT PUBLISH");
+
+    let controls = connection.clone();
+    let control_aliases = Arc::clone(&aliases);
+    let control_namespace = namespace.clone();
+    tokio::spawn(async move {
+        while let Ok((mut response, mut request_stream)) = controls.accept_bi().await {
+            let Ok(request) = read_request(&mut request_stream).await else {
+                continue;
+            };
+            let Some(alias) = request.track_alias else {
+                continue;
+            };
+            if request.namespace != control_namespace {
+                continue;
+            }
+            if response
+                .write_all(&moqt::encode_publish_ok().unwrap_or_default())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let _ = response.finish().await;
+            control_aliases.lock().await.insert(alias, request.track);
+        }
+    });
+    handle_publisher_data_streams(connection, state, namespace, aliases).await
 }
 
 async fn handle_subscriber(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
     namespace: Namespace,
-    track: Option<TrackName>,
 ) -> anyhow::Result<()> {
-    let connection_guard = connection;
-    let mut send_stream = connection_guard.open_uni().await?.await?;
-    let replay_track = track
-        .clone()
-        .unwrap_or_else(|| TrackName("camera/main/video".to_string()));
+    let (mut response, mut request_stream) = connection.accept_bi().await?;
+    let request = read_request(&mut request_stream).await?;
+    if request.namespace != namespace {
+        anyhow::bail!("SUBSCRIBE namespace does not match the authenticated token");
+    }
+    let track = request.track;
+    let track_alias = 1;
+    response
+        .write_all(&moqt::encode_subscribe_ok(track_alias)?)
+        .await?;
+    response.finish().await?;
     let queue = Arc::new(SubscriberQueue::new());
     let subscriber_id = {
         let mut next = state.next_subscriber_id.lock().await;
@@ -696,50 +733,30 @@ async fn handle_subscriber(
             queue: Arc::clone(&queue),
             namespace: namespace.clone(),
             track: track.clone(),
+            track_alias,
             connected_at: Instant::now(),
         },
     );
-    let track_label = track.as_ref().map(|track| track.0.as_str()).unwrap_or("*");
-    println!("Relay subscriber {subscriber_id} connected, track={track_label}");
+    println!(
+        "Relay subscriber {subscriber_id} connected, track={}",
+        track.0
+    );
     {
         let mut stats = state.stats.lock().await;
         stats.subscriber_connections += 1;
         stats.active_subscribers += 1;
     }
 
-    let replay_frames = {
-        let catalog = state.catalog.lock().await;
-        catalog
-            .latest_group(&namespace, &replay_track)
-            .into_iter()
-            .filter_map(|object| {
-                object
-                    .encode_wire()
-                    .and_then(|wire| encode_stream_frame(&wire))
-                    .ok()
-            })
-            .collect::<Vec<_>>()
-    };
-    {
-        let mut stats = state.stats.lock().await;
-        stats.replay_objects += replay_frames.len() as u64;
-        stats.replay_bytes += replay_frames
-            .iter()
-            .map(|frame| frame.len() as u64)
-            .sum::<u64>();
-    }
-    for frame in replay_frames {
-        if let Err(error) = send_stream.write_all(&frame).await {
-            warn!(subscriber_id, %error, "subscriber latest group replay failed");
-            break;
-        }
-    }
-
     while let Some(queued) = queue.pop().await {
-        if let Err(error) = send_stream.write_all(queued.frame.as_ref()).await {
+        let mut stream = match connection.open_uni().await {
+            Ok(stream) => stream.await?,
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = stream.write_all(queued.frame.as_ref()).await {
             warn!(subscriber_id, %error, "subscriber stream write failed");
             break;
         }
+        let _ = stream.finish().await;
     }
 
     state.subscribers.lock().await.remove(&subscriber_id);
@@ -749,17 +766,15 @@ async fn handle_subscriber(
         stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
     }
     println!("Relay subscriber {subscriber_id} disconnected");
-    drop(connection_guard);
     Ok(())
 }
 
-async fn handle_publisher_stream(
-    mut stream: wtransport::stream::RecvStream,
+async fn handle_publisher_data_streams(
+    connection: wtransport::Connection,
     state: Arc<RelayState>,
     namespace: Namespace,
+    aliases: Arc<Mutex<HashMap<u64, TrackName>>>,
 ) -> anyhow::Result<()> {
-    let mut decoder = StreamFrameDecoder::default();
-    let mut buf = vec![0_u8; 64 * 1024];
     let mut total_objects = 0_usize;
     let mut total_bytes = 0_usize;
     let mut last_log_at = Instant::now();
@@ -767,58 +782,39 @@ async fn handle_publisher_stream(
     let mut interval_bytes = 0_usize;
 
     loop {
-        let read = stream.read(&mut buf).await?;
-        let Some(read) = read else {
-            break;
+        let mut stream = match connection.accept_uni().await {
+            Ok(stream) => stream,
+            Err(_) => break,
         };
-        total_bytes += read;
-        interval_bytes += read;
+        let bytes = read_all_stream(&mut stream).await?;
+        let subgroup = moqt::decode_subgroup(&bytes)?;
+        let track = aliases
+            .lock()
+            .await
+            .get(&subgroup.track_alias)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("MOQT subgroup uses an unknown track alias"))?;
+        let object = MediaObject::from_subgroup(track.clone(), subgroup)?;
+        let object_len = bytes.len();
+        total_bytes += object_len;
+        interval_bytes += object_len;
         {
             let mut stats = state.stats.lock().await;
-            stats.ingested_bytes += read as u64;
+            stats.ingested_bytes += object_len as u64;
         }
-
-        let frames = decoder.push_frames(&buf[..read])?;
-        let ingested = frames.len();
-
         {
             let mut catalog = state.catalog.lock().await;
-            for decoded in &frames {
-                catalog.ingest_object(&namespace, decoded.object.clone());
-            }
+            catalog.ingest_object(&namespace, object.clone());
         }
-
-        for decoded in frames {
-            record_track_ingest(
-                &state,
-                &namespace,
-                &decoded.object.header.track,
-                decoded.frame.len() as u64,
-            )
-            .await;
-            broadcast_frame(
-                &state,
-                &namespace,
-                decoded.object.header.track,
-                decoded.object.header.priority,
-                decoded.frame,
-            )
-            .await;
-        }
-
-        total_objects += ingested;
-        interval_objects += ingested;
-        if ingested > 0 {
-            let mut stats = state.stats.lock().await;
-            stats.ingested_objects += ingested as u64;
-        }
-        if ingested > 0 && last_log_at.elapsed().as_secs_f32() >= 1.0 {
+        record_track_ingest(&state, &namespace, &object.header.track, object_len as u64).await;
+        broadcast_object(&state, &namespace, object).await;
+        total_objects += 1;
+        interval_objects += 1;
+        state.stats.lock().await.ingested_objects += 1;
+        if last_log_at.elapsed().as_secs_f32() >= 1.0 {
             info!(
                 ingested = interval_objects,
-                total_objects,
-                total_bytes,
-                buffered = decoder.buffered_len(),
-                "ingested WebTransport media objects"
+                total_objects, total_bytes, "ingested MOQT subgroup objects"
             );
             println!(
                 "Relay ingested {interval_objects} objects/s, {interval_bytes} bytes/s; total_objects={total_objects}, total_bytes={total_bytes}"
@@ -829,17 +825,29 @@ async fn handle_publisher_stream(
         }
     }
 
-    info!(
-        total_objects,
-        total_bytes,
-        buffered = decoder.buffered_len(),
-        "unidirectional media stream closed"
-    );
+    info!(total_objects, total_bytes, "MOQT PUBLISH connection closed");
     println!(
-        "Relay media stream closed; total_objects={total_objects}, total_bytes={total_bytes}, buffered={}",
-        decoder.buffered_len()
+        "Relay MOQT publish connection closed; total_objects={total_objects}, total_bytes={total_bytes}"
     );
     Ok(())
+}
+
+async fn read_request(stream: &mut wtransport::stream::RecvStream) -> anyhow::Result<Request> {
+    let bytes = read_all_stream(stream).await?;
+    let (_, request) = moqt::decode_request(&bytes)?;
+    Ok(request)
+}
+
+async fn read_all_stream(stream: &mut wtransport::stream::RecvStream) -> anyhow::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer = vec![0_u8; 16 * 1024];
+    while let Some(read) = stream.read(&mut buffer).await? {
+        output.extend_from_slice(&buffer[..read]);
+        if output.len() > 16 * 1024 * 1024 {
+            anyhow::bail!("MOQT stream is too large");
+        }
+    }
+    Ok(output)
 }
 
 async fn record_track_ingest(
@@ -862,15 +870,10 @@ async fn record_track_ingest(
     track_stats.ingested_bytes += bytes;
 }
 
-async fn broadcast_frame(
-    state: &Arc<RelayState>,
-    namespace: &Namespace,
-    track: TrackName,
-    priority: ObjectPriority,
-    frame: Vec<u8>,
-) {
+async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object: MediaObject) {
     let subscribers = state.subscribers.lock().await.clone();
-    let frame: Arc<[u8]> = Arc::from(frame);
+    let track = object.header.track.clone();
+    let priority = object.header.priority;
     let mut delivered = 0_u64;
     let mut dropped_delta = 0_u64;
     let mut dropped_non_delta = 0_u64;
@@ -881,13 +884,16 @@ async fn broadcast_frame(
         if subscriber.namespace != *namespace {
             continue;
         }
-        if subscriber
-            .track
-            .as_ref()
-            .is_some_and(|wanted| wanted != &track)
-        {
+        if subscriber.track != track {
             continue;
         }
+        let Ok(frame) = object
+            .to_subgroup(subscriber.track_alias)
+            .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
+        else {
+            continue;
+        };
+        let frame: Arc<[u8]> = Arc::from(frame);
         let result = subscriber.queue.push(frame.clone(), priority).await;
         if result.queued {
             delivered += 1;
@@ -931,7 +937,8 @@ async fn broadcast_frame(
     {
         let mut stats = state.stats.lock().await;
         stats.fanout_objects += delivered;
-        stats.fanout_bytes += delivered * frame.len() as u64;
+        let object_bytes = object.payload.len() as u64;
+        stats.fanout_bytes += delivered * object_bytes;
         stats.queued_fanout_objects += delivered;
         stats.subscriber_queue_dropped_delta += dropped_delta;
         stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
@@ -946,7 +953,7 @@ async fn broadcast_frame(
                 ..RelayTrackStats::default()
             });
         track_stats.fanout_objects += delivered;
-        track_stats.fanout_bytes += delivered * frame.len() as u64;
+        track_stats.fanout_bytes += delivered * object_bytes;
         track_stats.queued_fanout_objects += delivered;
         track_stats.subscriber_queue_dropped_delta += dropped_delta;
         track_stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
@@ -1070,6 +1077,7 @@ mod tests {
         let state = Arc::new(RelayState::default());
         let first_namespace = namespace("room-a", "publisher-a");
         let other_namespace = namespace("room-b", "publisher-b");
+        let track = TrackName("camera/main/video".to_string());
         let first_queue = Arc::new(SubscriberQueue::new());
         let other_queue = Arc::new(SubscriberQueue::new());
         state.subscribers.lock().await.extend([
@@ -1078,7 +1086,8 @@ mod tests {
                 SubscriberHandle {
                     queue: Arc::clone(&first_queue),
                     namespace: first_namespace.clone(),
-                    track: None,
+                    track: track.clone(),
+                    track_alias: 1,
                     connected_at: Instant::now(),
                 },
             ),
@@ -1087,18 +1096,29 @@ mod tests {
                 SubscriberHandle {
                     queue: Arc::clone(&other_queue),
                     namespace: other_namespace,
-                    track: None,
+                    track: track.clone(),
+                    track_alias: 1,
                     connected_at: Instant::now(),
                 },
             ),
         ]);
 
-        broadcast_frame(
+        broadcast_object(
             &state,
             &first_namespace,
-            TrackName("camera/main/video".to_string()),
-            ObjectPriority::VideoDelta,
-            vec![1, 2, 3],
+            MediaObject {
+                header: moqcast_core::MediaObjectHeader {
+                    track,
+                    group_id: 1,
+                    object_id: 0,
+                    sequence: 1,
+                    timing: moqcast_core::MediaObjectTiming::legacy(1),
+                    duration_us: None,
+                    priority: ObjectPriority::VideoDelta,
+                    payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
+                },
+                payload: vec![1, 2, 3],
+            },
         )
         .await;
 

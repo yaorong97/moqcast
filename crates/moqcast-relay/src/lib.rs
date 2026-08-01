@@ -1,7 +1,7 @@
 //! In-memory relay primitives for the Web MVP.
 
 use moqcast_core::{Namespace, ObjectPriority, TrackName};
-use moqcast_transport::{MediaObject, StreamFrameDecoder, TransportError};
+use moqcast_transport::MediaObject;
 use std::collections::HashMap;
 
 const MAX_REPLAY_OBJECTS_PER_TRACK: usize = 180;
@@ -53,20 +53,6 @@ impl RelayCatalog {
                 trim_replay_group(group);
             }
         }
-    }
-
-    pub fn ingest_stream_chunk(
-        &mut self,
-        namespace: &Namespace,
-        decoder: &mut StreamFrameDecoder,
-        chunk: &[u8],
-    ) -> Result<usize, TransportError> {
-        let objects = decoder.push(chunk)?;
-        let count = objects.len();
-        for object in objects {
-            self.ingest_object(namespace, object);
-        }
-        Ok(count)
     }
 
     pub fn latest_keyframe(
@@ -138,7 +124,7 @@ mod tests {
     use moqcast_core::{MediaObjectHeader, MediaObjectTiming, PayloadKind, RoomId, UserId};
 
     #[test]
-    fn ingest_stream_chunk_updates_counts_and_replay_group_cache() {
+    fn ingesting_objects_updates_counts_and_replay_group_cache() {
         let namespace = Namespace {
             tenant_id: "demo".to_string(),
             room_id: RoomId("live_123".to_string()),
@@ -172,15 +158,10 @@ mod tests {
             payload: vec![4, 5, 6],
         };
 
-        let mut frame = keyframe.encode_stream_frame().expect("encode keyframe");
-        frame.extend(delta.encode_stream_frame().expect("encode delta"));
         let mut catalog = RelayCatalog::default();
-        let mut decoder = StreamFrameDecoder::default();
-        let ingested = catalog
-            .ingest_stream_chunk(&namespace, &mut decoder, &frame)
-            .expect("ingest stream frame");
+        catalog.ingest_object(&namespace, keyframe);
+        catalog.ingest_object(&namespace, delta);
 
-        assert_eq!(ingested, 2);
         assert_eq!(catalog.object_count(&namespace, &track), 2);
         assert!(catalog.latest_keyframe(&namespace, &track).is_some());
         assert_eq!(catalog.latest_group(&namespace, &track).len(), 2);

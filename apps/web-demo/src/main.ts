@@ -2,14 +2,18 @@ import "./styles.css";
 import {
   deliveryForPriority,
   ENCODED_FRAME_OBJECT_FORMAT,
-  MQC1_FIXED_HEADER_LENGTH,
-  MQC2_FIXED_HEADER_LENGTH,
-  MQC_NO_DURATION,
   MOQ_DRAFT_VERSION,
+  MOQ_APPLICATION_PAYLOAD_VERSION,
+  MOQ_NO_DURATION,
+  MOQ_PUBLISH,
+  MOQ_REQUEST_OK,
+  MOQ_SUBGROUP_HEADER,
+  MOQ_SUBSCRIBE,
+  MOQ_SUBSCRIBE_OK,
   payloadKindToWire,
-  priorityToWire,
   wireToPayloadKind,
-  wireToPriority,
+  priorityFromMoq,
+  priorityToMoq,
   type ObjectPriority,
   type PayloadKind,
 } from "./media-protocol";
@@ -38,7 +42,7 @@ type SessionResponse = {
     transport: string;
     moq_draft: string;
     object_format: string;
-    media_protocol: "mqc2" | "moqt";
+    media_protocol: "moqt";
     video_codec?: string;
     audio_codec?: string;
     allowed_video_profiles: Array<{
@@ -245,7 +249,8 @@ const state: {
   audioPlayheadTime?: number;
   activeAudioSources: Set<AudioBufferSourceNode>;
   mediaTransport?: WebTransport;
-  mediaWriter?: WritableStreamDefaultWriter<Uint8Array>;
+  moqtPublishedTracks: Map<string, number>;
+  moqtSubscribedAlias?: number;
   receivedObjects: number;
   receivedBytes: number;
   receiveBufferedBytes: number;
@@ -343,6 +348,7 @@ const state: {
   audioJitterState: "unsupported",
   audioJitterStats: { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 },
   activeAudioSources: new Set<AudioBufferSourceNode>(),
+  moqtPublishedTracks: new Map(),
   waitingForKeyframe: true,
   droppedObjects: 0,
   droppedVideoDeltaObjects: 0,
@@ -707,8 +713,8 @@ function hexPrefix(bytes: Uint8Array, length = MEDIA_DEBUG_PREFIX_LEN) {
     .join(" ");
 }
 
-function mediaObjectDebugSummary(object: ReturnType<typeof decodeMoqcastObjectHeader>) {
-  return `track=${object.track} kind=${object.payloadKind} priority=${object.priority} seq=${object.sequence} capture=${object.captureTimestampUs} encode=${object.encodeTimestampUs} send=${object.sendTimestampUs} dur=${object.durationUs ?? "none"} bytes=${object.payloadLen} prefix=${hexPrefix(object.payload)}`;
+function mediaObjectDebugSummary(object: ReturnType<typeof decodeMoqtSubgroup>) {
+  return `kind=${object.payloadKind} priority=${object.priority} seq=${object.sequence} capture=${object.captureTimestampUs} encode=${object.encodeTimestampUs} dur=${object.durationUs ?? "none"} bytes=${object.payloadLen} prefix=${hexPrefix(object.payload)}`;
 }
 
 function makeMetricsSample(): MetricsSample {
@@ -851,7 +857,7 @@ async function createSession(role: "publisher" | "subscriber") {
         transports: ["webtransport"],
         moq_draft: MOQ_DRAFT_VERSION,
         object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
-        media_protocols: ["mqc2"],
+        media_protocols: ["moqt"],
         video_codecs: advertisedVideoProfiles().map((profile) => ({
           codec: VIDEO_CODEC,
           width: profile.width,
@@ -879,9 +885,9 @@ async function createSession(role: "publisher" | "subscriber") {
   }
 
   state.session = (await response.json()) as SessionResponse;
-  if (state.session.selected.media_protocol !== "mqc2") {
+  if (state.session.selected.media_protocol !== "moqt") {
     throw new Error(
-      `服务端协商了 ${state.session.selected.media_protocol}，但当前 Web 播放器只实现 MQC2 媒体对象映射。`,
+      `服务端协商了 ${state.session.selected.media_protocol}，但当前 Web 播放器只实现 MOQT。`,
     );
   }
   state.sessionRole = role;
@@ -1084,111 +1090,108 @@ function handleSignalingEvent(data: string) {
   }
 }
 
-function encodeMoqcastObject(header: EncodedObjectHeader, payload: Uint8Array) {
-  const trackBytes = new TextEncoder().encode(header.track);
-  if (trackBytes.byteLength > 0xffff) {
-    throw new Error("track name too long");
+function writeVarint(value: bigint, output: number[]) {
+  if (value < 64n) output.push(Number(value));
+  else if (value < 16384n) output.push(Number((value >> 8n) | 0x40n), Number(value & 0xffn));
+  else if (value < 1073741824n) {
+    output.push(Number((value >> 24n) | 0x80n), Number((value >> 16n) & 0xffn), Number((value >> 8n) & 0xffn), Number(value & 0xffn));
+  } else {
+    output.push(Number((value >> 56n) | 0xc0n), Number((value >> 48n) & 0xffn), Number((value >> 40n) & 0xffn), Number((value >> 32n) & 0xffn), Number((value >> 24n) & 0xffn), Number((value >> 16n) & 0xffn), Number((value >> 8n) & 0xffn), Number(value & 0xffn));
   }
-
-  const fixedHeaderLength = MQC2_FIXED_HEADER_LENGTH;
-  const buffer = new ArrayBuffer(fixedHeaderLength + trackBytes.byteLength + payload.byteLength);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint8(offset++, 0x4d);
-  view.setUint8(offset++, 0x51);
-  view.setUint8(offset++, 0x43);
-  view.setUint8(offset++, 0x32);
-  view.setUint8(offset++, priorityToWire(header.priority));
-  view.setUint8(offset++, payloadKindToWire(header.payloadKind));
-  view.setUint16(offset, trackBytes.byteLength, false);
-  offset += 2;
-  view.setBigUint64(offset, header.groupId, false);
-  offset += 8;
-  view.setBigUint64(offset, header.objectId, false);
-  offset += 8;
-  view.setBigUint64(offset, header.sequence, false);
-  offset += 8;
-  view.setBigUint64(offset, header.sendTimestampUs, false);
-  offset += 8;
-  view.setBigUint64(offset, header.durationUs ?? MQC_NO_DURATION, false);
-  offset += 8;
-  view.setUint32(offset, payload.byteLength, false);
-  offset += 4;
-  view.setUint32(offset, 0, false);
-  offset += 4;
-  view.setBigUint64(offset, header.captureTimestampUs, false);
-  offset += 8;
-  view.setBigUint64(offset, header.encodeTimestampUs, false);
-  offset += 8;
-
-  new Uint8Array(buffer, offset, trackBytes.byteLength).set(trackBytes);
-  offset += trackBytes.byteLength;
-  new Uint8Array(buffer, offset, payload.byteLength).set(payload);
-  return new Uint8Array(buffer);
 }
 
-function encodeStreamFrame(object: Uint8Array) {
-  const frame = new Uint8Array(4 + object.byteLength);
-  const view = new DataView(frame.buffer);
-  view.setUint32(0, object.byteLength, false);
-  frame.set(object, 4);
-  return frame;
+function readVarint(bytes: Uint8Array, offset: number) {
+  const first = bytes[offset];
+  if (first === undefined) throw new Error("truncated MOQT varint");
+  const length = 1 << (first >> 6);
+  if (offset + length > bytes.byteLength) throw new Error("truncated MOQT varint");
+  let value = BigInt(first & 0x3f);
+  for (let index = 1; index < length; index += 1) value = (value << 8n) | BigInt(bytes[offset + index]);
+  return { value, offset: offset + length };
 }
 
-function stampObjectSendTimestamp(object: Uint8Array) {
-  // `send_timestamp_us` is deliberately stamped immediately before the object
-  // enters the WebTransport writer, not when the encoder callback fires.
-  new DataView(object.buffer, object.byteOffset, object.byteLength).setBigUint64(
-    32,
-    BigInt(wallClockTimestampUs()),
-    false,
-  );
+function appendVarintBytes(value: bigint, bytes: Uint8Array) {
+  const output: number[] = [];
+  writeVarint(value, output);
+  return new Uint8Array([...output, ...bytes]);
 }
 
-function decodeMoqcastObjectHeader(object: Uint8Array) {
-  const view = new DataView(object.buffer, object.byteOffset, object.byteLength);
-  if (object.byteLength < MQC1_FIXED_HEADER_LENGTH || view.getUint8(0) !== 0x4d || view.getUint8(1) !== 0x51 || view.getUint8(2) !== 0x43) {
-    throw new Error("invalid MQC1/MQC2 object");
-  }
-  const version = view.getUint8(3);
-  if (version !== 0x31 && version !== 0x32) {
-    throw new Error("unsupported MoqCast object version");
-  }
+function moqtNamespace() {
+  const namespace = state.session?.namespace;
+  if (!namespace) throw new Error("missing MOQT namespace");
+  return ["tenant", namespace.tenant_id, "room", namespace.room_id, "publisher", namespace.publisher_id];
+}
 
-  const priority = wireToPriority(view.getUint8(4));
-  const payloadKind = wireToPayloadKind(view.getUint8(5));
-  const trackLen = view.getUint16(6, false);
-  const sequence = Number(view.getBigUint64(24, false));
-  const sendTimestampUs = Number(view.getBigUint64(32, false));
-  const durationRaw = view.getBigUint64(40, false);
-  const payloadLen = view.getUint32(48, false);
-  const fixedHeaderLength = version === 0x32 ? MQC2_FIXED_HEADER_LENGTH : MQC1_FIXED_HEADER_LENGTH;
-  const expectedLength = fixedHeaderLength + trackLen + payloadLen;
-  if (object.byteLength !== expectedLength) {
-    throw new Error(`object length mismatch: expected ${expectedLength}, got ${object.byteLength}`);
+function encodeRequest(type: number, requestId: number, track: string, alias?: number) {
+  const body: number[] = [];
+  writeVarint(BigInt(requestId), body);
+  const fields = moqtNamespace();
+  writeVarint(BigInt(fields.length), body);
+  for (const field of fields) {
+    const bytes = new TextEncoder().encode(field);
+    writeVarint(BigInt(bytes.byteLength), body);
+    body.push(...bytes);
   }
+  const trackBytes = new TextEncoder().encode(track);
+  writeVarint(BigInt(trackBytes.byteLength), body);
+  body.push(...trackBytes);
+  if (alias !== undefined) writeVarint(BigInt(alias), body);
+  writeVarint(0n, body); // no MOQT parameters or track properties in this internal subset
+  const output: number[] = [];
+  writeVarint(BigInt(type), output);
+  output.push((body.length >> 8) & 0xff, body.length & 0xff, ...body);
+  return new Uint8Array(output);
+}
 
-  const track = new TextDecoder().decode(
-    object.slice(fixedHeaderLength, fixedHeaderLength + trackLen),
-  );
-  const payload = object.slice(fixedHeaderLength + trackLen);
-  const captureTimestampUs =
-    version === 0x32 ? Number(view.getBigUint64(56, false)) : sendTimestampUs;
-  const encodeTimestampUs =
-    version === 0x32 ? Number(view.getBigUint64(64, false)) : sendTimestampUs;
+function encodeMoqtSubgroup(header: EncodedObjectHeader, alias: number, payload: Uint8Array) {
+  const app = new Uint8Array(34 + payload.byteLength);
+  const appView = new DataView(app.buffer);
+  appView.setUint8(0, MOQ_APPLICATION_PAYLOAD_VERSION);
+  appView.setUint8(1, payloadKindToWire(header.payloadKind));
+  appView.setBigUint64(2, header.sequence, false);
+  appView.setBigUint64(10, header.captureTimestampUs, false);
+  appView.setBigUint64(18, header.encodeTimestampUs, false);
+  appView.setBigUint64(26, header.durationUs ?? MOQ_NO_DURATION, false);
+  app.set(payload, 34);
+  const prefix: number[] = [];
+  writeVarint(BigInt(MOQ_SUBGROUP_HEADER), prefix);
+  writeVarint(BigInt(alias), prefix);
+  writeVarint(header.groupId, prefix);
+  prefix.push(priorityToMoq(header.priority));
+  writeVarint(header.objectId, prefix);
+  writeVarint(BigInt(app.byteLength), prefix);
+  return new Uint8Array([...prefix, ...app]);
+}
+
+function decodeMoqtSubgroup(bytes: Uint8Array) {
+  let cursor = readVarint(bytes, 0);
+  if (cursor.value !== BigInt(MOQ_SUBGROUP_HEADER)) throw new Error("unsupported MOQT subgroup header");
+  cursor = readVarint(bytes, cursor.offset);
+  const trackAlias = Number(cursor.value);
+  cursor = readVarint(bytes, cursor.offset);
+  const groupId = cursor.value;
+  const priority = priorityFromMoq(bytes[cursor.offset++]);
+  cursor = readVarint(bytes, cursor.offset);
+  const objectId = cursor.value;
+  cursor = readVarint(bytes, cursor.offset);
+  const length = Number(cursor.value);
+  const app = bytes.slice(cursor.offset, cursor.offset + length);
+  if (app.byteLength < 34 || app[0] !== MOQ_APPLICATION_PAYLOAD_VERSION) throw new Error("invalid MOQT application payload");
+  const view = new DataView(app.buffer, app.byteOffset, app.byteLength);
+  const duration = view.getBigUint64(26, false);
   return {
-    track,
+    trackAlias,
+    groupId,
+    objectId,
     priority,
-    payloadKind,
-    sequence,
-    captureTimestampUs,
-    encodeTimestampUs,
-    sendTimestampUs,
-    durationUs:
-      durationRaw === BigInt("18446744073709551615") ? undefined : Number(durationRaw),
-    payloadLen,
-    payload,
+    payloadKind: wireToPayloadKind(app[1]),
+    sequence: Number(view.getBigUint64(2, false)),
+    captureTimestampUs: Number(view.getBigUint64(10, false)),
+    encodeTimestampUs: Number(view.getBigUint64(18, false)),
+    sendTimestampUs: Number(view.getBigUint64(18, false)),
+    durationUs: duration === MOQ_NO_DURATION ? undefined : Number(duration),
+    payloadLen: app.byteLength - 34,
+    payload: app.slice(34),
   };
 }
 
@@ -1260,18 +1263,16 @@ async function connectPublisherTransport() {
     throw new Error("当前浏览器缺少 WebTransport");
   }
 
-  state.mediaWriter?.releaseLock();
   state.mediaTransport?.close();
 
   const transport = new WebTransport(
-    `${endpoint}?token=${encodeURIComponent(session.token)}`,
+    `${endpoint}?role=subscriber&token=${encodeURIComponent(session.token)}`,
     makeMediaTransportOptions(),
   );
   state.mediaTransport = transport;
   await transport.ready;
-  const stream = await transport.createUnidirectionalStream();
-  state.mediaWriter = stream.getWriter();
-  log("WebTransport 已连接，并创建发布单向 stream。");
+  state.moqtPublishedTracks.clear();
+  log("WebTransport 已连接，等待每条 track 的 MOQT PUBLISH。");
 
   transport.closed
     .then(() => handleTransportClosed(transport, "WebTransport 已关闭。"))
@@ -1292,14 +1293,18 @@ async function connectSubscriberTransport() {
   }
 
   state.mediaTransport?.close();
-  const joiner = endpoint.includes("?") ? "&" : "?";
   const transport = new WebTransport(
-    `${endpoint}${joiner}role=subscriber&token=${encodeURIComponent(session.token)}`,
+    `${endpoint}?token=${encodeURIComponent(session.token)}`,
     makeMediaTransportOptions(),
   );
   state.mediaTransport = transport;
   await transport.ready;
-  log("WebTransport 观看连接已建立，等待 Relay 下发 stream。");
+  const request = await transport.createBidirectionalStream();
+  const writer = request.writable.getWriter();
+  await writer.write(encodeRequest(MOQ_SUBSCRIBE, 0, state.selectedTrack));
+  await writer.close();
+  state.moqtSubscribedAlias = await readSubscribeOk(request.readable);
+  log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${state.moqtSubscribedAlias}）。`);
 
   void readIncomingStreams(transport).catch((error) => {
     log(`观看接收循环退出：${String(error)}`);
@@ -1317,7 +1322,7 @@ function handleTransportClosed(transport: WebTransport, message: string) {
     return;
   }
   state.mediaTransport = undefined;
-  state.mediaWriter = undefined;
+  state.moqtSubscribedAlias = undefined;
   if (state.clientState === "publishing" || state.clientState === "subscribing") {
     state.clientState = "closed";
     render();
@@ -1341,46 +1346,56 @@ async function readObjectStream(stream: ReadableStream<Uint8Array>) {
 
   while (state.clientState === "subscribing" || state.clientState === "connecting_media") {
     const { done, value } = await reader.read();
-    if (done) break;
-    buffer = appendBytes(buffer, new Uint8Array(value));
-    state.receiveBufferedBytes = buffer.byteLength;
-
-    while (buffer.byteLength >= 4) {
-      const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-      const objectLen = view.getUint32(0, false);
-      if (buffer.byteLength < 4 + objectLen) {
-        break;
-      }
-
-      const object = new Uint8Array(buffer.slice(4, 4 + objectLen));
-      const header = decodeMoqcastObjectHeader(object);
+    if (done) {
+      if (!buffer.byteLength) break;
+      const header = decodeMoqtSubgroup(new Uint8Array(buffer));
+      if (header.trackAlias !== state.moqtSubscribedAlias) break;
       state.receivedObjects += 1;
-      state.receivedBytes += object.byteLength;
-      state.lastReceivedTrack = header.track;
+      state.receivedBytes += buffer.byteLength;
+      state.lastReceivedTrack = state.selectedTrack;
       const receivedAtMs = performance.now() + performance.timeOrigin;
       state.lastLatencyMs = latencySinceCaptureMs(header.captureTimestampUs, receivedAtMs);
-      if (
-        (header.payloadKind === "encoded_video_chunk" &&
-          shouldDebugMedia(header.sequence, VIDEO_DEBUG_LOG_INTERVAL)) ||
-        (header.payloadKind === "encoded_audio_batch" &&
-          shouldDebugMedia(header.sequence, AUDIO_DEBUG_LOG_INTERVAL))
-      ) {
-        debugMedia(`收到 object：${mediaObjectDebugSummary(header)} latency_ms=${state.lastLatencyMs}`);
-      }
       decodeMediaObject(header, receivedAtMs);
-      buffer = buffer.slice(4 + objectLen);
-      state.receiveBufferedBytes = buffer.byteLength;
+      scheduleMetricsRender();
+      break;
     }
-    scheduleMetricsRender();
+    buffer = appendBytes(buffer, new Uint8Array(value));
+    state.receiveBufferedBytes = buffer.byteLength;
   }
   reader.releaseLock();
+}
+
+async function readSubscribeOk(stream: ReadableStream<Uint8Array>) {
+  const bytes = await readCompleteStream(stream);
+  let cursor = readVarint(bytes, 0);
+  if (cursor.value !== BigInt(MOQ_SUBSCRIBE_OK)) throw new Error("Relay 未返回 MOQT SUBSCRIBE_OK");
+  if (cursor.offset + 2 > bytes.byteLength) throw new Error("截断的 MOQT SUBSCRIBE_OK");
+  const bodyEnd = cursor.offset + 2 + new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(cursor.offset, false);
+  cursor.offset += 2;
+  cursor = readVarint(bytes, cursor.offset);
+  const alias = Number(cursor.value);
+  cursor = readVarint(bytes, cursor.offset);
+  if (cursor.value !== 0n || cursor.offset !== bodyEnd) throw new Error("不支持带参数的 MOQT SUBSCRIBE_OK");
+  return alias;
+}
+
+async function readCompleteStream(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader();
+  let bytes: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes = appendBytes(bytes, new Uint8Array(value));
+  }
+  reader.releaseLock();
+  return bytes;
 }
 
 function latencySinceCaptureMs(captureTimestampUs: number, nowMs = performance.now() + performance.timeOrigin) {
   return Math.max(0, Math.round(nowMs - captureTimestampUs / 1000));
 }
 
-function decodeMediaObject(object: ReturnType<typeof decodeMoqcastObjectHeader>, receivedAtMs: number) {
+function decodeMediaObject(object: ReturnType<typeof decodeMoqtSubgroup>, receivedAtMs: number) {
   if (object.payloadKind === "encoded_video_chunk") {
     decodeVideoObject(object, receivedAtMs);
     return;
@@ -1488,7 +1503,7 @@ function ensureAudioDecoder(config: AudioCodecConfig) {
   return decoder;
 }
 
-function decodeAudioObject(object: ReturnType<typeof decodeMoqcastObjectHeader>) {
+function decodeAudioObject(object: ReturnType<typeof decodeMoqtSubgroup>) {
   try {
     const { config, chunk } = decodeAudioPayload(object.payload);
     state.lastAudioConfig = `${config.sampleRate} Hz / ${config.numberOfChannels} ch`;
@@ -1716,7 +1731,7 @@ function paintRemoteFrame() {
 }
 
 function decodeVideoObject(
-  object: ReturnType<typeof decodeMoqcastObjectHeader>,
+  object: ReturnType<typeof decodeMoqtSubgroup>,
   receivedAtMs: number,
 ) {
   if (object.payloadKind !== "encoded_video_chunk") {
@@ -2023,17 +2038,8 @@ async function stopMediaPipeline(stopTracks: boolean) {
     state.audioJitterState = "unsupported";
   }
 
-  try {
-    await state.mediaWriter?.close();
-  } catch {
-    // Closing an errored writer can reject.
-  }
-  try {
-    state.mediaWriter?.releaseLock();
-  } catch {
-    // Writer may already be released.
-  }
-  state.mediaWriter = undefined;
+  state.moqtPublishedTracks.clear();
+  state.moqtSubscribedAlias = undefined;
   state.mediaTransport?.close({ closeCode: 0, reason: "client stop" });
   state.mediaTransport = undefined;
 
@@ -2284,12 +2290,13 @@ function videoEncoderConfig(profile: VideoProfile): VideoEncoderConfig {
 }
 
 async function sendObject(
-  object: Uint8Array,
+  header: EncodedObjectHeader,
+  payload: Uint8Array,
   priority: ObjectPriority,
   createdAt = performance.now(),
 ) {
-  const writer = state.mediaWriter;
-  if (!writer) {
+  const transport = state.mediaTransport;
+  if (!transport) {
     recordDrop(priority, "writer_missing");
     return;
   }
@@ -2303,14 +2310,16 @@ async function sendObject(
   }
 
   state.pendingObjects += 1;
-  stampObjectSendTimestamp(object);
-  const frame = encodeStreamFrame(object);
+  const frame = await encodeMoqtObjectForSend(transport, header, payload);
   state.pendingBytes += frame.byteLength;
   state.maxPendingObjects = Math.max(state.maxPendingObjects, state.pendingObjects);
   updateCongestionState();
   try {
     const writeStartedAt = performance.now();
+    const stream = await transport.createUnidirectionalStream();
+    const writer = stream.getWriter();
     await writer.write(frame);
+    await writer.close();
     const writeMs = performance.now() - writeStartedAt;
     const completedObjectAgeMs = performance.now() - createdAt;
     state.lastWriteMs = writeMs;
@@ -2320,12 +2329,6 @@ async function sendObject(
     state.sentObjects += 1;
     state.sentBytes += frame.byteLength;
   } catch (error) {
-    state.mediaWriter = undefined;
-    try {
-      writer.releaseLock();
-    } catch {
-      // The writer may already be released or errored.
-    }
     log(`媒体 object 发送失败：${String(error)}`);
   } finally {
     state.pendingObjects -= 1;
@@ -2333,6 +2336,26 @@ async function sendObject(
     updateCongestionState();
     scheduleMetricsRender();
   }
+}
+
+async function encodeMoqtObjectForSend(
+  transport: WebTransport,
+  header: EncodedObjectHeader,
+  payload: Uint8Array,
+) {
+  let alias = state.moqtPublishedTracks.get(header.track);
+  if (alias === undefined) {
+    alias = state.moqtPublishedTracks.size;
+    const request = await transport.createBidirectionalStream();
+    const writer = request.writable.getWriter();
+    await writer.write(encodeRequest(MOQ_PUBLISH, alias * 2, header.track, alias));
+    await writer.close();
+    const response = await readCompleteStream(request.readable);
+    let cursor = readVarint(response, 0);
+    if (cursor.value !== BigInt(MOQ_REQUEST_OK)) throw new Error("Relay 未接受 MOQT PUBLISH");
+    state.moqtPublishedTracks.set(header.track, alias);
+  }
+  return encodeMoqtSubgroup(header, alias, payload);
 }
 
 async function startVideoEncoder() {
@@ -2372,28 +2395,25 @@ async function startVideoEncoder() {
       }
       const priority: ObjectPriority = chunk.type === "key" ? "video_keyframe" : "video_delta";
 
-      const object = encodeMoqcastObject(
-        {
-          track: "camera/main/video",
-          groupId,
-          objectId,
-          sequence,
-          captureTimestampUs,
-          encodeTimestampUs,
-          sendTimestampUs: 0n,
-          durationUs: chunk.duration === null ? undefined : BigInt(chunk.duration),
-          priority,
-          payloadKind: "encoded_video_chunk",
-        },
-        payload,
-      );
+      const header = {
+        track: "camera/main/video",
+        groupId,
+        objectId,
+        sequence,
+        captureTimestampUs,
+        encodeTimestampUs,
+        sendTimestampUs: 0n,
+        durationUs: chunk.duration === null ? undefined : BigInt(chunk.duration),
+        priority,
+        payloadKind: "encoded_video_chunk" as const,
+      };
 
       objectId += 1n;
       sequence += 1n;
       state.encodedVideoObjects += 1;
-      state.encodedVideoBytes += object.byteLength;
-      state.lastEncodedObjectBytes = object.byteLength;
-      void sendObject(object, priority, createdAt);
+      state.encodedVideoBytes += payload.byteLength;
+      state.lastEncodedObjectBytes = payload.byteLength;
+      void sendObject(header, payload, priority, createdAt);
       scheduleMetricsRender();
     },
     error: (error) => {
@@ -2474,27 +2494,24 @@ async function startAudioEncoder() {
       const encodeTimestampUs = BigInt(wallClockTimestampUs());
       const captureTimestampUs = captureTimestampsUs.shift() ?? encodeTimestampUs;
       const payload = encodeAudioPayload(chunk, audioConfig);
-      const object = encodeMoqcastObject(
-        {
-          track: "microphone/main/audio",
-          groupId,
-          objectId,
-          sequence,
-          captureTimestampUs,
-          encodeTimestampUs,
-          sendTimestampUs: 0n,
-          durationUs: chunk.duration === null ? undefined : BigInt(chunk.duration),
-          priority: "audio",
-          payloadKind: "encoded_audio_batch",
-        },
-        payload,
-      );
+      const header = {
+        track: "microphone/main/audio",
+        groupId,
+        objectId,
+        sequence,
+        captureTimestampUs,
+        encodeTimestampUs,
+        sendTimestampUs: 0n,
+        durationUs: chunk.duration === null ? undefined : BigInt(chunk.duration),
+        priority: "audio" as const,
+        payloadKind: "encoded_audio_batch" as const,
+      };
 
       objectId += 1n;
       sequence += 1n;
       state.encodedAudioObjects += 1;
-      state.encodedAudioBytes += object.byteLength;
-      void sendObject(object, "audio", createdAt);
+      state.encodedAudioBytes += payload.byteLength;
+      void sendObject(header, payload, "audio", createdAt);
       scheduleMetricsRender();
     },
     error: (error) => {
@@ -2629,7 +2646,7 @@ function render() {
           </label>
           <dl>
             <div><dt>目标</dt><dd id="videoProfileSummary">Chrome-first, ${currentVideoProfile().label}</dd></div>
-            <div><dt>媒体</dt><dd>WebTransport + WebCodecs + MQC2</dd></div>
+            <div><dt>媒体</dt><dd>WebTransport + WebCodecs + MOQT</dd></div>
             <div><dt>对象</dt><dd>encoded frame per object</dd></div>
             <div><dt>信令</dt><dd id="sessionId">未连接</dd></div>
             <div><dt>Track Catalog</dt><dd id="trackCatalog">等待发布</dd></div>

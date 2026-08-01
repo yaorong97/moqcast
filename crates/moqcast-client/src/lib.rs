@@ -1,17 +1,17 @@
 //! Platform-neutral native MoqCast client primitives.
 //!
 //! Platform shells own capture, encoding, decoding, rendering, and lifecycle.
-//! This crate owns signaling session creation and the current `MQC1`/`MQC2` media wire
-//! protocol over WebTransport, so Android and Linux do not duplicate it.
+//! This crate owns signaling session creation and the MOQT media protocol over
+//! WebTransport, so Android and Linux do not duplicate it.
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use moqcast_core::{
     ClientCapabilities, CreateSessionRequest, CreateSessionResponse, MediaObjectHeader,
-    MediaObjectTiming, Namespace, ObjectDelivery, ObjectPriority, PayloadKind, RoomId, SessionRole,
-    TrackName, UserId,
+    MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName,
+    UserId,
 };
-use moqcast_transport::{encode_stream_frame, MediaObject, StreamFrameDecoder};
+use moqcast_transport::{moqt, MediaObject};
 use reqwest::Url;
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -97,9 +97,9 @@ impl NativeClient {
 
     pub async fn connect_publisher(&self, session: &CreateSessionResponse) -> Result<Publisher> {
         ensure_supported_media_protocol(session)?;
-        self.connect(session, None, false)
+        self.connect(session, false)
             .await?
-            .into_publisher()
+            .into_publisher(session.namespace.clone())
             .await
     }
 
@@ -140,9 +140,10 @@ impl NativeClient {
         track: &str,
     ) -> Result<Subscriber> {
         ensure_supported_media_protocol(session)?;
-        self.connect(session, Some(track), true)
+        self.connect(session, true)
             .await?
-            .into_subscriber()
+            .into_subscriber(session.namespace.clone(), track)
+            .await
     }
 
     pub async fn close_session(&self, session: &CreateSessionResponse) -> Result<()> {
@@ -165,23 +166,14 @@ impl NativeClient {
     async fn connect(
         &self,
         session: &CreateSessionResponse,
-        track: Option<&str>,
         subscriber: bool,
     ) -> Result<NativeConnection> {
         let mut media_url = Url::parse(&session.endpoint).context("invalid media endpoint")?;
         {
             let mut query = media_url.query_pairs_mut();
-            query.append_pair(
-                "role",
-                if subscriber {
-                    "subscriber"
-                } else {
-                    "publisher"
-                },
-            );
             query.append_pair("token", &session.token);
-            if let Some(track) = track {
-                query.append_pair("track", track);
+            if subscriber {
+                query.append_pair("role", "subscriber");
             }
         }
 
@@ -209,12 +201,8 @@ impl NativeClient {
 }
 
 fn ensure_supported_media_protocol(session: &CreateSessionResponse) -> Result<()> {
-    match session.selected.media_protocol {
-        moqcast_core::MediaProtocolVersion::Mqc2 => Ok(()),
-        moqcast_core::MediaProtocolVersion::Moqt => anyhow::bail!(
-            "server selected MOQT control frames, but this client build supports only MQC2"
-        ),
-    }
+    let _ = session;
+    Ok(())
 }
 
 pub struct SignalingSocket {
@@ -265,25 +253,32 @@ struct NativeConnection {
 }
 
 impl NativeConnection {
-    async fn into_publisher(self) -> Result<Publisher> {
-        let stream = self
-            .connection
-            .open_uni()
-            .await
-            .context("open publisher media stream")?
-            .await
-            .context("initialize publisher media stream")?;
+    async fn into_publisher(self, namespace: Namespace) -> Result<Publisher> {
         Ok(Publisher {
             connection: self.connection,
             endpoint: self.endpoint,
-            stream,
+            namespace,
+            aliases: std::collections::HashMap::new(),
         })
     }
 
-    fn into_subscriber(self) -> Result<Subscriber> {
+    async fn into_subscriber(self, namespace: Namespace, track: &str) -> Result<Subscriber> {
+        let (mut request, mut response) = self.connection.open_bi().await?.await?;
+        let subscribe = moqt::Request {
+            request_id: 0,
+            namespace,
+            track: TrackName(track.to_string()),
+            track_alias: None,
+        };
+        request
+            .write_all(&moqt::encode_subscribe(&subscribe)?)
+            .await?;
+        request.finish().await?;
+        let alias = moqt::decode_subscribe_ok(&read_all_stream(&mut response).await?)?;
         let (tx, rx) = mpsc::channel(RECEIVE_CHANNEL_CAPACITY);
         let connection = self.connection.clone();
-        tokio::spawn(async move { receive_media(connection, tx).await });
+        let track = TrackName(track.to_string());
+        tokio::spawn(async move { receive_media(connection, track, alias, tx).await });
         Ok(Subscriber {
             receiver: rx,
             connection: self.connection,
@@ -295,26 +290,47 @@ impl NativeConnection {
 pub struct Publisher {
     connection: Connection,
     endpoint: Endpoint<EndpointClient>,
-    stream: wtransport::stream::SendStream,
+    namespace: Namespace,
+    aliases: std::collections::HashMap<TrackName, u64>,
 }
 
 impl Publisher {
     pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
-        let wire = object.encode_wire()?;
-        if object.header.priority.delivery() == ObjectDelivery::DatagramPreferred {
-            if self.connection.send_datagram(&wire).is_ok() {
-                return Ok(());
-            }
-        }
-        let frame = encode_stream_frame(&wire)?;
-        self.stream
-            .write_all(&frame)
+        let track = object.header.track.clone();
+        let alias = if let Some(alias) = self.aliases.get(&track) {
+            *alias
+        } else {
+            let alias = self.aliases.len() as u64;
+            self.publish_track(track.clone(), alias).await?;
+            self.aliases.insert(track, alias);
+            alias
+        };
+        let bytes = moqt::encode_subgroup(&object.to_subgroup(alias)?)?;
+        let mut stream = self.connection.open_uni().await?.await?;
+        stream
+            .write_all(&bytes)
             .await
-            .context("write media object")
+            .context("write MOQT subgroup object")?;
+        stream.finish().await.context("finish MOQT subgroup stream")
+    }
+
+    async fn publish_track(&self, track: TrackName, alias: u64) -> Result<()> {
+        let (mut request, mut response) = self.connection.open_bi().await?.await?;
+        request
+            .write_all(&moqt::encode_publish(&moqt::Request {
+                request_id: alias * 2,
+                namespace: self.namespace.clone(),
+                track,
+                track_alias: Some(alias),
+            })?)
+            .await?;
+        request.finish().await?;
+        moqt::decode_publish_ok(&read_all_stream(&mut response).await?)?;
+        Ok(())
     }
 
     pub async fn finish(&mut self) -> Result<()> {
-        self.stream.finish().await.context("finish media stream")
+        Ok(())
     }
 
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
@@ -342,39 +358,44 @@ impl Subscriber {
     }
 }
 
-async fn receive_media(connection: Connection, sender: mpsc::Sender<MediaObject>) {
+async fn receive_media(
+    connection: Connection,
+    track: TrackName,
+    alias: u64,
+    sender: mpsc::Sender<MediaObject>,
+) {
     loop {
-        tokio::select! {
-            stream = connection.accept_uni() => {
-                let Ok(mut stream) = stream else { break; };
-                let mut decoder = StreamFrameDecoder::default();
-                let mut buffer = vec![0_u8; 64 * 1024];
-                loop {
-                    match stream.read(&mut buffer).await {
-                        Ok(Some(size)) => match decoder.push(&buffer[..size]) {
-                            Ok(objects) => {
-                                for object in objects {
-                                    if sender.send(object).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(_) => return,
-                        },
-                        Ok(None) => break,
-                        Err(_) => return,
-                    }
-                }
-            }
-            datagram = connection.receive_datagram() => {
-                let Ok(datagram) = datagram else { break; };
-                let Ok(object) = MediaObject::decode_wire(&datagram.payload()) else { continue; };
-                if sender.send(object).await.is_err() {
-                    return;
-                }
-            }
+        let Ok(mut stream) = connection.accept_uni().await else {
+            break;
+        };
+        let Ok(bytes) = read_all_stream(&mut stream).await else {
+            continue;
+        };
+        let Ok(subgroup) = moqt::decode_subgroup(&bytes) else {
+            continue;
+        };
+        if subgroup.track_alias != alias {
+            continue;
+        }
+        let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
+            continue;
+        };
+        if sender.send(object).await.is_err() {
+            return;
         }
     }
+}
+
+async fn read_all_stream(stream: &mut wtransport::stream::RecvStream) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer = vec![0_u8; 16 * 1024];
+    while let Some(read) = stream.read(&mut buffer).await? {
+        output.extend_from_slice(&buffer[..read]);
+        if output.len() > 16 * 1024 * 1024 {
+            anyhow::bail!("MOQT stream is too large");
+        }
+    }
+    Ok(output)
 }
 
 pub fn media_object(
@@ -447,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_future_moqt_selection_is_rejected_before_connecting() {
+    fn moqt_selection_is_accepted_before_connecting() {
         let session = CreateSessionResponse {
             session_id: "00000000-0000-0000-0000-000000000000"
                 .parse()
@@ -472,6 +493,6 @@ mod tests {
             },
         };
 
-        assert!(ensure_supported_media_protocol(&session).is_err());
+        assert!(ensure_supported_media_protocol(&session).is_ok());
     }
 }

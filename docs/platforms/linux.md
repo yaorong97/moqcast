@@ -42,7 +42,7 @@ LINUX_TARGET=linux-arm64 sh scripts/release/build-linux-client.sh moqcast-linux-
 
 ```mermaid
 flowchart LR
-  App["moqcast-linux-watch\nCLI / 进程生命周期"] --> Client["moqcast-client\nSession + WebTransport + MQC1/MQC2"]
+  App["moqcast-linux-watch\nCLI / 进程生命周期"] --> Client["moqcast-client\nSession + WebTransport + MOQT"]
   Client --> Signal["Signaling\nPOST /v1/session"]
   Client --> Relay["Relay\nWebTransport / QUIC"]
   Relay --> Client
@@ -51,7 +51,7 @@ flowchart LR
 
 已经实现：
 
-- `crates/moqcast-client`：平台无关的创建 session、WebTransport 建连、兼容 `MQC1` / 默认 `MQC2` stream/datagram 编解码、发布/订阅对象收发。
+- `crates/moqcast-client`：平台无关的创建 session、WebTransport 建连、MOQT request/subgroup 编解码、发布/订阅对象收发。
 - session 请求支持 `target_publisher_id`，Subscriber token 能绑定到要观看的发布者；旧 Web 请求可省略该字段，保持兼容。
 - `apps/linux`：`moqcast-linux-watch`，接收 VP8 视频和 Opus 音频 object，以 GStreamer `appsrc` 保留 object/编码帧边界并播放。
 - Opus payload 会解析当前私有 `MCA1` 小头，按每个 object 的 sample rate/channel 配置 `audio/x-opus` caps；音频 pipeline 的队列上限为 80ms，超出时丢弃旧数据以保护实时性。
@@ -140,7 +140,7 @@ cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
 | 层 | 责任 | 不负责 |
 | --- | --- | --- |
 | `moqcast-core` | 跨端领域模型、session/track/object 类型 | HTTP、QUIC、平台媒体 API |
-| `moqcast-transport` | `MQC1` / `MQC2` object 与 stream frame 编解码 | socket 生命周期、编解码 |
+| `moqcast-transport` | MOQT request、subgroup 与 application payload 编解码 | socket 生命周期、编解码 |
 | `moqcast-client` | signaling session、token URL、WebTransport、可靠 stream/datagram 选择 | GStreamer、Camera、MediaCodec、渲染 |
 | `apps/linux` | CLI、GStreamer 管线、Linux 生命周期 | 重复实现 MoqCast 协议 |
 

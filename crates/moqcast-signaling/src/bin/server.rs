@@ -2191,13 +2191,10 @@ mod tests {
     }
 
     #[test]
-    fn session_request_rejects_an_explicitly_unsupported_media_protocol() {
+    fn session_request_accepts_the_only_supported_media_protocol() {
         let mut request = valid_session_request();
         request.capabilities.media_protocols = vec![moqcast_core::MediaProtocolVersion::Moqt];
-        assert_eq!(
-            validate_session_request(&request),
-            Err(StatusCode::BAD_REQUEST)
-        );
+        assert_eq!(validate_session_request(&request), Ok(()));
 
         // Omission remains the documented backwards-compatible behavior.
         request.capabilities.media_protocols.clear();
