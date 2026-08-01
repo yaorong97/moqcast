@@ -4,6 +4,8 @@
 
 一句话概括：当前媒体不是直接传标准 MOQT 帧，而是在 WebTransport 单向 stream 上承载 MoqCast 私有 `MQC1` / `MQC2` object framing；每个 object 的 payload 是 WebCodecs 编码后的媒体字节。当前 Web Demo 已实现视频和音频，视频 payload 是 VP8 `EncodedVideoChunk` 的裸字节，音频 payload 是一个 8 字节 `MCA1` config header 加 Opus `EncodedAudioChunk` 字节。
 
+字段、枚举和 delivery policy 的 machine-readable registry 见 [media-object-v2.schema.json](media-object-v2.schema.json)。Rust 的 `moqcast-core` 与 Web 的 `media-protocol.ts` 以它为同步基线；它描述的是临时 MQC2 映射，并不等同于 MOQT 控制帧。
+
 ## 传输层
 
 当前媒体层使用 WebTransport：
@@ -296,10 +298,10 @@ WebTransport incomingUnidirectionalStreams
 - object 中没有 namespace，namespace 当前由 Relay 内部固定为 `tenant/demo/room/live_123/publisher/web_publisher`。
 - 还没有真正的 publish/subscribe 控制消息。
 - track 级订阅过滤当前通过 URL query 的 `track` 参数实现，尚未使用 MOQT subscribe 控制帧。
-- token 只有 dev 前缀校验，尚未校验签名、过期时间和权限。
+- Relay 通过媒体 token 校验签名、过期时间、角色与 tenant / room / publisher namespace；未配置共享 secret 时仅接受显式开发 token，不能用于公网。
 - Web Demo 优先使用 AudioWorklet jitter buffer：累积约 40ms PCM 后起播，最多保留约 160ms；队列超限时丢最旧 PCM 以保护实时性。Worklet 会将输入 PCM 线性重采样到 AudioContext 采样率；仅在 AudioWorklet 不可用时回退到 AudioBufferSourceNode。
 - payload 没有 codec config；codec 来自信令 `selected.video_codec` / `selected.audio_codec`，当前 Web Demo 固定 VP8 + Opus。
-- 没有加密封装、FEC、重传、乱序处理或 jitter buffer。
+- 传输由 WebTransport/QUIC 加密；当前没有应用层 FEC、重传或乱序重组。Web Demo 已有 AudioWorklet jitter buffer 与有限 A/V 偏差校正。
 
 ## 后续演进方向
 

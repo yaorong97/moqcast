@@ -161,9 +161,7 @@ mod linux {
             );
         }
         let publisher = client.connect_publisher(&session).await?;
-        let mut signaling = client
-            .connect_signaling(&session, SessionRole::Publisher)
-            .await?;
+        let mut signaling = client.connect_signaling(&session).await?;
         announce_tracks(&mut signaling, &session.namespace, &config, true).await?;
 
         let (video_sender, video_receiver) = mpsc::channel(VIDEO_CAPTURE_QUEUE_CAPACITY);
@@ -404,7 +402,8 @@ mod linux {
         Ok(ClientCapabilities {
             transports: vec!["webtransport".to_string()],
             moq_draft: "draft-18".to_string(),
-            object_formats: vec!["encoded-frame".to_string()],
+            object_formats: vec![moqcast_core::ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+            media_protocols: vec![moqcast_core::CURRENT_MEDIA_PROTOCOL],
             video_codecs: vec![video_capability(config)],
             audio_codecs,
             tracks,
@@ -703,12 +702,35 @@ mod linux {
         }
     }
 
-    fn default_video_encoder_factory(codec: &str) -> Result<&'static str> {
+    fn default_video_encoder_candidates(codec: &str) -> Result<&'static [&'static str]> {
         match codec {
-            "vp8" => Ok("vp8enc"),
-            "h264" => Ok("x264enc"),
-            other => bail!("no default video encoder factory for codec '{other}'"),
+            "vp8" => Ok(&["v4l2vp8enc", "vp8enc"]),
+            // Keep this list in hardware-preference order. Presence only means
+            // that a GStreamer plugin is installed; devices with a broken BSP
+            // can still force a known-good factory in publish.toml.
+            "h264" => Ok(&[
+                "v4l2h264enc",
+                "vaapih264enc",
+                "nvh264enc",
+                "vtenc_h264",
+                "x264enc",
+            ]),
+            other => bail!("no default video encoder candidates for codec '{other}'"),
         }
+    }
+
+    fn select_default_video_encoder_factory(codec: &str) -> Result<String> {
+        let candidates = default_video_encoder_candidates(codec)?;
+        candidates
+            .iter()
+            .find(|factory| gst::ElementFactory::find(*factory).is_some())
+            .map(|factory| (*factory).to_string())
+            .ok_or_else(|| {
+                anyhow!(
+                    "no installed encoder for {codec}; checked {}",
+                    candidates.join(", ")
+                )
+            })
     }
 
     fn default_audio_encoder_factory(codec: &str) -> Result<&'static str> {
@@ -724,8 +746,16 @@ mod linux {
             .encoder_factory
             .as_deref()
             .map(str::to_string)
-            .unwrap_or(default_video_encoder_factory(&codec)?.to_string());
+            .unwrap_or(select_default_video_encoder_factory(&codec)?);
         let encoder = element(&factory, "moqcast_video_encoder")?;
+        let selection = if encoding.encoder_factory.is_some() {
+            "configured"
+        } else if factory == "x264enc" || factory == "vp8enc" {
+            "software fallback"
+        } else {
+            "hardware preferred"
+        };
+        println!("video encoder selected: {factory} ({selection})");
 
         match codec.as_str() {
             "vp8" if factory == "vp8enc" => {

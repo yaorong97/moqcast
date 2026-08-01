@@ -15,14 +15,16 @@ factory = "v4l2src"
 device = "/dev/video0"
 
 [video.encoding]
-codec = "vp8"
+codec = "h264"
 width = 1280
 height = 720
 fps = 30
 bitrate_bps = 1000000
 
-# Uncomment to override the default software encoder for this codec.
-# encoder_factory = "v4l2vp8enc"
+# Default selection prefers installed hardware H.264 encoders in this order:
+# v4l2h264enc, vaapih264enc, nvh264enc, vtenc_h264, then x264enc fallback.
+# Pin a factory once the target device/BSP has been validated, for example:
+# encoder_factory = "v4l2h264enc"
 
 [audio]
 enabled = true

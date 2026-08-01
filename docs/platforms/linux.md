@@ -153,7 +153,8 @@ Android 后续直接复用 `moqcast-client`，只替换外层为 Kotlin/JNI + Ca
 - `vp8enc`、`opusenc`、`v4l2src`、`pulsesrc`/`alsasrc` 是否在目标系统可用。
 - 默认视频链路 `v4l2src -> decodebin -> videoconvert -> vp8enc -> appsink` 是否能在目标 arm64 CPU 预算内跑满。
 - 默认音频源 `pulsesrc` 在部分嵌入式系统上可能不可用，届时应直接在配置文件里切到 `alsasrc` 或其他平台节点。
-- 纯软件 `vp8enc` 只适合作为互通验证基线；若目标是长期运行的嵌入式发布端，应优先切到硬件 H.264/VP8 编码器。
+- `publish.toml` 默认使用 H.264 + Opus。未显式设置 `video.encoding.encoder_factory` 时，发布端按 `v4l2h264enc`、`vaapih264enc`、`nvh264enc`、`vtenc_h264`、`x264enc` 的顺序选择已安装 encoder；启动日志会输出最终选择。最后的 `x264enc` 仅是软件兜底。
+- 插件存在不等于目标设备可实际编码：量产前应在目标机执行 `gst-inspect-1.0 v4l2h264enc vaapih264enc nvh264enc`，在 `publish.toml` 固定已验证的 factory，并采集发布端 CPU、端到端首帧、A/V 偏差和丢帧指标。若硬件驱动初始化失败，显式切换到 `x264enc`，不要依赖运行时静默降级。
 
 建议在目标 arm64 主机上至少完成以下检查：
 

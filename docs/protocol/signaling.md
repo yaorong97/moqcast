@@ -20,6 +20,7 @@ POST /v1/session
     "transports": ["webtransport"],
     "moq_draft": "draft-18",
     "object_formats": ["encoded-frame"],
+    "media_protocols": ["mqc2"],
     "video_codecs": [
       {
         "codec": "avc1.4d0034",
@@ -57,11 +58,14 @@ POST /v1/session
     "transport": "webtransport",
     "moq_draft": "draft-18",
     "object_format": "encoded-frame",
+    "media_protocol": "mqc2",
     "video_codec": "avc1.4d0034",
     "audio_codec": "opus"
   }
 }
 ```
+
+`selected.media_protocol` 是应用媒体映射的显式协商字段。当前稳定值为 `mqc2`；`moqt` 已在 SDK API 中预留，但在真正实现标准 MOQT 控制帧、announce/subscribe 与 group/object 映射前，服务端不会选择它。
 
 ## 关闭 Session
 
@@ -90,7 +94,7 @@ MVP 行为：
 { "type": "track.unpublished", "track": { "namespace": { "tenant_id": "demo", "room_id": "live_123", "publisher_id": "user_456" }, "track": "camera/main/video", "kind": "video", "codec": "vp8" } }
 { "type": "session.closed", "session_id": "00000000-0000-0000-0000-000000000000", "role": "publisher" }
 { "type": "video.keyframe.request", "publisher_id": "user_456", "track": "camera/main/video", "reason": "decoder_error", "requested_by": "00000000-0000-0000-0000-000000000000" }
-{ "type": "subscriber.qoe.report", "session_id": "00000000-0000-0000-0000-000000000000", "publisher_id": "user_456", "track": "camera/main/video", "receive_kbps": 780.5, "decode_fps": 28.8, "paint_fps": 28.4, "latency_ms": 260, "receive_latency_ms": 260, "decode_latency_ms": 285, "paint_latency_ms": 302, "audio_playout_queue_ms": 45, "audio_jitter_underflow_frames": 0, "audio_jitter_dropped_frames": 0, "decode_errors": 0, "waiting_for_keyframe": false, "relay_track_dropped_delta": 0, "relay_track_slow_subscribers": 0, "relay_subscriber_queued_objects": 0, "relay_subscriber_queued_bytes": 0, "relay_subscriber_slow_strikes": 0 }
+{ "type": "subscriber.qoe.report", "session_id": "00000000-0000-0000-0000-000000000000", "publisher_id": "user_456", "track": "camera/main/video", "receive_kbps": 780.5, "decode_fps": 28.8, "paint_fps": 28.4, "latency_ms": 260, "receive_latency_ms": 260, "decode_latency_ms": 285, "paint_latency_ms": 302, "audio_playout_queue_ms": 45, "audio_playout_latency_ms": 305, "av_sync_skew_ms": -3, "av_sync_corrections": 0, "audio_jitter_underflow_frames": 0, "audio_jitter_dropped_frames": 0, "decode_errors": 0, "waiting_for_keyframe": false, "relay_track_dropped_delta": 0, "relay_track_slow_subscribers": 0, "relay_subscriber_queued_objects": 0, "relay_subscriber_queued_bytes": 0, "relay_subscriber_slow_strikes": 0 }
 { "type": "publisher.adaptation.request", "publisher_id": "user_456", "track": "camera/main/video", "target_state": "congested", "reason": "subscriber_qoe_aggregate_congested", "sample_count": 3, "bad_sample_count": 2, "severe_sample_count": 0 }
 ```
 
@@ -106,12 +110,30 @@ MVP 当前 WebSocket 行为：
 - Subscriber 可发送 `video.keyframe.request`，服务端按 `publisher_id` 定向给目标 Publisher；缺少 `publisher_id` 时会尝试从 track catalog 反查。
 - Subscriber 每 2s 发送 `subscriber.qoe.report`，其中包含观看端 QoE 和从 Relay stats 轮询得到的队列压力摘要。
 - `receive_latency_ms`、`decode_latency_ms` 与 `paint_latency_ms` 均以 `MQC2.capture_timestamp_us` 为起点；`latency_ms` 保留为旧客户端兼容字段，等同于 receive latency。
-- `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；underflow / dropped 字段为距上次报告的增量 PCM frame 数。
+- `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；`audio_playout_latency_ms` 以 `MQC2.capture_timestamp_us` 为起点估算音频进入输出队列时的总延迟；`av_sync_skew_ms` 为视频绘制延迟减音频输出延迟，正值表示视频较音频晚。underflow / dropped 字段为距上次报告的增量 PCM frame 数；`av_sync_corrections` 是客户端在音频明显落后时限频裁剪少量旧 PCM 的计数。视频较慢时客户端不做强制 seek，而由 jitter buffer 与关键帧恢复保持时钟连续。
 - Signaling 服务端按 `room + publisher_id + track` 保留最近 8s QoE 样本；严重问题立即触发 adaptation request，普通拥塞需要达到当前活跃样本的一半。
 - Signaling 服务端对每个 `room + publisher_id + track` 的 `publisher.adaptation.request` 做 6s 节流，并定向给目标 Publisher。
 - 当前已经接入 session 鉴权 token、持久 room registry 和 Relay direct adaptation control endpoint；仍属于 MVP 实现，后续需要继续验证公网部署和失败路径。
 
 `POST /v1/session` 目前接收的 tenant、room、user 等业务身份仍由调用方提供；生产环境需要在该入口前接入业务登录态、JWT/JWKS 或 API gateway，并据此生成请求字段，而不是直接信任浏览器提交值。
+
+### Trusted gateway 身份边界
+
+如果配置 `MOQCAST_SESSION_CREATION_SECRET`，`POST /v1/session` 必须由可信 API gateway 调用，并携带：
+
+```http
+Authorization: Bearer ${MOQCAST_SESSION_CREATION_SECRET}
+X-MoqCast-Tenant-Id: demo
+X-MoqCast-Room-Id: live_123
+X-MoqCast-User-Id: user_456
+X-MoqCast-Publisher-Id: publisher_789
+```
+
+服务端会用这些已认证头覆盖 JSON 中的 `tenant_id`、`room_id`、`user_id` 和订阅目标 publisher；Publisher 请求则强制以自己的 `user_id` 发布。缺失、错误或不合法的头会拒绝请求。该 secret 只能保存在 gateway/服务端，不能下发给浏览器。未配置时仍是本地开发兼容模式。
+
+无论是否开启 gateway，session 创建都会校验身份字段长度与控制字符，并只接受 `webtransport`、`draft-18` 和 `encoded-frame` 的能力组合。能力列表、视频尺寸/FPS/码率以及音频采样率/声道数均有服务端上限；不合法请求返回 `400`。
+
+`POST /v1/session` 的响应包含短期媒体 token，因此会返回 `Cache-Control: no-store` 与 `Pragma: no-cache`；API gateway 不应缓存或记录响应体中的 token。
 
 ### 视频 Profile 协商
 

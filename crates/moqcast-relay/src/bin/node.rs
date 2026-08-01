@@ -204,6 +204,7 @@ struct RelayStats {
 
 #[derive(Default, Clone, serde::Serialize)]
 struct RelayTrackStats {
+    namespace: String,
     track: String,
     ingested_objects: u64,
     ingested_bytes: u64,
@@ -509,7 +510,9 @@ async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsR
     }
     subscriber_stats.sort_by_key(|subscriber| subscriber.subscriber_id);
     let mut track_stats = stats.tracks.values().cloned().collect::<Vec<_>>();
-    track_stats.sort_by(|left, right| left.track.cmp(&right.track));
+    track_stats.sort_by(|left, right| {
+        (&left.namespace, &left.track).cmp(&(&right.namespace, &right.track))
+    });
     Json(RelayStatsResponse {
         publisher_connections: stats.publisher_connections,
         subscriber_connections: stats.subscriber_connections,
@@ -788,6 +791,7 @@ async fn handle_publisher_stream(
         for decoded in frames {
             record_track_ingest(
                 &state,
+                &namespace,
                 &decoded.object.header.track,
                 decoded.frame.len() as u64,
             )
@@ -838,12 +842,19 @@ async fn handle_publisher_stream(
     Ok(())
 }
 
-async fn record_track_ingest(state: &Arc<RelayState>, track: &TrackName, bytes: u64) {
+async fn record_track_ingest(
+    state: &Arc<RelayState>,
+    namespace: &Namespace,
+    track: &TrackName,
+    bytes: u64,
+) {
     let mut stats = state.stats.lock().await;
+    let namespace = namespace.as_moq_path();
     let track_stats = stats
         .tracks
-        .entry(track.0.clone())
+        .entry(format!("{namespace}/track/{}", track.0))
         .or_insert_with(|| RelayTrackStats {
+            namespace,
             track: track.0.clone(),
             ..RelayTrackStats::default()
         });
@@ -928,8 +939,9 @@ async fn broadcast_frame(
         stats.slow_subscriber_disconnects += disconnects.len() as u64;
         let track_stats = stats
             .tracks
-            .entry(track.0.clone())
+            .entry(format!("{}/track/{}", namespace.as_moq_path(), track.0))
             .or_insert_with(|| RelayTrackStats {
+                namespace: namespace.as_moq_path(),
                 track: track.0.clone(),
                 ..RelayTrackStats::default()
             });

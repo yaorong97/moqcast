@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use moqcast_core::{
     ClientCapabilities, CreateSessionRequest, CreateSessionResponse, MediaObjectHeader,
-    MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName,
-    UserId,
+    MediaObjectTiming, Namespace, ObjectDelivery, ObjectPriority, PayloadKind, RoomId, SessionRole,
+    TrackName, UserId,
 };
 use moqcast_transport::{encode_stream_frame, MediaObject, StreamFrameDecoder};
 use reqwest::Url;
@@ -96,6 +96,7 @@ impl NativeClient {
     }
 
     pub async fn connect_publisher(&self, session: &CreateSessionResponse) -> Result<Publisher> {
+        ensure_supported_media_protocol(session)?;
         self.connect(session, None, false)
             .await?
             .into_publisher()
@@ -106,8 +107,8 @@ impl NativeClient {
     pub async fn connect_signaling(
         &self,
         session: &CreateSessionResponse,
-        role: SessionRole,
     ) -> Result<SignalingSocket> {
+        ensure_supported_media_protocol(session)?;
         let mut url = self
             .config
             .signaling_url
@@ -124,10 +125,6 @@ impl NativeClient {
         }
         {
             let mut query = url.query_pairs_mut();
-            query.append_pair("tenant_id", &session.namespace.tenant_id);
-            query.append_pair("room_id", &session.namespace.room_id.0);
-            query.append_pair("publisher_id", &session.namespace.publisher_id.0);
-            query.append_pair("role", role_name(role));
             query.append_pair("session_id", &session.session_id.to_string());
             query.append_pair("token", &session.token);
         }
@@ -142,9 +139,27 @@ impl NativeClient {
         session: &CreateSessionResponse,
         track: &str,
     ) -> Result<Subscriber> {
+        ensure_supported_media_protocol(session)?;
         self.connect(session, Some(track), true)
             .await?
             .into_subscriber()
+    }
+
+    pub async fn close_session(&self, session: &CreateSessionResponse) -> Result<()> {
+        let endpoint = self
+            .config
+            .signaling_url
+            .join(&format!("v1/session/{}", session.session_id))
+            .context("invalid signaling URL")?;
+        self.http
+            .delete(endpoint)
+            .bearer_auth(&session.token)
+            .send()
+            .await
+            .context("close signaling session request failed")?
+            .error_for_status()
+            .context("signaling rejected session close")?;
+        Ok(())
     }
 
     async fn connect(
@@ -190,6 +205,15 @@ impl NativeClient {
             connection,
             endpoint,
         })
+    }
+}
+
+fn ensure_supported_media_protocol(session: &CreateSessionResponse) -> Result<()> {
+    match session.selected.media_protocol {
+        moqcast_core::MediaProtocolVersion::Mqc2 => Ok(()),
+        moqcast_core::MediaProtocolVersion::Moqt => anyhow::bail!(
+            "server selected MOQT control frames, but this client build supports only MQC2"
+        ),
     }
 }
 
@@ -277,7 +301,7 @@ pub struct Publisher {
 impl Publisher {
     pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
         let wire = object.encode_wire()?;
-        if object.header.priority == ObjectPriority::VideoDelta {
+        if object.header.priority.delivery() == ObjectDelivery::DatagramPreferred {
             if self.connection.send_datagram(&wire).is_ok() {
                 return Ok(());
             }
@@ -392,16 +416,10 @@ pub fn video_profile_is_allowed(
     session.selected.allows_video_profile(profile)
 }
 
-fn role_name(role: SessionRole) -> &'static str {
-    match role {
-        SessionRole::Publisher => "publisher",
-        SessionRole::Subscriber => "subscriber",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moqcast_core::{CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT};
 
     #[test]
     fn subscriber_request_preserves_target_publisher() {
@@ -414,7 +432,8 @@ mod tests {
             capabilities: ClientCapabilities {
                 transports: vec!["webtransport".to_string()],
                 moq_draft: "draft-18".to_string(),
-                object_formats: vec!["encoded-frame".to_string()],
+                object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+                media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
                 video_codecs: Vec::new(),
                 audio_codecs: Vec::new(),
                 tracks: Vec::new(),
@@ -425,5 +444,34 @@ mod tests {
             request.target_publisher_id,
             Some(UserId("camera-01".to_string()))
         );
+    }
+
+    #[test]
+    fn unsupported_future_moqt_selection_is_rejected_before_connecting() {
+        let session = CreateSessionResponse {
+            session_id: "00000000-0000-0000-0000-000000000000"
+                .parse()
+                .expect("valid UUID"),
+            endpoint: "https://relay.example.test/moq".to_string(),
+            namespace: Namespace {
+                tenant_id: "demo".to_string(),
+                room_id: RoomId("room".to_string()),
+                publisher_id: UserId("publisher".to_string()),
+            },
+            token: "mcdev.role=publisher;tenant=demo;room=room;publisher=publisher;session=x"
+                .to_string(),
+            media_certificate_hash: None,
+            selected: moqcast_core::SelectedCapabilities {
+                transport: "webtransport".to_string(),
+                moq_draft: "draft-18".to_string(),
+                object_format: ENCODED_FRAME_OBJECT_FORMAT.to_string(),
+                media_protocol: moqcast_core::MediaProtocolVersion::Moqt,
+                video_codec: None,
+                audio_codec: None,
+                allowed_video_profiles: Vec::new(),
+            },
+        };
+
+        assert!(ensure_supported_media_protocol(&session).is_err());
     }
 }

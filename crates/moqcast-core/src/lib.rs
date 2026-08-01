@@ -9,6 +9,33 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const MOQ_DRAFT_VERSION: &str = "draft-18";
+/// Current MoqCast application object mapping. This remains a private wire
+/// mapping until the MOQT control-plane migration is complete.
+pub const MEDIA_OBJECT_FORMAT_MQC2: &str = "moqcast-object-mqc2";
+/// Capability value used by clients carrying encoded media objects.
+pub const ENCODED_FRAME_OBJECT_FORMAT: &str = "encoded-frame";
+
+/// Application media mapping selected during session negotiation. `Mqc2` is
+/// the current compatibility mapping; `Moqt` reserves the stable API branch
+/// for standards-based control frames without making a false interoperability
+/// claim before it is implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaProtocolVersion {
+    Mqc2,
+    Moqt,
+}
+
+impl MediaProtocolVersion {
+    pub const fn capability(self) -> &'static str {
+        match self {
+            Self::Mqc2 => MEDIA_OBJECT_FORMAT_MQC2,
+            Self::Moqt => "moqt",
+        }
+    }
+}
+
+pub const CURRENT_MEDIA_PROTOCOL: MediaProtocolVersion = MediaProtocolVersion::Mqc2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -277,6 +304,26 @@ pub enum ObjectPriority {
     Metadata,
 }
 
+/// Delivery policy derived solely from object semantics. Transports may fall
+/// back to a reliable stream when a datagram cannot be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectDelivery {
+    ReliableStream,
+    DatagramPreferred,
+}
+
+impl ObjectPriority {
+    /// Audio and video keyframes are required for decoder recovery. Video
+    /// deltas can prefer partial reliability to prevent queue growth.
+    pub const fn delivery(self) -> ObjectDelivery {
+        match self {
+            Self::VideoDelta => ObjectDelivery::DatagramPreferred,
+            Self::Audio | Self::VideoKeyframe | Self::Metadata => ObjectDelivery::ReliableStream,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PayloadKind {
@@ -302,6 +349,10 @@ pub struct ClientCapabilities {
     pub transports: Vec<String>,
     pub moq_draft: String,
     pub object_formats: Vec<String>,
+    /// Ordered application media mappings supported by the client. Omitted by
+    /// older clients; servers select `mqc2` for backwards compatibility.
+    #[serde(default)]
+    pub media_protocols: Vec<MediaProtocolVersion>,
     pub video_codecs: Vec<VideoCodecCapability>,
     pub audio_codecs: Vec<AudioCodecCapability>,
     pub tracks: Vec<TrackName>,
@@ -339,12 +390,18 @@ pub struct SelectedCapabilities {
     pub transport: String,
     pub moq_draft: String,
     pub object_format: String,
+    #[serde(default = "default_media_protocol")]
+    pub media_protocol: MediaProtocolVersion,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     /// The video encoder profiles accepted by the control plane for this
     /// session. Publishers must not exceed these values.
     #[serde(default)]
     pub allowed_video_profiles: Vec<VideoCodecCapability>,
+}
+
+const fn default_media_protocol() -> MediaProtocolVersion {
+    CURRENT_MEDIA_PROTOCOL
 }
 
 impl SelectedCapabilities {
@@ -372,6 +429,7 @@ mod tests {
             transport: "webtransport".to_string(),
             moq_draft: MOQ_DRAFT_VERSION.to_string(),
             object_format: "encoded-frame".to_string(),
+            media_protocol: CURRENT_MEDIA_PROTOCOL,
             video_codec: Some("vp8".to_string()),
             audio_codec: Some("opus".to_string()),
             allowed_video_profiles: vec![VideoCodecCapability {
@@ -431,6 +489,31 @@ mod tests {
         assert_eq!(
             verify_media_token(&token, Some("shared-secret")).expect_err("reject expiry"),
             MediaTokenError::Expired
+        );
+    }
+
+    #[test]
+    fn object_priority_selects_the_documented_delivery_policy() {
+        assert_eq!(
+            ObjectPriority::VideoDelta.delivery(),
+            ObjectDelivery::DatagramPreferred
+        );
+        assert_eq!(
+            ObjectPriority::VideoKeyframe.delivery(),
+            ObjectDelivery::ReliableStream
+        );
+        assert_eq!(
+            ObjectPriority::Audio.delivery(),
+            ObjectDelivery::ReliableStream
+        );
+    }
+
+    #[test]
+    fn current_media_protocol_exposes_its_capability_name() {
+        assert_eq!(CURRENT_MEDIA_PROTOCOL, MediaProtocolVersion::Mqc2);
+        assert_eq!(
+            CURRENT_MEDIA_PROTOCOL.capability(),
+            MEDIA_OBJECT_FORMAT_MQC2
         );
     }
 

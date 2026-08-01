@@ -272,7 +272,8 @@ mod linux {
         ClientCapabilities {
             transports: vec!["webtransport".to_string()],
             moq_draft: "draft-18".to_string(),
-            object_formats: vec!["encoded-frame".to_string()],
+            object_formats: vec![moqcast_core::ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+            media_protocols: vec![moqcast_core::CURRENT_MEDIA_PROTOCOL],
             video_codecs: vec![VideoCodecCapability {
                 codec: normalized_video_codec(&config.video),
                 width: 1280,

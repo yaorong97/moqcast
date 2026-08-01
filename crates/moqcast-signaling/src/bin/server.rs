@@ -3,7 +3,10 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{header::AUTHORIZATION, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{
+        header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
     response::IntoResponse,
     routing::{delete, get, post},
     Json, Router,
@@ -11,6 +14,7 @@ use axum::{
 use clap::Parser;
 use moqcast_core::{
     verify_media_token, CreateSessionRequest, CreateSessionResponse, MediaTokenClaims, SessionRole,
+    CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
 use moqcast_signaling::{SessionService, VideoProfilePolicy};
 use serde::{Deserialize, Serialize};
@@ -30,6 +34,12 @@ use uuid::Uuid;
 
 const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
 const QOE_ADAPTATION_MIN_INTERVAL: Duration = Duration::from_secs(6);
+const MAX_ID_LENGTH: usize = 256;
+const MAX_CAPABILITY_LIST: usize = 32;
+const MAX_VIDEO_WIDTH: u32 = 16_384;
+const MAX_VIDEO_HEIGHT: u32 = 16_384;
+const MAX_VIDEO_FPS: u32 = 240;
+const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
 
 #[derive(Debug, Parser)]
 #[command(name = "moqcast-signaling-server")]
@@ -52,6 +62,24 @@ struct Args {
 
     #[arg(long, env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS", default_value_t = 3600)]
     media_token_ttl_seconds: u64,
+
+    /// Enables trusted-gateway identity enforcement for POST /v1/session.
+    /// The gateway supplies this value as a Bearer token plus the authenticated
+    /// tenant and user headers; browsers must never receive this secret.
+    #[arg(long, env = "MOQCAST_SESSION_CREATION_SECRET")]
+    session_creation_secret: Option<String>,
+
+    /// Enables the read-only management API. This secret is distinct from
+    /// media/session credentials and must only be held by administrators.
+    #[arg(long, env = "MOQCAST_ADMIN_SECRET")]
+    admin_secret: Option<String>,
+
+    #[arg(
+        long,
+        env = "MOQCAST_RELAY_STATS_URL",
+        default_value = "http://127.0.0.1:4444/stats"
+    )]
+    relay_stats_url: String,
 
     /// Optional maximum dimensions and encoder rate offered to publisher
     /// sessions. These are control-plane limits, not Relay bandwidth limits.
@@ -79,6 +107,13 @@ struct Args {
         default_value = "https://127.0.0.1:5173"
     )]
     web_origin: String,
+
+    #[arg(
+        long,
+        env = "MOQCAST_ADMIN_ORIGIN",
+        default_value = "http://127.0.0.1:5174"
+    )]
+    admin_origin: String,
 }
 
 #[derive(Clone)]
@@ -89,6 +124,99 @@ struct AppState {
     rooms: Arc<Mutex<RoomRegistry>>,
     registry_store: Option<Arc<RegistryStore>>,
     qoe_controller: Arc<Mutex<QoeController>>,
+    session_creation_auth: Option<SessionCreationAuth>,
+    admin: Option<AdminConfig>,
+}
+
+#[derive(Clone)]
+struct SessionCreationAuth {
+    secret: String,
+}
+
+struct TrustedIdentity {
+    tenant_id: String,
+    room_id: String,
+    user_id: String,
+    publisher_id: String,
+}
+
+#[derive(Clone)]
+struct AdminConfig {
+    secret: String,
+    relay_stats_url: String,
+    client: reqwest::Client,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RelayStatsSnapshot {
+    active_publishers: u64,
+    active_subscribers: u64,
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    slow_subscribers: u64,
+    slow_subscriber_disconnects: u64,
+    track_stats: Vec<RelayTrackStatsSnapshot>,
+    subscriber_stats: Vec<RelaySubscriberStatsSnapshot>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RelayTrackStatsSnapshot {
+    namespace: String,
+    track: String,
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    slow_subscribers: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RelaySubscriberStatsSnapshot {
+    namespace: String,
+    track: String,
+    queued_objects: usize,
+    queued_bytes: usize,
+    slow_strikes: u32,
+}
+
+#[derive(Serialize)]
+struct AdminOverview {
+    relay_available: bool,
+    active_publishers: u64,
+    active_subscribers: u64,
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    slow_subscribers: u64,
+    slow_subscriber_disconnects: u64,
+    rooms: Vec<AdminRoomOverview>,
+}
+
+#[derive(Serialize)]
+struct AdminRoomOverview {
+    tenant_id: String,
+    room_id: String,
+    streams: Vec<AdminStreamOverview>,
+}
+
+#[derive(Serialize)]
+struct AdminStreamOverview {
+    publisher_id: String,
+    track: String,
+    kind: String,
+    codec: String,
+    viewers: usize,
+    queued_objects: usize,
+    queued_bytes: usize,
+    slow_viewers: usize,
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    slow_subscribers: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,6 +269,9 @@ struct SubscriberQoeReport {
     decode_latency_ms: Option<u64>,
     paint_latency_ms: Option<u64>,
     audio_playout_queue_ms: Option<u64>,
+    audio_playout_latency_ms: Option<u64>,
+    av_sync_skew_ms: Option<i64>,
+    av_sync_corrections: Option<u64>,
     audio_jitter_underflow_frames: Option<u64>,
     audio_jitter_dropped_frames: Option<u64>,
     decode_errors: u64,
@@ -549,6 +680,20 @@ async fn main() -> anyhow::Result<()> {
     let (registry_store, rooms) = registry_store
         .map(|(store, rooms)| (Some(store), rooms))
         .unwrap_or_else(|| (None, RoomRegistry::default()));
+    let admin = args
+        .admin_secret
+        .filter(|secret| !secret.trim().is_empty())
+        .map(|secret| -> anyhow::Result<AdminConfig> {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()?;
+            Ok(AdminConfig {
+                secret,
+                relay_stats_url: args.relay_stats_url,
+                client,
+            })
+        })
+        .transpose()?;
     let state = AppState {
         session_service: Arc::new(SessionService {
             media_endpoint: args.media_endpoint,
@@ -567,18 +712,30 @@ async fn main() -> anyhow::Result<()> {
         rooms: Arc::new(Mutex::new(rooms)),
         registry_store,
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+        session_creation_auth: args
+            .session_creation_secret
+            .filter(|secret| !secret.trim().is_empty())
+            .map(|secret| SessionCreationAuth { secret }),
+        admin,
     };
 
+    let web_origin = args.web_origin.parse::<HeaderValue>()?;
+    let admin_origin = args.admin_origin.parse::<HeaderValue>()?;
     let cors = CorsLayer::new()
-        .allow_origin(args.web_origin.parse::<HeaderValue>()?)
+        .allow_origin([web_origin, admin_origin])
         .allow_methods([Method::DELETE, Method::GET, Method::POST])
         .allow_headers(tower_http::cors::Any);
 
+    let admin_routes = Router::new().route("/v1/admin/overview", get(admin_overview));
+
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .route("/v1/session", post(create_session))
         .route("/v1/session/:session_id", delete(delete_session))
         .route("/v1/ws", get(ws_handler))
+        .merge(admin_routes)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state);
@@ -591,6 +748,185 @@ async fn main() -> anyhow::Result<()> {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+async fn readyz(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
+    if state.sessions.lock().is_err()
+        || state.rooms.lock().is_err()
+        || state.qoe_controller.lock().is_err()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok("ok")
+}
+
+async fn admin_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminOverview>, StatusCode> {
+    let admin = state.admin.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    if bearer_token(&headers) != Some(admin.secret.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let relay = match admin.client.get(&admin.relay_stats_url).send().await {
+        Ok(response) if response.status().is_success() => response.json().await.ok(),
+        Ok(response) => {
+            warn!(status = %response.status(), "relay stats request failed");
+            None
+        }
+        Err(error) => {
+            warn!(%error, "relay stats request unavailable");
+            None
+        }
+    };
+    let rooms = state
+        .rooms
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(build_admin_overview(&rooms, relay.as_ref())))
+}
+
+fn build_admin_overview(rooms: &RoomRegistry, relay: Option<&RelayStatsSnapshot>) -> AdminOverview {
+    let mut room_entries = rooms
+        .rooms
+        .iter()
+        .map(|(room, state)| {
+            let mut streams = state
+                .tracks
+                .values()
+                .map(|track| admin_stream_overview(track, relay))
+                .collect::<Vec<_>>();
+            streams.sort_by(|left, right| {
+                (&left.publisher_id, &left.track).cmp(&(&right.publisher_id, &right.track))
+            });
+            AdminRoomOverview {
+                tenant_id: room.tenant_id.clone(),
+                room_id: room.room_id.clone(),
+                streams,
+            }
+        })
+        .collect::<Vec<_>>();
+    room_entries.sort_by(|left, right| {
+        (&left.tenant_id, &left.room_id).cmp(&(&right.tenant_id, &right.room_id))
+    });
+    let relay_available = relay.is_some();
+    let relay = relay.cloned().unwrap_or_else(|| RelayStatsSnapshot {
+        active_publishers: 0,
+        active_subscribers: 0,
+        ingested_objects: 0,
+        ingested_bytes: 0,
+        fanout_objects: 0,
+        fanout_bytes: 0,
+        slow_subscribers: 0,
+        slow_subscriber_disconnects: 0,
+        track_stats: Vec::new(),
+        subscriber_stats: Vec::new(),
+    });
+    AdminOverview {
+        relay_available,
+        active_publishers: relay.active_publishers,
+        active_subscribers: relay.active_subscribers,
+        ingested_objects: relay.ingested_objects,
+        ingested_bytes: relay.ingested_bytes,
+        fanout_objects: relay.fanout_objects,
+        fanout_bytes: relay.fanout_bytes,
+        slow_subscribers: relay.slow_subscribers,
+        slow_subscriber_disconnects: relay.slow_subscriber_disconnects,
+        rooms: room_entries,
+    }
+}
+
+fn admin_stream_overview(
+    track: &TrackCatalogEntry,
+    relay: Option<&RelayStatsSnapshot>,
+) -> AdminStreamOverview {
+    let namespace = format!(
+        "tenant/{}/room/{}/publisher/{}",
+        track.namespace.tenant_id, track.namespace.room_id, track.namespace.publisher_id
+    );
+    let subscribers = relay
+        .map(|relay| {
+            relay
+                .subscriber_stats
+                .iter()
+                .filter(|subscriber| {
+                    subscriber.namespace == namespace
+                        && (subscriber.track == track.track || subscriber.track == "*")
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let relay_track = relay.and_then(|relay| {
+        relay
+            .track_stats
+            .iter()
+            .find(|candidate| candidate.track == track.track && candidate.namespace == namespace)
+    });
+    AdminStreamOverview {
+        publisher_id: track.namespace.publisher_id.clone(),
+        track: track.track.clone(),
+        kind: track.kind.clone(),
+        codec: track.codec.clone(),
+        viewers: subscribers.len(),
+        queued_objects: subscribers
+            .iter()
+            .map(|subscriber| subscriber.queued_objects)
+            .sum(),
+        queued_bytes: subscribers
+            .iter()
+            .map(|subscriber| subscriber.queued_bytes)
+            .sum(),
+        slow_viewers: subscribers
+            .iter()
+            .filter(|subscriber| subscriber.slow_strikes > 0)
+            .count(),
+        ingested_objects: relay_track.map_or(0, |stats| stats.ingested_objects),
+        ingested_bytes: relay_track.map_or(0, |stats| stats.ingested_bytes),
+        fanout_objects: relay_track.map_or(0, |stats| stats.fanout_objects),
+        fanout_bytes: relay_track.map_or(0, |stats| stats.fanout_bytes),
+        slow_subscribers: relay_track.map_or(0, |stats| stats.slow_subscribers),
+    }
+}
+
+async fn metrics(State(state): State<AppState>) -> String {
+    let active_sessions = state
+        .sessions
+        .lock()
+        .map(|sessions| sessions.sessions.len())
+        .unwrap_or_default();
+    let (rooms, tracks) = state
+        .rooms
+        .lock()
+        .map(|rooms| {
+            (
+                rooms.rooms.len(),
+                rooms
+                    .rooms
+                    .values()
+                    .map(|room| room.tracks.len())
+                    .sum::<usize>(),
+            )
+        })
+        .unwrap_or_default();
+    let qoe_track_windows = state
+        .qoe_controller
+        .lock()
+        .map(|controller| controller.tracks.len())
+        .unwrap_or_default();
+    format!(
+        "# HELP moqcast_signaling_active_sessions Active in-memory signaling sessions.\n\
+         # TYPE moqcast_signaling_active_sessions gauge\n\
+         moqcast_signaling_active_sessions {active_sessions}\n\
+         # HELP moqcast_signaling_rooms Active room catalog entries.\n\
+         # TYPE moqcast_signaling_rooms gauge\n\
+         moqcast_signaling_rooms {rooms}\n\
+         # HELP moqcast_signaling_tracks Published track catalog entries.\n\
+         # TYPE moqcast_signaling_tracks gauge\n\
+         moqcast_signaling_tracks {tracks}\n\
+         # HELP moqcast_signaling_qoe_track_windows Active QoE aggregation windows.\n\
+         # TYPE moqcast_signaling_qoe_track_windows gauge\n\
+         moqcast_signaling_qoe_track_windows {qoe_track_windows}\n"
+    )
 }
 
 fn parse_certificate_hash(input: &str) -> anyhow::Result<Vec<u8>> {
@@ -652,14 +988,149 @@ fn ensure_sha256_hash(bytes: &[u8]) -> anyhow::Result<()> {
 
 async fn create_session(
     State(state): State<AppState>,
-    Json(request): Json<CreateSessionRequest>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+    Json(mut request): Json<CreateSessionRequest>,
+) -> Result<
+    (
+        [(&'static str, &'static str); 2],
+        Json<CreateSessionResponse>,
+    ),
+    StatusCode,
+> {
+    if let Some(identity) = trusted_identity_for_session_creation(&state, &headers)? {
+        apply_trusted_identity(&mut request, identity);
+    }
+    validate_session_request(&request)?;
     let response = state.session_service.create_session(request.clone());
     let _ = state
         .sessions
         .lock()
         .map(|mut sessions| sessions.insert(&request, &response));
-    Json(response)
+    Ok((
+        [
+            (CACHE_CONTROL.as_str(), "no-store"),
+            (PRAGMA.as_str(), "no-cache"),
+        ],
+        Json(response),
+    ))
+}
+
+fn validate_session_request(request: &CreateSessionRequest) -> Result<(), StatusCode> {
+    validate_identifier(&request.tenant_id)?;
+    validate_identifier(&request.room_id.0)?;
+    validate_identifier(&request.user_id.0)?;
+    if let Some(publisher_id) = request.target_publisher_id.as_ref() {
+        validate_identifier(&publisher_id.0)?;
+    }
+    let capabilities = &request.capabilities;
+    if capabilities.transports.len() > MAX_CAPABILITY_LIST
+        || capabilities.object_formats.len() > MAX_CAPABILITY_LIST
+        || capabilities.media_protocols.len() > MAX_CAPABILITY_LIST
+        || capabilities.video_codecs.len() > MAX_CAPABILITY_LIST
+        || capabilities.audio_codecs.len() > MAX_CAPABILITY_LIST
+        || capabilities.tracks.len() > MAX_CAPABILITY_LIST
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if capabilities.moq_draft != MOQ_DRAFT_VERSION
+        || !capabilities
+            .transports
+            .iter()
+            .any(|value| value == "webtransport")
+        || !capabilities
+            .object_formats
+            .iter()
+            .any(|value| value == ENCODED_FRAME_OBJECT_FORMAT)
+        // Empty is the compatibility path for clients which predate protocol
+        // negotiation. Any explicit list must include the mapping selected by
+        // this server; never silently downgrade an explicit MOQT-only client.
+        || (!capabilities.media_protocols.is_empty()
+            && !capabilities
+                .media_protocols
+                .contains(&CURRENT_MEDIA_PROTOCOL))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    for profile in &capabilities.video_codecs {
+        if profile.codec.trim().is_empty()
+            || profile.width == 0
+            || profile.height == 0
+            || profile.fps == 0
+            || profile.bitrate_bps == 0
+            || profile.width > MAX_VIDEO_WIDTH
+            || profile.height > MAX_VIDEO_HEIGHT
+            || profile.fps > MAX_VIDEO_FPS
+            || profile.bitrate_bps > MAX_VIDEO_BITRATE_BPS
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    for codec in &capabilities.audio_codecs {
+        if codec.codec.trim().is_empty()
+            || codec.sample_rate == 0
+            || codec.sample_rate > 192_000
+            || codec.channels == 0
+            || codec.channels > 16
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(())
+}
+
+fn validate_identifier(value: &str) -> Result<(), StatusCode> {
+    if value.is_empty()
+        || value.len() > MAX_ID_LENGTH
+        || value.chars().any(|character| character.is_control())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+fn apply_trusted_identity(request: &mut CreateSessionRequest, identity: TrustedIdentity) {
+    request.tenant_id = identity.tenant_id;
+    request.room_id = moqcast_core::RoomId(identity.room_id);
+    request.user_id = moqcast_core::UserId(identity.user_id.clone());
+    request.target_publisher_id = match request.role {
+        SessionRole::Publisher => None,
+        SessionRole::Subscriber => Some(moqcast_core::UserId(identity.publisher_id)),
+    };
+}
+
+fn trusted_identity_for_session_creation(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<TrustedIdentity>, StatusCode> {
+    let Some(auth) = state.session_creation_auth.as_ref() else {
+        return Ok(None);
+    };
+    if bearer_token(headers) != Some(auth.secret.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tenant_id = trusted_identity_header(headers, "x-moqcast-tenant-id")?;
+    let room_id = trusted_identity_header(headers, "x-moqcast-room-id")?;
+    let user_id = trusted_identity_header(headers, "x-moqcast-user-id")?;
+    let publisher_id = trusted_identity_header(headers, "x-moqcast-publisher-id")?;
+    Ok(Some(TrustedIdentity {
+        tenant_id,
+        room_id,
+        user_id,
+        publisher_id,
+    }))
+}
+
+fn trusted_identity_header(headers: &HeaderMap, name: &'static str) -> Result<String, StatusCode> {
+    let value = headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(value.to_string())
 }
 
 async fn delete_session(
@@ -1151,6 +1622,9 @@ fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
     let decode_latency_ms = report.decode_latency_ms.unwrap_or_default();
     let paint_latency_ms = report.paint_latency_ms.unwrap_or_default();
     let audio_playout_queue_ms = report.audio_playout_queue_ms.unwrap_or_default();
+    let audio_playout_latency_ms = report.audio_playout_latency_ms.unwrap_or_default();
+    let av_sync_skew_ms = report.av_sync_skew_ms.unwrap_or_default().unsigned_abs();
+    let av_sync_corrections = report.av_sync_corrections.unwrap_or_default();
     let audio_jitter_underflow_frames = report.audio_jitter_underflow_frames.unwrap_or_default();
     let audio_jitter_dropped_frames = report.audio_jitter_dropped_frames.unwrap_or_default();
     let relay_queued_objects = report.relay_subscriber_queued_objects.unwrap_or_default();
@@ -1163,6 +1637,8 @@ fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
         || receive_latency_ms >= 1200
         || decode_latency_ms >= 1400
         || paint_latency_ms >= 1500
+        || audio_playout_latency_ms >= 1500
+        || av_sync_skew_ms >= 400
         || audio_jitter_underflow_frames >= 4_800
     {
         return QoePressure::Severe;
@@ -1179,7 +1655,10 @@ fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
     if receive_latency_ms >= 700
         || decode_latency_ms >= 850
         || paint_latency_ms >= 950
+        || audio_playout_latency_ms >= 950
         || audio_playout_queue_ms >= 140
+        || av_sync_skew_ms >= 180
+        || (av_sync_corrections >= 3 && av_sync_skew_ms >= 120)
         || audio_jitter_underflow_frames >= 960
         || audio_jitter_dropped_frames >= 960
     {
@@ -1223,6 +1702,9 @@ mod tests {
             decode_latency_ms: None,
             paint_latency_ms: None,
             audio_playout_queue_ms: None,
+            audio_playout_latency_ms: None,
+            av_sync_skew_ms: None,
+            av_sync_corrections: None,
             audio_jitter_underflow_frames: None,
             audio_jitter_dropped_frames: None,
             decode_errors: 0,
@@ -1575,6 +2057,264 @@ mod tests {
             ..claims
         };
         assert!(!claims_match_session_record(&mismatched_publisher, &record));
+    }
+
+    #[test]
+    fn trusted_identity_headers_are_required_and_validated() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            trusted_identity_header(&headers, "x-moqcast-tenant-id"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-moqcast-tenant-id", HeaderValue::from_static("demo"));
+        headers.insert("x-moqcast-room-id", HeaderValue::from_static("live_123"));
+        headers.insert("x-moqcast-user-id", HeaderValue::from_static("user_456"));
+        headers.insert(
+            "x-moqcast-publisher-id",
+            HeaderValue::from_static("publisher_789"),
+        );
+        assert_eq!(
+            trusted_identity_header(&headers, "x-moqcast-user-id").unwrap(),
+            "user_456"
+        );
+    }
+
+    #[test]
+    fn trusted_identity_overrides_client_supplied_session_identity() {
+        let mut request = CreateSessionRequest {
+            role: SessionRole::Subscriber,
+            tenant_id: "attacker-tenant".to_string(),
+            room_id: moqcast_core::RoomId("attacker-room".to_string()),
+            user_id: moqcast_core::UserId("attacker-user".to_string()),
+            target_publisher_id: None,
+            capabilities: moqcast_core::ClientCapabilities {
+                transports: Vec::new(),
+                moq_draft: String::new(),
+                object_formats: Vec::new(),
+                media_protocols: Vec::new(),
+                video_codecs: Vec::new(),
+                audio_codecs: Vec::new(),
+                tracks: Vec::new(),
+            },
+        };
+        apply_trusted_identity(
+            &mut request,
+            TrustedIdentity {
+                tenant_id: "tenant-a".to_string(),
+                room_id: "room-a".to_string(),
+                user_id: "user-a".to_string(),
+                publisher_id: "publisher-a".to_string(),
+            },
+        );
+
+        assert_eq!(request.tenant_id, "tenant-a");
+        assert_eq!(request.room_id.0, "room-a");
+        assert_eq!(request.user_id.0, "user-a");
+        assert_eq!(request.target_publisher_id.unwrap().0, "publisher-a");
+    }
+
+    #[test]
+    fn trusted_identity_forces_publishers_to_their_own_namespace() {
+        let mut request = valid_session_request();
+        request.target_publisher_id = Some(moqcast_core::UserId("other-publisher".to_string()));
+        apply_trusted_identity(
+            &mut request,
+            TrustedIdentity {
+                tenant_id: "tenant-a".to_string(),
+                room_id: "room-a".to_string(),
+                user_id: "user-a".to_string(),
+                publisher_id: "ignored-for-publisher".to_string(),
+            },
+        );
+
+        assert!(request.target_publisher_id.is_none());
+    }
+
+    fn valid_session_request() -> CreateSessionRequest {
+        CreateSessionRequest {
+            role: SessionRole::Publisher,
+            tenant_id: "demo".to_string(),
+            room_id: moqcast_core::RoomId("live_123".to_string()),
+            user_id: moqcast_core::UserId("publisher-1".to_string()),
+            target_publisher_id: None,
+            capabilities: moqcast_core::ClientCapabilities {
+                transports: vec!["webtransport".to_string()],
+                moq_draft: MOQ_DRAFT_VERSION.to_string(),
+                object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+                media_protocols: vec![moqcast_core::CURRENT_MEDIA_PROTOCOL],
+                video_codecs: vec![moqcast_core::VideoCodecCapability {
+                    codec: "vp8".to_string(),
+                    width: 1280,
+                    height: 720,
+                    fps: 30,
+                    bitrate_bps: 1_000_000,
+                }],
+                audio_codecs: vec![moqcast_core::AudioCodecCapability {
+                    codec: "opus".to_string(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                }],
+                tracks: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn session_request_validation_accepts_supported_client_capabilities() {
+        assert_eq!(validate_session_request(&valid_session_request()), Ok(()));
+    }
+
+    #[test]
+    fn session_request_validation_rejects_invalid_identity_and_capabilities() {
+        let mut request = valid_session_request();
+        request.tenant_id = "bad\nidentity".to_string();
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        let mut request = valid_session_request();
+        request.capabilities.video_codecs[0].width = MAX_VIDEO_WIDTH + 1;
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        let mut request = valid_session_request();
+        request.capabilities.transports = vec!["webrtc".to_string()];
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    #[test]
+    fn session_request_rejects_an_explicitly_unsupported_media_protocol() {
+        let mut request = valid_session_request();
+        request.capabilities.media_protocols = vec![moqcast_core::MediaProtocolVersion::Moqt];
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // Omission remains the documented backwards-compatible behavior.
+        request.capabilities.media_protocols.clear();
+        assert_eq!(validate_session_request(&request), Ok(()));
+    }
+
+    #[test]
+    fn metrics_expose_current_control_plane_counts() {
+        let (events, _) = broadcast::channel(1);
+        let mut sessions = SessionRegistry::default();
+        let session_id = Uuid::new_v4();
+        sessions.sessions.insert(
+            session_id,
+            session_record(session_id, SessionRole::Publisher, "publisher-1"),
+        );
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let state = AppState {
+            session_service: Arc::new(SessionService {
+                media_endpoint: "https://relay.example.test/moq".to_string(),
+                media_certificate_hash: None,
+                token_secret: None,
+                token_ttl_seconds: 3600,
+                max_video_profile: VideoProfilePolicy::default(),
+            }),
+            sessions: Arc::new(Mutex::new(sessions)),
+            events,
+            rooms: Arc::new(Mutex::new(rooms)),
+            registry_store: None,
+            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+            session_creation_auth: None,
+            admin: None,
+        };
+
+        let output = tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(metrics(State(state)));
+        assert!(output.contains("moqcast_signaling_active_sessions 1"));
+        assert!(output.contains("moqcast_signaling_rooms 1"));
+        assert!(output.contains("moqcast_signaling_tracks 1"));
+    }
+
+    #[test]
+    fn readyz_accepts_an_initialized_control_plane() {
+        let (events, _) = broadcast::channel(1);
+        let state = AppState {
+            session_service: Arc::new(SessionService {
+                media_endpoint: "https://relay.example.test/moq".to_string(),
+                media_certificate_hash: None,
+                token_secret: None,
+                token_ttl_seconds: 3600,
+                max_video_profile: VideoProfilePolicy::default(),
+            }),
+            sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+            events,
+            rooms: Arc::new(Mutex::new(RoomRegistry::default())),
+            registry_store: None,
+            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+            session_creation_auth: None,
+            admin: None,
+        };
+
+        let output = tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(readyz(State(state)));
+        assert_eq!(output, Ok("ok"));
+    }
+
+    #[test]
+    fn admin_overview_joins_catalog_with_relay_viewers() {
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let relay = RelayStatsSnapshot {
+            active_publishers: 1,
+            active_subscribers: 2,
+            ingested_objects: 100,
+            ingested_bytes: 1_000,
+            fanout_objects: 200,
+            fanout_bytes: 2_000,
+            slow_subscribers: 1,
+            slow_subscriber_disconnects: 0,
+            track_stats: vec![RelayTrackStatsSnapshot {
+                namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                track: "camera/main/video".to_string(),
+                ingested_objects: 100,
+                ingested_bytes: 1_000,
+                fanout_objects: 200,
+                fanout_bytes: 2_000,
+                slow_subscribers: 1,
+            }],
+            subscriber_stats: vec![
+                RelaySubscriberStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                    track: "camera/main/video".to_string(),
+                    queued_objects: 3,
+                    queued_bytes: 300,
+                    slow_strikes: 1,
+                },
+                RelaySubscriberStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                    track: "*".to_string(),
+                    queued_objects: 2,
+                    queued_bytes: 200,
+                    slow_strikes: 0,
+                },
+            ],
+        };
+
+        let overview = build_admin_overview(&rooms, Some(&relay));
+        let stream = &overview.rooms[0].streams[0];
+        assert!(overview.relay_available);
+        assert_eq!(overview.active_subscribers, 2);
+        assert_eq!(stream.viewers, 2);
+        assert_eq!(stream.queued_objects, 5);
+        assert_eq!(stream.queued_bytes, 500);
+        assert_eq!(stream.slow_viewers, 1);
+        assert_eq!(stream.fanout_objects, 200);
     }
 
     fn registry_store_path(test_name: &str) -> PathBuf {
