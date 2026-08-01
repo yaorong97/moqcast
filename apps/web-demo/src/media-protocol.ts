@@ -5,7 +5,12 @@ export const MOQ_PUBLISH = 0x1d;
 export const MOQ_SUBSCRIBE = 0x03;
 export const MOQ_SUBSCRIBE_OK = 0x04;
 export const MOQ_REQUEST_OK = 0x07;
-export const MOQ_SUBGROUP_HEADER = 0x10;
+export const MOQ_SETUP = 0x2f00;
+export const MOQ_FETCH = 0x16;
+export const MOQ_FETCH_OK = 0x18;
+export const MOQ_FETCH_HEADER = 0x05;
+export const MOQ_SUBGROUP_HEADER = 0x50;
+export const MOQ_OBJECT_DATAGRAM = 0x00;
 export const MOQ_APPLICATION_PAYLOAD_VERSION = 1;
 export const MOQ_NO_DURATION = BigInt("18446744073709551615");
 

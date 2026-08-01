@@ -249,6 +249,7 @@ struct SubscriberQueueInner {
 struct QueuedFrame {
     frame: Arc<[u8]>,
     priority: ObjectPriority,
+    datagram: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -268,7 +269,12 @@ impl SubscriberQueue {
         }
     }
 
-    async fn push(&self, frame: Arc<[u8]>, priority: ObjectPriority) -> QueuePushResult {
+    async fn push(
+        &self,
+        frame: Arc<[u8]>,
+        priority: ObjectPriority,
+        datagram: bool,
+    ) -> QueuePushResult {
         let mut inner = self.inner.lock().await;
         let mut result = QueuePushResult::default();
         if inner.closed {
@@ -309,7 +315,11 @@ impl SubscriberQueue {
         }
 
         inner.bytes += frame.len();
-        inner.frames.push_back(QueuedFrame { frame, priority });
+        inner.frames.push_back(QueuedFrame {
+            frame,
+            priority,
+            datagram,
+        });
         inner.queued_objects += 1;
         result.queued = true;
         drop(inner);
@@ -605,8 +615,14 @@ async fn handle_connection(
     state: Arc<RelayState>,
     session: SessionParams,
 ) -> anyhow::Result<()> {
+    // draft-18 requires each peer to keep one unidirectional control stream
+    // open for the whole MOQT session.  Complete this before accepting
+    // request or object streams so the incoming uni-stream dispatcher knows
+    // its first stream is control rather than a subgroup.
+    let control_streams = establish_moqt_session(&connection).await?;
     if matches!(session.token.role, SessionRole::Subscriber) {
-        return handle_subscriber(connection, state, session.token.namespace).await;
+        return handle_subscriber(connection, state, session.token.namespace, control_streams)
+            .await;
     }
 
     let namespace = session.token.namespace;
@@ -626,8 +642,13 @@ async fn handle_connection(
         stats.active_publishers += 1;
     }
 
-    let result =
-        handle_publisher_connection(connection, Arc::clone(&state), namespace.clone()).await;
+    let result = handle_publisher_connection(
+        connection,
+        Arc::clone(&state),
+        namespace.clone(),
+        control_streams,
+    )
+    .await;
 
     {
         let mut stats = state.stats.lock().await;
@@ -659,6 +680,7 @@ async fn handle_publisher_connection(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
     namespace: Namespace,
+    _control_streams: MoqtControlStreams,
 ) -> anyhow::Result<()> {
     let (mut response, mut request_stream) = connection.accept_bi().await?;
     let request = read_request(&mut request_stream).await?;
@@ -701,13 +723,19 @@ async fn handle_publisher_connection(
             control_aliases.lock().await.insert(alias, request.track);
         }
     });
-    handle_publisher_data_streams(connection, state, namespace, aliases).await
+    let data_connection = connection.clone();
+    let datagram_connection = connection;
+    tokio::select! {
+        result = handle_publisher_data_streams(data_connection, Arc::clone(&state), namespace.clone(), Arc::clone(&aliases)) => result,
+        result = handle_publisher_datagrams(datagram_connection, state, namespace, aliases) => result,
+    }
 }
 
 async fn handle_subscriber(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
     namespace: Namespace,
+    _control_streams: MoqtControlStreams,
 ) -> anyhow::Result<()> {
     let (mut response, mut request_stream) = connection.accept_bi().await?;
     let request = read_request(&mut request_stream).await?;
@@ -747,16 +775,81 @@ async fn handle_subscriber(
         stats.active_subscribers += 1;
     }
 
-    while let Some(queued) = queue.pop().await {
-        let mut stream = match connection.open_uni().await {
-            Ok(stream) => stream.await?,
-            Err(error) => return Err(error.into()),
+    // Historical objects are deliberately not sent as part of SUBSCRIBE.
+    // Serve the cached keyframe group only after the subscriber explicitly
+    // asks for the standard joining FETCH associated with request 0.
+    let fetch_connection = connection.clone();
+    let fetch_catalog = Arc::clone(&state);
+    let fetch_namespace = namespace.clone();
+    let fetch_track = track.clone();
+    tokio::spawn(async move {
+        let Ok((mut response, mut request_stream)) = fetch_connection.accept_bi().await else {
+            return;
         };
-        if let Err(error) = stream.write_all(queued.frame.as_ref()).await {
-            warn!(subscriber_id, %error, "subscriber stream write failed");
-            break;
+        let Ok(fetch) = read_all_stream(&mut request_stream)
+            .await
+            .and_then(|bytes| Ok(moqt::decode_joining_fetch(&bytes)?))
+        else {
+            return;
+        };
+        if fetch.joining_request_id != 0 || fetch.joining_start_groups != 0 {
+            return;
         }
-        let _ = stream.finish().await;
+        let objects = fetch_catalog
+            .catalog
+            .lock()
+            .await
+            .latest_group(&fetch_namespace, &fetch_track);
+        let Some(last) = objects.last() else {
+            return;
+        };
+        let end = moqt::FetchOk {
+            end_of_track: false,
+            end_group_id: last.header.group_id,
+            end_object_id: last.header.object_id.saturating_add(1),
+        };
+        if response
+            .write_all(&moqt::encode_fetch_ok(&end).unwrap_or_default())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = response.finish().await;
+        let fetched = objects
+            .iter()
+            .filter_map(|object| object.to_subgroup(0).ok())
+            .collect::<Vec<_>>();
+        let Ok(bytes) = moqt::encode_fetch_stream(fetch.request_id, &fetched) else {
+            return;
+        };
+        let Ok(opening) = fetch_connection.open_uni().await else {
+            return;
+        };
+        let Ok(mut stream) = opening.await else {
+            return;
+        };
+        if stream.write_all(&bytes).await.is_ok() {
+            let _ = stream.finish().await;
+        }
+    });
+
+    while let Some(queued) = queue.pop().await {
+        if queued.datagram {
+            if let Err(error) = connection.send_datagram(queued.frame.as_ref()) {
+                warn!(subscriber_id, %error, "subscriber datagram send failed");
+            }
+        } else {
+            let mut stream = match connection.open_uni().await {
+                Ok(stream) => stream.await?,
+                Err(error) => return Err(error.into()),
+            };
+            if let Err(error) = stream.write_all(queued.frame.as_ref()).await {
+                warn!(subscriber_id, %error, "subscriber stream write failed");
+                break;
+            }
+            let _ = stream.finish().await;
+        }
     }
 
     state.subscribers.lock().await.remove(&subscriber_id);
@@ -767,6 +860,52 @@ async fn handle_subscriber(
     }
     println!("Relay subscriber {subscriber_id} disconnected");
     Ok(())
+}
+
+struct MoqtControlStreams {
+    _send: wtransport::stream::SendStream,
+    _receive: wtransport::stream::RecvStream,
+}
+
+async fn establish_moqt_session(
+    connection: &wtransport::Connection,
+) -> anyhow::Result<MoqtControlStreams> {
+    let mut control = connection.open_uni().await?.await?;
+    control
+        .write_all(&moqt::encode_setup(&moqt::Setup {
+            implementation: "moqcast-relay/0.1".into(),
+        })?)
+        .await?;
+
+    let mut peer_control = connection.accept_uni().await?;
+    let setup = moqt::decode_setup(&read_setup_message(&mut peer_control).await?)?;
+    info!(implementation = %setup.implementation, "completed peer MOQT SETUP");
+    Ok(MoqtControlStreams {
+        _send: control,
+        _receive: peer_control,
+    })
+}
+
+async fn read_setup_message(
+    stream: &mut wtransport::stream::RecvStream,
+) -> anyhow::Result<Vec<u8>> {
+    let mut first = [0_u8; 1];
+    stream.read_exact(&mut first).await?;
+    let varint_len = 1_usize << (first[0] >> 6);
+    let mut message = first.to_vec();
+    if varint_len > 1 {
+        let mut rest = vec![0_u8; varint_len - 1];
+        stream.read_exact(&mut rest).await?;
+        message.extend_from_slice(&rest);
+    }
+    let mut length = [0_u8; 2];
+    stream.read_exact(&mut length).await?;
+    let body_len = u16::from_be_bytes(length) as usize;
+    message.extend_from_slice(&length);
+    let mut body = vec![0_u8; body_len];
+    stream.read_exact(&mut body).await?;
+    message.extend_from_slice(&body);
+    Ok(message)
 }
 
 async fn handle_publisher_data_streams(
@@ -798,19 +937,9 @@ async fn handle_publisher_data_streams(
         let object_len = bytes.len();
         total_bytes += object_len;
         interval_bytes += object_len;
-        {
-            let mut stats = state.stats.lock().await;
-            stats.ingested_bytes += object_len as u64;
-        }
-        {
-            let mut catalog = state.catalog.lock().await;
-            catalog.ingest_object(&namespace, object.clone());
-        }
-        record_track_ingest(&state, &namespace, &object.header.track, object_len as u64).await;
-        broadcast_object(&state, &namespace, object).await;
+        ingest_and_broadcast_object(&state, &namespace, object, object_len).await;
         total_objects += 1;
         interval_objects += 1;
-        state.stats.lock().await.ingested_objects += 1;
         if last_log_at.elapsed().as_secs_f32() >= 1.0 {
             info!(
                 ingested = interval_objects,
@@ -830,6 +959,50 @@ async fn handle_publisher_data_streams(
         "Relay MOQT publish connection closed; total_objects={total_objects}, total_bytes={total_bytes}"
     );
     Ok(())
+}
+
+async fn handle_publisher_datagrams(
+    connection: wtransport::Connection,
+    state: Arc<RelayState>,
+    namespace: Namespace,
+    aliases: Arc<Mutex<HashMap<u64, TrackName>>>,
+) -> anyhow::Result<()> {
+    loop {
+        let datagram = match connection.receive_datagram().await {
+            Ok(datagram) => datagram,
+            Err(_) => break,
+        };
+        let bytes = datagram.payload();
+        let object_datagram = moqt::decode_object_datagram(&bytes)?;
+        let track = aliases
+            .lock()
+            .await
+            .get(&object_datagram.track_alias)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("MOQT datagram uses an unknown track alias"))?;
+        let object = MediaObject::from_object_datagram(track, object_datagram)?;
+        ingest_and_broadcast_object(&state, &namespace, object, bytes.len()).await;
+    }
+    Ok(())
+}
+
+async fn ingest_and_broadcast_object(
+    state: &Arc<RelayState>,
+    namespace: &Namespace,
+    object: MediaObject,
+    object_len: usize,
+) {
+    {
+        let mut stats = state.stats.lock().await;
+        stats.ingested_bytes += object_len as u64;
+        stats.ingested_objects += 1;
+    }
+    {
+        let mut catalog = state.catalog.lock().await;
+        catalog.ingest_object(namespace, object.clone());
+    }
+    record_track_ingest(state, namespace, &object.header.track, object_len as u64).await;
+    broadcast_object(state, namespace, object).await;
 }
 
 async fn read_request(stream: &mut wtransport::stream::RecvStream) -> anyhow::Result<Request> {
@@ -887,14 +1060,24 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         if subscriber.track != track {
             continue;
         }
-        let Ok(frame) = object
-            .to_subgroup(subscriber.track_alias)
-            .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
-        else {
+        let datagram = priority == ObjectPriority::VideoDelta;
+        let frame_result = if datagram {
+            object
+                .to_object_datagram(subscriber.track_alias)
+                .and_then(|object| moqt::encode_object_datagram(&object))
+        } else {
+            object
+                .to_subgroup(subscriber.track_alias)
+                .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
+        };
+        let Ok(frame) = frame_result else {
             continue;
         };
         let frame: Arc<[u8]> = Arc::from(frame);
-        let result = subscriber.queue.push(frame.clone(), priority).await;
+        let result = subscriber
+            .queue
+            .push(frame.clone(), priority, datagram)
+            .await;
         if result.queued {
             delivered += 1;
         }

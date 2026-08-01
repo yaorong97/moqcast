@@ -193,9 +193,11 @@ impl NativeClient {
             .connect(media_url.as_str())
             .await
             .context("connect WebTransport media session")?;
+        let control_streams = establish_moqt_session(&connection).await?;
         Ok(NativeConnection {
             connection,
             endpoint,
+            control_streams,
         })
     }
 }
@@ -250,6 +252,8 @@ struct NativeConnection {
     connection: Connection,
     // Keep the endpoint alive for the entire QUIC session.
     endpoint: Endpoint<EndpointClient>,
+    // The control stream must remain open for the lifetime of the session.
+    control_streams: MoqtControlStreams,
 }
 
 impl NativeConnection {
@@ -259,6 +263,7 @@ impl NativeConnection {
             endpoint: self.endpoint,
             namespace,
             aliases: std::collections::HashMap::new(),
+            _control_streams: self.control_streams,
         })
     }
 
@@ -278,11 +283,24 @@ impl NativeConnection {
         let (tx, rx) = mpsc::channel(RECEIVE_CHANNEL_CAPACITY);
         let connection = self.connection.clone();
         let track = TrackName(track.to_string());
-        tokio::spawn(async move { receive_media(connection, track, alias, tx).await });
+        let datagram_connection = self.connection.clone();
+        let datagram_track = track.clone();
+        let datagram_sender = tx.clone();
+        let stream_track = track.clone();
+        let stream_sender = tx.clone();
+        tokio::spawn(
+            async move { receive_media(connection, stream_track, alias, stream_sender).await },
+        );
+        tokio::spawn(async move {
+            receive_datagrams(datagram_connection, datagram_track, alias, datagram_sender).await
+        });
+        let fetch_connection = self.connection.clone();
+        tokio::spawn(async move { request_joining_fetch(fetch_connection, 2, 0).await });
         Ok(Subscriber {
             receiver: rx,
             connection: self.connection,
             endpoint: self.endpoint,
+            _control_streams: self.control_streams,
         })
     }
 }
@@ -292,6 +310,7 @@ pub struct Publisher {
     endpoint: Endpoint<EndpointClient>,
     namespace: Namespace,
     aliases: std::collections::HashMap<TrackName, u64>,
+    _control_streams: MoqtControlStreams,
 }
 
 impl Publisher {
@@ -305,6 +324,14 @@ impl Publisher {
             self.aliases.insert(track, alias);
             alias
         };
+        if object.header.priority == ObjectPriority::VideoDelta {
+            self.connection
+                .send_datagram(moqt::encode_object_datagram(
+                    &object.to_object_datagram(alias)?,
+                )?)
+                .context("send MOQT object datagram")?;
+            return Ok(());
+        }
         let bytes = moqt::encode_subgroup(&object.to_subgroup(alias)?)?;
         let mut stream = self.connection.open_uni().await?.await?;
         stream
@@ -342,6 +369,47 @@ pub struct Subscriber {
     receiver: mpsc::Receiver<MediaObject>,
     connection: Connection,
     endpoint: Endpoint<EndpointClient>,
+    _control_streams: MoqtControlStreams,
+}
+
+struct MoqtControlStreams {
+    _send: wtransport::stream::SendStream,
+    _receive: wtransport::stream::RecvStream,
+}
+
+async fn establish_moqt_session(connection: &Connection) -> Result<MoqtControlStreams> {
+    let mut control = connection.open_uni().await?.await?;
+    control
+        .write_all(&moqt::encode_setup(&moqt::Setup {
+            implementation: "moqcast-native/0.1".into(),
+        })?)
+        .await?;
+    let mut peer_control = connection.accept_uni().await?;
+    let _setup = moqt::decode_setup(&read_setup_message(&mut peer_control).await?)?;
+    Ok(MoqtControlStreams {
+        _send: control,
+        _receive: peer_control,
+    })
+}
+
+async fn read_setup_message(stream: &mut wtransport::stream::RecvStream) -> Result<Vec<u8>> {
+    let mut first = [0_u8; 1];
+    stream.read_exact(&mut first).await?;
+    let varint_len = 1_usize << (first[0] >> 6);
+    let mut message = first.to_vec();
+    if varint_len > 1 {
+        let mut rest = vec![0_u8; varint_len - 1];
+        stream.read_exact(&mut rest).await?;
+        message.extend_from_slice(&rest);
+    }
+    let mut length = [0_u8; 2];
+    stream.read_exact(&mut length).await?;
+    let body_len = u16::from_be_bytes(length) as usize;
+    message.extend_from_slice(&length);
+    let mut body = vec![0_u8; body_len];
+    stream.read_exact(&mut body).await?;
+    message.extend_from_slice(&body);
+    Ok(message)
 }
 
 impl Subscriber {
@@ -371,18 +439,81 @@ async fn receive_media(
         let Ok(bytes) = read_all_stream(&mut stream).await else {
             continue;
         };
-        let Ok(subgroup) = moqt::decode_subgroup(&bytes) else {
+        if let Ok((_, objects)) = moqt::decode_fetch_stream(&bytes) {
+            for subgroup in objects {
+                let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
+                    continue;
+                };
+                if sender.send(object).await.is_err() {
+                    return;
+                }
+            }
+        } else {
+            let Ok(subgroup) = moqt::decode_subgroup(&bytes) else {
+                continue;
+            };
+            if subgroup.track_alias != alias {
+                continue;
+            }
+            let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
+                continue;
+            };
+            if sender.send(object).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn receive_datagrams(
+    connection: Connection,
+    track: TrackName,
+    alias: u64,
+    sender: mpsc::Sender<MediaObject>,
+) {
+    loop {
+        let Ok(datagram) = connection.receive_datagram().await else {
+            break;
+        };
+        let Ok(object_datagram) = moqt::decode_object_datagram(&datagram.payload()) else {
             continue;
         };
-        if subgroup.track_alias != alias {
+        if object_datagram.track_alias != alias {
             continue;
         }
-        let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
+        let Ok(object) = MediaObject::from_object_datagram(track.clone(), object_datagram) else {
             continue;
         };
         if sender.send(object).await.is_err() {
             return;
         }
+    }
+}
+
+async fn request_joining_fetch(connection: Connection, request_id: u64, joining_request_id: u64) {
+    let Ok(opening) = connection.open_bi().await else {
+        return;
+    };
+    let Ok((mut request, mut response)) = opening.await else {
+        return;
+    };
+    let fetch = moqt::JoiningFetch {
+        request_id,
+        joining_request_id,
+        joining_start_groups: 0,
+    };
+    if request
+        .write_all(&moqt::encode_joining_fetch(&fetch).unwrap_or_default())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if request.finish().await.is_err() {
+        return;
+    }
+    if moqt::decode_fetch_ok(&read_all_stream(&mut response).await.unwrap_or_default()).is_err() {
+        return;
     }
 }
 

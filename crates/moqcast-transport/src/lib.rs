@@ -134,6 +134,42 @@ impl MediaObject {
             payload: application.payload,
         })
     }
+
+    pub fn to_object_datagram(
+        &self,
+        track_alias: u64,
+    ) -> Result<moqt::ObjectDatagram, TransportError> {
+        Ok(moqt::ObjectDatagram {
+            track_alias,
+            group_id: self.header.group_id,
+            object_id: self.header.object_id,
+            priority: moqt::priority_to_moq(self.header.priority),
+            payload: moqt::encode_application_payload(
+                self.header.sequence,
+                self.header.timing.capture_timestamp_us,
+                self.header.timing.encode_timestamp_us,
+                self.header.duration_us,
+                self.header.payload_kind,
+                &self.payload,
+            )?,
+        })
+    }
+
+    pub fn from_object_datagram(
+        track: TrackName,
+        datagram: moqt::ObjectDatagram,
+    ) -> Result<Self, TransportError> {
+        Self::from_subgroup(
+            track,
+            moqt::SubgroupObject {
+                track_alias: datagram.track_alias,
+                group_id: datagram.group_id,
+                object_id: datagram.object_id,
+                priority: datagram.priority,
+                payload: datagram.payload,
+            },
+        )
+    }
 }
 
 impl EncodedFrame {
