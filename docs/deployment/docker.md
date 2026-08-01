@@ -81,6 +81,8 @@ docker compose --env-file .env.local -f docker-compose.local.yml up -d signaling
 
 ## 公网 Docker Compose
 
+公网 compose 必须设置 `MOQCAST_MEDIA_TOKEN_SECRET`；该值会同时注入 Signaling 与 Relay，二者不一致会使所有媒体连接被 Relay 拒绝。
+
 公网部署建议使用一台 VPS 或云主机，因为 Relay 需要公网 UDP。确认安全组/防火墙放行：
 
 | 端口 | 协议 | 用途 |

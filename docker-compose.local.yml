@@ -7,7 +7,11 @@ services:
       MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
       MOQCAST_MEDIA_ENDPOINT: ${MOQCAST_MEDIA_ENDPOINT:-https://127.0.0.1:4443/moq}
       MOQCAST_MEDIA_CERTIFICATE_HASH: ${MOQCAST_MEDIA_CERTIFICATE_HASH:-}
+      MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:-}
+      MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
       MOQCAST_WEB_ORIGIN: ${MOQCAST_WEB_ORIGIN:-http://127.0.0.1:5173}
+    volumes:
+      - signaling-data:/var/lib/moqcast
     ports:
       - "8080:8080/tcp"
 
@@ -20,6 +24,7 @@ services:
       MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
       MOQCAST_RELAY_CERT_PEM: /certs/moqcast-relay.cert.pem
       MOQCAST_RELAY_KEY_PEM: /certs/moqcast-relay.key.pem
+      MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:-}
       MOQCAST_WEB_ORIGIN: ${MOQCAST_WEB_ORIGIN:-http://127.0.0.1:5173}
     volumes:
       - ./dev-certs:/certs
@@ -40,3 +45,6 @@ services:
     depends_on:
       - signaling
       - relay
+
+volumes:
+  signaling-data:

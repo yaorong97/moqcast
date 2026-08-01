@@ -180,6 +180,7 @@ sudo sh scripts/install-from-tar.sh /path/to/moqcast-server-<version>-<arch>.tar
 
 - `MOQCAST_MEDIA_ENDPOINT`
 - `MOQCAST_MEDIA_TOKEN_SECRET`
+- `MOQCAST_REGISTRY_PATH=/var/lib/moqcast/registry.json`：可选；持久化 room/track catalog，不恢复已断开的 session。
 - `MOQCAST_WEB_ORIGIN`
 
 ### `relay.env`
@@ -190,6 +191,7 @@ sudo sh scripts/install-from-tar.sh /path/to/moqcast-server-<version>-<arch>.tar
 
 - `MOQCAST_RELAY_CERT_PEM`
 - `MOQCAST_RELAY_KEY_PEM`
+- `MOQCAST_MEDIA_TOKEN_SECRET`：必须与 `signaling.env` 完全相同；配置后 Relay 才会验证签名和过期时间。
 - `MOQCAST_WEB_ORIGIN`
 
 ### `web.env`

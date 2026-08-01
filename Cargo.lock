@@ -1144,7 +1144,11 @@ dependencies = [
 name = "moqcast-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "hmac",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "time",
  "uuid",
@@ -1182,6 +1186,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "wtransport",
 ]
 
@@ -1191,14 +1196,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64",
  "clap",
- "hmac",
  "moqcast-core",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "thiserror 1.0.69",
  "tokio",
  "tower-http",
  "tracing",

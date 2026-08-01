@@ -71,11 +71,16 @@ DELETE /v1/session/{session_id}
 
 MVP 行为：
 
-- 服务端从 session registry 删除该 session；启用 `MOQCAST_REGISTRY_PATH` 时会把 session 和 room catalog 落盘为 JSON 快照。
+- 请求必须携带该 session 的媒体 token：`Authorization: Bearer <token>`。服务端校验 token 签名/过期时间（开发模式仅接受显式 `mcdev.*` token）并比对 session、role 和 namespace；session 已经被关闭时，同一有效 token 的重复 `DELETE` 仍返回 `200 OK`。
+- 服务端从内存 session registry 删除该 session；启用 `MOQCAST_REGISTRY_PATH` 时会把 room/track catalog 落盘为 JSON 快照。快照不会保存或恢复 session，因为重启后的 WebSocket 已失效。
 - 如果被删除的是 Publisher session，服务端会清理该 publisher 的 track catalog。
 - 服务端向同房间广播对应的 `track.unpublished` 和 `session.closed`。
 - 如果 session 不存在，当前仍返回 `200 OK`，方便前端重复关闭时保持幂等。
-- 如果配置了 `MOQCAST_SIGNALING_SECRET`，`DELETE /v1/session/{session_id}` 和 `/v1/ws` 需要带签名 token；开发模式下仍可使用 `mcdev.*` dev token。
+- 媒体连接的鉴权由下面的 `MOQCAST_MEDIA_TOKEN_SECRET` 控制；当前 MVP 的 REST/WebSocket 控制面尚未单独配置请求级鉴权中间件，应仅部署在可信 HTTPS 边界之后。
+
+### 媒体 Token 验证
+
+配置 `MOQCAST_MEDIA_TOKEN_SECRET` 后，Signaling 会签发有过期时间的 `mct1` HMAC token，Relay 必须配置**相同的值**才能接受媒体连接。Relay 会校验签名、过期时间、token 内 role 与 URL role，并从 token claims 绑定 tenant / room / publisher namespace。未配置 secret 时仅用于本地开发，双方使用显式 `mcdev.*` token；公网部署不得省略该变量。
 
 ## WebSocket 事件
 
@@ -85,23 +90,41 @@ MVP 行为：
 { "type": "track.unpublished", "track": { "namespace": { "tenant_id": "demo", "room_id": "live_123", "publisher_id": "user_456" }, "track": "camera/main/video", "kind": "video", "codec": "vp8" } }
 { "type": "session.closed", "session_id": "00000000-0000-0000-0000-000000000000", "role": "publisher" }
 { "type": "video.keyframe.request", "publisher_id": "user_456", "track": "camera/main/video", "reason": "decoder_error", "requested_by": "00000000-0000-0000-0000-000000000000" }
-{ "type": "subscriber.qoe.report", "session_id": "00000000-0000-0000-0000-000000000000", "publisher_id": "user_456", "track": "camera/main/video", "receive_kbps": 780.5, "decode_fps": 28.8, "paint_fps": 28.4, "latency_ms": 260, "decode_errors": 0, "waiting_for_keyframe": false, "relay_track_dropped_delta": 0, "relay_track_slow_subscribers": 0, "relay_subscriber_queued_objects": 0, "relay_subscriber_queued_bytes": 0, "relay_subscriber_slow_strikes": 0 }
+{ "type": "subscriber.qoe.report", "session_id": "00000000-0000-0000-0000-000000000000", "publisher_id": "user_456", "track": "camera/main/video", "receive_kbps": 780.5, "decode_fps": 28.8, "paint_fps": 28.4, "latency_ms": 260, "receive_latency_ms": 260, "decode_latency_ms": 285, "paint_latency_ms": 302, "audio_playout_queue_ms": 45, "audio_jitter_underflow_frames": 0, "audio_jitter_dropped_frames": 0, "decode_errors": 0, "waiting_for_keyframe": false, "relay_track_dropped_delta": 0, "relay_track_slow_subscribers": 0, "relay_subscriber_queued_objects": 0, "relay_subscriber_queued_bytes": 0, "relay_subscriber_slow_strikes": 0 }
 { "type": "publisher.adaptation.request", "publisher_id": "user_456", "track": "camera/main/video", "target_state": "congested", "reason": "subscriber_qoe_aggregate_congested", "sample_count": 3, "bad_sample_count": 2, "severe_sample_count": 0 }
 ```
 
 MVP 当前 WebSocket 行为：
 
-- 客户端连接 `/v1/ws?tenant_id=demo&room_id=live_123&role=publisher&publisher_id=user_456&session_id=...` 后，服务端立即发送当前房间的 `room.snapshot`。
+- 客户端连接 `/v1/ws?session_id=...&token=...` 后，服务端验证该 session token，并只从 server-side session record 取得 tenant、room、role 和 publisher 身份；缺失、失效或不匹配的 session/token 会收到 `401`。验证成功后服务端立即发送当前房间的 `room.snapshot`。
 - 服务端会按 `tenant_id + room_id` 隔离广播客户端发送的文本消息，形成房间级 MVP 事件总线。
-- Signaling 服务端在内存里维护每个房间的 track catalog，新加入 Subscriber 可以从 `room.snapshot` 直接看到已发布 track。
+- Signaling 服务端维护每个房间的 track catalog；设置 `MOQCAST_REGISTRY_PATH=/data/moqcast/registry.json` 时，catalog 会在启动时恢复，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空 catalog 安全启动。
 - Publisher 发布时广播 `track.published`，主动停止时广播 `track.unpublished`，Subscriber 用它更新 track catalog。
+- 只有 Publisher session 可以变更 track catalog，且 event 中 namespace 必须和该 session 的 room/publisher 完全一致；Subscriber 的 keyframe request 和 QoE report 也只能指向其 session 绑定的 publisher。
 - Publisher WebSocket 断开时，Signaling 服务端会清理该 publisher 在内存 track catalog 中的所有 track，并向同房间广播对应 `track.unpublished` 和 `session.closed`。
 - 前端主动停止时会调用 `DELETE /v1/session/{session_id}`；如果浏览器刷新、关闭 Tab 或网络中断，WebSocket 断线清理会兜底。
 - Subscriber 可发送 `video.keyframe.request`，服务端按 `publisher_id` 定向给目标 Publisher；缺少 `publisher_id` 时会尝试从 track catalog 反查。
 - Subscriber 每 2s 发送 `subscriber.qoe.report`，其中包含观看端 QoE 和从 Relay stats 轮询得到的队列压力摘要。
+- `receive_latency_ms`、`decode_latency_ms` 与 `paint_latency_ms` 均以 `MQC2.capture_timestamp_us` 为起点；`latency_ms` 保留为旧客户端兼容字段，等同于 receive latency。
+- `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；underflow / dropped 字段为距上次报告的增量 PCM frame 数。
 - Signaling 服务端按 `room + publisher_id + track` 保留最近 8s QoE 样本；严重问题立即触发 adaptation request，普通拥塞需要达到当前活跃样本的一半。
 - Signaling 服务端对每个 `room + publisher_id + track` 的 `publisher.adaptation.request` 做 6s 节流，并定向给目标 Publisher。
-- 当前已经接入 session 鉴权 token、持久 room registry 和 Relay direct adaptation control endpoint，但仍属于 MVP 实现，后续需要继续验证公网部署和失败路径。
+- 当前已经接入 session 鉴权 token、持久 room registry 和 Relay direct adaptation control endpoint；仍属于 MVP 实现，后续需要继续验证公网部署和失败路径。
+
+`POST /v1/session` 目前接收的 tenant、room、user 等业务身份仍由调用方提供；生产环境需要在该入口前接入业务登录态、JWT/JWKS 或 API gateway，并据此生成请求字段，而不是直接信任浏览器提交值。
+
+### 视频 Profile 协商
+
+发布端在 `capabilities.video_codecs` 中声明可用 encoder profile。Session 响应的
+`selected.allowed_video_profiles` 是控制面允许的子集；发布端只能使用不超过其中任一
+profile 的分辨率、帧率和码率。信令服务可用以下环境变量设上限：
+
+- `MOQCAST_MAX_VIDEO_WIDTH`
+- `MOQCAST_MAX_VIDEO_HEIGHT`
+- `MOQCAST_MAX_VIDEO_FPS`
+- `MOQCAST_MAX_VIDEO_BITRATE_BPS`
+
+未配置时不会额外限制。Web Demo 会在发布前应用该策略，并在本地自定义 profile 不被允许时回退到允许的内置 profile。
 
 ## QoE 判定
 
@@ -111,10 +134,12 @@ MVP 当前 WebSocket 行为：
 |---|---|
 | `waiting_for_keyframe = true` | Severe |
 | `decode_errors >= 3` | Severe |
-| `latency_ms >= 1200` | Severe |
+| `receive_latency_ms >= 1200`，或 `decode_latency_ms >= 1400`，或 `paint_latency_ms >= 1500` | Severe |
 | `paint_fps > 0 && paint_fps < 12` | Congested |
 | `decode_fps > 0 && decode_fps < 12` | Congested |
-| `latency_ms >= 700` | Congested |
+| `receive_latency_ms >= 700`，或 `decode_latency_ms >= 850`，或 `paint_latency_ms >= 950` | Congested |
+| `audio_playout_queue_ms >= 140`，或本周期 underflow / dropped PCM frame >= 960 | Congested |
+| 本周期 audio jitter underflow PCM frame >= 4800 | Severe |
 | `receive_kbps > 0 && receive_kbps < 250` | Congested |
 | `relay_subscriber_slow_strikes >= 8` | Severe |
 | `relay_subscriber_queued_objects >= 48` | Severe |

@@ -135,7 +135,7 @@ fn trim_replay_group(group: &mut ReplayGroup) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moqcast_core::{MediaObjectHeader, PayloadKind, RoomId, UserId};
+    use moqcast_core::{MediaObjectHeader, MediaObjectTiming, PayloadKind, RoomId, UserId};
 
     #[test]
     fn ingest_stream_chunk_updates_counts_and_replay_group_cache() {
@@ -151,7 +151,7 @@ mod tests {
                 group_id: 1,
                 object_id: 0,
                 sequence: 1,
-                timestamp_us: 10,
+                timing: MediaObjectTiming::legacy(10),
                 duration_us: Some(33_333),
                 priority: ObjectPriority::VideoKeyframe,
                 payload_kind: PayloadKind::EncodedVideoChunk,
@@ -164,7 +164,7 @@ mod tests {
                 group_id: 1,
                 object_id: 1,
                 sequence: 2,
-                timestamp_us: 43_343,
+                timing: MediaObjectTiming::legacy(43_343),
                 duration_us: Some(33_333),
                 priority: ObjectPriority::VideoDelta,
                 payload_kind: PayloadKind::EncodedVideoChunk,
@@ -201,7 +201,7 @@ mod tests {
                 group_id: 1,
                 object_id: 0,
                 sequence: 1,
-                timestamp_us: 10,
+                timing: MediaObjectTiming::legacy(10),
                 duration_us: Some(33_333),
                 priority: ObjectPriority::VideoKeyframe,
                 payload_kind: PayloadKind::EncodedVideoChunk,

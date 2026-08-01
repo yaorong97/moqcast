@@ -17,7 +17,7 @@
 - Relay 侧隔离慢观看者。
 - 当前优先低延迟，不追求每个视频 delta object 必达。
 
-当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了三块：session 鉴权 token、持久 room registry 的 JSON 快照、Relay 直接向控制面上报 adaptation signal，以及视频 delta 的 WebTransport datagram 传输。还没有做到“完整自适应传输”：服务端驱动的 profile 协商和更完整的恢复/repair 机制仍未补齐。
+当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报 adaptation signal，以及视频 delta 的 WebTransport datagram 传输。完整自适应传输和恢复/repair 机制仍待继续完善。
 
 ## 当前实现状态总表
 
@@ -45,8 +45,8 @@
 | Transport | WebTransport datagram | 已完成 | 视频 delta 已接入 datagram 优先路径，失败时回退可靠 stream |
 | Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE 和 Relay 队列压力摘要，并节流触发保守降级建议 |
 | Control | Relay direct adaptation signal | 进行中 | Relay 已可直接向控制面上报压力，协议和阈值还在收尾验证 |
-| Control | profile 协商 | 未完成 | 信令还没有返回服务端允许 profile |
-| Control | session auth / registry persistence | 进行中 | token 鉴权和持久 room registry 已接入，仍需继续验证部署行为 |
+| Control | profile 协商 | 已完成 | 信令返回允许的 profile，发布端在建连前应用或校验 |
+| Control | session auth / registry persistence | 已完成 | token 鉴权已接入；`MOQCAST_REGISTRY_PATH` 原子持久化并恢复 room/track catalog，不恢复失效 session |
 
 ## 代码落点
 
@@ -54,9 +54,9 @@
 |---|---|
 | [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts) | 发布端拥塞指标、状态机、delta 丢弃、动态视频 profile、Relay stats 明细展示、关键帧请求 |
 | [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、聚合和明细 stats API |
-| [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs) | 房间级 MVP WebSocket 广播，维护内存 track catalog，定向转发关键帧请求，按 room/publisher/track 聚合 Subscriber QoE 并定向生成 adaptation request |
+| [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs) | 房间级 WebSocket 广播，原子持久 room/track catalog，定向转发关键帧请求，按 room/publisher/track 聚合 Subscriber QoE 并定向生成 adaptation request |
 | [crates/moqcast-relay/src/lib.rs](../crates/moqcast-relay/src/lib.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
-| [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | `MQC1` object framing 和 stream frame decoder |
+| [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | 兼容 `MQC1` / 默认 `MQC2` object framing 和 stream frame decoder |
 
 ## 已完成
 
@@ -305,13 +305,13 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 - 当前 QoE 已由 Signaling 服务端按 room/publisher/track 做 MVP 内存聚合，`publisher.adaptation.request` 已定向给目标 Publisher。
 - 当前 Relay 队列压力已经可以直接向控制面上报 adaptation signal。
-- Signaling 已接入 session 鉴权 token，并支持持久 room registry 的 JSON 快照。
+- Signaling 已接入 session 鉴权 token，并支持通过 `MOQCAST_REGISTRY_PATH` 原子持久并恢复 room registry 的 JSON 快照（仅 room/track catalog）。
 - 发布端只做保守降级，QoE 恢复后的升级仍依赖本地稳定状态。
 
 还要继续补：
 
 - 继续验证控制面直接信号的阈值、节流和房间隔离。
-- QoE 指标补充 jitter buffer、音频播放队列、渲染掉帧。
+- QoE 已补 receive/decode/paint 阶段延迟，以及 AudioWorklet jitter buffer 的队列、underflow、丢帧指标；仍需补渲染掉帧明细与更完整的音视频同步观测。
 
 ### 4. 服务端允许 Profile 协商
 
@@ -360,15 +360,15 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 当前拥塞控制适合 MVP 和公网 Demo 验证：
 
-- 单房间、单发布者、多观看者。
+- 单节点内每 namespace 单发布者、多观看者；多个 tenant / room / publisher namespace 可并发，尚未实现跨节点 Relay mesh。
 - 低延迟优先，允许牺牲部分视频 delta。
 - 弱网时目标是防止延迟无限堆积，而不是保证画面完整性。
 - 依赖浏览器可观察指标，暂不依赖 QUIC 底层 RTT、loss、cwnd。
 
 如果要进入更接近生产的公网环境，至少需要补齐：
 
-- session 鉴权/持久 room registry，以及 Relay/控制面直接输出 adaptation signal。
-- 视频 delta datagram 或其他 partial reliability 通道。
+- Relay/控制面直接输出 adaptation signal 的公网阈值和失败路径验证。
+- 视频 delta datagram / partial reliability 通道的公网弱网验证。
 
 ## 验证状态
 

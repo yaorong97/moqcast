@@ -6,7 +6,7 @@ Web MVP 的目标是用最小闭环验证 MoqCast 主链路：Web 发布端、We
 
 - 目标浏览器：Chrome / Edge 最新版。
 - 操作系统：macOS 和 Windows 至少各验证一次。
-- 场景：单房间、单发布者、多观看者。
+- 场景：单节点内每 namespace 单发布者、多观看者；多个 namespace 可并发。
 - 视频：720p、30fps，MVP 使用 VP8 先跑通浏览器端转发和解码；默认视频码率按公网演示调到 1Mbps。
 - 音频：48kHz Opus，当前使用 one EncodedAudioChunk -> one object 的 MVP 映射。
 - 主链路：HTTPS 信令 + WebSocket 事件 + WebTransport 媒体。
@@ -67,7 +67,9 @@ delta frame: 跟随当前 group
   "group_id": 42,
   "object_id": 7,
   "sequence": 1024,
-  "timestamp_us": 123456789,
+  "capture_timestamp_us": 123456789,
+  "encode_timestamp_us": 123456999,
+  "send_timestamp_us": 123457111,
   "duration_us": 33333,
   "priority": "video_keyframe",
   "payload_kind": "encoded_video_chunk"
@@ -91,7 +93,7 @@ delta frame: 跟随当前 group
 13. 增加 Relay per-track / per-subscriber 明细 stats。已完成。
 14. 增加 `video.keyframe.request`，新观看者和解码错误可请求发布端立即出关键帧。已完成。
 15. 增加 subscriber QoE 周期上报和 MVP adaptation request。已完成。
-16. 增加 session 鉴权 token 和持久 room registry。进行中，代码已接入，待继续部署验证。
+16. 增加 session 鉴权 token 和持久 room registry。已完成；`MOQCAST_REGISTRY_PATH` 仅恢复 room/track catalog，不恢复失效 session。
 17. 增加 Relay 直接输出 adaptation signal 到控制面。进行中，代码已接入，待继续阈值和失败路径验证。
 18. 增加视频 delta WebTransport datagram / partial reliability 通道。进行中，代码已接入，待继续公网弱网验证。
 
@@ -117,10 +119,10 @@ delta frame: 跟随当前 group
 
 ## MVP 已知后续项
 
-- 音频播放当前使用 AudioDecoder + AudioBufferSourceNode 排队播放，尚未实现低延迟 AudioWorklet jitter/playout。
+- 音频播放优先使用带线性重采样的 AudioWorklet jitter buffer（40ms 起播、160ms 上限）；不支持 Worklet 的浏览器仍回退 AudioBufferSourceNode。
 - 观看端还没有独立 jitter buffer，目前依赖 WebCodecs 解码队列和关键帧等待。
-- 当前是 MoqCast 私有 `MQC1` object framing，尚未替换为真实 MOQT 控制帧。
-- 当前 Relay 为单节点、单房间、单活跃发布者模型。
+- 当前是 MoqCast 私有 `MQC1` / `MQC2` object framing，尚未替换为真实 MOQT 控制帧。
+- 当前 Relay 为单节点、每 namespace 单活跃发布者模型；可并发承载多个 tenant / room / publisher namespace，尚未形成多节点 Relay mesh。
 - 拥塞控制仍缺少服务端 profile 协商、FEC/NACK/repair、完整公网压测；动态分辨率和 audio-only profile 本阶段暂不做。
 
 ## 本地联调命令

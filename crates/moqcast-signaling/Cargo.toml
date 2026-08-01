@@ -9,14 +9,10 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-base64.workspace = true
 clap.workspace = true
-hmac.workspace = true
 moqcast-core = { path = "../moqcast-core" }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

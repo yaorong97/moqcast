@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
-use moqcast_core::{Namespace, ObjectPriority, RoomId, TrackName, UserId};
+use moqcast_core::{verify_media_token, Namespace, ObjectPriority, SessionRole, TrackName};
 use moqcast_relay::RelayCatalog;
 use moqcast_transport::{encode_stream_frame, StreamFrameDecoder};
 use std::{
@@ -64,6 +64,11 @@ struct Args {
         default_value = "https://127.0.0.1:5173"
     )]
     web_origin: String,
+
+    /// Must match `MOQCAST_MEDIA_TOKEN_SECRET` on Signaling. When set, Relay
+    /// accepts only signed, non-expired `mct1` tokens.
+    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
+    media_token_secret: Option<String>,
 }
 
 #[tokio::main]
@@ -99,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         .build();
     let endpoint = Endpoint::server(config)?;
     let state = Arc::new(RelayState::default());
+    let media_token_secret = args.media_token_secret.clone();
     tokio::spawn(run_stats_server(
         args.stats_addr,
         args.web_origin.clone(),
@@ -121,10 +127,14 @@ async fn main() -> anyhow::Result<()> {
     loop {
         let incoming_session = endpoint.accept().await;
         let state = Arc::clone(&state);
+        let media_token_secret = media_token_secret.clone();
         tokio::spawn(async move {
             match incoming_session.await {
                 Ok(request) => {
-                    let session = match SessionParams::parse(request.path()) {
+                    let session = match SessionParams::parse(
+                        request.path(),
+                        media_token_secret.as_deref(),
+                    ) {
                         Ok(session) => session,
                         Err(error) => {
                             warn!(%error, path = request.path(), "rejecting WebTransport session");
@@ -148,21 +158,15 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum MediaTokenRole {
-    Publisher,
-    Subscriber,
-}
-
 #[derive(Debug)]
 struct SessionParams {
-    token: DevMediaToken,
+    token: VerifiedMediaToken,
     track: Option<TrackName>,
 }
 
 #[derive(Debug, Clone)]
-struct DevMediaToken {
-    role: MediaTokenRole,
+struct VerifiedMediaToken {
+    role: SessionRole,
     namespace: Namespace,
 }
 
@@ -171,7 +175,9 @@ struct RelayState {
     catalog: Mutex<RelayCatalog>,
     subscribers: Mutex<HashMap<u64, SubscriberHandle>>,
     next_subscriber_id: Mutex<u64>,
-    publisher_active: Mutex<bool>,
+    /// A namespace may have one active publisher. Different rooms and
+    /// publishers are independent and can ingest concurrently.
+    active_publisher_namespaces: Mutex<std::collections::HashSet<String>>,
     stats: Mutex<RelayStats>,
 }
 
@@ -212,6 +218,7 @@ struct RelayTrackStats {
 #[derive(Clone)]
 struct SubscriberHandle {
     queue: Arc<SubscriberQueue>,
+    namespace: Namespace,
     track: Option<TrackName>,
     connected_at: Instant,
 }
@@ -425,6 +432,7 @@ struct RelayStatsResponse {
 #[derive(serde::Serialize)]
 struct SubscriberStatsResponse {
     subscriber_id: u64,
+    namespace: String,
     track: String,
     connected_seconds: u64,
     queued_objects: usize,
@@ -482,6 +490,7 @@ async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsR
         let snapshot = subscriber.queue.snapshot().await;
         subscriber_stats.push(SubscriberStatsResponse {
             subscriber_id,
+            namespace: subscriber.namespace.as_moq_path(),
             track: subscriber
                 .track
                 .as_ref()
@@ -525,22 +534,27 @@ async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsR
 }
 
 impl SessionParams {
-    fn parse(path: &str) -> anyhow::Result<Self> {
+    fn parse(path: &str, token_secret: Option<&str>) -> anyhow::Result<Self> {
         let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
         let params = query_params(query);
         let token = params
             .get("token")
             .ok_or_else(|| anyhow::anyhow!("missing media token"))?;
-        let token = parse_dev_token(token)?;
+        let claims = verify_media_token(token, token_secret)
+            .map_err(|error| anyhow::anyhow!("media token rejected: {error}"))?;
+        let token = VerifiedMediaToken {
+            role: claims.role,
+            namespace: claims.namespace(),
+        };
 
         if params.get("role").map(String::as_str) == Some("subscriber") {
-            if !matches!(token.role, MediaTokenRole::Subscriber) {
+            if !matches!(token.role, SessionRole::Subscriber) {
                 return Err(anyhow::anyhow!(
                     "subscriber connection requires subscriber token"
                 ));
             }
         } else {
-            if !matches!(token.role, MediaTokenRole::Publisher) {
+            if !matches!(token.role, SessionRole::Publisher) {
                 return Err(anyhow::anyhow!(
                     "publisher connection requires publisher token"
                 ));
@@ -564,55 +578,6 @@ fn query_params(query: &str) -> HashMap<String, String> {
             Some((percent_decode(key), percent_decode(value)))
         })
         .collect()
-}
-
-fn parse_dev_token(token: &str) -> anyhow::Result<DevMediaToken> {
-    let body = token
-        .strip_prefix("mcdev.")
-        .ok_or_else(|| anyhow::anyhow!("invalid dev media token prefix"))?;
-    let fields = body
-        .split(';')
-        .filter_map(|part| {
-            let (key, value) = part.split_once('=')?;
-            Some((key, value))
-        })
-        .collect::<HashMap<_, _>>();
-
-    let role = match fields.get("role").copied() {
-        Some("publisher") => MediaTokenRole::Publisher,
-        Some("subscriber") => MediaTokenRole::Subscriber,
-        Some(role) => return Err(anyhow::anyhow!("invalid dev token role: {role}")),
-        None => return Err(anyhow::anyhow!("missing dev token role")),
-    };
-    let tenant_id = fields
-        .get("tenant")
-        .ok_or_else(|| anyhow::anyhow!("missing dev token tenant"))?;
-    let room_id = fields
-        .get("room")
-        .ok_or_else(|| anyhow::anyhow!("missing dev token room"))?;
-    let publisher_id = fields
-        .get("publisher")
-        .ok_or_else(|| anyhow::anyhow!("missing dev token publisher"))?;
-    let session_id = fields
-        .get("session")
-        .ok_or_else(|| anyhow::anyhow!("missing dev token session"))?;
-
-    if tenant_id.is_empty()
-        || room_id.is_empty()
-        || publisher_id.is_empty()
-        || session_id.is_empty()
-    {
-        return Err(anyhow::anyhow!("dev token contains empty required field"));
-    }
-
-    Ok(DevMediaToken {
-        role,
-        namespace: Namespace {
-            tenant_id: (*tenant_id).to_string(),
-            room_id: RoomId((*room_id).to_string()),
-            publisher_id: UserId((*publisher_id).to_string()),
-        },
-    })
 }
 
 fn percent_decode(input: &str) -> String {
@@ -642,7 +607,7 @@ async fn handle_connection(
     state: Arc<RelayState>,
     session: SessionParams,
 ) -> anyhow::Result<()> {
-    if matches!(session.token.role, MediaTokenRole::Subscriber) {
+    if matches!(session.token.role, SessionRole::Subscriber) {
         return handle_subscriber(connection, state, session.token.namespace, session.track).await;
     }
 
@@ -651,10 +616,10 @@ async fn handle_connection(
         let mut stats = state.stats.lock().await;
         stats.publisher_connections += 1;
     }
-    if !try_acquire_publisher(&state).await {
-        warn!("rejecting publisher because MVP relay already has an active publisher");
+    if !try_acquire_publisher(&state, &namespace).await {
+        warn!(namespace = %namespace.as_moq_path(), "rejecting duplicate publisher for namespace");
         return Err(anyhow::anyhow!(
-            "MVP relay already has an active publisher connection"
+            "relay already has an active publisher for this namespace"
         ));
     }
 
@@ -671,18 +636,25 @@ async fn handle_connection(
         stats.active_publishers = stats.active_publishers.saturating_sub(1);
     }
     let cleared = state.catalog.lock().await.clear_namespace(&namespace);
-    *state.publisher_active.lock().await = false;
-    info!(cleared, "publisher disconnected; cleared replay groups");
+    release_publisher(&state, &namespace).await;
+    info!(namespace = %namespace.as_moq_path(), cleared, "publisher disconnected; cleared replay groups");
     result
 }
 
-async fn try_acquire_publisher(state: &RelayState) -> bool {
-    let mut active = state.publisher_active.lock().await;
-    if *active {
-        return false;
-    }
-    *active = true;
-    true
+async fn try_acquire_publisher(state: &RelayState, namespace: &Namespace) -> bool {
+    state
+        .active_publisher_namespaces
+        .lock()
+        .await
+        .insert(namespace.as_moq_path())
+}
+
+async fn release_publisher(state: &RelayState, namespace: &Namespace) {
+    state
+        .active_publisher_namespaces
+        .lock()
+        .await
+        .remove(&namespace.as_moq_path());
 }
 
 async fn handle_publisher_connection(
@@ -719,6 +691,7 @@ async fn handle_subscriber(
         subscriber_id,
         SubscriberHandle {
             queue: Arc::clone(&queue),
+            namespace: namespace.clone(),
             track: track.clone(),
             connected_at: Instant::now(),
         },
@@ -821,6 +794,7 @@ async fn handle_publisher_stream(
             .await;
             broadcast_frame(
                 &state,
+                &namespace,
                 decoded.object.header.track,
                 decoded.object.header.priority,
                 decoded.frame,
@@ -879,6 +853,7 @@ async fn record_track_ingest(state: &Arc<RelayState>, track: &TrackName, bytes: 
 
 async fn broadcast_frame(
     state: &Arc<RelayState>,
+    namespace: &Namespace,
     track: TrackName,
     priority: ObjectPriority,
     frame: Vec<u8>,
@@ -892,6 +867,9 @@ async fn broadcast_frame(
     let mut disconnects = Vec::new();
 
     for (subscriber_id, subscriber) in subscribers {
+        if subscriber.namespace != *namespace {
+            continue;
+        }
         if subscriber
             .track
             .as_ref()
@@ -998,15 +976,22 @@ async fn load_or_generate_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moqcast_core::{dev_media_token, sign_media_token, MediaTokenClaims};
+    use uuid::Uuid;
 
     #[test]
     fn parses_dev_media_token_fields() {
-        let token = parse_dev_token(
-            "mcdev.role=publisher;tenant=demo;room=live_123;publisher=web_pub;session=abc",
-        )
-        .expect("parse token");
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: moqcast_core::RoomId("live_123".to_string()),
+            publisher_id: moqcast_core::UserId("web_pub".to_string()),
+        };
+        let raw_token = dev_media_token(Uuid::new_v4(), SessionRole::Publisher, &namespace);
+        let token = SessionParams::parse(&format!("/moq?token={raw_token}"), None)
+            .expect("parse token")
+            .token;
 
-        assert!(matches!(token.role, MediaTokenRole::Publisher));
+        assert!(matches!(token.role, SessionRole::Publisher));
         assert_eq!(token.namespace.tenant_id, "demo");
         assert_eq!(token.namespace.room_id.0, "live_123");
         assert_eq!(token.namespace.publisher_id.0, "web_pub");
@@ -1015,10 +1000,97 @@ mod tests {
     #[test]
     fn rejects_role_mismatch_between_url_and_token() {
         let error = SessionParams::parse(
-            "/moq?role=subscriber&token=mcdev.role=publisher;tenant=demo;room=live_123;publisher=web_pub;session=abc",
+            "/moq?role=subscriber&token=mcdev.role=publisher;tenant=demo;room=live_123;publisher=web_pub;session=00000000-0000-0000-0000-000000000000",
+            None,
         )
         .expect_err("reject role mismatch");
 
         assert!(error.to_string().contains("subscriber token"));
+    }
+
+    #[test]
+    fn signed_token_requires_matching_relay_secret() {
+        let raw_token = sign_media_token(
+            &MediaTokenClaims {
+                session_id: Uuid::new_v4(),
+                role: SessionRole::Publisher,
+                tenant_id: "demo".to_string(),
+                room_id: "live_123".to_string(),
+                publisher_id: "web_pub".to_string(),
+                exp: u64::MAX,
+            },
+            "shared-secret",
+        )
+        .expect("sign token");
+
+        assert!(
+            SessionParams::parse(&format!("/moq?token={raw_token}"), Some("shared-secret")).is_ok()
+        );
+        assert!(
+            SessionParams::parse(&format!("/moq?token={raw_token}"), Some("wrong-secret")).is_err()
+        );
+    }
+
+    fn namespace(room_id: &str, publisher_id: &str) -> Namespace {
+        Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: moqcast_core::RoomId(room_id.to_string()),
+            publisher_id: moqcast_core::UserId(publisher_id.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn publisher_lock_is_scoped_to_namespace() {
+        let state = RelayState::default();
+        let first = namespace("room-a", "publisher-a");
+        let other_room = namespace("room-b", "publisher-a");
+        let duplicate = namespace("room-a", "publisher-a");
+
+        assert!(try_acquire_publisher(&state, &first).await);
+        assert!(try_acquire_publisher(&state, &other_room).await);
+        assert!(!try_acquire_publisher(&state, &duplicate).await);
+        release_publisher(&state, &first).await;
+        assert!(try_acquire_publisher(&state, &duplicate).await);
+    }
+
+    #[tokio::test]
+    async fn fanout_is_isolated_by_namespace() {
+        let state = Arc::new(RelayState::default());
+        let first_namespace = namespace("room-a", "publisher-a");
+        let other_namespace = namespace("room-b", "publisher-b");
+        let first_queue = Arc::new(SubscriberQueue::new());
+        let other_queue = Arc::new(SubscriberQueue::new());
+        state.subscribers.lock().await.extend([
+            (
+                1,
+                SubscriberHandle {
+                    queue: Arc::clone(&first_queue),
+                    namespace: first_namespace.clone(),
+                    track: None,
+                    connected_at: Instant::now(),
+                },
+            ),
+            (
+                2,
+                SubscriberHandle {
+                    queue: Arc::clone(&other_queue),
+                    namespace: other_namespace,
+                    track: None,
+                    connected_at: Instant::now(),
+                },
+            ),
+        ]);
+
+        broadcast_frame(
+            &state,
+            &first_namespace,
+            TrackName("camera/main/video".to_string()),
+            ObjectPriority::VideoDelta,
+            vec![1, 2, 3],
+        )
+        .await;
+
+        assert!(first_queue.try_pop().await.is_some());
+        assert!(other_queue.try_pop().await.is_none());
     }
 }

@@ -13,7 +13,8 @@ mod linux {
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
     use moqcast_client::{
-        media_object, NativeClient, NativeClientConfig, Publisher, SessionRequest, SignalingSocket,
+        media_object, video_profile_is_allowed, NativeClient, NativeClientConfig, Publisher,
+        SessionRequest, SignalingSocket,
     };
     use moqcast_core::{
         AudioCodecCapability, ClientCapabilities, ObjectPriority, PayloadKind, SessionRole,
@@ -148,6 +149,17 @@ mod linux {
                 capabilities: capabilities(&config)?,
             })
             .await?;
+        let requested_video_profile = video_capability(&config);
+        if !video_profile_is_allowed(&session, &requested_video_profile) {
+            bail!(
+                "signaling server does not allow configured video profile {} {}x{}@{}fps {}bps",
+                requested_video_profile.codec,
+                requested_video_profile.width,
+                requested_video_profile.height,
+                requested_video_profile.fps,
+                requested_video_profile.bitrate_bps,
+            );
+        }
         let publisher = client.connect_publisher(&session).await?;
         let mut signaling = client
             .connect_signaling(&session, SessionRole::Publisher)
@@ -393,16 +405,20 @@ mod linux {
             transports: vec!["webtransport".to_string()],
             moq_draft: "draft-18".to_string(),
             object_formats: vec!["encoded-frame".to_string()],
-            video_codecs: vec![VideoCodecCapability {
-                codec: normalized_video_codec(&config.video.encoding),
-                width: config.video.encoding.width,
-                height: config.video.encoding.height,
-                fps: config.video.encoding.fps,
-                bitrate_bps: config.video.encoding.bitrate_bps,
-            }],
+            video_codecs: vec![video_capability(config)],
             audio_codecs,
             tracks,
         })
+    }
+
+    fn video_capability(config: &PublishConfig) -> VideoCodecCapability {
+        VideoCodecCapability {
+            codec: normalized_video_codec(&config.video.encoding),
+            width: config.video.encoding.width,
+            height: config.video.encoding.height,
+            fps: config.video.encoding.fps,
+            bitrate_bps: config.video.encoding.bitrate_bps,
+        }
     }
 
     async fn announce_tracks(

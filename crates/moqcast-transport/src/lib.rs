@@ -1,13 +1,16 @@
 //! Transport abstraction boundary for MOQT over WebTransport/QUIC.
 
 use moqcast_core::{
-    MediaObjectHeader, Namespace, ObjectPriority, PayloadKind, TrackDescriptor, TrackName,
+    MediaObjectHeader, MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, TrackDescriptor,
+    TrackName,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const WIRE_MAGIC: &[u8; 4] = b"MQC1";
-const FIXED_HEADER_LEN: usize = 4 + 1 + 1 + 2 + 8 + 8 + 8 + 8 + 8 + 4 + 4;
+const WIRE_MAGIC_V1: &[u8; 4] = b"MQC1";
+const WIRE_MAGIC_V2: &[u8; 4] = b"MQC2";
+const FIXED_HEADER_LEN_V1: usize = 4 + 1 + 1 + 2 + 8 + 8 + 8 + 8 + 8 + 4 + 4;
+const FIXED_HEADER_LEN_V2: usize = FIXED_HEADER_LEN_V1 + 16;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -77,6 +80,13 @@ impl MediaObject {
     }
 
     pub fn encode_wire(&self) -> Result<Vec<u8>, TransportError> {
+        self.encode_wire_v2()
+    }
+
+    /// Encodes `MQC2`, which extends the legacy object header with capture
+    /// and encode timestamps. The existing timestamp position is the send
+    /// timestamp, so older observability code can still reason about it.
+    pub fn encode_wire_v2(&self) -> Result<Vec<u8>, TransportError> {
         let track = self.header.track.0.as_bytes();
         if track.len() > u16::MAX as usize {
             return Err(TransportError::TrackNameTooLarge(track.len()));
@@ -85,15 +95,45 @@ impl MediaObject {
             return Err(TransportError::PayloadTooLarge(self.payload.len()));
         }
 
-        let mut output = Vec::with_capacity(FIXED_HEADER_LEN + track.len() + self.payload.len());
-        output.extend_from_slice(WIRE_MAGIC);
+        let mut output = Vec::with_capacity(FIXED_HEADER_LEN_V2 + track.len() + self.payload.len());
+        output.extend_from_slice(WIRE_MAGIC_V2);
         output.push(priority_to_wire(self.header.priority));
         output.push(payload_kind_to_wire(self.header.payload_kind));
         output.extend_from_slice(&(track.len() as u16).to_be_bytes());
         output.extend_from_slice(&self.header.group_id.to_be_bytes());
         output.extend_from_slice(&self.header.object_id.to_be_bytes());
         output.extend_from_slice(&self.header.sequence.to_be_bytes());
-        output.extend_from_slice(&self.header.timestamp_us.to_be_bytes());
+        output.extend_from_slice(&self.header.timing.send_timestamp_us.to_be_bytes());
+        output.extend_from_slice(&self.header.duration_us.unwrap_or(u64::MAX).to_be_bytes());
+        output.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
+        output.extend_from_slice(&0_u32.to_be_bytes());
+        output.extend_from_slice(&self.header.timing.capture_timestamp_us.to_be_bytes());
+        output.extend_from_slice(&self.header.timing.encode_timestamp_us.to_be_bytes());
+        output.extend_from_slice(track);
+        output.extend_from_slice(&self.payload);
+        Ok(output)
+    }
+
+    /// Encodes legacy `MQC1` for a peer that has not upgraded yet. `MQC1`
+    /// uses the send timestamp for all lifecycle stages when decoded.
+    pub fn encode_wire_v1(&self) -> Result<Vec<u8>, TransportError> {
+        let track = self.header.track.0.as_bytes();
+        if track.len() > u16::MAX as usize {
+            return Err(TransportError::TrackNameTooLarge(track.len()));
+        }
+        if self.payload.len() > u32::MAX as usize {
+            return Err(TransportError::PayloadTooLarge(self.payload.len()));
+        }
+
+        let mut output = Vec::with_capacity(FIXED_HEADER_LEN_V1 + track.len() + self.payload.len());
+        output.extend_from_slice(WIRE_MAGIC_V1);
+        output.push(priority_to_wire(self.header.priority));
+        output.push(payload_kind_to_wire(self.header.payload_kind));
+        output.extend_from_slice(&(track.len() as u16).to_be_bytes());
+        output.extend_from_slice(&self.header.group_id.to_be_bytes());
+        output.extend_from_slice(&self.header.object_id.to_be_bytes());
+        output.extend_from_slice(&self.header.sequence.to_be_bytes());
+        output.extend_from_slice(&self.header.timing.send_timestamp_us.to_be_bytes());
         output.extend_from_slice(&self.header.duration_us.unwrap_or(u64::MAX).to_be_bytes());
         output.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         output.extend_from_slice(&0_u32.to_be_bytes());
@@ -105,11 +145,15 @@ impl MediaObject {
     pub fn decode_wire(input: &[u8]) -> Result<Self, TransportError> {
         let mut cursor = Cursor::new(input);
         let magic = cursor.take(4)?;
-        if magic != WIRE_MAGIC {
+        let fixed_header_len = if magic == WIRE_MAGIC_V1 {
+            FIXED_HEADER_LEN_V1
+        } else if magic == WIRE_MAGIC_V2 {
+            FIXED_HEADER_LEN_V2
+        } else {
             return Err(TransportError::InvalidWireFormat(
-                "missing MQC1 magic".to_string(),
+                "missing MQC1 or MQC2 magic".to_string(),
             ));
-        }
+        };
 
         let priority = wire_to_priority(cursor.u8()?)?;
         let payload_kind = wire_to_payload_kind(cursor.u8()?)?;
@@ -117,12 +161,21 @@ impl MediaObject {
         let group_id = cursor.u64()?;
         let object_id = cursor.u64()?;
         let sequence = cursor.u64()?;
-        let timestamp_us = cursor.u64()?;
+        let send_timestamp_us = cursor.u64()?;
         let duration = cursor.u64()?;
         let payload_len = cursor.u32()? as usize;
         let _reserved = cursor.u32()?;
+        let timing = if magic == WIRE_MAGIC_V2 {
+            MediaObjectTiming {
+                capture_timestamp_us: cursor.u64()?,
+                encode_timestamp_us: cursor.u64()?,
+                send_timestamp_us,
+            }
+        } else {
+            MediaObjectTiming::legacy(send_timestamp_us)
+        };
 
-        let expected_len = FIXED_HEADER_LEN + track_len + payload_len;
+        let expected_len = fixed_header_len + track_len + payload_len;
         if input.len() != expected_len {
             return Err(TransportError::InvalidWireFormat(format!(
                 "length mismatch: expected {expected_len}, got {}",
@@ -140,7 +193,7 @@ impl MediaObject {
                 group_id,
                 object_id,
                 sequence,
-                timestamp_us,
+                timing,
                 duration_us: (duration != u64::MAX).then_some(duration),
                 priority,
                 payload_kind,
@@ -315,7 +368,11 @@ mod tests {
                 group_id: 7,
                 object_id: 3,
                 sequence: 99,
-                timestamp_us: 123_456,
+                timing: MediaObjectTiming {
+                    capture_timestamp_us: 120_000,
+                    encode_timestamp_us: 123_000,
+                    send_timestamp_us: 123_456,
+                },
                 duration_us: Some(33_333),
                 priority: ObjectPriority::VideoKeyframe,
                 payload_kind: PayloadKind::EncodedVideoChunk,
@@ -336,7 +393,7 @@ mod tests {
                 group_id: 1,
                 object_id: 2,
                 sequence: 3,
-                timestamp_us: 4,
+                timing: MediaObjectTiming::legacy(4),
                 duration_us: None,
                 priority: ObjectPriority::VideoDelta,
                 payload_kind: PayloadKind::EncodedVideoChunk,
@@ -365,7 +422,7 @@ mod tests {
                 group_id: 1,
                 object_id: 0,
                 sequence: 1,
-                timestamp_us: 4,
+                timing: MediaObjectTiming::legacy(4),
                 duration_us: Some(33_333),
                 priority: ObjectPriority::VideoKeyframe,
                 payload_kind: PayloadKind::EncodedVideoChunk,
@@ -381,5 +438,30 @@ mod tests {
         assert_eq!(decoded[0].object, object);
         assert_eq!(decoded[0].frame, frame);
         assert_eq!(decoder.buffered_len(), 0);
+    }
+
+    #[test]
+    fn legacy_wire_decodes_with_legacy_timing() {
+        let object = MediaObject {
+            header: MediaObjectHeader {
+                track: TrackName("camera/main/video".to_string()),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timing: MediaObjectTiming {
+                    capture_timestamp_us: 1,
+                    encode_timestamp_us: 2,
+                    send_timestamp_us: 3,
+                },
+                duration_us: Some(33_333),
+                priority: ObjectPriority::VideoKeyframe,
+                payload_kind: PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1],
+        };
+
+        let decoded = MediaObject::decode_wire(&object.encode_wire_v1().expect("encode v1"))
+            .expect("decode v1");
+        assert_eq!(decoded.header.timing, MediaObjectTiming::legacy(3));
     }
 }

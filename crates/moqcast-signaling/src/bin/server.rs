@@ -3,18 +3,23 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{HeaderValue, Method},
+    http::{header::AUTHORIZATION, HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     routing::{delete, get, post},
     Json, Router,
 };
 use clap::Parser;
-use moqcast_core::{CreateSessionRequest, CreateSessionResponse, SessionRole};
-use moqcast_signaling::SessionService;
+use moqcast_core::{
+    verify_media_token, CreateSessionRequest, CreateSessionResponse, MediaTokenClaims, SessionRole,
+};
+use moqcast_signaling::{SessionService, VideoProfilePolicy};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fs,
+    io::Write,
     net::SocketAddr,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -48,6 +53,26 @@ struct Args {
     #[arg(long, env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS", default_value_t = 3600)]
     media_token_ttl_seconds: u64,
 
+    /// Optional maximum dimensions and encoder rate offered to publisher
+    /// sessions. These are control-plane limits, not Relay bandwidth limits.
+    #[arg(long, env = "MOQCAST_MAX_VIDEO_WIDTH")]
+    max_video_width: Option<u32>,
+
+    #[arg(long, env = "MOQCAST_MAX_VIDEO_HEIGHT")]
+    max_video_height: Option<u32>,
+
+    #[arg(long, env = "MOQCAST_MAX_VIDEO_FPS")]
+    max_video_fps: Option<u32>,
+
+    #[arg(long, env = "MOQCAST_MAX_VIDEO_BITRATE_BPS")]
+    max_video_bitrate_bps: Option<u32>,
+
+    /// Optional JSON snapshot for the room and track catalog. Active sessions
+    /// are deliberately not restored because their WebSocket connections no
+    /// longer exist after a process restart.
+    #[arg(long, env = "MOQCAST_REGISTRY_PATH")]
+    registry_path: Option<PathBuf>,
+
     #[arg(
         long,
         env = "MOQCAST_WEB_ORIGIN",
@@ -62,6 +87,7 @@ struct AppState {
     sessions: Arc<Mutex<SessionRegistry>>,
     events: broadcast::Sender<SignalingEnvelope>,
     rooms: Arc<Mutex<RoomRegistry>>,
+    registry_store: Option<Arc<RegistryStore>>,
     qoe_controller: Arc<Mutex<QoeController>>,
 }
 
@@ -111,6 +137,12 @@ struct SubscriberQoeReport {
     decode_fps: f64,
     paint_fps: f64,
     latency_ms: Option<u64>,
+    receive_latency_ms: Option<u64>,
+    decode_latency_ms: Option<u64>,
+    paint_latency_ms: Option<u64>,
+    audio_playout_queue_ms: Option<u64>,
+    audio_jitter_underflow_frames: Option<u64>,
+    audio_jitter_dropped_frames: Option<u64>,
     decode_errors: u64,
     waiting_for_keyframe: bool,
     relay_track_dropped_delta: Option<u64>,
@@ -140,7 +172,7 @@ struct SignalingEnvelope {
     text: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 struct RoomKey {
     tenant_id: String,
     room_id: String,
@@ -148,11 +180,8 @@ struct RoomKey {
 
 #[derive(Debug, Deserialize)]
 struct WsQuery {
-    tenant_id: Option<String>,
-    room_id: Option<String>,
-    publisher_id: Option<String>,
-    role: Option<String>,
     session_id: Option<String>,
+    token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -176,14 +205,33 @@ struct SessionRegistry {
     sessions: HashMap<Uuid, SessionRecord>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct RoomRegistry {
     rooms: HashMap<RoomKey, RoomState>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct RoomState {
     tracks: HashMap<String, TrackCatalogEntry>,
+}
+
+const REGISTRY_SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RegistrySnapshot {
+    version: u32,
+    rooms: Vec<PersistedRoom>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PersistedRoom {
+    key: RoomKey,
+    state: RoomState,
+}
+
+struct RegistryStore {
+    path: PathBuf,
+    write_lock: Mutex<()>,
 }
 
 #[derive(Serialize)]
@@ -259,7 +307,7 @@ impl SessionRegistry {
                     room_id: request.room_id.0.clone(),
                 },
                 role: request.role,
-                publisher_id: request.user_id.0.clone(),
+                publisher_id: response.namespace.publisher_id.0.clone(),
             },
         );
     }
@@ -337,6 +385,131 @@ impl RoomRegistry {
     }
 }
 
+impl RegistrySnapshot {
+    fn from_registry(registry: &RoomRegistry) -> Self {
+        let mut rooms = registry
+            .rooms
+            .iter()
+            .map(|(key, state)| PersistedRoom {
+                key: key.clone(),
+                state: state.clone(),
+            })
+            .collect::<Vec<_>>();
+        rooms.sort_by(|left, right| {
+            (&left.key.tenant_id, &left.key.room_id)
+                .cmp(&(&right.key.tenant_id, &right.key.room_id))
+        });
+        Self {
+            version: REGISTRY_SNAPSHOT_VERSION,
+            rooms,
+        }
+    }
+
+    fn into_registry(self) -> anyhow::Result<RoomRegistry> {
+        if self.version != REGISTRY_SNAPSHOT_VERSION {
+            anyhow::bail!(
+                "unsupported registry snapshot version {}; expected {}",
+                self.version,
+                REGISTRY_SNAPSHOT_VERSION
+            );
+        }
+        Ok(RoomRegistry {
+            rooms: self
+                .rooms
+                .into_iter()
+                .map(|room| (room.key, room.state))
+                .collect(),
+        })
+    }
+}
+
+impl RegistryStore {
+    fn load(path: &FsPath) -> RoomRegistry {
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                info!(path = %path.display(), "room registry snapshot does not exist; starting empty");
+                return RoomRegistry::default();
+            }
+            Err(error) => {
+                warn!(path = %path.display(), %error, "could not read room registry snapshot; starting empty");
+                return RoomRegistry::default();
+            }
+        };
+        match serde_json::from_str::<RegistrySnapshot>(&contents)
+            .map_err(anyhow::Error::from)
+            .and_then(RegistrySnapshot::into_registry)
+        {
+            Ok(registry) => {
+                let room_count = registry.rooms.len();
+                let track_count = registry
+                    .rooms
+                    .values()
+                    .map(|room| room.tracks.len())
+                    .sum::<usize>();
+                info!(path = %path.display(), room_count, track_count, "restored room registry snapshot");
+                registry
+            }
+            Err(error) => {
+                warn!(path = %path.display(), %error, "invalid room registry snapshot; starting empty");
+                RoomRegistry::default()
+            }
+        }
+    }
+
+    fn persist(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("room registry write lock poisoned"))?;
+        self.persist_locked(registry)
+    }
+
+    fn persist_locked(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
+        let snapshot = RegistrySnapshot::from_registry(registry);
+        let encoded = serde_json::to_vec_pretty(&snapshot)?;
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let temporary_path = self.path.with_extension("json.tmp");
+        let mut file = fs::File::create(&temporary_path)?;
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(&temporary_path, &self.path)?;
+        Ok(())
+    }
+}
+
+fn persist_room_registry(state: &AppState) {
+    let Some(store) = state.registry_store.as_ref() else {
+        return;
+    };
+    let write_guard = match store.write_lock.lock() {
+        Ok(write_guard) => write_guard,
+        Err(_) => {
+            warn!("room registry write lock poisoned; skipping snapshot write");
+            return;
+        }
+    };
+    let snapshot = match state.rooms.lock() {
+        Ok(registry) => registry.clone(),
+        Err(_) => {
+            warn!("room registry lock poisoned; skipping snapshot write");
+            return;
+        }
+    };
+    if let Err(error) = store.persist_locked(&snapshot) {
+        warn!(path = %store.path.display(), %error, "could not persist room registry snapshot");
+    }
+    drop(write_guard);
+}
+
 fn track_key(track: &TrackCatalogEntry) -> String {
     format!(
         "{}/{}/{}/{}",
@@ -363,16 +536,36 @@ async fn main() -> anyhow::Result<()> {
         .filter(|value| !value.trim().is_empty())
         .map(parse_certificate_hash)
         .transpose()?;
+    let registry_store = args.registry_path.map(|path| {
+        let registry = RegistryStore::load(&path);
+        (
+            Arc::new(RegistryStore {
+                path,
+                write_lock: Mutex::new(()),
+            }),
+            registry,
+        )
+    });
+    let (registry_store, rooms) = registry_store
+        .map(|(store, rooms)| (Some(store), rooms))
+        .unwrap_or_else(|| (None, RoomRegistry::default()));
     let state = AppState {
         session_service: Arc::new(SessionService {
             media_endpoint: args.media_endpoint,
             media_certificate_hash,
             token_secret: args.media_token_secret,
             token_ttl_seconds: args.media_token_ttl_seconds,
+            max_video_profile: VideoProfilePolicy {
+                max_width: args.max_video_width,
+                max_height: args.max_video_height,
+                max_fps: args.max_video_fps,
+                max_bitrate_bps: args.max_video_bitrate_bps,
+            },
         }),
         sessions: Arc::new(Mutex::new(SessionRegistry::default())),
         events: broadcast::channel(256).0,
-        rooms: Arc::new(Mutex::new(RoomRegistry::default())),
+        rooms: Arc::new(Mutex::new(rooms)),
+        registry_store,
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
     };
 
@@ -472,57 +665,43 @@ async fn create_session(
 async fn delete_session(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
-) -> impl IntoResponse {
-    let record = state
+    headers: HeaderMap,
+) -> Result<&'static str, StatusCode> {
+    let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let claims =
+        verified_session_claims(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?;
+    if let Some(record) = state
         .sessions
         .lock()
         .ok()
-        .and_then(|sessions| sessions.get(&session_id));
-    if let Some(record) = record {
+        .and_then(|sessions| sessions.get(&session_id))
+    {
+        if !claims_match_session_record(&claims, &record) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
         finalize_session_record(&state, &record);
     }
-    "ok"
+    Ok("ok")
 }
 
 async fn ws_handler(
     State(state): State<AppState>,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, StatusCode> {
     let session_id = query
         .session_id
         .as_deref()
-        .and_then(|session_id| Uuid::parse_str(session_id).ok());
-    let session_record = session_id.and_then(|session_id| {
-        state
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|sessions| sessions.get(&session_id))
-    });
-    let room = session_record
-        .as_ref()
-        .map(|record| record.room.clone())
-        .unwrap_or_else(|| RoomKey {
-            tenant_id: query.tenant_id.unwrap_or_else(|| "demo".to_string()),
-            room_id: query.room_id.unwrap_or_else(|| "live_123".to_string()),
-        });
+        .and_then(|session_id| Uuid::parse_str(session_id).ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = query.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
+    let session_record =
+        authorized_session(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?;
     let connection = ConnectionInfo {
-        room,
-        role: query.role.or_else(|| {
-            session_record
-                .as_ref()
-                .map(|record| role_name(record.role).to_string())
-        }),
-        publisher_id: query.publisher_id.or_else(|| {
-            session_record
-                .as_ref()
-                .map(|record| record.publisher_id.clone())
-        }),
-        session_id: session_record
-            .as_ref()
-            .map(|record| record.session_id.to_string())
-            .or(query.session_id),
+        room: session_record.room.clone(),
+        role: Some(role_name(session_record.role).to_string()),
+        publisher_id: Some(session_record.publisher_id.clone()),
+        session_id: Some(session_record.session_id.to_string()),
     };
     info!(
         tenant_id = %connection.room.tenant_id,
@@ -532,7 +711,38 @@ async fn ws_handler(
         session_id = connection.session_id.as_deref().unwrap_or("unknown"),
         "signaling websocket upgrade"
     );
-    ws.on_upgrade(|socket| handle_socket(socket, state, connection))
+    Ok(ws.on_upgrade(|socket| handle_socket(socket, state, connection)))
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .filter(|token| !token.is_empty())
+}
+
+fn authorized_session(state: &AppState, session_id: Uuid, token: &str) -> Option<SessionRecord> {
+    let claims = verified_session_claims(state, session_id, token)?;
+    let record = state.sessions.lock().ok()?.get(&session_id)?;
+    claims_match_session_record(&claims, &record).then_some(record)
+}
+
+fn verified_session_claims(
+    state: &AppState,
+    session_id: Uuid,
+    token: &str,
+) -> Option<MediaTokenClaims> {
+    let claims = verify_media_token(token, state.session_service.token_secret.as_deref()).ok()?;
+    (claims.session_id == session_id).then_some(claims)
+}
+
+fn claims_match_session_record(claims: &MediaTokenClaims, record: &SessionRecord) -> bool {
+    claims.role == record.role
+        && claims.tenant_id == record.room.tenant_id
+        && claims.room_id == record.room.room_id
+        && claims.publisher_id == record.publisher_id
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, connection: ConnectionInfo) {
@@ -553,23 +763,28 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         info!(%text, "received signaling ws message");
-                        observe_room_event(&text, &connection.room, &state.rooms);
                         let adaptation = adaptation_request_for(
                             &text,
-                            &connection.room,
+                            &connection,
                             &state.rooms,
                             &state.qoe_controller,
                         );
-                        let target_publisher_id = target_publisher_for_event(
-                            &text,
-                            &connection.room,
-                            &state.rooms,
-                        );
-                        let _ = events.send(SignalingEnvelope {
-                            room: connection.room.clone(),
-                            target_publisher_id,
-                            text,
-                        });
+                        if observe_room_event(&text, &connection, &state.rooms) {
+                            persist_room_registry(&state);
+                            let _ = events.send(SignalingEnvelope {
+                                room: connection.room.clone(),
+                                target_publisher_id: None,
+                                text,
+                            });
+                        } else if let Some(target_publisher_id) =
+                            target_publisher_for_event(&text, &connection, &state.rooms)
+                        {
+                            let _ = events.send(SignalingEnvelope {
+                                room: connection.room.clone(),
+                                target_publisher_id: Some(target_publisher_id),
+                                text,
+                            });
+                        }
                         if let Some(adaptation) = adaptation {
                             let _ = events.send(SignalingEnvelope {
                                 room: connection.room.clone(),
@@ -651,6 +866,10 @@ fn finalize_socket(state: &AppState, connection: &ConnectionInfo) {
         .map(|mut registry| registry.remove_publisher_tracks(&connection.room, publisher_id))
         .unwrap_or_default();
 
+    if !removed_tracks.is_empty() {
+        persist_room_registry(state);
+    }
+
     for track in removed_tracks {
         let text = serde_json::to_string(&TrackUnpublishedEvent {
             event_type: "track.unpublished",
@@ -703,9 +922,6 @@ fn remove_session_by_connection(
 }
 
 fn finalize_session_record(state: &AppState, record: &SessionRecord) {
-    if record.role != SessionRole::Publisher {
-        return;
-    }
     let connection = ConnectionInfo {
         room: record.room.clone(),
         role: Some(role_name(record.role).to_string()),
@@ -715,23 +931,51 @@ fn finalize_session_record(state: &AppState, record: &SessionRecord) {
     finalize_socket(state, &connection);
 }
 
-fn observe_room_event(text: &str, room: &RoomKey, rooms: &Mutex<RoomRegistry>) {
+fn observe_room_event(
+    text: &str,
+    connection: &ConnectionInfo,
+    rooms: &Mutex<RoomRegistry>,
+) -> bool {
     let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
-        return;
+        return false;
+    };
+    if connection.role.as_deref() != Some("publisher") {
+        return false;
+    }
+    let Some(publisher_id) = connection.publisher_id.as_deref() else {
+        return false;
     };
     let Ok(mut registry) = rooms.lock() else {
-        return;
+        return false;
     };
     match event {
-        SignalingClientEvent::TrackPublished { track } => registry.publish_track(room, track),
-        SignalingClientEvent::TrackUnpublished { track } => registry.unpublish_track(room, &track),
-        _ => {}
+        SignalingClientEvent::TrackPublished { track } => {
+            if !track_matches_publisher(&track, &connection.room, publisher_id) {
+                return false;
+            }
+            registry.publish_track(&connection.room, track);
+            true
+        }
+        SignalingClientEvent::TrackUnpublished { track } => {
+            if !track_matches_publisher(&track, &connection.room, publisher_id) {
+                return false;
+            }
+            registry.unpublish_track(&connection.room, &track);
+            true
+        }
+        _ => false,
     }
+}
+
+fn track_matches_publisher(track: &TrackCatalogEntry, room: &RoomKey, publisher_id: &str) -> bool {
+    track.namespace.tenant_id == room.tenant_id
+        && track.namespace.room_id == room.room_id
+        && track.namespace.publisher_id == publisher_id
 }
 
 fn target_publisher_for_event(
     text: &str,
-    room: &RoomKey,
+    connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> Option<String> {
     let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
@@ -741,30 +985,50 @@ fn target_publisher_for_event(
         SignalingClientEvent::VideoKeyframeRequest {
             track,
             publisher_id,
-        } => publisher_id.or_else(|| publisher_for_track(rooms, room, &track)),
+        } if connection.role.as_deref() == Some("subscriber") => {
+            let expected_publisher_id = connection.publisher_id.as_deref()?;
+            let requested_publisher_id =
+                publisher_id.or_else(|| publisher_for_track(rooms, &connection.room, &track));
+            (requested_publisher_id.as_deref() == Some(expected_publisher_id))
+                .then(|| expected_publisher_id.to_string())
+        }
         _ => None,
     }
 }
 
 fn adaptation_request_for(
     text: &str,
-    room: &RoomKey,
+    connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
     qoe_controller: &Mutex<QoeController>,
 ) -> Option<AdaptationRequest> {
     let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
         return None;
     };
+    if connection.role.as_deref() != Some("subscriber") {
+        return None;
+    }
     let SignalingClientEvent::SubscriberQoeReport(mut report) = event else {
         return None;
     };
-    if report.publisher_id.is_none() {
-        report.publisher_id = publisher_for_track(rooms, room, &report.track);
+    let expected_publisher_id = connection.publisher_id.as_deref()?;
+    if let Some(reported_publisher_id) = report.publisher_id.as_deref() {
+        if reported_publisher_id != expected_publisher_id {
+            return None;
+        }
     }
+    if let Some(catalog_publisher_id) = publisher_for_track(rooms, &connection.room, &report.track)
+    {
+        if catalog_publisher_id != expected_publisher_id {
+            return None;
+        }
+    }
+    report.publisher_id = Some(expected_publisher_id.to_string());
+    report.session_id = connection.session_id.clone();
     let suggestion = qoe_controller
         .lock()
         .ok()?
-        .observe_report(room.clone(), report)?;
+        .observe_report(connection.room.clone(), report)?;
     Some(AdaptationRequest {
         event_type: "publisher.adaptation.request",
         publisher_id: suggestion.publisher_id,
@@ -880,13 +1144,27 @@ impl QoeController {
 }
 
 fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
-    let latency_ms = report.latency_ms.unwrap_or_default();
+    let receive_latency_ms = report
+        .receive_latency_ms
+        .or(report.latency_ms)
+        .unwrap_or_default();
+    let decode_latency_ms = report.decode_latency_ms.unwrap_or_default();
+    let paint_latency_ms = report.paint_latency_ms.unwrap_or_default();
+    let audio_playout_queue_ms = report.audio_playout_queue_ms.unwrap_or_default();
+    let audio_jitter_underflow_frames = report.audio_jitter_underflow_frames.unwrap_or_default();
+    let audio_jitter_dropped_frames = report.audio_jitter_dropped_frames.unwrap_or_default();
     let relay_queued_objects = report.relay_subscriber_queued_objects.unwrap_or_default();
     let relay_queued_bytes = report.relay_subscriber_queued_bytes.unwrap_or_default();
     let relay_slow_strikes = report.relay_subscriber_slow_strikes.unwrap_or_default();
     let relay_track_dropped_delta = report.relay_track_dropped_delta.unwrap_or_default();
     let relay_track_slow_subscribers = report.relay_track_slow_subscribers.unwrap_or_default();
-    if report.waiting_for_keyframe || report.decode_errors >= 3 || latency_ms >= 1200 {
+    if report.waiting_for_keyframe
+        || report.decode_errors >= 3
+        || receive_latency_ms >= 1200
+        || decode_latency_ms >= 1400
+        || paint_latency_ms >= 1500
+        || audio_jitter_underflow_frames >= 4_800
+    {
         return QoePressure::Severe;
     }
     if relay_slow_strikes >= 8 || relay_queued_objects >= 48 || relay_queued_bytes >= 786_432 {
@@ -898,7 +1176,13 @@ fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
     if report.decode_fps > 0.0 && report.decode_fps < 12.0 {
         return QoePressure::Congested;
     }
-    if latency_ms >= 700 {
+    if receive_latency_ms >= 700
+        || decode_latency_ms >= 850
+        || paint_latency_ms >= 950
+        || audio_playout_queue_ms >= 140
+        || audio_jitter_underflow_frames >= 960
+        || audio_jitter_dropped_frames >= 960
+    {
         return QoePressure::Congested;
     }
     if report.receive_kbps > 0.0 && report.receive_kbps < 250.0 {
@@ -935,6 +1219,12 @@ mod tests {
             decode_fps: 30.0,
             paint_fps: 30.0,
             latency_ms: Some(120),
+            receive_latency_ms: None,
+            decode_latency_ms: None,
+            paint_latency_ms: None,
+            audio_playout_queue_ms: None,
+            audio_jitter_underflow_frames: None,
+            audio_jitter_dropped_frames: None,
             decode_errors: 0,
             waiting_for_keyframe: false,
             relay_track_dropped_delta: None,
@@ -1020,6 +1310,33 @@ mod tests {
         assert_eq!(suggestion.sample_count, 1);
         assert_eq!(suggestion.bad_sample_count, 1);
         assert_eq!(suggestion.severe_sample_count, 1);
+    }
+
+    #[test]
+    fn stage_latency_is_compatible_with_legacy_latency_and_can_trigger_adaptation() {
+        let mut controller = QoeController::default();
+        let mut report = report("subscriber-1", "camera/main/video");
+        report.latency_ms = None;
+        report.paint_latency_ms = Some(1_500);
+
+        let suggestion = controller
+            .observe_report(room("live_123"), report)
+            .expect("stage latency should trigger severe adaptation");
+
+        assert_eq!(suggestion.target_state, "severe");
+    }
+
+    #[test]
+    fn audio_jitter_underflow_triggers_congested_adaptation() {
+        let mut controller = QoeController::default();
+        let mut report = report("subscriber-1", "camera/main/video");
+        report.audio_jitter_underflow_frames = Some(960);
+
+        let suggestion = controller
+            .observe_report(room("live_123"), report)
+            .expect("audio underflow should trigger adaptation");
+
+        assert_eq!(suggestion.target_state, "congested");
     }
 
     #[test]
@@ -1147,5 +1464,214 @@ mod tests {
 
         assert!(registry.remove(&session_id).is_some());
         assert!(registry.remove(&session_id).is_none());
+    }
+
+    fn connection(role: &str, publisher_id: &str) -> ConnectionInfo {
+        ConnectionInfo {
+            room: room("live_123"),
+            role: Some(role.to_string()),
+            publisher_id: Some(publisher_id.to_string()),
+            session_id: Some(Uuid::new_v4().to_string()),
+        }
+    }
+
+    #[test]
+    fn subscriber_cannot_change_track_catalog() {
+        let registry = RoomRegistry::default();
+        let event = serde_json::json!({
+            "type": "track.published",
+            "track": track("publisher-1", "camera/main/video"),
+        })
+        .to_string();
+
+        assert!(!observe_room_event(
+            &event,
+            &connection("subscriber", "publisher-1"),
+            &Mutex::new(registry.clone()),
+        ));
+        assert!(registry.snapshot(&room("live_123")).is_none());
+    }
+
+    #[test]
+    fn publisher_cannot_publish_another_publishers_track() {
+        let registry = Mutex::new(RoomRegistry::default());
+        let event = serde_json::json!({
+            "type": "track.published",
+            "track": track("publisher-2", "camera/main/video"),
+        })
+        .to_string();
+
+        assert!(!observe_room_event(
+            &event,
+            &connection("publisher", "publisher-1"),
+            &registry,
+        ));
+        assert!(registry
+            .lock()
+            .expect("registry lock")
+            .snapshot(&room("live_123"))
+            .is_none());
+    }
+
+    #[test]
+    fn subscriber_keyframe_request_must_target_its_bound_publisher() {
+        let event = serde_json::json!({
+            "type": "video.keyframe.request",
+            "track": "camera/main/video",
+            "publisher_id": "publisher-2",
+        })
+        .to_string();
+
+        assert!(target_publisher_for_event(
+            &event,
+            &connection("subscriber", "publisher-1"),
+            &Mutex::new(RoomRegistry::default()),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn subscriber_qoe_report_must_target_its_bound_publisher() {
+        let mut mismatched = report("subscriber-1", "camera/main/video");
+        mismatched.publisher_id = Some("publisher-2".to_string());
+        let event = serde_json::json!({
+            "type": "subscriber.qoe.report",
+            "session_id": mismatched.session_id,
+            "publisher_id": mismatched.publisher_id,
+            "track": mismatched.track,
+            "receive_kbps": mismatched.receive_kbps,
+            "decode_fps": mismatched.decode_fps,
+            "paint_fps": mismatched.paint_fps,
+            "decode_errors": mismatched.decode_errors,
+            "waiting_for_keyframe": mismatched.waiting_for_keyframe,
+        })
+        .to_string();
+
+        assert!(adaptation_request_for(
+            &event,
+            &connection("subscriber", "publisher-1"),
+            &Mutex::new(RoomRegistry::default()),
+            &Mutex::new(QoeController::default()),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn media_token_claims_must_match_the_server_side_session_identity() {
+        let session_id = Uuid::new_v4();
+        let record = session_record(session_id, SessionRole::Publisher, "publisher-1");
+        let claims = MediaTokenClaims {
+            session_id,
+            role: SessionRole::Publisher,
+            tenant_id: "demo".to_string(),
+            room_id: "live_123".to_string(),
+            publisher_id: "publisher-1".to_string(),
+            exp: u64::MAX,
+        };
+
+        assert!(claims_match_session_record(&claims, &record));
+        let mismatched_publisher = MediaTokenClaims {
+            publisher_id: "publisher-2".to_string(),
+            ..claims
+        };
+        assert!(!claims_match_session_record(&mismatched_publisher, &record));
+    }
+
+    fn registry_store_path(test_name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "moqcast-signaling-{test_name}-{}.json",
+            Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn registry_snapshot_round_trip_preserves_room_catalog() {
+        let mut registry = RoomRegistry::default();
+        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        registry.publish_track(
+            &room("other_room"),
+            track("publisher-2", "screen/main/video"),
+        );
+
+        let encoded = serde_json::to_string(&RegistrySnapshot::from_registry(&registry))
+            .expect("snapshot serializes");
+        let restored = serde_json::from_str::<RegistrySnapshot>(&encoded)
+            .expect("snapshot deserializes")
+            .into_registry()
+            .expect("snapshot version is supported");
+
+        assert_eq!(restored.snapshot(&room("live_123")).unwrap().len(), 1);
+        assert_eq!(restored.snapshot(&room("other_room")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_registry_snapshot_starts_empty() {
+        let path = registry_store_path("missing");
+        let registry = RegistryStore::load(&path);
+
+        assert!(registry.rooms.is_empty());
+    }
+
+    #[test]
+    fn corrupt_registry_snapshot_starts_empty() {
+        let path = registry_store_path("corrupt");
+        fs::write(&path, b"not json").expect("write corrupt fixture");
+
+        let registry = RegistryStore::load(&path);
+        assert!(registry.rooms.is_empty());
+
+        fs::remove_file(path).expect("remove corrupt fixture");
+    }
+
+    #[test]
+    fn registry_store_atomically_replaces_previous_snapshot() {
+        let path = registry_store_path("atomic-replace");
+        let store = RegistryStore {
+            path: path.clone(),
+            write_lock: Mutex::new(()),
+        };
+        let mut first = RoomRegistry::default();
+        first.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        store.persist(&first).expect("persist first registry");
+
+        let mut second = RoomRegistry::default();
+        second.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        store
+            .persist(&second)
+            .expect("persist replacement registry");
+
+        let restored = RegistryStore::load(&path);
+        let tracks = restored.snapshot(&room("live_123")).expect("room restored");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        fs::remove_file(path).expect("remove snapshot fixture");
+    }
+
+    #[test]
+    fn unpublishing_publisher_tracks_is_reflected_in_persisted_snapshot() {
+        let path = registry_store_path("publisher-cleanup");
+        let store = RegistryStore {
+            path: path.clone(),
+            write_lock: Mutex::new(()),
+        };
+        let mut registry = RoomRegistry::default();
+        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        registry.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        store
+            .persist(&registry)
+            .expect("persist populated registry");
+
+        registry.remove_publisher_tracks(&room("live_123"), "publisher-1");
+        store.persist(&registry).expect("persist publisher cleanup");
+
+        let tracks = RegistryStore::load(&path)
+            .snapshot(&room("live_123"))
+            .expect("room still exists");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+
+        fs::remove_file(path).expect("remove snapshot fixture");
     }
 }

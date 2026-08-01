@@ -1,6 +1,11 @@
 //! Shared MoqCast domain types.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 use uuid::Uuid;
 
 pub const MOQ_DRAFT_VERSION: &str = "draft-18";
@@ -10,6 +15,164 @@ pub const MOQ_DRAFT_VERSION: &str = "draft-18";
 pub enum SessionRole {
     Publisher,
     Subscriber,
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Claims shared by Signaling (issuer) and Relay (verifier).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTokenClaims {
+    pub session_id: Uuid,
+    pub role: SessionRole,
+    pub tenant_id: String,
+    pub room_id: String,
+    pub publisher_id: String,
+    pub exp: u64,
+}
+
+impl MediaTokenClaims {
+    pub fn namespace(&self) -> Namespace {
+        Namespace {
+            tenant_id: self.tenant_id.clone(),
+            room_id: RoomId(self.room_id.clone()),
+            publisher_id: UserId(self.publisher_id.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MediaTokenError {
+    #[error("invalid token")]
+    Invalid,
+    #[error("invalid token signature")]
+    InvalidSignature,
+    #[error("expired token")]
+    Expired,
+    #[error("token serialization failed")]
+    Serialization,
+}
+
+pub fn sign_media_token(
+    claims: &MediaTokenClaims,
+    secret: &str,
+) -> Result<String, MediaTokenError> {
+    let payload = serde_json::to_vec(claims).map_err(|_| MediaTokenError::Serialization)?;
+    let payload = URL_SAFE_NO_PAD.encode(payload);
+    let signature = sign_token_payload(payload.as_bytes(), secret.as_bytes());
+    Ok(format!(
+        "mct1.{payload}.{}",
+        URL_SAFE_NO_PAD.encode(signature)
+    ))
+}
+
+/// Verifies a production `mct1` HMAC token when `secret` is configured. In
+/// local development without a secret it accepts only the explicit `mcdev`
+/// token format, never unsigned production tokens.
+pub fn verify_media_token(
+    token: &str,
+    secret: Option<&str>,
+) -> Result<MediaTokenClaims, MediaTokenError> {
+    match secret.filter(|secret| !secret.trim().is_empty()) {
+        Some(secret) => verify_signed_media_token(token, secret),
+        None => parse_dev_media_token(token),
+    }
+}
+
+pub fn dev_media_token(session_id: Uuid, role: SessionRole, namespace: &Namespace) -> String {
+    format!(
+        "mcdev.role={};tenant={};room={};publisher={};session={}",
+        match role {
+            SessionRole::Publisher => "publisher",
+            SessionRole::Subscriber => "subscriber",
+        },
+        namespace.tenant_id,
+        namespace.room_id.0,
+        namespace.publisher_id.0,
+        session_id
+    )
+}
+
+fn verify_signed_media_token(
+    token: &str,
+    secret: &str,
+) -> Result<MediaTokenClaims, MediaTokenError> {
+    let body = token
+        .strip_prefix("mct1.")
+        .ok_or(MediaTokenError::Invalid)?;
+    let (payload, signature) = body.split_once('.').ok_or(MediaTokenError::Invalid)?;
+    let actual = URL_SAFE_NO_PAD
+        .decode(signature.as_bytes())
+        .map_err(|_| MediaTokenError::Invalid)?;
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(payload.as_bytes());
+    if mac.verify_slice(&actual).is_err() {
+        return Err(MediaTokenError::InvalidSignature);
+    }
+    let payload = URL_SAFE_NO_PAD
+        .decode(payload.as_bytes())
+        .map_err(|_| MediaTokenError::Invalid)?;
+    let claims = serde_json::from_slice::<MediaTokenClaims>(&payload)
+        .map_err(|_| MediaTokenError::Invalid)?;
+    if claims.exp <= unix_seconds() {
+        return Err(MediaTokenError::Expired);
+    }
+    Ok(claims)
+}
+
+fn parse_dev_media_token(token: &str) -> Result<MediaTokenClaims, MediaTokenError> {
+    let body = token
+        .strip_prefix("mcdev.")
+        .ok_or(MediaTokenError::Invalid)?;
+    let fields = body
+        .split(';')
+        .filter_map(|part| part.split_once('='))
+        .collect::<std::collections::HashMap<_, _>>();
+    let role = match fields.get("role").copied() {
+        Some("publisher") => SessionRole::Publisher,
+        Some("subscriber") => SessionRole::Subscriber,
+        _ => return Err(MediaTokenError::Invalid),
+    };
+    let session_id = fields
+        .get("session")
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or(MediaTokenError::Invalid)?;
+    let tenant_id = fields
+        .get("tenant")
+        .ok_or(MediaTokenError::Invalid)?
+        .to_string();
+    let room_id = fields
+        .get("room")
+        .ok_or(MediaTokenError::Invalid)?
+        .to_string();
+    let publisher_id = fields
+        .get("publisher")
+        .ok_or(MediaTokenError::Invalid)?
+        .to_string();
+    if tenant_id.is_empty() || room_id.is_empty() || publisher_id.is_empty() {
+        return Err(MediaTokenError::Invalid);
+    }
+    Ok(MediaTokenClaims {
+        session_id,
+        role,
+        tenant_id,
+        room_id,
+        publisher_id,
+        exp: u64::MAX,
+    })
+}
+
+fn sign_token_payload(payload: &[u8], secret: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(payload);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,10 +238,34 @@ pub struct MediaObjectHeader {
     pub group_id: u64,
     pub object_id: u64,
     pub sequence: u64,
-    pub timestamp_us: u64,
+    /// Wall-clock timestamps used for end-to-end QoE. They are distinct from
+    /// decoder presentation timestamps, which remain codec/payload specific.
+    pub timing: MediaObjectTiming,
     pub duration_us: Option<u64>,
     pub priority: ObjectPriority,
     pub payload_kind: PayloadKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaObjectTiming {
+    /// Time at which the source frame or audio samples were captured.
+    pub capture_timestamp_us: u64,
+    /// Time at which encoding completed and the media object was assembled.
+    pub encode_timestamp_us: u64,
+    /// Time at which the object entered the transport send path.
+    pub send_timestamp_us: u64,
+}
+
+impl MediaObjectTiming {
+    /// Maps the legacy single `MQC1.timestamp_us` value onto all lifecycle
+    /// stages. This keeps old objects observable while senders migrate.
+    pub const fn legacy(timestamp_us: u64) -> Self {
+        Self {
+            capture_timestamp_us: timestamp_us,
+            encode_timestamp_us: timestamp_us,
+            send_timestamp_us: timestamp_us,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,4 +341,112 @@ pub struct SelectedCapabilities {
     pub object_format: String,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    /// The video encoder profiles accepted by the control plane for this
+    /// session. Publishers must not exceed these values.
+    #[serde(default)]
+    pub allowed_video_profiles: Vec<VideoCodecCapability>,
+}
+
+impl SelectedCapabilities {
+    /// Returns whether a requested encoder profile is permitted by the
+    /// session. Codec names are intentionally compared case-insensitively;
+    /// codec strings come from platform APIs and commonly vary in casing.
+    pub fn allows_video_profile(&self, profile: &VideoCodecCapability) -> bool {
+        self.allowed_video_profiles.iter().any(|allowed| {
+            allowed.codec.eq_ignore_ascii_case(&profile.codec)
+                && profile.width <= allowed.width
+                && profile.height <= allowed.height
+                && profile.fps <= allowed.fps
+                && profile.bitrate_bps <= allowed.bitrate_bps
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_capabilities_enforce_video_profile_ceiling() {
+        let selected = SelectedCapabilities {
+            transport: "webtransport".to_string(),
+            moq_draft: MOQ_DRAFT_VERSION.to_string(),
+            object_format: "encoded-frame".to_string(),
+            video_codec: Some("vp8".to_string()),
+            audio_codec: Some("opus".to_string()),
+            allowed_video_profiles: vec![VideoCodecCapability {
+                codec: "VP8".to_string(),
+                width: 1280,
+                height: 720,
+                fps: 24,
+                bitrate_bps: 700_000,
+            }],
+        };
+
+        assert!(selected.allows_video_profile(&VideoCodecCapability {
+            codec: "vp8".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 24,
+            bitrate_bps: 700_000,
+        }));
+        assert!(!selected.allows_video_profile(&VideoCodecCapability {
+            codec: "vp8".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_bps: 700_000,
+        }));
+    }
+
+    fn token_claims(exp: u64) -> MediaTokenClaims {
+        MediaTokenClaims {
+            session_id: Uuid::new_v4(),
+            role: SessionRole::Publisher,
+            tenant_id: "demo".to_string(),
+            room_id: "live_123".to_string(),
+            publisher_id: "web_pub".to_string(),
+            exp,
+        }
+    }
+
+    #[test]
+    fn signed_media_token_verifies_only_with_its_secret() {
+        let claims = token_claims(u64::MAX);
+        let token = sign_media_token(&claims, "shared-secret").expect("sign token");
+
+        assert_eq!(
+            verify_media_token(&token, Some("shared-secret")).expect("verify token"),
+            claims
+        );
+        assert_eq!(
+            verify_media_token(&token, Some("wrong-secret")).expect_err("reject wrong secret"),
+            MediaTokenError::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn signed_media_token_rejects_expired_claims() {
+        let token = sign_media_token(&token_claims(0), "shared-secret").expect("sign token");
+        assert_eq!(
+            verify_media_token(&token, Some("shared-secret")).expect_err("reject expiry"),
+            MediaTokenError::Expired
+        );
+    }
+
+    #[test]
+    fn development_mode_accepts_only_explicit_dev_tokens() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("live_123".to_string()),
+            publisher_id: UserId("web_pub".to_string()),
+        };
+        let token = dev_media_token(Uuid::new_v4(), SessionRole::Subscriber, &namespace);
+        assert!(verify_media_token(&token, None).is_ok());
+        assert_eq!(
+            verify_media_token("mct1.unsigned.signature", None)
+                .expect_err("reject unsigned production token"),
+            MediaTokenError::Invalid
+        );
+    }
 }

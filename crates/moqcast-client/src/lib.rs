@@ -1,14 +1,15 @@
 //! Platform-neutral native MoqCast client primitives.
 //!
 //! Platform shells own capture, encoding, decoding, rendering, and lifecycle.
-//! This crate owns signaling session creation and the current `MQC1` media wire
+//! This crate owns signaling session creation and the current `MQC1`/`MQC2` media wire
 //! protocol over WebTransport, so Android and Linux do not duplicate it.
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use moqcast_core::{
-    ClientCapabilities, CreateSessionRequest, CreateSessionResponse, MediaObjectHeader, Namespace,
-    ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName, UserId,
+    ClientCapabilities, CreateSessionRequest, CreateSessionResponse, MediaObjectHeader,
+    MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName,
+    UserId,
 };
 use moqcast_transport::{encode_stream_frame, MediaObject, StreamFrameDecoder};
 use reqwest::Url;
@@ -369,7 +370,7 @@ pub fn media_object(
             group_id,
             object_id,
             sequence,
-            timestamp_us,
+            timing: MediaObjectTiming::legacy(timestamp_us),
             duration_us,
             priority,
             payload_kind,
@@ -380,6 +381,15 @@ pub fn media_object(
 
 pub fn namespace_for(session: &CreateSessionResponse) -> Namespace {
     session.namespace.clone()
+}
+
+/// Checks a local encoder configuration against the profile policy returned
+/// with a signaling session.
+pub fn video_profile_is_allowed(
+    session: &CreateSessionResponse,
+    profile: &moqcast_core::VideoCodecCapability,
+) -> bool {
+    session.selected.allows_video_profile(profile)
 }
 
 fn role_name(role: SessionRole) -> &'static str {

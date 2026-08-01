@@ -27,7 +27,11 @@ services:
     environment:
       MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
       MOQCAST_MEDIA_ENDPOINT: https://${MOQCAST_PUBLIC_DOMAIN}/moq
+      MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:?set-a-shared-media-token-secret}
+      MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
       MOQCAST_WEB_ORIGIN: https://${MOQCAST_PUBLIC_DOMAIN}
+    volumes:
+      - signaling-data:/var/lib/moqcast
 
   relay:
     image: ${MOQCAST_IMAGE_REGISTRY:-ghcr.io/your-org}/moqcast-relay:${MOQCAST_IMAGE_TAG:-latest}
@@ -37,8 +41,12 @@ services:
       MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
       MOQCAST_RELAY_CERT_PEM: /certs/fullchain.pem
       MOQCAST_RELAY_KEY_PEM: /certs/privkey.pem
+      MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:?set-a-shared-media-token-secret}
       MOQCAST_WEB_ORIGIN: https://${MOQCAST_PUBLIC_DOMAIN}
     volumes:
       - ./deploy/certs:/certs:ro
     ports:
       - "443:4443/udp"
+
+volumes:
+  signaling-data:

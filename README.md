@@ -31,7 +31,7 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体传输方案�
 - Web 发布 / 观看。
 - WebTransport 可靠 stream + 视频 delta datagram 的 partial reliability 路径。
 - Signaling session 鉴权 token 签发与校验，支持 dev token 和签名 token。
-- 持久 room registry 的 JSON 快照。
+- 可选的持久 room registry JSON 快照（仅 room/track catalog，不恢复连接态 session）。
 - Relay 直接向控制面上报 adaptation signal。
 - QoE 上报、关键帧请求、Relay stats 和 Web 端面板。
 
@@ -376,7 +376,7 @@ moqcast/
 
 MVP 范围：
 
-- 单房间、单发布者、多订阅者。
+- 单节点内每 namespace 单发布者、多订阅者；多个 tenant / room / publisher namespace 可并发。
 - Web 发布端：摄像头 + 麦克风采集。
 - Web 观看端：订阅音视频并播放。
 - 信令服务：创建 session、入房、鉴权 token、track published/unpublished 事件。

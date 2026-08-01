@@ -326,7 +326,7 @@ mod linux {
                 );
             }
             self.video.push(
-                header.timestamp_us,
+                header.timing.capture_timestamp_us,
                 header.duration_us.unwrap_or(33_333),
                 payload,
             )
@@ -370,7 +370,7 @@ mod linux {
             }
             let (_, pipeline) = self.audio.as_mut().expect("audio pipeline is initialized");
             pipeline.push(
-                header.timestamp_us,
+                header.timing.capture_timestamp_us,
                 header.duration_us.unwrap_or(20_000),
                 audio.packet,
             )

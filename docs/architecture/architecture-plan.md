@@ -362,7 +362,7 @@ moqcast/
 
 MVP 范围：
 
-- 单房间、单发布者、多订阅者。
+- 单节点内每 namespace 单发布者、多订阅者；多个 tenant / room / publisher namespace 可并发。
 - Web 发布端：摄像头 + 麦克风采集。
 - Web 观看端：订阅音视频并播放。
 - 信令服务：创建 session、入房、鉴权 token、track published/unpublished 事件。
