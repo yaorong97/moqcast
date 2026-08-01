@@ -17,6 +17,19 @@ class MoqcastAudioJitterProcessor extends AudioWorkletProcessor {
         this.droppedFrames = 0;
         return;
       }
+      if (data.type === "trim_oldest") {
+        let remaining = Math.max(0, data.frames ?? 0);
+        while (remaining > 0 && this.queue.length) {
+          const oldest = this.queue[0];
+          const drop = Math.min(remaining, oldest.frames - oldest.offset);
+          oldest.offset += drop;
+          this.queuedFrames -= drop;
+          this.droppedFrames += drop;
+          remaining -= drop;
+          if (oldest.offset >= oldest.frames) this.queue.shift();
+        }
+        return;
+      }
       if (data.type !== "audio" || !data.channels?.length) return;
       const sourceChannels = data.channels.map((buffer) => new Float32Array(buffer));
       const sourceFrames = sourceChannels[0]?.length ?? 0;

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://moqcast.dev/schema/media-object-v2.json",
+  "title": "MoqCast MQC2 media object registry",
+  "description": "Canonical field and enum registry for the temporary MQC2 application object mapping. This is not a MOQT control-frame schema.",
+  "type": "object",
+  "required": ["track", "group_id", "object_id", "sequence", "timing", "priority", "payload_kind"],
+  "properties": {
+    "media_protocol": { "const": "mqc2" },
+    "wire_magic": { "const": "MQC2" },
+    "track": { "type": "string", "minLength": 1, "maxLength": 65535 },
+    "group_id": { "type": "integer", "minimum": 0 },
+    "object_id": { "type": "integer", "minimum": 0 },
+    "sequence": { "type": "integer", "minimum": 0 },
+    "timing": {
+      "type": "object",
+      "required": ["capture_timestamp_us", "encode_timestamp_us", "send_timestamp_us"],
+      "properties": {
+        "capture_timestamp_us": { "type": "integer", "minimum": 0 },
+        "encode_timestamp_us": { "type": "integer", "minimum": 0 },
+        "send_timestamp_us": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "duration_us": { "type": ["integer", "null"], "minimum": 0 },
+    "priority": { "enum": ["audio", "video_keyframe", "video_delta", "metadata"] },
+    "payload_kind": { "enum": ["encoded_video_chunk", "encoded_audio_batch", "metadata_json"] },
+    "delivery": { "enum": ["reliable_stream", "datagram_preferred"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "priority": { "const": "video_delta" } } },
+      "then": { "properties": { "delivery": { "const": "datagram_preferred" } } }
+    }
+  ],
+  "x-moqcast-wire": {
+    "byte_order": "big_endian",
+    "mqc1_fixed_header_bytes": 56,
+    "mqc2_fixed_header_bytes": 72,
+    "stream_prefix_bytes": 4,
+    "priority_codes": { "audio": 1, "video_keyframe": 2, "video_delta": 3, "metadata": 4 },
+    "payload_kind_codes": { "encoded_video_chunk": 1, "encoded_audio_batch": 2, "metadata_json": 3 }
+  }
+}

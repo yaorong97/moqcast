@@ -1,4 +1,18 @@
 import "./styles.css";
+import {
+  deliveryForPriority,
+  ENCODED_FRAME_OBJECT_FORMAT,
+  MQC1_FIXED_HEADER_LENGTH,
+  MQC2_FIXED_HEADER_LENGTH,
+  MQC_NO_DURATION,
+  MOQ_DRAFT_VERSION,
+  payloadKindToWire,
+  priorityToWire,
+  wireToPayloadKind,
+  wireToPriority,
+  type ObjectPriority,
+  type PayloadKind,
+} from "./media-protocol";
 
 type ClientState =
   | "idle"
@@ -24,6 +38,7 @@ type SessionResponse = {
     transport: string;
     moq_draft: string;
     object_format: string;
+    media_protocol: "mqc2" | "moqt";
     video_codec?: string;
     audio_codec?: string;
     allowed_video_profiles: Array<{
@@ -89,6 +104,9 @@ type SignalingEvent =
       decode_latency_ms?: number;
       paint_latency_ms?: number;
       audio_playout_queue_ms?: number;
+      audio_playout_latency_ms?: number;
+      av_sync_skew_ms?: number;
+      av_sync_corrections?: number;
       audio_jitter_underflow_frames?: number;
       audio_jitter_dropped_frames?: number;
       decode_errors: number;
@@ -123,8 +141,6 @@ type EncodedObjectHeader = {
   payloadKind: PayloadKind;
 };
 
-type ObjectPriority = "audio" | "video_keyframe" | "video_delta" | "metadata";
-type PayloadKind = "encoded_video_chunk" | "encoded_audio_batch" | "metadata_json";
 type CongestionState = "normal" | "guarded" | "congested" | "severe";
 type DropReason = "writer_missing" | "pending_limit" | "object_age" | "writer_slow";
 type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
@@ -171,6 +187,7 @@ type RelayStatsResponse = {
   slow_subscribers?: number;
   slow_subscriber_disconnects?: number;
   track_stats?: Array<{
+    namespace: string;
     track: string;
     ingested_objects: number;
     ingested_bytes: number;
@@ -239,6 +256,11 @@ const state: {
   lastLatencyMs?: number;
   lastDecodeLatencyMs?: number;
   lastPaintLatencyMs?: number;
+  lastAudioPlayoutLatencyMs?: number;
+  lastAudioCaptureTimestampUs?: number;
+  avSyncSkewMs?: number;
+  avSyncCorrections: number;
+  lastAvSyncCorrectionAt?: number;
   videoTimingsByPresentationTimestamp: Map<number, { captureTimestampUs: number; receivedAtMs: number }>;
   latestRemoteFrameTiming?: { captureTimestampUs: number; receivedAtMs: number };
   waitingForKeyframe: boolean;
@@ -351,6 +373,7 @@ const state: {
   qoeAdaptationRequestsReceived: 0,
   lastReportedAudioJitterUnderflowFrames: 0,
   lastReportedAudioJitterDroppedFrames: 0,
+  avSyncCorrections: 0,
   metricsSample: makeMetricsSample(),
   derived: {
     encodeFps: 0,
@@ -414,7 +437,12 @@ const SIGNALING_WS_URL = firstConfiguredValue(
 const RELAY_STATS_URL = firstConfiguredValue(
   RUNTIME_CONFIG.relayStatsUrl,
   import.meta.env.VITE_RELAY_STATS_URL,
-  `http://${window.location.hostname || "127.0.0.1"}:4444/stats`,
+  // Relay stats are intentionally not exposed by the public Caddy endpoint.
+  // Keep the direct endpoint only as a local-development default; production
+  // observability belongs to the protected admin console.
+  window.location.protocol === "https:"
+    ? ""
+    : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`,
 );
 const KEYFRAME_INTERVAL_MS = 1000;
 const MAX_PENDING_OBJECTS = 90;
@@ -477,6 +505,9 @@ const PROFILE_UPGRADE_HOLD_MS = 20_000;
 const PROFILE_MIN_SWITCH_INTERVAL_MS = 5_000;
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 1_500;
 const QOE_REPORT_INTERVAL_MS = 2_000;
+const AV_SYNC_CORRECTION_MIN_INTERVAL_MS = 1_000;
+const AV_SYNC_MAX_SKEW_MS = 120;
+const AV_SYNC_AUDIO_TRIM_MS = 10;
 const QOE_ADAPTATION_MIN_INTERVAL_MS = 5_000;
 const AUDIO_CODEC = "opus";
 const AUDIO_SAMPLE_RATE = 48000;
@@ -713,6 +744,11 @@ function resetReceiveMetrics() {
   state.lastLatencyMs = undefined;
   state.lastDecodeLatencyMs = undefined;
   state.lastPaintLatencyMs = undefined;
+  state.lastAudioPlayoutLatencyMs = undefined;
+  state.lastAudioCaptureTimestampUs = undefined;
+  state.avSyncSkewMs = undefined;
+  state.avSyncCorrections = 0;
+  state.lastAvSyncCorrectionAt = undefined;
   state.videoTimingsByPresentationTimestamp.clear();
   state.latestRemoteFrameTiming = undefined;
   state.lastReceivedTrack = undefined;
@@ -750,6 +786,12 @@ function updateDerivedMetrics() {
 }
 
 async function fetchRelayStats() {
+  if (!connectionConfig.relayStatsUrl) {
+    state.relayStats = undefined;
+    state.relayStatsError = undefined;
+    updateRelayStats();
+    return;
+  }
   try {
     const response = await fetch(connectionConfig.relayStatsUrl, { cache: "no-store" });
     if (!response.ok) {
@@ -807,8 +849,9 @@ async function createSession(role: "publisher" | "subscriber") {
       target_publisher_id: selectedTrack?.namespace.publisher_id,
       capabilities: {
         transports: ["webtransport"],
-        moq_draft: "draft-18",
-        object_formats: ["encoded-frame"],
+        moq_draft: MOQ_DRAFT_VERSION,
+        object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
+        media_protocols: ["mqc2"],
         video_codecs: advertisedVideoProfiles().map((profile) => ({
           codec: VIDEO_CODEC,
           width: profile.width,
@@ -836,6 +879,11 @@ async function createSession(role: "publisher" | "subscriber") {
   }
 
   state.session = (await response.json()) as SessionResponse;
+  if (state.session.selected.media_protocol !== "mqc2") {
+    throw new Error(
+      `服务端协商了 ${state.session.selected.media_protocol}，但当前 Web 播放器只实现 MQC2 媒体对象映射。`,
+    );
+  }
   state.sessionRole = role;
   if (role === "publisher") {
     applyServerVideoProfilePolicy();
@@ -1036,65 +1084,13 @@ function handleSignalingEvent(data: string) {
   }
 }
 
-function priorityToWire(priority: ObjectPriority) {
-  switch (priority) {
-    case "audio":
-      return 1;
-    case "video_keyframe":
-      return 2;
-    case "video_delta":
-      return 3;
-    case "metadata":
-      return 4;
-  }
-}
-
-function wireToPriority(value: number): ObjectPriority {
-  switch (value) {
-    case 1:
-      return "audio";
-    case 2:
-      return "video_keyframe";
-    case 3:
-      return "video_delta";
-    case 4:
-      return "metadata";
-    default:
-      throw new Error(`unknown priority ${value}`);
-  }
-}
-
-function wireToPayloadKind(value: number): PayloadKind {
-  switch (value) {
-    case 1:
-      return "encoded_video_chunk";
-    case 2:
-      return "encoded_audio_batch";
-    case 3:
-      return "metadata_json";
-    default:
-      throw new Error(`unknown payload kind ${value}`);
-  }
-}
-
-function payloadKindToWire(payloadKind: PayloadKind) {
-  switch (payloadKind) {
-    case "encoded_video_chunk":
-      return 1;
-    case "encoded_audio_batch":
-      return 2;
-    case "metadata_json":
-      return 3;
-  }
-}
-
 function encodeMoqcastObject(header: EncodedObjectHeader, payload: Uint8Array) {
   const trackBytes = new TextEncoder().encode(header.track);
   if (trackBytes.byteLength > 0xffff) {
     throw new Error("track name too long");
   }
 
-  const fixedHeaderLength = 72;
+  const fixedHeaderLength = MQC2_FIXED_HEADER_LENGTH;
   const buffer = new ArrayBuffer(fixedHeaderLength + trackBytes.byteLength + payload.byteLength);
   const view = new DataView(buffer);
   let offset = 0;
@@ -1115,7 +1111,7 @@ function encodeMoqcastObject(header: EncodedObjectHeader, payload: Uint8Array) {
   offset += 8;
   view.setBigUint64(offset, header.sendTimestampUs, false);
   offset += 8;
-  view.setBigUint64(offset, header.durationUs ?? BigInt("18446744073709551615"), false);
+  view.setBigUint64(offset, header.durationUs ?? MQC_NO_DURATION, false);
   offset += 8;
   view.setUint32(offset, payload.byteLength, false);
   offset += 4;
@@ -1152,7 +1148,7 @@ function stampObjectSendTimestamp(object: Uint8Array) {
 
 function decodeMoqcastObjectHeader(object: Uint8Array) {
   const view = new DataView(object.buffer, object.byteOffset, object.byteLength);
-  if (object.byteLength < 56 || view.getUint8(0) !== 0x4d || view.getUint8(1) !== 0x51 || view.getUint8(2) !== 0x43) {
+  if (object.byteLength < MQC1_FIXED_HEADER_LENGTH || view.getUint8(0) !== 0x4d || view.getUint8(1) !== 0x51 || view.getUint8(2) !== 0x43) {
     throw new Error("invalid MQC1/MQC2 object");
   }
   const version = view.getUint8(3);
@@ -1167,7 +1163,7 @@ function decodeMoqcastObjectHeader(object: Uint8Array) {
   const sendTimestampUs = Number(view.getBigUint64(32, false));
   const durationRaw = view.getBigUint64(40, false);
   const payloadLen = view.getUint32(48, false);
-  const fixedHeaderLength = version === 0x32 ? 72 : 56;
+  const fixedHeaderLength = version === 0x32 ? MQC2_FIXED_HEADER_LENGTH : MQC1_FIXED_HEADER_LENGTH;
   const expectedLength = fixedHeaderLength + trackLen + payloadLen;
   if (object.byteLength !== expectedLength) {
     throw new Error(`object length mismatch: expected ${expectedLength}, got ${object.byteLength}`);
@@ -1501,10 +1497,13 @@ function decodeAudioObject(object: ReturnType<typeof decodeMoqcastObjectHeader>)
       debugMedia(`音频 decode input：${state.lastAudioDebug}`);
     }
     const decoder = ensureAudioDecoder(config);
+    // Keep the source capture time as the WebCodecs timestamp.  Sequence based
+    // timestamps cannot be compared with the video object lifecycle timing,
+    // which made A/V skew invisible to the player.
     decoder.decode(
       new EncodedAudioChunk({
         type: "key",
-        timestamp: object.sequence * (object.durationUs ?? 20_000),
+        timestamp: Number(object.captureTimestampUs),
         duration: object.durationUs,
         data: chunk,
       }),
@@ -1583,7 +1582,16 @@ function playDecodedAudio(audioData: AudioData) {
       state.audioContextState = audioContext.state;
       return;
     }
+    const captureTimestampUs = audioData.timestamp;
+    state.lastAudioCaptureTimestampUs = captureTimestampUs;
     if (state.audioJitterNode) {
+      const queuedMs = Math.round(
+        (state.audioJitterStats.queuedFrames / audioContext.sampleRate) * 1000,
+      );
+      // The worklet starts at a 40 ms target and then consumes the queue in
+      // real time. This is a conservative playout estimate, used for QoE and
+      // A/V drift detection rather than a clock reset.
+      state.lastAudioPlayoutLatencyMs = latencySinceCaptureMs(captureTimestampUs) + queuedMs;
       const channels = Array.from({ length: audioData.numberOfChannels }, (_, channel) => {
         const samples = new Float32Array(audioData.numberOfFrames);
         audioData.copyTo(samples, { planeIndex: channel, format: "f32-planar" });
@@ -1594,6 +1602,7 @@ function playDecodedAudio(audioData: AudioData) {
         channels,
       );
       state.playedAudioFrames += 1;
+      updateAvSyncSkew();
       return;
     }
     const buffer = audioContext.createBuffer(
@@ -1623,7 +1632,10 @@ function playDecodedAudio(audioData: AudioData) {
     );
     source.start(startAt);
     state.audioPlayheadTime = startAt + buffer.duration;
+    state.lastAudioPlayoutLatencyMs =
+      latencySinceCaptureMs(captureTimestampUs) + Math.round((startAt - audioContext.currentTime) * 1000);
     state.playedAudioFrames += 1;
+    updateAvSyncSkew();
     if (shouldDebugMedia(state.playedAudioFrames, AUDIO_DEBUG_LOG_INTERVAL)) {
       debugMedia(
         `音频播放：played=${state.playedAudioFrames} frames=${audioData.numberOfFrames} rate=${audioData.sampleRate} channels=${audioData.numberOfChannels} duration_ms=${Math.round(buffer.duration * 1000)} start_delay_ms=${Math.round((startAt - audioContext.currentTime) * 1000)} active=${state.activeAudioSources.size}`,
@@ -1631,6 +1643,38 @@ function playDecodedAudio(audioData: AudioData) {
     }
   } finally {
     audioData.close();
+  }
+}
+
+function updateAvSyncSkew() {
+  if (state.lastPaintLatencyMs === undefined || state.lastAudioPlayoutLatencyMs === undefined) {
+    return;
+  }
+  // Positive means video is displayed later than audio. Never rewrite video
+  // timestamps: keyframe recovery remains safer than discontinuous seeking.
+  const skew = state.lastPaintLatencyMs - state.lastAudioPlayoutLatencyMs;
+  state.avSyncSkewMs = skew;
+  if (Math.abs(skew) < AV_SYNC_MAX_SKEW_MS) {
+    return;
+  }
+  const now = performance.now();
+  if (
+    skew < 0 &&
+    state.audioJitterNode &&
+    (!state.lastAvSyncCorrectionAt || now - state.lastAvSyncCorrectionAt >= AV_SYNC_CORRECTION_MIN_INTERVAL_MS)
+  ) {
+    // Audio is behind video. Trim at most 10 ms of the oldest queued PCM per
+    // second, which catches up under sustained pressure without a timestamp
+    // reset or a large audible discontinuity.
+    state.audioJitterNode.port.postMessage({
+      type: "trim_oldest",
+      frames: Math.round(state.audioContext!.sampleRate * (AV_SYNC_AUDIO_TRIM_MS / 1000)),
+    });
+    state.lastAvSyncCorrectionAt = now;
+    state.avSyncCorrections += 1;
+    debugMedia(`A/V 音频追赶：${Math.round(skew)} ms（video - audio），裁剪 ${AV_SYNC_AUDIO_TRIM_MS} ms 旧 PCM。`);
+  } else if (state.avSyncCorrections === 0 || state.avSyncCorrections % 20 === 0) {
+    debugMedia(`A/V 偏差告警：${Math.round(skew)} ms（video - audio）；视频侧保持时钟连续，等待 jitter/keyframe 恢复。`);
   }
 }
 
@@ -1667,6 +1711,7 @@ function paintRemoteFrame() {
       state.latestRemoteFrameTiming.captureTimestampUs,
     );
   }
+  updateAvSyncSkew();
   scheduleMetricsRender();
 }
 
@@ -1791,6 +1836,9 @@ function maybeSendQoeReport() {
     decode_latency_ms: state.lastDecodeLatencyMs,
     paint_latency_ms: state.lastPaintLatencyMs,
     audio_playout_queue_ms: audioQueueMs,
+    audio_playout_latency_ms: state.lastAudioPlayoutLatencyMs,
+    av_sync_skew_ms: state.avSyncSkewMs === undefined ? undefined : Math.round(state.avSyncSkewMs),
+    av_sync_corrections: state.avSyncCorrections,
     audio_jitter_underflow_frames: audioUnderflowFrames,
     audio_jitter_dropped_frames: audioDroppedFrames,
     decode_errors: state.decodeErrors,
@@ -1806,7 +1854,11 @@ function maybeSendQoeReport() {
 
 function relayPressureForSelectedTrack() {
   const stats = state.relayStats;
-  const trackStats = stats?.track_stats?.find((track) => track.track === state.selectedTrack);
+  const trackStats = stats?.track_stats?.find(
+    (track) =>
+      track.track === state.selectedTrack &&
+      track.namespace === namespacePath(selectedTrackEntry()?.namespace),
+  );
   const subscriberStats = stats?.subscriber_stats
     ?.filter(
       (subscriber) =>
@@ -2035,7 +2087,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
 function recordDrop(priority: ObjectPriority, reason: DropReason) {
   state.droppedObjects += 1;
   state.dropReasons[reason] += 1;
-  if (priority === "video_delta") {
+  if (deliveryForPriority(priority) === "datagram_preferred") {
     state.droppedVideoDeltaObjects += 1;
   }
   scheduleMetricsRender();
@@ -2112,7 +2164,7 @@ function percentile(values: number[], quantile: number) {
 
 function shouldDropBeforeSend(priority: ObjectPriority, objectAgeMs: number) {
   updateCongestionState();
-  if (priority === "video_delta") {
+  if (deliveryForPriority(priority) === "datagram_preferred") {
     const maxAge = DELTA_MAX_AGE_BY_STATE[state.congestionState];
     if (objectAgeMs >= maxAge) {
       return "object_age";
@@ -2577,7 +2629,7 @@ function render() {
           </label>
           <dl>
             <div><dt>目标</dt><dd id="videoProfileSummary">Chrome-first, ${currentVideoProfile().label}</dd></div>
-            <div><dt>媒体</dt><dd>WebTransport + WebCodecs + MOQT</dd></div>
+            <div><dt>媒体</dt><dd>WebTransport + WebCodecs + MQC2</dd></div>
             <div><dt>对象</dt><dd>encoded frame per object</dd></div>
             <div><dt>信令</dt><dd id="sessionId">未连接</dd></div>
             <div><dt>Track Catalog</dt><dd id="trackCatalog">等待发布</dd></div>
@@ -2593,7 +2645,7 @@ function render() {
         <div class="config-grid">
           <label class="field"><span>信令 HTTP 地址</span><input id="signalingBaseUrl" type="url" required></label>
           <label class="field"><span>信令 WebSocket 地址</span><input id="signalingWsUrl" type="url" required></label>
-          <label class="field"><span>Relay Stats 地址</span><input id="relayStatsUrl" type="url" required></label>
+          <label class="field"><span>Relay Stats 地址（本地可选）</span><input id="relayStatsUrl" type="url"></label>
           <label class="field"><span>租户 ID</span><input id="tenantId" type="text" required></label>
           <label class="field"><span>房间 ID</span><input id="roomId" type="text" required></label>
           <label class="field"><span>发布者 ID</span><input id="userId" type="text" required></label>
@@ -2613,6 +2665,8 @@ function render() {
         <div><span>接收延迟</span><strong id="latencyMs">-- ms</strong></div>
         <div><span>解码延迟</span><strong id="decodeLatencyMs">-- ms</strong></div>
         <div><span>绘制延迟</span><strong id="paintLatencyMs">-- ms</strong></div>
+        <div><span>A/V 偏差</span><strong id="avSyncSkewMs">-- ms</strong></div>
+        <div><span>A/V 恢复提示</span><strong id="avSyncCorrections">0</strong></div>
         <div><span>视频 Profile</span><strong id="videoProfile">p720_mid</strong></div>
         <div><span>Profile 持续</span><strong id="videoProfileAge">0s</strong></div>
         <div><span>编码 FPS</span><strong id="encodeFps">0.0</strong></div>
@@ -2840,10 +2894,10 @@ function saveConnectionConfig() {
   try {
     const signalingBaseUrl = trimTrailingSlash(requiredConfigValue("#signalingBaseUrl", "信令 HTTP 地址"));
     const signalingWsUrl = requiredConfigValue("#signalingWsUrl", "信令 WebSocket 地址");
-    const relayStatsUrl = requiredConfigValue("#relayStatsUrl", "Relay Stats 地址");
+    const relayStatsUrl = document.querySelector<HTMLInputElement>("#relayStatsUrl")?.value.trim() ?? "";
     new URL(signalingBaseUrl);
     new URL(signalingWsUrl);
-    new URL(relayStatsUrl);
+    if (relayStatsUrl) new URL(relayStatsUrl);
     const videoWidth = requiredPositiveInteger("#videoWidth", "视频分辨率宽度", 160, 3840);
     const videoHeight = requiredPositiveInteger("#videoHeight", "视频分辨率高度", 120, 2160);
     const videoFps = requiredPositiveInteger("#videoFps", "视频帧率", 1, 60);
@@ -2942,6 +2996,11 @@ function updateMetrics() {
     "#paintLatencyMs",
     state.lastPaintLatencyMs === undefined ? "-- ms" : `${state.lastPaintLatencyMs} ms`,
   );
+  updateText(
+    "#avSyncSkewMs",
+    state.avSyncSkewMs === undefined ? "-- ms" : `${Math.round(state.avSyncSkewMs)} ms`,
+  );
+  updateText("#avSyncCorrections", String(state.avSyncCorrections));
   updateText("#videoProfile", currentVideoProfile().label);
   updateText("#videoProfileAge", `${((performance.now() - state.videoProfileSince) / 1000).toFixed(1)}s`);
   updateText("#encodeFps", state.derived.encodeFps.toFixed(1));
@@ -3011,7 +3070,7 @@ function relayTrackStatsHtml(stats: RelayStatsResponse) {
     .map(
       (track) => `
         <p>
-          <strong>${escapeHtml(track.track)}</strong>
+          <strong>${escapeHtml(track.namespace)} / ${escapeHtml(track.track)}</strong>
           ingest ${track.ingested_objects} / ${formatBytes(track.ingested_bytes)}，
           fanout ${track.fanout_objects} / ${formatBytes(track.fanout_bytes)}，
           drop delta ${track.subscriber_queue_dropped_delta}，
