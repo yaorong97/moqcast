@@ -10,6 +10,7 @@ services:
       - "443:443/tcp"
     depends_on:
       - web
+      - admin
       - signaling
       - relay
 
@@ -19,7 +20,12 @@ services:
     environment:
       MOQCAST_SIGNALING_BASE_URL: https://${MOQCAST_PUBLIC_DOMAIN}
       MOQCAST_SIGNALING_WS_URL: wss://${MOQCAST_PUBLIC_DOMAIN}/v1/ws
-      MOQCAST_RELAY_STATS_URL: https://${MOQCAST_PUBLIC_DOMAIN}/relay-stats
+
+  admin:
+    image: ${MOQCAST_IMAGE_REGISTRY:-ghcr.io/your-org}/moqcast-admin:${MOQCAST_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      MOQCAST_SIGNALING_BASE_URL: https://${MOQCAST_PUBLIC_DOMAIN}
 
   signaling:
     image: ${MOQCAST_IMAGE_REGISTRY:-ghcr.io/your-org}/moqcast-signaling:${MOQCAST_IMAGE_TAG:-latest}
@@ -28,8 +34,12 @@ services:
       MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
       MOQCAST_MEDIA_ENDPOINT: https://${MOQCAST_PUBLIC_DOMAIN}/moq
       MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:?set-a-shared-media-token-secret}
+      MOQCAST_SESSION_CREATION_SECRET: ${MOQCAST_SESSION_CREATION_SECRET:-}
+      MOQCAST_ADMIN_SECRET: ${MOQCAST_ADMIN_SECRET:-}
+      MOQCAST_RELAY_STATS_URL: http://relay:4444/stats
       MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
       MOQCAST_WEB_ORIGIN: https://${MOQCAST_PUBLIC_DOMAIN}
+      MOQCAST_ADMIN_ORIGIN: https://${MOQCAST_PUBLIC_DOMAIN}
     volumes:
       - signaling-data:/var/lib/moqcast
 

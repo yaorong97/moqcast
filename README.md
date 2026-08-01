@@ -34,6 +34,7 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体传输方案�
 - 可选的持久 room registry JSON 快照（仅 room/track catalog，不恢复连接态 session）。
 - Relay 直接向控制面上报 adaptation signal。
 - QoE 上报、关键帧请求、Relay stats 和 Web 端面板。
+- 独立管理后台：按 room / publisher / track 查看实时流、观看人数、队列与慢观看者。
 
 现在的状态可以概括为：Web MVP 主链路已经跑通，拥塞保护、控制面和部分 partial reliability 已经接上，接下来主要是公网验证和协议收尾，不是从零搭主干了。
 

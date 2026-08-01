@@ -181,6 +181,9 @@ sudo sh scripts/install-from-tar.sh /path/to/moqcast-server-<version>-<arch>.tar
 - `MOQCAST_MEDIA_ENDPOINT`
 - `MOQCAST_MEDIA_TOKEN_SECRET`
 - `MOQCAST_REGISTRY_PATH=/var/lib/moqcast/registry.json`：可选；持久化 room/track catalog，不恢复已断开的 session。
+- `MOQCAST_ADMIN_SECRET`：可选；启用只读 `/v1/admin/overview`，独立管理后台使用该 Bearer token。
+- `MOQCAST_RELAY_STATS_URL=http://127.0.0.1:4444/stats`：供 Signaling 在本机/内网汇总 Relay 数据。
+- `MOQCAST_SESSION_CREATION_SECRET`：可选；配置后仅可信 gateway 可创建 session，并覆盖请求中的身份字段。
 - `MOQCAST_WEB_ORIGIN`
 
 ### `relay.env`
@@ -205,6 +208,8 @@ sudo sh scripts/install-from-tar.sh /path/to/moqcast-server-<version>-<arch>.tar
 当前建议：
 
 - signaling：`http://127.0.0.1:8080/healthz`
+- signaling readiness：`http://127.0.0.1:8080/readyz`
+- signaling metrics：`http://127.0.0.1:8080/metrics`（应仅内网采集）
 - relay：`http://127.0.0.1:4444/healthz`
 - relay stats：`http://127.0.0.1:4444/stats`
 

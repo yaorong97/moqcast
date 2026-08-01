@@ -1,0 +1,22 @@
+:root { font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #e7edf7; background: #09111e; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1280px; margin: 0 auto; padding: 48px 24px 72px; }
+header { display: flex; justify-content: space-between; gap: 32px; align-items: end; margin-bottom: 32px; }
+.eyebrow { color: #77bdff; letter-spacing: .13em; font-size: .72rem; font-weight: 700; margin: 0 0 10px; }
+h1 { font-size: clamp(2rem, 4vw, 3.25rem); margin: 0; letter-spacing: -.04em; }
+.subtitle { color: #9eafc5; margin: 12px 0 0; }
+.token-form { display: flex; gap: 8px; align-items: end; }
+label { display: grid; gap: 6px; color: #9eafc5; font-size: .8rem; }
+input { min-width: 250px; padding: 11px 12px; border: 1px solid #2a405d; border-radius: 8px; background: #101d2e; color: inherit; }
+button { border: 0; border-radius: 8px; padding: 11px 18px; color: #06111f; font-weight: 700; background: #76c5ff; cursor: pointer; }
+.cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.card, .room, .status, .empty { border: 1px solid #1d314b; background: #0d1929; border-radius: 12px; }
+.card { padding: 20px; display: grid; gap: 8px; color: #a5b5c9; }
+.card strong { color: #fff; font-size: 2rem; }
+.status, .error { margin: 16px 0; padding: 12px 16px; border-radius: 9px; }
+.status { display: flex; justify-content: space-between; color: #9eafc5; }
+.ready { border-color: #275a50; }.degraded, .error { border: 1px solid #73464a; color: #ffb1b7; background: #27171d; }
+.rooms { display: grid; gap: 16px; }.room { overflow: hidden; }.room h2 { margin: 0; padding: 16px 20px; font-size: 1rem; border-bottom: 1px solid #1d314b; }.room h2 span { color: #58708f; }
+table { border-collapse: collapse; width: 100%; } th, td { padding: 14px 20px; text-align: left; border-bottom: 1px solid #182a42; } tr:last-child td { border: 0; } th { color: #87a0bd; font-size: .72rem; text-transform: uppercase; letter-spacing: .07em; } td { color: #dbe6f5; font-size: .9rem; } td strong, td small { display: block; } td small { margin-top: 4px; color: #8498b1; }.number { font-size: 1.15rem; font-weight: 700; }.risk { color: #ffc776; }.healthy { color: #82dab1; }.empty { padding: 42px; color: #8fa2bb; text-align: center; }
+@media (max-width: 800px) { header { align-items: stretch; flex-direction: column; }.cards { grid-template-columns: repeat(2, 1fr); }.table-wrap { overflow-x: auto; } table { min-width: 760px; }.token-form { flex-wrap: wrap; } }

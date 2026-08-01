@@ -13,9 +13,13 @@
     reverse_proxy signaling:8080
   }
 
-  handle /relay-stats {
-    rewrite * /stats
-    reverse_proxy relay:4444
+  handle /admin {
+    redir /admin/ 308
+  }
+
+  handle /admin/* {
+    uri strip_prefix /admin
+    reverse_proxy admin:80
   }
 
   handle {

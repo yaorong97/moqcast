@@ -8,8 +8,12 @@ services:
       MOQCAST_MEDIA_ENDPOINT: ${MOQCAST_MEDIA_ENDPOINT:-https://127.0.0.1:4443/moq}
       MOQCAST_MEDIA_CERTIFICATE_HASH: ${MOQCAST_MEDIA_CERTIFICATE_HASH:-}
       MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:-}
+      MOQCAST_SESSION_CREATION_SECRET: ${MOQCAST_SESSION_CREATION_SECRET:-}
+      MOQCAST_ADMIN_SECRET: ${MOQCAST_ADMIN_SECRET:-}
+      MOQCAST_RELAY_STATS_URL: http://relay:4444/stats
       MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
       MOQCAST_WEB_ORIGIN: ${MOQCAST_WEB_ORIGIN:-http://127.0.0.1:5173}
+      MOQCAST_ADMIN_ORIGIN: ${MOQCAST_ADMIN_ORIGIN:-http://127.0.0.1:5174}
     volumes:
       - signaling-data:/var/lib/moqcast
     ports:
@@ -45,6 +49,17 @@ services:
     depends_on:
       - signaling
       - relay
+
+  admin:
+    build:
+      context: .
+      dockerfile: apps/admin-console/Dockerfile
+    environment:
+      MOQCAST_SIGNALING_BASE_URL: ${MOQCAST_ADMIN_SIGNALING_BASE_URL:-http://127.0.0.1:8080}
+    ports:
+      - "5174:80/tcp"
+    depends_on:
+      - signaling
 
 volumes:
   signaling-data:

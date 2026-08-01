@@ -18,11 +18,6 @@
     reverse_proxy 127.0.0.1:4444
   }
 
-  handle /relay-stats {
-    rewrite * /stats
-    reverse_proxy 127.0.0.1:4444
-  }
-
   handle /env.js {
     root * /opt/moqcast/current/web
     header Cache-Control "no-store"

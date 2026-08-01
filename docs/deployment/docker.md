@@ -9,6 +9,7 @@ MVP 拆成 3 个业务镜像：
 | 镜像 | Dockerfile | 运行内容 | 暴露端口 |
 |---|---|---|---|
 | `moqcast-web` | [apps/web-demo/Dockerfile](../../apps/web-demo/Dockerfile) | Nginx 托管 Web Demo 静态文件 | `80/tcp` |
+| `moqcast-admin` | [apps/admin-console/Dockerfile](../../apps/admin-console/Dockerfile) | 只读服务端流量管理后台 | `80/tcp` |
 | `moqcast-signaling` | [Dockerfile.signaling](../../Dockerfile.signaling) | Axum 信令 REST + WebSocket | `8080/tcp` |
 | `moqcast-relay` | [Dockerfile.relay](../../Dockerfile.relay) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
 
@@ -16,7 +17,7 @@ MVP 拆成 3 个业务镜像：
 
 公网部署使用 [docker-compose.public.yml](../../docker-compose.public.yml)，并额外使用 Caddy 做 HTTPS 入口：
 
-- `443/tcp`：前端页面、信令 REST、WebSocket、Relay stats 反向代理。
+- `443/tcp`：前端页面、管理后台、信令 REST、WebSocket。
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
 
 ## 前端运行时配置
@@ -29,7 +30,7 @@ MVP 拆成 3 个业务镜像：
 |---|---|---|
 | `MOQCAST_SIGNALING_BASE_URL` | `http://127.0.0.1:8080` | `https://moq.example.com` |
 | `MOQCAST_SIGNALING_WS_URL` | `ws://127.0.0.1:8080/v1/ws` | `wss://moq.example.com/v1/ws` |
-| `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | `https://moq.example.com/relay-stats` |
+| `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | 本地 Web Demo 可选；公网留空，由 Signaling 在内网读取并供管理后台展示 |
 
 ## 本地 Docker Compose
 
@@ -83,6 +84,8 @@ docker compose --env-file .env.local -f docker-compose.local.yml up -d signaling
 
 公网 compose 必须设置 `MOQCAST_MEDIA_TOKEN_SECRET`；该值会同时注入 Signaling 与 Relay，二者不一致会使所有媒体连接被 Relay 拒绝。
 
+生产环境建议额外设置 `MOQCAST_SESSION_CREATION_SECRET`，由 API gateway 代替浏览器调用 `/v1/session`，并注入已认证的 tenant/room/user headers。
+
 公网部署建议使用一台 VPS 或云主机，因为 Relay 需要公网 UDP。确认安全组/防火墙放行：
 
 | 端口 | 协议 | 用途 |
@@ -90,6 +93,21 @@ docker compose --env-file .env.local -f docker-compose.local.yml up -d signaling
 | `80` | TCP | 可选，用于证书签发或跳转 |
 | `443` | TCP | Web 前端、信令 REST、WebSocket |
 | `443` | UDP | WebTransport / HTTP3 / QUIC 媒体 |
+
+信令服务提供 `GET /healthz`（进程存活）、`GET /readyz`（注册表完成恢复且控制面锁可用）和 Prometheus 文本格式的 `GET /metrics`（session、room、track 与 QoE 聚合窗口 gauge）。公网应仅通过受控的反向代理或内网暴露 metrics。
+
+## 管理后台
+
+管理后台独立于 Web Demo，避免观众/发布者页面携带管理权限。Docker 本地模式访问 `http://127.0.0.1:5174`；公网模式访问 `https://<domain>/admin/`。
+
+设置 `MOQCAST_ADMIN_SECRET` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。该接口由 Signaling 在容器网络内查询 Relay stats，再输出 room、流、观看人数、队列和慢观看者汇总；Relay `4444` 不需要对公网暴露。
+
+构建或推送镜像时还需包含管理后台：
+
+```bash
+docker build -f apps/admin-console/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG .
+docker push $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG
+```
 
 准备环境文件：
 
@@ -216,5 +234,5 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 
 - 公网 compose 假设 `443/tcp` 和 `443/udp` 可以同时绑定在同一台机器上。
 - Caddy 当前使用已有证书文件，没有自动申请证书。
-- Relay stats 通过 `/relay-stats` 暴露，公网测试够用；生产环境需要加鉴权或只内网访问。
+- Relay stats 保持内网；管理后台通过受 `MOQCAST_ADMIN_SECRET` 保护的 Signaling 聚合接口读取。生产环境仍建议再以 SSO、VPN 或反向代理 ACL 保护 `/admin/`。
 - 当前媒体仍走可靠 WebTransport stream，弱网下仍可能受队头阻塞影响。
