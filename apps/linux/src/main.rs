@@ -87,7 +87,7 @@ mod linux {
         sink: ElementNodeConfig,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Clone, Debug, Deserialize)]
     struct ElementNodeConfig {
         factory: String,
         #[serde(default)]
@@ -377,9 +377,6 @@ mod linux {
             )
         }
     }
-
-    #[derive(Clone)]
-    struct ElementNodeConfigClone(ElementNodeConfig);
 
     struct AppSrcPipeline {
         pipeline: gst::Pipeline,
