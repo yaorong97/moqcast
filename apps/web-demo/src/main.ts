@@ -123,6 +123,21 @@ type VideoProfile = {
   bitrateBps: number;
 };
 
+type ConnectionConfig = {
+  signalingBaseUrl: string;
+  signalingWsUrl: string;
+  relayStatsUrl: string;
+  tenantId: string;
+  roomId: string;
+  userId: string;
+  targetPublisherId: string;
+  videoProfile: VideoProfileId;
+  videoWidth: number;
+  videoHeight: number;
+  videoFps: number;
+  videoBitrateKbps: number;
+};
+
 type RelayStatsResponse = {
   publisher_connections: number;
   subscriber_connections: number;
@@ -236,6 +251,7 @@ const state: {
   lastObjectAgeMs?: number;
   maxObjectAgeMs: number;
   videoProfile: VideoProfileId;
+  useConfiguredVideoSettings: boolean;
   videoProfileSince: number;
   forceNextKeyframe: boolean;
   keyframeRequestsSent: number;
@@ -297,6 +313,7 @@ const state: {
   congestionStateSince: performance.now(),
   maxObjectAgeMs: 0,
   videoProfile: "p720_mid",
+  useConfiguredVideoSettings: true,
   videoProfileSince: performance.now(),
   forceNextKeyframe: false,
   keyframeRequestsSent: 0,
@@ -432,6 +449,52 @@ const MEDIA_DEBUG_PREFIX_LEN = 12;
 const VIDEO_DEBUG_LOG_INTERVAL = 30;
 const AUDIO_DEBUG_LOG_INTERVAL = 50;
 
+const CLIENT_CONFIG_STORAGE_KEY = "moqcast.web.client-config";
+let connectionConfig: ConnectionConfig = loadConnectionConfig();
+state.videoProfile = connectionConfig.videoProfile;
+state.useConfiguredVideoSettings = true;
+
+function loadConnectionConfig(): ConnectionConfig {
+  const saved = localStorage.getItem(CLIENT_CONFIG_STORAGE_KEY);
+  let stored: Partial<ConnectionConfig> = {};
+  if (saved) {
+    try {
+      stored = JSON.parse(saved) as Partial<ConnectionConfig>;
+    } catch {
+      // Ignore an invalid saved configuration and fall back to runtime defaults.
+    }
+  }
+  const userId = stored.userId?.trim() || localStorage.getItem("moqcast.userId") || `web_${crypto.randomUUID().slice(0, 8)}`;
+  localStorage.setItem("moqcast.userId", userId);
+  return {
+    signalingBaseUrl: trimTrailingSlash(stored.signalingBaseUrl?.trim() || SIGNALING_BASE_URL),
+    signalingWsUrl: stored.signalingWsUrl?.trim() || SIGNALING_WS_URL,
+    relayStatsUrl: stored.relayStatsUrl?.trim() || RELAY_STATS_URL,
+    tenantId: stored.tenantId?.trim() || "demo",
+    roomId: stored.roomId?.trim() || "live_123",
+    userId,
+    targetPublisherId: stored.targetPublisherId?.trim() || "web_publisher",
+    videoProfile: VIDEO_PROFILES.some((profile) => profile.id === stored.videoProfile)
+      ? (stored.videoProfile as VideoProfileId)
+      : DEFAULT_VIDEO_PROFILE,
+    videoWidth: saneNumber(stored.videoWidth, VIDEO_WIDTH),
+    videoHeight: saneNumber(stored.videoHeight, VIDEO_HEIGHT),
+    videoFps: saneNumber(stored.videoFps, 30),
+    videoBitrateKbps: saneNumber(stored.videoBitrateKbps, 1_000),
+  };
+}
+
+function saneNumber(value: unknown, fallback: number) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function connectionNamespace() {
+  return {
+    tenant_id: connectionConfig.tenantId,
+    room_id: connectionConfig.roomId,
+  };
+}
+
 function firstConfiguredValue(...values: Array<string | undefined>) {
   for (const value of values) {
     if (value?.trim()) {
@@ -475,7 +538,22 @@ function wallClockTimestampUs() {
 }
 
 function currentVideoProfile() {
+  if (state.useConfiguredVideoSettings) {
+    return configuredVideoProfile();
+  }
   return videoProfileById(state.videoProfile);
+}
+
+function configuredVideoProfile(): VideoProfile {
+  const { videoWidth: width, videoHeight: height, videoFps: fps, videoBitrateKbps } = connectionConfig;
+  return {
+    id: state.videoProfile,
+    label: `${width}×${height} ${fps}fps ${(videoBitrateKbps / 1000).toFixed(videoBitrateKbps % 1000 === 0 ? 0 : 1)}Mbps`,
+    width,
+    height,
+    fps,
+    bitrateBps: videoBitrateKbps * 1_000,
+  };
 }
 
 function videoProfileById(id: VideoProfileId) {
@@ -578,7 +656,7 @@ function updateDerivedMetrics() {
 
 async function fetchRelayStats() {
   try {
-    const response = await fetch(RELAY_STATS_URL, { cache: "no-store" });
+    const response = await fetch(connectionConfig.relayStatsUrl, { cache: "no-store" });
     if (!response.ok) {
       throw new Error(`stats request failed: ${response.status}`);
     }
@@ -591,12 +669,7 @@ async function fetchRelayStats() {
 }
 
 function currentUserId() {
-  let userId = localStorage.getItem("moqcast.userId");
-  if (!userId) {
-    userId = `web_${crypto.randomUUID().slice(0, 8)}`;
-    localStorage.setItem("moqcast.userId", userId);
-  }
-  return userId;
+  return connectionConfig.userId;
 }
 
 async function startPreview() {
@@ -605,9 +678,9 @@ async function startPreview() {
 
   state.localStream = await navigator.mediaDevices.getUserMedia({
     video: {
-      width: { ideal: 1280 },
-      height: { ideal: 720 },
-      frameRate: { ideal: 30, max: 30 },
+      width: { ideal: currentVideoProfile().width },
+      height: { ideal: currentVideoProfile().height },
+      frameRate: { ideal: currentVideoProfile().fps, max: currentVideoProfile().fps },
     },
     audio: {
       channelCount: { ideal: 2 },
@@ -627,15 +700,14 @@ async function createSession(role: "publisher" | "subscriber") {
   const videoProfile = currentVideoProfile();
   const selectedTrack = role === "subscriber" ? selectedTrackEntry() : undefined;
 
-  const response = await fetch(`${SIGNALING_BASE_URL}/v1/session`, {
+  const response = await fetch(`${connectionConfig.signalingBaseUrl}/v1/session`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
     },
     body: JSON.stringify({
       role,
-      tenant_id: "demo",
-      room_id: "live_123",
+      ...connectionNamespace(),
       user_id: currentUserId(),
       target_publisher_id: selectedTrack?.namespace.publisher_id,
       capabilities: {
@@ -682,7 +754,7 @@ async function createSession(role: "publisher" | "subscriber") {
 
 function connectSignalingSocket() {
   state.socket?.close();
-  const socket = new WebSocket(signalingWebSocketSessionUrl(SIGNALING_WS_URL));
+  const socket = new WebSocket(signalingWebSocketSessionUrl(connectionConfig.signalingWsUrl));
   state.socket = socket;
 
   socket.addEventListener("open", () => {
@@ -711,7 +783,7 @@ async function closeSignalingSession() {
     return;
   }
   try {
-    const response = await fetch(`${SIGNALING_BASE_URL}/v1/session/${sessionId}`, {
+    const response = await fetch(`${connectionConfig.signalingBaseUrl}/v1/session/${sessionId}`, {
       method: "DELETE",
     });
     if (!response.ok && response.status !== 404) {
@@ -739,8 +811,7 @@ function announcePublishedTracks() {
   const tracks: TrackCatalogEntry[] = [
     {
       namespace: state.session?.namespace ?? {
-        tenant_id: "demo",
-        room_id: "live_123",
+        ...connectionNamespace(),
         publisher_id: currentUserId(),
       },
       track: "camera/main/video",
@@ -753,8 +824,7 @@ function announcePublishedTracks() {
     },
     {
       namespace: state.session?.namespace ?? {
-        tenant_id: "demo",
-        room_id: "live_123",
+        ...connectionNamespace(),
         publisher_id: currentUserId(),
       },
       track: "microphone/main/audio",
@@ -1577,7 +1647,7 @@ function handleAdaptationRequest(event: Extract<SignalingEvent, { type: "publish
 }
 
 function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: string) {
-  if (!state.videoEncoder) {
+  if (!state.videoEncoder || state.useConfiguredVideoSettings) {
     return;
   }
   const currentIndex = videoProfileIndex(state.videoProfile);
@@ -1724,7 +1794,8 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.congestionStateSince = performance.now();
   state.lastObjectAgeMs = undefined;
   state.maxObjectAgeMs = 0;
-  state.videoProfile = DEFAULT_VIDEO_PROFILE;
+  state.videoProfile = connectionConfig.videoProfile;
+  state.useConfiguredVideoSettings = true;
   state.videoProfileSince = performance.now();
   state.forceNextKeyframe = false;
   state.keyframeRequestsSent = 0;
@@ -1883,7 +1954,7 @@ function desiredProfileForCongestion(congestionState: CongestionState): VideoPro
 }
 
 function maybeAdaptVideoProfile() {
-  if (state.clientState !== "publishing" || !state.videoEncoder) {
+  if (state.clientState !== "publishing" || !state.videoEncoder || state.useConfiguredVideoSettings) {
     return;
   }
   const now = performance.now();
@@ -1920,6 +1991,7 @@ function applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade
     }
     state.videoEncoder?.configure(videoEncoderConfig(profile));
     state.videoProfile = profile.id;
+    state.useConfiguredVideoSettings = false;
     state.videoProfileSince = performance.now();
     state.forceNextKeyframe = true;
     if (reason !== "initial") {
@@ -2006,7 +2078,8 @@ async function startVideoEncoder() {
   state.videoEncoder?.close();
   const processor = new MediaStreamTrackProcessor<VideoFrame>({ track: videoTrack });
   state.videoTrackProcessor = processor;
-  state.videoProfile = DEFAULT_VIDEO_PROFILE;
+  state.videoProfile = connectionConfig.videoProfile;
+  state.useConfiguredVideoSettings = true;
   state.videoProfileSince = performance.now();
   state.forceNextKeyframe = true;
 
@@ -2252,20 +2325,22 @@ function render() {
       </header>
 
       <section class="stage">
-        <div class="video-pane">
-          <span>本地预览</span>
-          <video id="localPreview" autoplay playsinline muted></video>
-        </div>
-        <div class="video-pane">
-          <span>远端观看</span>
+        <div class="remote-pane video-pane">
+          <div class="pane-heading"><span>远端观看</span><span id="watchTrackLabel">${escapeHtml(state.selectedTrack)}</span></div>
           <canvas id="remoteCanvas" width="${VIDEO_WIDTH}" height="${VIDEO_HEIGHT}" aria-label="远端视频画面"></canvas>
+          <div class="local-preview video-pane">
+            <span>本地预览</span>
+            <video id="localPreview" autoplay playsinline muted></video>
+          </div>
         </div>
-        <aside>
-          <button id="preview">预览设备</button>
-          <button id="publish">开始发布</button>
-          <button id="subscribe">开始观看</button>
-          <button id="stop">停止媒体</button>
-          <button id="release">释放设备</button>
+        <aside class="control-panel">
+          <div class="controls">
+            <button id="preview">预览设备</button>
+            <button id="publish">开始发布</button>
+            <button id="subscribe">开始观看</button>
+            <button id="stop">停止媒体</button>
+            <button id="release">释放设备</button>
+          </div>
           <label class="field">
             <span>观看 Track</span>
             <select id="trackSelect"></select>
@@ -2280,6 +2355,29 @@ function render() {
         </aside>
       </section>
 
+      <section class="config-panel">
+        <div class="panel-heading">
+          <div><h2>推流 / 拉流配置</h2><p>修改后保存；正在进行的会话需停止后重新发起。</p></div>
+          <button id="saveConfig" type="button">保存配置</button>
+        </div>
+        <div class="config-grid">
+          <label class="field"><span>信令 HTTP 地址</span><input id="signalingBaseUrl" type="url" required></label>
+          <label class="field"><span>信令 WebSocket 地址</span><input id="signalingWsUrl" type="url" required></label>
+          <label class="field"><span>Relay Stats 地址</span><input id="relayStatsUrl" type="url" required></label>
+          <label class="field"><span>租户 ID</span><input id="tenantId" type="text" required></label>
+          <label class="field"><span>房间 ID</span><input id="roomId" type="text" required></label>
+          <label class="field"><span>发布者 ID</span><input id="userId" type="text" required></label>
+          <label class="field"><span>拉流目标发布者 ID</span><input id="targetPublisherId" type="text" required></label>
+          <label class="field"><span>视频分辨率宽度</span><input id="videoWidth" type="number" min="160" max="3840" step="2" required></label>
+          <label class="field"><span>视频分辨率高度</span><input id="videoHeight" type="number" min="120" max="2160" step="2" required></label>
+          <label class="field"><span>视频帧率</span><input id="videoFps" type="number" min="1" max="60" step="1" required></label>
+          <label class="field"><span>视频码率 (kbps)</span><input id="videoBitrateKbps" type="number" min="100" max="20000" step="50" required></label>
+        </div>
+      </section>
+
+      <details class="advanced-options">
+        <summary>高级选项 <span>统计信息、Relay 状态与运行日志</span></summary>
+        <div class="advanced-content">
       <section class="metrics">
         <div><span>首帧</span><strong id="firstFrameMs">-- ms</strong></div>
         <div><span>估算延迟</span><strong id="latencyMs">-- ms</strong></div>
@@ -2364,7 +2462,12 @@ function render() {
         </div>
       </section>
 
-      <section id="logs" class="logs"></section>
+      <section class="logs-panel">
+        <div class="logs-heading"><h2>运行日志</h2><button id="clearLogs" type="button">清空</button></div>
+        <div id="logs" class="logs" role="log" aria-live="polite"></div>
+      </section>
+        </div>
+      </details>
     </section>
   `;
     hasRenderedShell = true;
@@ -2390,6 +2493,11 @@ function render() {
       log(`已选择观看 Track：${state.selectedTrack}`);
       render();
     });
+    document.querySelector("#saveConfig")?.addEventListener("click", saveConnectionConfig);
+    document.querySelector("#clearLogs")?.addEventListener("click", () => {
+      state.logs = [];
+      render();
+    });
   }
 
   const preview = document.querySelector<HTMLVideoElement>("#localPreview");
@@ -2401,7 +2509,9 @@ function render() {
   updateText("#sessionId", state.session?.session_id ?? "未连接");
   updateText("#videoProfileSummary", `Chrome-first, ${currentVideoProfile().label}`);
   updateText("#trackCatalog", trackCatalogText());
+  updateText("#watchTrackLabel", state.selectedTrack);
   updateTrackSelect();
+  updateConnectionConfigForm();
   updateButtonState();
   updateMetrics();
   updateRelayStats();
@@ -2431,7 +2541,7 @@ function updateTrackSelect() {
     ? state.availableTracks
     : [
         {
-          namespace: { tenant_id: "demo", room_id: "live_123", publisher_id: "web_publisher" },
+          namespace: { ...connectionNamespace(), publisher_id: connectionConfig.targetPublisherId },
           track: state.selectedTrack,
           kind: "video" as const,
           codec: VIDEO_CODEC,
@@ -2448,6 +2558,85 @@ function updateTrackSelect() {
   }
   if (select.value !== state.selectedTrack) {
     select.value = state.selectedTrack;
+  }
+}
+
+function updateConnectionConfigForm() {
+  const values: Array<[string, string]> = [
+    ["#signalingBaseUrl", connectionConfig.signalingBaseUrl],
+    ["#signalingWsUrl", connectionConfig.signalingWsUrl],
+    ["#relayStatsUrl", connectionConfig.relayStatsUrl],
+    ["#tenantId", connectionConfig.tenantId],
+    ["#roomId", connectionConfig.roomId],
+    ["#userId", connectionConfig.userId],
+    ["#targetPublisherId", connectionConfig.targetPublisherId],
+    ["#videoWidth", String(connectionConfig.videoWidth)],
+    ["#videoHeight", String(connectionConfig.videoHeight)],
+    ["#videoFps", String(connectionConfig.videoFps)],
+    ["#videoBitrateKbps", String(connectionConfig.videoBitrateKbps)],
+  ];
+  for (const [selector, value] of values) {
+    const input = document.querySelector<HTMLInputElement | HTMLSelectElement>(selector);
+    if (input && document.activeElement !== input && input.value !== value) {
+      input.value = value;
+    }
+  }
+}
+
+function requiredConfigValue(selector: string, label: string) {
+  const input = document.querySelector<HTMLInputElement>(selector);
+  const value = input?.value.trim();
+  if (!value) {
+    throw new Error(`${label}不能为空`);
+  }
+  return value;
+}
+
+function requiredPositiveInteger(selector: string, label: string, min: number, max: number) {
+  const value = Number(requiredConfigValue(selector, label));
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label}需为 ${min} 至 ${max} 的整数`);
+  }
+  return value;
+}
+
+function saveConnectionConfig() {
+  try {
+    const signalingBaseUrl = trimTrailingSlash(requiredConfigValue("#signalingBaseUrl", "信令 HTTP 地址"));
+    const signalingWsUrl = requiredConfigValue("#signalingWsUrl", "信令 WebSocket 地址");
+    const relayStatsUrl = requiredConfigValue("#relayStatsUrl", "Relay Stats 地址");
+    new URL(signalingBaseUrl);
+    new URL(signalingWsUrl);
+    new URL(relayStatsUrl);
+    const videoWidth = requiredPositiveInteger("#videoWidth", "视频分辨率宽度", 160, 3840);
+    const videoHeight = requiredPositiveInteger("#videoHeight", "视频分辨率高度", 120, 2160);
+    const videoFps = requiredPositiveInteger("#videoFps", "视频帧率", 1, 60);
+    const videoBitrateKbps = requiredPositiveInteger("#videoBitrateKbps", "视频码率", 100, 20_000);
+    connectionConfig = {
+      signalingBaseUrl,
+      signalingWsUrl,
+      relayStatsUrl,
+      tenantId: requiredConfigValue("#tenantId", "租户 ID"),
+      roomId: requiredConfigValue("#roomId", "房间 ID"),
+      userId: requiredConfigValue("#userId", "发布者 ID"),
+      targetPublisherId: requiredConfigValue("#targetPublisherId", "拉流目标发布者 ID"),
+      videoProfile: connectionConfig.videoProfile,
+      videoWidth,
+      videoHeight,
+      videoFps,
+      videoBitrateKbps,
+    };
+    localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
+    localStorage.setItem("moqcast.userId", connectionConfig.userId);
+    if (state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed") {
+      state.videoProfile = connectionConfig.videoProfile;
+      state.useConfiguredVideoSettings = true;
+    }
+    log("推流 / 拉流配置已保存。");
+    void fetchRelayStats();
+    render();
+  } catch (error) {
+    log(`配置保存失败：${String(error)}`);
   }
 }
 
