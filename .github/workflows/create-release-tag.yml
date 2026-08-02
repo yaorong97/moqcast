@@ -28,7 +28,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_TAG_TOKEN }}
+          token: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@1.88.0
       - name: Require release token
         env:
@@ -45,7 +45,14 @@ jobs:
           VERSION="$(sh -c '. scripts/release/version.sh; workspace_version "$PWD"')"
           printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
       - name: Commit version bump and push tag
+        env:
+          RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
         run: |
+          if [ -z "$RELEASE_TAG_TOKEN" ]; then
+            echo 'Set a RELEASE_TAG_TOKEN secret with contents:write permission so the pushed tag can trigger release workflows.' >&2
+            exit 1
+          fi
+
           VERSION='${{ steps.version.outputs.version }}'
           TAG="v$VERSION"
           if git rev-parse "$TAG" >/dev/null 2>&1; then
@@ -62,5 +69,6 @@ jobs:
           git add Cargo.toml Cargo.lock
           git commit -m "chore(release): $TAG"
           git tag -a "$TAG" -m "$TAG"
+          git remote set-url origin "https://x-access-token:${RELEASE_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push origin HEAD:main
           git push origin "$TAG"
