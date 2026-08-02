@@ -1,0 +1,64 @@
+# MoqCast Roadmap
+
+最后更新：2026-08-02。
+
+## 当前进度
+
+- Web MVP 主链路已跑通：信令、Relay、WebTransport + MOQT、QoE 面板和关键帧请求已接上。
+- 已完成 Web MVP 第一阶段的 1-16 项任务。
+- 进行中的是 17 和 18：Relay 直接向控制面上报 adaptation signal，以及视频 delta 的 WebTransport datagram / partial reliability 路径。
+- 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
+
+## 近期目标
+
+1. 把 Web MVP 在公网弱网下跑稳。
+2. 收敛拥塞控制和自适应反馈链路。
+3. 把控制面、媒体面和运维面拆得更清楚。
+
+## 后续怎么做
+
+### 第一阶段：Web MVP 稳定化
+
+- 完成 Relay adaptation signal 的阈值、节流和失败路径验证。
+- 完成视频 delta datagram 的公网验证和回退策略收尾。
+- 统一关键帧请求、QoE 上报和发布端降级逻辑。
+- 继续补齐可观测性，确保弱网问题能定位到 room、publisher 和 track。
+
+### 第二阶段：控制面和部署收口
+
+- 把鉴权、房间目录、token、registry persistence 和管理后台进一步收紧。
+- 完善 Docker、GitHub Actions 和公网部署流程。
+- 明确健康检查、就绪检查、回滚和镜像版本策略。
+
+### 第三阶段：多节点媒体拓扑
+
+- 引入多节点 Relay mesh 和 edge 选择。
+- 完成 namespace 归属、跨节点转发和 replay cache 策略。
+- 让发布者和观看者能在不同边缘节点间平滑切换。
+
+### 第四阶段：原生客户端
+
+- 先做 Linux 原生客户端，再扩到 Android 和 iOS。
+- 复用 core、transport 和 signaling 协议。
+- 统一采集、编码、播放和 QoE 上报。
+
+### 第五阶段：录制与回放
+
+- 增加录制入口和对象存储落盘。
+- 接入 CMAF、MP4、HLS 和 DASH 输出。
+- 为后续分发和回看预留标准化对象模型。
+
+## 里程碑建议
+
+- M1：公网 Web MVP 稳定。
+- M2：单 region 多节点 Relay 可用。
+- M3：Linux 原生客户端可发布可观看。
+- M4：录制、回放和运维闭环完成。
+
+## 参考文档
+
+- [架构规划](architecture/architecture-plan.md)
+- [Web MVP 执行清单](mvp/web-mvp.md)
+- [公网拥塞控制方案](congestion-control.md)
+- [Docker 部署方案](deployment/docker.md)
+

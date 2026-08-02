@@ -20,6 +20,7 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体传输方案�
 - `crates/moqcast-relay`：MVP 单节点 Relay 的最近关键帧缓存原型。
 - `apps/web-demo`：Chrome-first Web MVP Demo，包含设备预览、发布/观看入口和 QoE 面板占位。
 - `docs/mvp/web-mvp.md`：Web MVP 执行清单。
+- `docs/roadmap.md`：整体路线、当前进度和后续规划。
 - `docs/protocol/signaling.md`：JSON 信令协议草案。
 - `docs/protocol/object-wire-format.md`：MVP object 二进制封装格式。
 
