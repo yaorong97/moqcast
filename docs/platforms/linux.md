@@ -43,7 +43,25 @@ LINUX_TARGET=linux-x64 sh scripts/release/build-linux-client-deb.sh 0.1.0
 
 运行时依赖的 GStreamer 基础工具和常用插件由包管理器自动安装；根据摄像头、音频和硬件编码能力，目标主机仍可能需要额外安装厂商插件。
 
-推送 `v*` tag 时，[Release Ubuntu client](../../.github/workflows/release.yml) 会在 Ubuntu 24.04 构建 amd64 包，并将它上传到 GitHub Release。手动运行工作流可只获取 Actions artifact。
+推送与根 `Cargo.toml` 版本匹配的 `v*` tag 时，[Release Ubuntu client](../../.github/workflows/release.yml) 会在 Ubuntu 24.04 构建 amd64 包，并将它上传到 GitHub Release。
+
+### 版本映射
+
+根目录 [Cargo.toml](../../Cargo.toml) 中的 `workspace.package.version` 是所有发布物的唯一版本来源；各 crate 通过 `version.workspace = true` 继承此值。发布流程会校验 Git tag 必须为 `v<该版本>`，不接受手动指定的不同版本。
+
+| Cargo 版本 | Git tag / GitHub Release | Debian 包版本与文件名 | GHCR 镜像 tag |
+| --- | --- | --- | --- |
+| `0.2.0` | `v0.2.0` | `0.2.0` / `moqcast-linux-client_0.2.0_amd64.deb` | `0.2.0` |
+| `0.2.0-rc.1` | `v0.2.0-rc.1` | `0.2.0~rc.1` / `moqcast-linux-client_0.2.0~rc.1_amd64.deb` | `0.2.0-rc.1` |
+
+其中 Debian 使用 `~` 表示预发布版本，确保 `0.2.0~rc.1` 会被包管理器正确判定为低于正式版 `0.2.0`。
+
+手动发版流程：
+
+1. 在 GitHub Actions 里手动运行 [Create release tag](../../.github/workflows/create-release-tag.yml)，选择 `patch`、`minor` 或 `major`。
+2. 或者本地运行 `sh scripts/release/create-release-tag.sh patch --push`。
+3. 两种入口都会在 `main` 上递增根 `Cargo.toml` 的 `workspace.package.version`，更新 `Cargo.lock`，提交 `chore(release): v<version>`，然后推送同名 tag。
+4. Tag workflow 自动校验 tag、发布同版本 GHCR 镜像，并将 amd64 `.deb` 附加到 GitHub Release。
 
 ## 当前范围
 

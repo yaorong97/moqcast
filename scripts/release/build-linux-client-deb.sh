@@ -4,8 +4,16 @@ set -eu
 ROOT_DIR=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 # shellcheck disable=SC1091
 . "$ROOT_DIR/scripts/release/linux-target.sh"
+# shellcheck disable=SC1091
+. "$ROOT_DIR/scripts/release/version.sh"
 
-VERSION=${1:-$(git -C "$ROOT_DIR" describe --tags --always)}
+VERSION=${1:-$(workspace_version "$ROOT_DIR")}
+WORKSPACE_VERSION=$(workspace_version "$ROOT_DIR")
+if [ "$VERSION" != "$WORKSPACE_VERSION" ]; then
+  echo "package version $VERSION must match workspace version $WORKSPACE_VERSION" >&2
+  exit 1
+fi
+DEBIAN_VERSION=$(debian_version "$VERSION")
 ARTIFACTS_DIR=${ARTIFACTS_DIR:-"$ROOT_DIR/artifacts"}
 STAGING_ROOT="$ARTIFACTS_DIR/packages/linux-client/staging"
 OUTPUT_ROOT="$ARTIFACTS_DIR/packages/linux-client/out"
@@ -37,11 +45,13 @@ cp apps/linux/config/publish.toml "$STAGING_ROOT/etc/moqcast/linux/publish.toml.
 
 sed \
   -e "s|__ARCH__|$ARCH|g" \
-  -e "s|__VERSION__|$VERSION|g" \
+  -e "s|__VERSION__|$DEBIAN_VERSION|g" \
   -e "s|__STAGING__|$STAGING_ROOT|g" \
   packaging/nfpm/linux-client.yaml.tpl > "$CONFIG_ROOT/linux-client.yaml"
 
 nfpm package --packager deb --config "$CONFIG_ROOT/linux-client.yaml" \
-  --target "$OUTPUT_ROOT/moqcast-linux-client_${VERSION}_${ARCH}.deb"
+  --target "$OUTPUT_ROOT/moqcast-linux-client_${DEBIAN_VERSION}_${ARCH}.deb"
 
+printf 'cargo_version=%s\n' "$VERSION"
+printf 'debian_version=%s\n' "$DEBIAN_VERSION"
 printf '%s\n' "$OUTPUT_ROOT"

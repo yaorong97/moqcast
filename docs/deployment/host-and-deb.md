@@ -46,7 +46,7 @@ artifacts/packages/linux-client/out/moqcast-linux-client_<version>_amd64.deb
 sudo apt install ./moqcast-linux-client_<version>_amd64.deb
 ```
 
-推送 `v*` tag 时，[Release Ubuntu client](../../.github/workflows/release.yml) 会在 Ubuntu 24.04 构建 amd64 包并附加到 GitHub Release。
+推送与根 `Cargo.toml` 版本匹配的 `v*` tag 时，[Release Ubuntu client](../../.github/workflows/release.yml) 会在 Ubuntu 24.04 构建 amd64 包并附加到 GitHub Release。版本映射规则见 [Linux 客户端文档](../platforms/linux.md#版本映射)。
 
 ## 回滚
 
