@@ -50,9 +50,9 @@ sudo apt install ./moqcast-linux-client_<version>_amd64.deb
 
 ## 回滚
 
-将服务器 `.env.public` 里的 `MOQCAST_IMAGE_TAG` 改为上一个 Git tag 或提交 SHA，然后运行：
+将服务器 `docker-compose.public.yml` 里的镜像 tag 改为上一个 Git tag 或提交 SHA，然后运行：
 
 ```bash
-docker compose --env-file .env.public -f docker-compose.public.yml pull
-docker compose --env-file .env.public -f docker-compose.public.yml up -d
+docker compose -f docker-compose.public.yml pull
+docker compose -f docker-compose.public.yml up -d
 ```

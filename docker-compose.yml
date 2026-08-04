@@ -5,16 +5,16 @@ services:
       dockerfile: Dockerfile.signaling
     environment:
       MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
-      MOQCAST_MEDIA_ENDPOINT: ${MOQCAST_MEDIA_ENDPOINT:-https://127.0.0.1:4443/moq}
+      MOQCAST_MEDIA_ENDPOINT: https://127.0.0.1:4443/moq
       MOQCAST_MEDIA_CERT_PEM: /certs/moqcast-relay.cert.pem
-      MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:-}
-      MOQCAST_SESSION_CREATION_SECRET: ${MOQCAST_SESSION_CREATION_SECRET:-}
-      MOQCAST_ADMIN_SECRET: ${MOQCAST_ADMIN_SECRET:-}
+      MOQCAST_MEDIA_TOKEN_SECRET: ""
+      MOQCAST_SESSION_CREATION_SECRET: ""
+      MOQCAST_ADMIN_SECRET: ""
       MOQCAST_RELAY_STATS_URL: http://relay:4444/stats
       MOQCAST_RELAY_PRESSURE_URL: http://relay:4444/stats
       MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
-      MOQCAST_WEB_ORIGIN: ${MOQCAST_WEB_ORIGIN:-http://127.0.0.1:5173}
-      MOQCAST_ADMIN_ORIGIN: ${MOQCAST_ADMIN_ORIGIN:-http://127.0.0.1:5174}
+      MOQCAST_WEB_ORIGIN: http://127.0.0.1:5173
+      MOQCAST_ADMIN_ORIGIN: http://127.0.0.1:5174
     volumes:
       - signaling-data:/var/lib/moqcast
       - ./dev-certs:/certs
@@ -30,8 +30,8 @@ services:
       MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
       MOQCAST_RELAY_CERT_PEM: /certs/moqcast-relay.cert.pem
       MOQCAST_RELAY_KEY_PEM: /certs/moqcast-relay.key.pem
-      MOQCAST_MEDIA_TOKEN_SECRET: ${MOQCAST_MEDIA_TOKEN_SECRET:-}
-      MOQCAST_WEB_ORIGIN: ${MOQCAST_WEB_ORIGIN:-http://127.0.0.1:5173}
+      MOQCAST_MEDIA_TOKEN_SECRET: ""
+      MOQCAST_WEB_ORIGIN: http://127.0.0.1:5173
     volumes:
       - ./dev-certs:/certs
     ports:
@@ -43,9 +43,9 @@ services:
       context: .
       dockerfile: apps/web-demo/Dockerfile
     environment:
-      MOQCAST_SIGNALING_BASE_URL: ${MOQCAST_SIGNALING_BASE_URL:-http://127.0.0.1:8080}
-      MOQCAST_SIGNALING_WS_URL: ${MOQCAST_SIGNALING_WS_URL:-ws://127.0.0.1:8080/v1/ws}
-      MOQCAST_RELAY_STATS_URL: ${MOQCAST_RELAY_STATS_URL:-http://127.0.0.1:4444/stats}
+      MOQCAST_SIGNALING_BASE_URL: http://127.0.0.1:8080
+      MOQCAST_SIGNALING_WS_URL: ws://127.0.0.1:8080/v1/ws
+      MOQCAST_RELAY_STATS_URL: http://127.0.0.1:4444/stats
     ports:
       - "5173:80/tcp"
     depends_on:
@@ -57,7 +57,7 @@ services:
       context: .
       dockerfile: apps/admin-console/Dockerfile
     environment:
-      MOQCAST_SIGNALING_BASE_URL: ${MOQCAST_ADMIN_SIGNALING_BASE_URL:-http://127.0.0.1:8080}
+      MOQCAST_SIGNALING_BASE_URL: http://127.0.0.1:8080
     ports:
       - "5174:80/tcp"
     depends_on:

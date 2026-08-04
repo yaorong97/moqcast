@@ -14,11 +14,10 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体方案，把�
 
 ### 本地 Docker Compose
 
-复制环境文件后启动：
+启动：
 
 ```bash
-cp .env.local.example .env.local
-docker compose --env-file .env.local -f docker-compose.local.yml up --build
+docker compose up --build
 ```
 
 访问：
@@ -29,11 +28,10 @@ http://127.0.0.1:5173
 
 ### 公网 Docker Compose
 
-准备 `.env.public` 和 TLS 证书后启动：
+确认 [docker-compose.public.yml](docker-compose.public.yml) 中的域名、镜像和密钥，并准备 TLS 证书后启动：
 
 ```bash
-cp .env.public.example .env.public
-docker compose --env-file .env.public -f docker-compose.public.yml up -d
+docker compose -f docker-compose.public.yml up -d
 ```
 
 公网部署与镜像发布细节见 [docs/deployment/docker.md](docs/deployment/docker.md)。
@@ -41,4 +39,3 @@ docker compose --env-file .env.public -f docker-compose.public.yml up -d
 ### Ubuntu 客户端
 
 Ubuntu 原生客户端的 `.deb` 发版与安装见 [docs/deployment/host-and-deb.md](docs/deployment/host-and-deb.md)。
-

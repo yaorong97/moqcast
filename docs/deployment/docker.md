@@ -13,7 +13,7 @@ MVP 拆成 3 个业务镜像：
 | `moqcast-signaling` | [Dockerfile.signaling](../../Dockerfile.signaling) | Axum 信令 REST + WebSocket | `8080/tcp` |
 | `moqcast-relay` | [Dockerfile.relay](../../Dockerfile.relay) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
 
-本地测试使用 [docker-compose.local.yml](../../docker-compose.local.yml)。
+本地测试使用 [docker-compose.yml](../../docker-compose.yml)。
 
 公网部署使用 [docker-compose.public.yml](../../docker-compose.public.yml)，并额外使用 Caddy 做 HTTPS 入口：
 
@@ -37,16 +37,10 @@ MVP 拆成 3 个业务镜像：
 
 本地 compose 用于快速验证容器构建和进程启动。
 
-复制环境文件：
-
-```bash
-cp .env.local.example .env.local
-```
-
 启动：
 
 ```bash
-docker compose --env-file .env.local -f docker-compose.local.yml up --build
+docker compose up --build
 ```
 
 访问：
@@ -102,19 +96,7 @@ docker build -f apps/admin-console/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG
 ```
 
-准备环境文件：
-
-```bash
-cp .env.public.example .env.public
-```
-
-编辑：
-
-```env
-MOQCAST_PUBLIC_DOMAIN=moq.example.com
-MOQCAST_IMAGE_REGISTRY=ghcr.io/your-org
-MOQCAST_IMAGE_TAG=latest
-```
+编辑 [docker-compose.public.yml](../../docker-compose.public.yml)，把 `moq.example.com`、`ghcr.io/your-org`、`latest` 和 `change-me-media-token-secret` 改成实际公网域名、镜像仓库、镜像 tag 和共享媒体密钥。
 
 准备证书：
 
@@ -126,7 +108,7 @@ deploy/certs/privkey.pem
 启动：
 
 ```bash
-docker compose --env-file .env.public -f docker-compose.public.yml up -d
+docker compose -f docker-compose.public.yml up -d
 ```
 
 访问：
@@ -222,7 +204,6 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 | `DEPLOY_USER` | 用于部署的 SSH 用户 |
 | `DEPLOY_SSH_KEY` | 该用户的私钥 |
 | `DEPLOY_PATH` | 服务器上的 Compose 目录，例如 `/opt/moqcast` |
-| `DEPLOY_ENV_FILE_BASE64` | `.env.public` 完整内容的 Base64（例如 `base64 < .env.public | tr -d '\n'`）；镜像 registry 应为 `ghcr.io/<GitHub-owner>`，tag 建议为正式版本号或 `latest` |
 | `GHCR_READ_TOKEN` | 服务器拉取私有 GHCR 包所需、只具 `read:packages` 权限的 token；公开镜像仍可填一个最小权限 token |
 
 服务器需预装 Docker Engine 和 Docker Compose plugin，并事先准备 `${DEPLOY_PATH}/deploy/certs/fullchain.pem` 与 `privkey.pem`。
