@@ -12,6 +12,8 @@ axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
 reqwest.workspace = true
+rustls-pemfile = "2"
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

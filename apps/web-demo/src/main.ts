@@ -49,7 +49,7 @@ type SessionResponse = {
     transport: string;
     moq_draft: string;
     object_format: string;
-    media_protocol: "moqt";
+    media_protocol?: "moqt";
     video_codec?: string;
     audio_codec?: string;
     allowed_video_profiles: Array<{
@@ -197,6 +197,11 @@ type RelayStatsResponse = {
   subscriber_queue_dropped_non_delta?: number;
   slow_subscribers?: number;
   slow_subscriber_disconnects?: number;
+  ingested_datagram_objects?: number;
+  ingested_datagram_bytes?: number;
+  fanout_datagram_objects?: number;
+  fanout_datagram_send_failures?: number;
+  fanout_stream_objects?: number;
   track_stats?: Array<{
     namespace: string;
     track: string;
@@ -208,6 +213,11 @@ type RelayStatsResponse = {
     subscriber_queue_dropped_delta: number;
     subscriber_queue_dropped_non_delta: number;
     slow_subscribers: number;
+    ingested_datagram_objects?: number;
+    ingested_datagram_bytes?: number;
+    fanout_datagram_objects?: number;
+    fanout_datagram_send_failures?: number;
+    fanout_stream_objects?: number;
   }>;
   subscriber_stats?: Array<{
     subscriber_id: number;
@@ -260,9 +270,12 @@ const state: {
   moqtControlReader?: ReadableStreamDefaultReader<Uint8Array>;
   moqtPublishedTracks: Map<string, number>;
   moqtPublishRequests: Map<string, WritableStreamDefaultWriter<Uint8Array>>;
+  moqtSubgroupWriters: Map<string, WritableStreamDefaultWriter<Uint8Array>>;
   moqtSentSubgroupStreams: Map<string, number>;
   moqtNextRequestId: number;
   moqtSubscribedAlias?: number;
+  mediaSendQueue: Array<PendingMediaSend>;
+  mediaSendDrainActive: boolean;
   receivedObjects: number;
   receivedBytes: number;
   receiveBufferedBytes: number;
@@ -280,6 +293,7 @@ const state: {
   lastAvSyncCorrectionAt?: number;
   videoTimingsByPresentationTimestamp: Map<number, { captureTimestampUs: number; receivedAtMs: number }>;
   latestRemoteFrameTiming?: { captureTimestampUs: number; receivedAtMs: number };
+  lastVideoSequence: bigint;
   waitingForKeyframe: boolean;
   subscribeStartedAt?: number;
   firstFrameMs?: number;
@@ -356,14 +370,18 @@ const state: {
   videoTimingsByPresentationTimestamp: new Map(),
   decodedAudioFrames: 0,
   playedAudioFrames: 0,
+  lastVideoSequence: -1n,
   audioContextState: "none",
   audioJitterState: "unsupported",
   audioJitterStats: { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 },
   activeAudioSources: new Set<AudioBufferSourceNode>(),
   moqtPublishedTracks: new Map(),
   moqtPublishRequests: new Map(),
+  moqtSubgroupWriters: new Map(),
   moqtSentSubgroupStreams: new Map(),
   moqtNextRequestId: 0,
+  mediaSendQueue: [],
+  mediaSendDrainActive: false,
   waitingForKeyframe: true,
   droppedObjects: 0,
   droppedVideoDeltaObjects: 0,
@@ -417,6 +435,14 @@ type MetricsSample = {
   paintedFrames: number;
 };
 
+type PendingMediaSend = {
+  transport: WebTransport;
+  header: EncodedObjectHeader;
+  payload: Uint8Array;
+  priority: ObjectPriority;
+  createdAt: number;
+};
+
 type DerivedMetrics = {
   encodeFps: number;
   sendKbps: number;
@@ -465,8 +491,9 @@ const RELAY_STATS_URL = firstConfiguredValue(
     ? ""
     : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`,
 );
-const KEYFRAME_INTERVAL_MS = 1000;
+const KEYFRAME_INTERVAL_MS = 5000;
 const MAX_PENDING_OBJECTS = 90;
+const KEYFRAME_REQUEST_HOLD_MS = 3000;
 const WRITE_SAMPLE_WINDOW = 64;
 const GUARDED_WRITE_P95_MS = 60;
 const CONGESTED_WRITE_P95_MS = 120;
@@ -556,9 +583,9 @@ function loadConnectionConfig(): ConnectionConfig {
   const userId = stored.userId?.trim() || localStorage.getItem("moqcast.userId") || `web_${crypto.randomUUID().slice(0, 8)}`;
   localStorage.setItem("moqcast.userId", userId);
   return {
-    signalingBaseUrl: trimTrailingSlash(stored.signalingBaseUrl?.trim() || SIGNALING_BASE_URL),
-    signalingWsUrl: stored.signalingWsUrl?.trim() || SIGNALING_WS_URL,
-    relayStatsUrl: stored.relayStatsUrl?.trim() || RELAY_STATS_URL,
+    signalingBaseUrl: SIGNALING_BASE_URL,
+    signalingWsUrl: SIGNALING_WS_URL,
+    relayStatsUrl: RELAY_STATS_URL,
     tenantId: stored.tenantId?.trim() || "demo",
     roomId: stored.roomId?.trim() || "live_123",
     userId,
@@ -654,7 +681,8 @@ function advertisedVideoProfiles() {
 function applyServerVideoProfilePolicy() {
   const allowed = state.session?.selected.allowed_video_profiles ?? [];
   if (!allowed.length) {
-    throw new Error("服务端未允许任何视频 profile，无法开始发布");
+    log("服务端未返回视频 profile 白名单，继续使用当前本地配置。");
+    return;
   }
   const permitted = VIDEO_PROFILES.filter((profile) =>
     allowed.some(
@@ -771,6 +799,7 @@ function resetReceiveMetrics() {
   state.avSyncCorrections = 0;
   state.lastAvSyncCorrectionAt = undefined;
   state.videoTimingsByPresentationTimestamp.clear();
+  state.lastVideoSequence = -1n;
   state.latestRemoteFrameTiming = undefined;
   state.lastReceivedTrack = undefined;
   latestRemoteFrame?.close();
@@ -900,10 +929,17 @@ async function createSession(role: "publisher" | "subscriber") {
   }
 
   state.session = (await response.json()) as SessionResponse;
-  if (state.session.selected.media_protocol !== "moqt") {
+  const negotiatedMediaProtocol =
+    state.session.selected.media_protocol ??
+    (state.session.selected as { mediaProtocol?: string }).mediaProtocol ??
+    "moqt";
+  if (negotiatedMediaProtocol !== "moqt") {
     throw new Error(
-      `服务端协商了 ${state.session.selected.media_protocol}，但当前 Web 播放器只实现 MOQT。`,
+      `服务端协商了 ${negotiatedMediaProtocol}，但当前 Web 播放器只实现 MOQT。`,
     );
+  }
+  if (state.session.selected.media_protocol === undefined) {
+    state.session.selected.media_protocol = "moqt";
   }
   state.sessionRole = role;
   if (role === "publisher") {
@@ -1085,7 +1121,11 @@ function handleSignalingEvent(data: string) {
     }
     if (event.type === "video.keyframe.request") {
       if (state.clientState === "publishing") {
-        state.forceNextKeyframe = true;
+        const now = performance.now();
+        if (state.lastKeyframeRequestAt === undefined || now - state.lastKeyframeRequestAt >= KEYFRAME_REQUEST_HOLD_MS) {
+          state.forceNextKeyframe = true;
+          state.lastKeyframeRequestAt = now;
+        }
         state.keyframeRequestsReceived += 1;
         log(`收到关键帧请求：${event.track} (${event.reason})，下一帧将强制关键帧。`);
         scheduleMetricsRender();
@@ -1291,6 +1331,12 @@ function encodeMoqtObjectDatagram(header: EncodedObjectHeader, alias: number, pa
 }
 
 function decodeMoqtSubgroup(bytes: Uint8Array) {
+  const decoded = decodeMoqtSubgroupPrefix(bytes);
+  if (decoded.consumed !== bytes.byteLength) throw new Error("MOQT subgroup stream contains trailing bytes");
+  return decoded.object;
+}
+
+function decodeMoqtSubgroupPrefix(bytes: Uint8Array) {
   let cursor = readVarint(bytes, 0);
   if (cursor.value !== BigInt(MOQ_SUBGROUP_HEADER)) throw new Error("unsupported MOQT subgroup header");
   cursor = readVarint(bytes, cursor.offset);
@@ -1302,23 +1348,27 @@ function decodeMoqtSubgroup(bytes: Uint8Array) {
   const objectId = cursor.value;
   cursor = readVarint(bytes, cursor.offset);
   const length = Number(cursor.value);
+  if (cursor.offset + length > bytes.byteLength) throw new Error("incomplete MOQT subgroup");
   const app = bytes.slice(cursor.offset, cursor.offset + length);
   if (app.byteLength < 34 || app[0] !== MOQ_APPLICATION_PAYLOAD_VERSION) throw new Error("invalid MOQT application payload");
   const view = new DataView(app.buffer, app.byteOffset, app.byteLength);
   const duration = view.getBigUint64(26, false);
   return {
-    trackAlias,
-    groupId,
-    objectId,
-    priority,
-    payloadKind: wireToPayloadKind(app[1]),
-    sequence: Number(view.getBigUint64(2, false)),
-    captureTimestampUs: Number(view.getBigUint64(10, false)),
-    encodeTimestampUs: Number(view.getBigUint64(18, false)),
-    sendTimestampUs: Number(view.getBigUint64(18, false)),
-    durationUs: duration === MOQ_NO_DURATION ? undefined : Number(duration),
-    payloadLen: app.byteLength - 34,
-    payload: app.slice(34),
+    consumed: cursor.offset + length,
+    object: {
+      trackAlias,
+      groupId,
+      objectId,
+      priority,
+      payloadKind: wireToPayloadKind(app[1]),
+      sequence: Number(view.getBigUint64(2, false)),
+      captureTimestampUs: Number(view.getBigUint64(10, false)),
+      encodeTimestampUs: Number(view.getBigUint64(18, false)),
+      sendTimestampUs: Number(view.getBigUint64(18, false)),
+      durationUs: duration === MOQ_NO_DURATION ? undefined : Number(duration),
+      payloadLen: app.byteLength - 34,
+      payload: app.slice(34),
+    },
   };
 }
 
@@ -1591,6 +1641,7 @@ async function readIncomingDatagrams(transport: WebTransport) {
 async function readObjectStream(stream: ReadableStream<Uint8Array>) {
   const reader = stream.getReader();
   let buffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+  let streamType: bigint | undefined;
 
   while (state.clientState === "subscribing" || state.clientState === "connecting_media") {
     const { done, value } = await reader.read();
@@ -1614,6 +1665,36 @@ async function readObjectStream(stream: ReadableStream<Uint8Array>) {
     }
     buffer = appendBytes(buffer, new Uint8Array(value));
     state.receiveBufferedBytes = buffer.byteLength;
+    if (streamType === undefined && buffer.byteLength > 0) {
+      try {
+        streamType = readVarint(buffer, 0).value;
+      } catch {
+        continue;
+      }
+    }
+    if (streamType === BigInt(MOQ_FETCH_HEADER)) {
+      continue;
+    }
+    while (buffer.byteLength > 0) {
+      let decoded: ReturnType<typeof decodeMoqtSubgroupPrefix>;
+      try {
+        decoded = decodeMoqtSubgroupPrefix(new Uint8Array(buffer));
+      } catch (error) {
+        if (String(error).includes("incomplete")) break;
+        throw error;
+      }
+      buffer = buffer.slice(decoded.consumed);
+      state.receiveBufferedBytes = buffer.byteLength;
+      const header = decoded.object;
+      if (header.trackAlias !== undefined && header.trackAlias !== state.moqtSubscribedAlias) continue;
+      state.receivedObjects += 1;
+      state.receivedBytes += decoded.consumed;
+      state.lastReceivedTrack = state.selectedTrack;
+      const receivedAtMs = performance.now() + performance.timeOrigin;
+      state.lastLatencyMs = latencySinceCaptureMs(header.captureTimestampUs, receivedAtMs);
+      decodeMediaObject(header, receivedAtMs);
+      scheduleMetricsRender();
+    }
   }
   reader.releaseLock();
 }
@@ -2096,6 +2177,9 @@ function decodeVideoObject(
   if (object.payloadKind !== "encoded_video_chunk") {
     return;
   }
+  if (object.sequence <= state.lastVideoSequence) {
+    return;
+  }
   state.lastVideoDebug = mediaObjectDebugSummary(object);
   if (shouldDebugMedia(object.sequence, VIDEO_DEBUG_LOG_INTERVAL)) {
     debugMedia(`视频 decode input：${state.lastVideoDebug} waiting=${state.waitingForKeyframe}`);
@@ -2111,7 +2195,9 @@ function decodeVideoObject(
 
   try {
     const decoder = ensureVideoDecoder();
-    const presentationTimestamp = Number(object.sequence * (object.durationUs ?? 33333));
+    const frameDurationUs =
+      object.durationUs !== undefined && object.durationUs > 0 ? object.durationUs : 33333;
+    const presentationTimestamp = Number(object.captureTimestampUs);
     if (state.videoTimingsByPresentationTimestamp.size >= 256) {
       // A decoder error or permanent keyframe wait can prevent output callbacks
       // from draining this association table. It is only a QoE aid, so bound it.
@@ -2125,10 +2211,11 @@ function decodeVideoObject(
       new EncodedVideoChunk({
         type: object.priority === "video_keyframe" ? "key" : "delta",
         timestamp: presentationTimestamp,
-        duration: object.durationUs,
+        duration: frameDurationUs,
         data: object.payload,
       }),
     );
+    state.lastVideoSequence = BigInt(object.sequence);
   } catch (error) {
     state.decodeErrors += 1;
     state.waitingForKeyframe = true;
@@ -2318,6 +2405,9 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.clientState = "closed";
   closeSignalingSocket();
   await closeSignalingSession();
+  while (state.mediaSendDrainActive) {
+    await new Promise((resolve) => window.setTimeout(resolve, 10));
+  }
 
   try {
     await state.videoFrameReader?.cancel();
@@ -2397,8 +2487,10 @@ async function stopMediaPipeline(stopTracks: boolean) {
     state.audioJitterState = "unsupported";
   }
 
+  await closeSubgroupWriters();
   await finishMoqtPublishes();
   state.moqtPublishedTracks.clear();
+  state.moqtSubgroupWriters.clear();
   state.moqtSubscribedAlias = undefined;
   state.mediaTransport?.close({ closeCode: 0, reason: "client stop" });
   state.mediaTransport = undefined;
@@ -2418,6 +2510,8 @@ async function stopMediaPipeline(stopTracks: boolean) {
   latestRemoteFrame = undefined;
   state.pendingObjects = 0;
   state.pendingBytes = 0;
+  state.mediaSendQueue = [];
+  state.mediaSendDrainActive = false;
   state.maxPendingObjects = 0;
   state.lastWriteMs = undefined;
   state.writeP50Ms = 0;
@@ -2450,13 +2544,30 @@ async function stopMediaPipeline(stopTracks: boolean) {
   render();
 }
 
+function closeMediaPipelineOnPageExit() {
+  try {
+    state.clientState = "closed";
+    closeSignalingSocket();
+    state.mediaSendQueue = [];
+    state.moqtSubgroupWriters.forEach((writer) => {
+      void writer.close().catch(() => undefined);
+    });
+    state.moqtSubgroupWriters.clear();
+    state.mediaTransport?.close({ closeCode: 0, reason: "page exit" });
+    state.mediaTransport = undefined;
+    state.localStream?.getTracks().forEach((track) => track.stop());
+  } catch {
+    // The browser may already be tearing down page resources.
+  }
+}
+
 async function finishMoqtPublishes() {
   if (state.moqtPublishRequests.size === 0) return;
   const reason = new TextEncoder().encode("publisher stopped");
   const requests = [...state.moqtPublishRequests.entries()];
   state.moqtPublishRequests.clear();
   await Promise.allSettled(requests.map(async ([track, writer]) => {
-    const count = state.moqtSentSubgroupStreams.get(track) ?? 0;
+    const count = state.moqtSentSubgroupStreams.has(track) ? 1 : 0;
     const doneBody: number[] = [];
     writeVarint(2n, doneBody); // TRACK_ENDED
     writeVarint(BigInt(count), doneBody);
@@ -2468,6 +2579,12 @@ async function finishMoqtPublishes() {
     await writer.write(new Uint8Array(doneMessage));
     await writer.close();
   }));
+}
+
+async function closeSubgroupWriters() {
+  const writers = [...state.moqtSubgroupWriters.values()];
+  state.moqtSubgroupWriters.clear();
+  await Promise.allSettled(writers.map((writer) => writer.close()));
 }
 
 function recordDrop(priority: ObjectPriority, reason: DropReason) {
@@ -2573,9 +2690,9 @@ function pendingLimitForState(congestionState: CongestionState) {
     case "normal":
       return MAX_PENDING_OBJECTS;
     case "guarded":
-      return CONGESTED_PENDING_OBJECTS;
-    case "congested":
       return GUARDED_PENDING_OBJECTS;
+    case "congested":
+      return CONGESTED_PENDING_OBJECTS;
     case "severe":
       return 2;
   }
@@ -2690,42 +2807,66 @@ async function sendObject(
   }
 
   state.pendingObjects += 1;
-  const encoded = await encodeMoqtObjectForSend(transport, header, payload);
-  const frame = encoded.frame;
-  state.pendingBytes += frame.byteLength;
+  state.mediaSendQueue.push({ transport, header, payload, priority, createdAt });
+  state.pendingBytes += payload.byteLength;
   state.maxPendingObjects = Math.max(state.maxPendingObjects, state.pendingObjects);
   updateCongestionState();
+  void drainMediaSendQueue();
+  scheduleMetricsRender();
+}
+
+async function drainMediaSendQueue() {
+  if (state.mediaSendDrainActive) {
+    return;
+  }
+  state.mediaSendDrainActive = true;
   try {
-    const writeStartedAt = performance.now();
-    if (encoded.datagram && frame.byteLength <= transport.datagrams.maxDatagramSize) {
-      const writer = transport.datagrams.writable.getWriter();
-      await writer.write(frame);
-      writer.releaseLock();
-    } else {
-      const stream = await transport.createUnidirectionalStream();
-      const writer = stream.getWriter();
-      await writer.write(frame);
-      await writer.close();
-      state.moqtSentSubgroupStreams.set(
-        header.track,
-        (state.moqtSentSubgroupStreams.get(header.track) ?? 0) + 1,
-      );
+    while (state.mediaSendQueue.length > 0) {
+      const item = state.mediaSendQueue.shift();
+      if (!item) continue;
+      const { transport, header, payload, priority, createdAt } = item;
+      try {
+        const encoded = await encodeMoqtObjectForSend(transport, header, payload);
+        const frame = encoded.frame;
+        const writeStartedAt = performance.now();
+        if (encoded.datagram && frame.byteLength <= transport.datagrams.maxDatagramSize) {
+          const writer = transport.datagrams.writable.getWriter();
+          try {
+            await writer.write(frame);
+          } finally {
+            writer.releaseLock();
+          }
+        } else {
+          const writer = await subgroupWriterForTrack(transport, header.track);
+          await writer.write(frame);
+          state.moqtSentSubgroupStreams.set(
+            header.track,
+            (state.moqtSentSubgroupStreams.get(header.track) ?? 0) + 1,
+          );
+        }
+        const writeMs = performance.now() - writeStartedAt;
+        const completedObjectAgeMs = performance.now() - createdAt;
+        state.lastWriteMs = writeMs;
+        state.lastObjectAgeMs = completedObjectAgeMs;
+        state.maxObjectAgeMs = Math.max(state.maxObjectAgeMs, completedObjectAgeMs);
+        recordWriteSample(writeMs);
+        state.sentObjects += 1;
+        state.sentBytes += frame.byteLength;
+      } catch (error) {
+        log(`媒体 object 发送失败：${String(error)}`);
+        recordDrop(priority, "writer_slow");
+        if (priority === "video_keyframe") {
+          state.forceNextKeyframe = false;
+        }
+      } finally {
+        state.pendingObjects -= 1;
+        state.pendingBytes = Math.max(0, state.pendingBytes - payload.byteLength);
+        updateCongestionState();
+        scheduleMetricsRender();
+      }
     }
-    const writeMs = performance.now() - writeStartedAt;
-    const completedObjectAgeMs = performance.now() - createdAt;
-    state.lastWriteMs = writeMs;
-    state.lastObjectAgeMs = completedObjectAgeMs;
-    state.maxObjectAgeMs = Math.max(state.maxObjectAgeMs, completedObjectAgeMs);
-    recordWriteSample(writeMs);
-    state.sentObjects += 1;
-    state.sentBytes += frame.byteLength;
-  } catch (error) {
-    log(`媒体 object 发送失败：${String(error)}`);
   } finally {
-    state.pendingObjects -= 1;
-    state.pendingBytes = Math.max(0, state.pendingBytes - frame.byteLength);
-    updateCongestionState();
-    scheduleMetricsRender();
+    state.mediaSendDrainActive = false;
   }
 }
 
@@ -2747,10 +2888,21 @@ async function encodeMoqtObjectForSend(
     state.moqtPublishRequests.set(header.track, writer);
     state.moqtPublishedTracks.set(header.track, alias);
   }
-  if (header.priority === "video_delta") {
+  if (header.payloadKind === "encoded_audio_batch") {
     return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true };
   }
   return { frame: encodeMoqtSubgroup(header, alias, payload), datagram: false };
+}
+
+async function subgroupWriterForTrack(transport: WebTransport, track: string) {
+  const existing = state.moqtSubgroupWriters.get(track);
+  if (existing) {
+    return existing;
+  }
+  const stream = await transport.createUnidirectionalStream();
+  const writer = stream.getWriter();
+  state.moqtSubgroupWriters.set(track, writer);
+  return writer;
 }
 
 async function startVideoEncoder() {
@@ -3151,6 +3303,10 @@ function render() {
           <div><span>队列丢关键</span><strong id="relayQueueDroppedNonDelta">0</strong></div>
           <div><span>慢观看者</span><strong id="relaySlowSubscribers">0</strong></div>
           <div><span>慢观看断开</span><strong id="relaySlowSubscriberDisconnects">0</strong></div>
+          <div><span>Datagram 上行</span><strong id="relayDatagramIngest">0</strong></div>
+          <div><span>Datagram 下发</span><strong id="relayDatagramFanout">0</strong></div>
+          <div><span>Datagram 失败</span><strong id="relayDatagramFailures">0</strong></div>
+          <div><span>Stream 下发</span><strong id="relayStreamFanout">0</strong></div>
         </div>
         <div class="relay-details">
           <div>
@@ -3469,6 +3625,13 @@ function updateRelayStats() {
   updateText("#relayQueueDroppedNonDelta", String(stats.subscriber_queue_dropped_non_delta ?? 0));
   updateText("#relaySlowSubscribers", String(stats.slow_subscribers ?? 0));
   updateText("#relaySlowSubscriberDisconnects", String(stats.slow_subscriber_disconnects ?? 0));
+  updateText(
+    "#relayDatagramIngest",
+    `${stats.ingested_datagram_objects ?? 0} / ${formatBytes(stats.ingested_datagram_bytes ?? 0)}`,
+  );
+  updateText("#relayDatagramFanout", String(stats.fanout_datagram_objects ?? 0));
+  updateText("#relayDatagramFailures", String(stats.fanout_datagram_send_failures ?? 0));
+  updateText("#relayStreamFanout", String(stats.fanout_stream_objects ?? 0));
   updateHtml("#relayTrackStats", relayTrackStatsHtml(stats));
   updateHtml("#relaySubscriberStats", relaySubscriberStatsHtml(stats));
 }
@@ -3485,7 +3648,10 @@ function relayTrackStatsHtml(stats: RelayStatsResponse) {
           <strong>${escapeHtml(track.namespace)} / ${escapeHtml(track.track)}</strong>
           ingest ${track.ingested_objects} / ${formatBytes(track.ingested_bytes)}，
           fanout ${track.fanout_objects} / ${formatBytes(track.fanout_bytes)}，
+          datagram ${track.ingested_datagram_objects ?? 0} -> ${track.fanout_datagram_objects ?? 0}，
+          stream ${track.fanout_stream_objects ?? 0}，
           drop delta ${track.subscriber_queue_dropped_delta}，
+          dgram fail ${track.fanout_datagram_send_failures ?? 0}，
           slow ${track.slow_subscribers}
         </p>
       `,
@@ -3565,8 +3731,8 @@ function replayGroupText(stats: RelayStatsResponse) {
   return `${stats.replay_groups.length} groups / ${objects} objects / ${formatBytes(bytes)}`;
 }
 
-function escapeHtml(value: string) {
-  return value
+function escapeHtml(value: string | undefined | null) {
+  return String(value ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -3581,3 +3747,5 @@ window.setInterval(() => {
   maybeSendQoeReport();
   updateMetrics();
 }, 1000);
+window.addEventListener("pagehide", closeMediaPipelineOnPageExit);
+window.addEventListener("beforeunload", closeMediaPipelineOnPageExit);

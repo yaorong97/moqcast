@@ -20,6 +20,7 @@ tracing-subscriber.workspace = true
 tower-http.workspace = true
 uuid.workspace = true
 wtransport.workspace = true
+x509-parser.workspace = true
 
 [[bin]]
 name = "moqcast-relay-node"

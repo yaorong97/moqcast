@@ -25,9 +25,11 @@ use tokio::{
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 use wtransport::{
+    config::QuicTransportConfig,
     tls::{Identity, Sha256DigestFmt},
     Endpoint, ServerConfig,
 };
+use x509_parser::prelude::parse_x509_pem;
 
 const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 64;
 const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
@@ -101,9 +103,12 @@ async fn main() -> anyhow::Result<()> {
         digest.fmt(Sha256DigestFmt::DottedHex)
     );
 
+    let mut transport_config = QuicTransportConfig::default();
+    transport_config.max_concurrent_uni_streams(1024u32.into());
+    transport_config.max_concurrent_bidi_streams(256u32.into());
     let config = ServerConfig::builder()
         .with_bind_address(args.addr)
-        .with_identity(identity)
+        .with_custom_transport(identity, transport_config)
         .build();
     let endpoint = Endpoint::server(config)?;
     let state = Arc::new(RelayState::default());
@@ -201,6 +206,11 @@ struct RelayStats {
     subscriber_queue_dropped_non_delta: u64,
     slow_subscribers: u64,
     slow_subscriber_disconnects: u64,
+    ingested_datagram_objects: u64,
+    ingested_datagram_bytes: u64,
+    fanout_datagram_objects: u64,
+    fanout_datagram_send_failures: u64,
+    fanout_stream_objects: u64,
     tracks: HashMap<String, RelayTrackStats>,
 }
 
@@ -216,6 +226,11 @@ struct RelayTrackStats {
     subscriber_queue_dropped_delta: u64,
     subscriber_queue_dropped_non_delta: u64,
     slow_subscribers: u64,
+    ingested_datagram_objects: u64,
+    ingested_datagram_bytes: u64,
+    fanout_datagram_objects: u64,
+    fanout_datagram_send_failures: u64,
+    fanout_stream_objects: u64,
 }
 
 #[derive(Clone)]
@@ -438,6 +453,11 @@ struct RelayStatsResponse {
     subscriber_queue_dropped_non_delta: u64,
     slow_subscribers: u64,
     slow_subscriber_disconnects: u64,
+    ingested_datagram_objects: u64,
+    ingested_datagram_bytes: u64,
+    fanout_datagram_objects: u64,
+    fanout_datagram_send_failures: u64,
+    fanout_stream_objects: u64,
     replay_groups: Vec<moqcast_relay::ReplayGroupStats>,
     track_stats: Vec<RelayTrackStats>,
     subscriber_stats: Vec<SubscriberStatsResponse>,
@@ -539,6 +559,11 @@ async fn stats_handler(State(state): State<Arc<RelayState>>) -> Json<RelayStatsR
         subscriber_queue_dropped_non_delta: stats.subscriber_queue_dropped_non_delta,
         slow_subscribers: stats.slow_subscribers,
         slow_subscriber_disconnects: stats.slow_subscriber_disconnects,
+        ingested_datagram_objects: stats.ingested_datagram_objects,
+        ingested_datagram_bytes: stats.ingested_datagram_bytes,
+        fanout_datagram_objects: stats.fanout_datagram_objects,
+        fanout_datagram_send_failures: stats.fanout_datagram_send_failures,
+        fanout_stream_objects: stats.fanout_stream_objects,
         replay_groups,
         track_stats,
         subscriber_stats,
@@ -740,13 +765,13 @@ async fn handle_publisher_connection(
         response.finish().await?;
         anyhow::bail!("unsupported PUBLISH options");
     }
-    response.write_all(&moqt::encode_publish_ok()?).await?;
-    response.finish().await?;
-    let publish_request = tokio::spawn(wait_for_publish_done(request_stream));
     let aliases = Arc::new(Mutex::new(HashMap::from([(
         track_alias,
         request.track.clone(),
     )])));
+    response.write_all(&moqt::encode_publish_ok()?).await?;
+    response.finish().await?;
+    let publish_request = tokio::spawn(wait_for_publish_done(request_stream));
     info!(namespace = %namespace.as_moq_path(), track = %request.track.0, track_alias, "accepted MOQT PUBLISH");
 
     let controls = connection.clone();
@@ -839,6 +864,10 @@ async fn handle_publisher_connection(
                 let _ = response.finish().await;
                 continue;
             }
+            control_aliases
+                .lock()
+                .await
+                .insert(alias, request.track.clone());
             if response
                 .write_all(&moqt::encode_publish_ok().unwrap_or_default())
                 .await
@@ -847,7 +876,12 @@ async fn handle_publisher_connection(
                 break;
             }
             let _ = response.finish().await;
-            control_aliases.lock().await.insert(alias, request.track);
+            info!(
+                namespace = %control_namespace.as_moq_path(),
+                track = %request.track.0,
+                track_alias = alias,
+                "accepted additional MOQT PUBLISH"
+            );
             tokio::spawn(wait_for_publish_done(request_stream));
         }
     });
@@ -978,7 +1012,7 @@ async fn handle_subscriber(
     let fetch_request_ids = Arc::new(Mutex::new(std::collections::HashSet::from([
         request.request_id
     ])));
-    tokio::spawn(async move {
+    let fetch_task = tokio::spawn(async move {
         while let Ok((mut response, mut request_stream)) = fetch_connection.accept_bi().await {
             let Ok(bytes) = read_all_stream(&mut request_stream).await else {
                 continue;
@@ -1027,24 +1061,47 @@ async fn handle_subscriber(
     });
 
     let mut sent_streams = 0_u64;
+    let mut stream: Option<wtransport::stream::SendStream> = None;
     while let Some(queued) = queue.pop().await {
         if queued.datagram {
             if let Err(error) = connection.send_datagram(queued.frame.as_ref()) {
-                warn!(subscriber_id, %error, "subscriber datagram send failed");
+                warn!(subscriber_id, %error, "subscriber datagram send failed; dropping unreliable object");
+                record_datagram_fanout_failure(&state, &namespace, &track).await;
+                continue;
             }
         } else {
-            let mut stream = match connection.open_uni().await {
-                Ok(stream) => stream.await?,
-                Err(error) => return Err(error.into()),
+            if stream.is_none() {
+                stream = match connection.open_uni().await {
+                    Ok(opening) => match opening.await {
+                        Ok(stream) => {
+                            sent_streams += 1;
+                            Some(stream)
+                        }
+                        Err(error) => {
+                            warn!(subscriber_id, %error, "subscriber stream open failed");
+                            break;
+                        }
+                    },
+                    Err(error) => {
+                        warn!(subscriber_id, %error, "subscriber stream open failed");
+                        break;
+                    }
+                };
+            }
+            let Some(stream) = stream.as_mut() else {
+                break;
             };
             if let Err(error) = stream.write_all(queued.frame.as_ref()).await {
                 warn!(subscriber_id, %error, "subscriber stream write failed");
                 break;
             }
-            let _ = stream.finish().await;
-            sent_streams += 1;
         }
     }
+    if let Some(mut stream) = stream {
+        let _ = stream.finish().await;
+    }
+    fetch_task.abort();
+    let _ = fetch_task.await;
 
     // SUBSCRIBE's response direction remains open until the publisher has
     // stopped all data delivery.  This is the draft-18 PUBLISH_DONE
@@ -1059,14 +1116,38 @@ async fn handle_subscriber(
         .await;
     let _ = response.finish().await;
 
-    state.subscribers.lock().await.remove(&subscriber_id);
+    let removed = state
+        .subscribers
+        .lock()
+        .await
+        .remove(&subscriber_id)
+        .is_some();
     queue.close().await;
-    {
+    if removed {
         let mut stats = state.stats.lock().await;
         stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
     }
     println!("Relay subscriber {subscriber_id} disconnected");
     Ok(())
+}
+
+async fn record_datagram_fanout_failure(
+    state: &Arc<RelayState>,
+    namespace: &Namespace,
+    track: &TrackName,
+) {
+    let mut stats = state.stats.lock().await;
+    stats.fanout_datagram_send_failures += 1;
+    let namespace = namespace.as_moq_path();
+    let track_stats = stats
+        .tracks
+        .entry(format!("{namespace}/track/{}", track.0))
+        .or_insert_with(|| RelayTrackStats {
+            namespace,
+            track: track.0.clone(),
+            ..RelayTrackStats::default()
+        });
+    track_stats.fanout_datagram_send_failures += 1;
 }
 
 async fn handle_fetch_request(
@@ -1338,34 +1419,67 @@ async fn handle_publisher_data_streams(
     loop {
         let mut stream = match connection.accept_uni().await {
             Ok(stream) => stream,
-            Err(_) => break,
+            Err(error) => {
+                info!(%error, "publisher uni stream accept ended");
+                break;
+            }
         };
-        let bytes = read_all_stream(&mut stream).await?;
-        let subgroup = moqt::decode_subgroup(&bytes)?;
-        let track = aliases
-            .lock()
-            .await
-            .get(&subgroup.track_alias)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("MOQT subgroup uses an unknown track alias"))?;
-        let object = MediaObject::from_subgroup(track.clone(), subgroup)?;
-        let object_len = bytes.len();
-        total_bytes += object_len;
-        interval_bytes += object_len;
-        ingest_and_broadcast_object(&state, &namespace, object, object_len).await;
-        total_objects += 1;
-        interval_objects += 1;
-        if last_log_at.elapsed().as_secs_f32() >= 1.0 {
-            info!(
-                ingested = interval_objects,
-                total_objects, total_bytes, "ingested MOQT subgroup objects"
-            );
-            println!(
-                "Relay ingested {interval_objects} objects/s, {interval_bytes} bytes/s; total_objects={total_objects}, total_bytes={total_bytes}"
-            );
-            interval_objects = 0;
-            interval_bytes = 0;
-            last_log_at = Instant::now();
+        let mut buffer = Vec::new();
+        let mut read_buffer = vec![0_u8; 16 * 1024];
+        loop {
+            let read = match stream.read(&mut read_buffer).await {
+                Ok(Some(read)) => read,
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(%error, "failed to read publisher uni stream");
+                    break;
+                }
+            };
+            buffer.extend_from_slice(&read_buffer[..read]);
+            loop {
+                let (subgroup, consumed) = match moqt::decode_subgroup_prefix(&buffer) {
+                    Ok(decoded) => decoded,
+                    Err(moqcast_transport::TransportError::IncompleteFrame) => break,
+                    Err(error) => {
+                        warn!(%error, bytes = buffer.len(), "failed to decode publisher subgroup");
+                        buffer.clear();
+                        break;
+                    }
+                };
+                buffer.drain(..consumed);
+                let Some(track) = aliases.lock().await.get(&subgroup.track_alias).cloned() else {
+                    warn!(
+                        track_alias = subgroup.track_alias,
+                        "dropping MOQT subgroup with unknown track alias"
+                    );
+                    continue;
+                };
+                let object = MediaObject::from_subgroup(track.clone(), subgroup)?;
+                total_bytes += consumed;
+                interval_bytes += consumed;
+                ingest_and_broadcast_object(&state, &namespace, object, consumed).await;
+                total_objects += 1;
+                interval_objects += 1;
+                if last_log_at.elapsed().as_secs_f32() >= 1.0 {
+                    info!(
+                        ingested = interval_objects,
+                        total_objects, total_bytes, "ingested MOQT subgroup objects"
+                    );
+                    println!(
+                        "Relay ingested {interval_objects} objects/s, {interval_bytes} bytes/s; total_objects={total_objects}, total_bytes={total_bytes}"
+                    );
+                    interval_objects = 0;
+                    interval_bytes = 0;
+                    last_log_at = Instant::now();
+                }
+            }
+            if buffer.len() > 16 * 1024 * 1024 {
+                warn!(
+                    bytes = buffer.len(),
+                    "publisher uni stream buffer exceeded limit"
+                );
+                break;
+            }
         }
     }
 
@@ -1385,17 +1499,33 @@ async fn handle_publisher_datagrams(
     loop {
         let datagram = match connection.receive_datagram().await {
             Ok(datagram) => datagram,
-            Err(_) => break,
+            Err(error) => {
+                info!(%error, "publisher datagram receive ended");
+                break;
+            }
         };
         let bytes = datagram.payload();
-        let object_datagram = moqt::decode_object_datagram(&bytes)?;
-        let track = aliases
+        let object_datagram = match moqt::decode_object_datagram(&bytes) {
+            Ok(object_datagram) => object_datagram,
+            Err(error) => {
+                warn!(%error, bytes = bytes.len(), "dropping invalid publisher datagram");
+                continue;
+            }
+        };
+        let Some(track) = aliases
             .lock()
             .await
             .get(&object_datagram.track_alias)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("MOQT datagram uses an unknown track alias"))?;
+        else {
+            warn!(
+                track_alias = object_datagram.track_alias,
+                "dropping MOQT datagram with unknown track alias"
+            );
+            continue;
+        };
         let object = MediaObject::from_object_datagram(track, object_datagram)?;
+        record_datagram_ingest(&state, &namespace, &object.header.track, bytes.len() as u64).await;
         ingest_and_broadcast_object(&state, &namespace, object, bytes.len()).await;
     }
     Ok(())
@@ -1485,6 +1615,28 @@ async fn record_track_ingest(
     track_stats.ingested_bytes += bytes;
 }
 
+async fn record_datagram_ingest(
+    state: &Arc<RelayState>,
+    namespace: &Namespace,
+    track: &TrackName,
+    bytes: u64,
+) {
+    let mut stats = state.stats.lock().await;
+    stats.ingested_datagram_objects += 1;
+    stats.ingested_datagram_bytes += bytes;
+    let namespace = namespace.as_moq_path();
+    let track_stats = stats
+        .tracks
+        .entry(format!("{namespace}/track/{}", track.0))
+        .or_insert_with(|| RelayTrackStats {
+            namespace,
+            track: track.0.clone(),
+            ..RelayTrackStats::default()
+        });
+    track_stats.ingested_datagram_objects += 1;
+    track_stats.ingested_datagram_bytes += bytes;
+}
+
 async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object: MediaObject) {
     let subscribers = state.subscribers.lock().await.clone();
     let track = object.header.track.clone();
@@ -1493,6 +1645,8 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
     let mut dropped_delta = 0_u64;
     let mut dropped_non_delta = 0_u64;
     let mut slow = 0_u64;
+    let mut fanout_datagrams = 0_u64;
+    let mut fanout_streams = 0_u64;
     let mut disconnects = Vec::new();
 
     for (subscriber_id, subscriber) in subscribers {
@@ -1502,7 +1656,8 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         if subscriber.track != track {
             continue;
         }
-        let datagram = priority == ObjectPriority::VideoDelta;
+        let datagram =
+            object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
         let frame_result = if datagram {
             object
                 .to_object_datagram(subscriber.track_alias)
@@ -1522,6 +1677,11 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
             .await;
         if result.queued {
             delivered += 1;
+            if datagram {
+                fanout_datagrams += 1;
+            } else {
+                fanout_streams += 1;
+            }
         }
         dropped_delta += result.dropped_delta;
         dropped_non_delta += result.dropped_non_delta;
@@ -1545,12 +1705,17 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
                 })
                 .collect::<Vec<_>>()
         };
+        let removed_count = removed.len() as u64;
         for (subscriber_id, queue) in removed {
             queue.close().await;
             warn!(
                 subscriber_id,
                 "disconnecting slow subscriber after repeated queue pressure"
             );
+        }
+        if removed_count > 0 {
+            let mut stats = state.stats.lock().await;
+            stats.active_subscribers = stats.active_subscribers.saturating_sub(removed_count);
         }
     }
 
@@ -1569,6 +1734,8 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
         stats.slow_subscribers += slow;
         stats.slow_subscriber_disconnects += disconnects.len() as u64;
+        stats.fanout_datagram_objects += fanout_datagrams;
+        stats.fanout_stream_objects += fanout_streams;
         let track_stats = stats
             .tracks
             .entry(format!("{}/track/{}", namespace.as_moq_path(), track.0))
@@ -1583,6 +1750,8 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         track_stats.subscriber_queue_dropped_delta += dropped_delta;
         track_stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
         track_stats.slow_subscribers += slow;
+        track_stats.fanout_datagram_objects += fanout_datagrams;
+        track_stats.fanout_stream_objects += fanout_streams;
     }
 }
 
@@ -1590,7 +1759,10 @@ async fn load_or_generate_identity(
     cert_pem: &PathBuf,
     key_pem: &PathBuf,
 ) -> anyhow::Result<Identity> {
-    if cert_pem.exists() && key_pem.exists() {
+    if cert_pem.exists()
+        && key_pem.exists()
+        && certificate_is_webtransport_compatible(cert_pem).await?
+    {
         info!(
             cert = %cert_pem.display(),
             key = %key_pem.display(),
@@ -1615,6 +1787,23 @@ async fn load_or_generate_identity(
         "generated relay self-signed identity"
     );
     Ok(identity)
+}
+
+async fn certificate_is_webtransport_compatible(cert_pem: &PathBuf) -> anyhow::Result<bool> {
+    let pem = tokio::fs::read(cert_pem).await?;
+    let cert = match parse_x509_pem(&pem) {
+        Ok((_, pem)) => pem.contents,
+        Err(_) => return Ok(false),
+    };
+    let x509 = match x509_parser::parse_x509_certificate(&cert) {
+        Ok((_, cert)) => cert,
+        Err(_) => return Ok(false),
+    };
+    let validity = x509.validity();
+    let Some(validity_period) = validity.not_after - validity.not_before else {
+        return Ok(false);
+    };
+    Ok(validity_period.whole_seconds() <= 14 * 24 * 60 * 60)
 }
 
 #[cfg(test)]

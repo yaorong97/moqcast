@@ -31,6 +31,7 @@ MVP 拆成 3 个业务镜像：
 | `MOQCAST_SIGNALING_BASE_URL` | `http://127.0.0.1:8080` | `https://moq.example.com` |
 | `MOQCAST_SIGNALING_WS_URL` | `ws://127.0.0.1:8080/v1/ws` | `wss://moq.example.com/v1/ws` |
 | `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | 本地 Web Demo 可选；公网留空，由 Signaling 在内网读取并供管理后台展示 |
+| `MOQCAST_RELAY_PRESSURE_URL` | `http://127.0.0.1:4444/stats` | Signaling 内网轮询 Relay 队列压力，用于触发发布端自适应降级 |
 
 ## 本地 Docker Compose
 
@@ -64,21 +65,9 @@ Relay 首次启动时会在 `dev-certs/` 生成自签证书，并在日志里打
 MoqCast relay certificate SHA-256 bytes: [...]
 ```
 
-把这个字节数组填到 `.env.local`：
+本地 compose 会直接读取 `dev-certs/moqcast-relay.cert.pem`，并由 Signaling 自动计算 `media_certificate_hash`，Web Demo 会用 `serverCertificateHashes` 校验证书。
 
-```env
-MOQCAST_MEDIA_CERTIFICATE_HASH=12,34,56,...
-```
-
-然后重启信令容器：
-
-```bash
-docker compose --env-file .env.local -f docker-compose.local.yml up -d signaling
-```
-
-这样信令响应会带上 `media_certificate_hash`，Web Demo 创建 WebTransport 时会使用 `serverCertificateHashes` 校验证书。
-
-如果你本地已经把 Relay 证书加入系统信任，也可以不填这个变量。
+如果你替换了 Relay 证书文件，直接重启本地 compose 即可，无需再手动维护指纹。
 
 ## 公网 Docker Compose
 
@@ -95,6 +84,10 @@ docker compose --env-file .env.local -f docker-compose.local.yml up -d signaling
 | `443` | UDP | WebTransport / HTTP3 / QUIC 媒体 |
 
 信令服务提供 `GET /healthz`（进程存活）、`GET /readyz`（注册表完成恢复且控制面锁可用）和 Prometheus 文本格式的 `GET /metrics`（session、room、track 与 QoE 聚合窗口 gauge）。公网应仅通过受控的反向代理或内网暴露 metrics。
+
+设置 `MOQCAST_RELAY_PRESSURE_URL` 后，Signaling 会每 2s 从 Relay stats 读取 per-track / per-subscriber 队列压力，并把压力聚合成 `publisher.adaptation.request` 发给目标发布端。这个开关独立于 `MOQCAST_ADMIN_SECRET`，不需要启用管理后台。
+
+管理后台同样会展示每个流的传输态分布，以及每流的 datagram 上行、datagram 下发、datagram 失败和 stream 下发计数，首页还能直接看正常 / guarded / congested / severe 的流数量，方便对照控制面判断。
 
 ## 管理后台
 

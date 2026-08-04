@@ -17,11 +17,13 @@ use moqcast_core::{
     CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
 use moqcast_signaling::{SessionService, VideoProfilePolicy};
+use rustls_pemfile::Item;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{Cursor, Write},
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
@@ -40,6 +42,10 @@ const MAX_VIDEO_WIDTH: u32 = 16_384;
 const MAX_VIDEO_HEIGHT: u32 = 16_384;
 const MAX_VIDEO_FPS: u32 = 240;
 const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
+const RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO: f64 = 0.10;
+const RELAY_DATAGRAM_FAILURE_SEVERE_RATIO: f64 = 0.25;
+const RELAY_STREAM_FALLBACK_CONGESTED_RATIO: f64 = 0.50;
+const RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST: u64 = 30;
 
 #[derive(Debug, Parser)]
 #[command(name = "moqcast-signaling-server")]
@@ -56,6 +62,13 @@ struct Args {
 
     #[arg(long, env = "MOQCAST_MEDIA_CERTIFICATE_HASH")]
     media_certificate_hash: Option<String>,
+
+    #[arg(
+        long,
+        env = "MOQCAST_MEDIA_CERT_PEM",
+        default_value = "dev-certs/moqcast-relay.cert.pem"
+    )]
+    media_cert_pem: PathBuf,
 
     #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
     media_token_secret: Option<String>,
@@ -80,6 +93,12 @@ struct Args {
         default_value = "http://127.0.0.1:4444/stats"
     )]
     relay_stats_url: String,
+
+    /// Enables control-plane polling of Relay queue pressure. The poller
+    /// consumes the same read-only stats shape as the management API, but it
+    /// does not require the admin UI or admin secret to be enabled.
+    #[arg(long, env = "MOQCAST_RELAY_PRESSURE_URL")]
+    relay_pressure_url: Option<String>,
 
     /// Optional maximum dimensions and encoder rate offered to publisher
     /// sessions. These are control-plane limits, not Relay bandwidth limits.
@@ -126,6 +145,7 @@ struct AppState {
     qoe_controller: Arc<Mutex<QoeController>>,
     session_creation_auth: Option<SessionCreationAuth>,
     admin: Option<AdminConfig>,
+    relay_pressure: Option<RelayPressureConfig>,
 }
 
 #[derive(Clone)]
@@ -147,7 +167,14 @@ struct AdminConfig {
     client: reqwest::Client,
 }
 
+#[derive(Clone)]
+struct RelayPressureConfig {
+    url: String,
+    client: reqwest::Client,
+}
+
 #[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code)]
 struct RelayStatsSnapshot {
     active_publishers: u64,
     active_subscribers: u64,
@@ -157,11 +184,22 @@ struct RelayStatsSnapshot {
     fanout_bytes: u64,
     slow_subscribers: u64,
     slow_subscriber_disconnects: u64,
+    #[serde(default)]
+    ingested_datagram_objects: u64,
+    #[serde(default)]
+    ingested_datagram_bytes: u64,
+    #[serde(default)]
+    fanout_datagram_objects: u64,
+    #[serde(default)]
+    fanout_datagram_send_failures: u64,
+    #[serde(default)]
+    fanout_stream_objects: u64,
     track_stats: Vec<RelayTrackStatsSnapshot>,
     subscriber_stats: Vec<RelaySubscriberStatsSnapshot>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code)]
 struct RelayTrackStatsSnapshot {
     namespace: String,
     track: String,
@@ -170,6 +208,16 @@ struct RelayTrackStatsSnapshot {
     fanout_objects: u64,
     fanout_bytes: u64,
     slow_subscribers: u64,
+    #[serde(default)]
+    ingested_datagram_objects: u64,
+    #[serde(default)]
+    ingested_datagram_bytes: u64,
+    #[serde(default)]
+    fanout_datagram_objects: u64,
+    #[serde(default)]
+    fanout_datagram_send_failures: u64,
+    #[serde(default)]
+    fanout_stream_objects: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -192,6 +240,10 @@ struct AdminOverview {
     fanout_bytes: u64,
     slow_subscribers: u64,
     slow_subscriber_disconnects: u64,
+    transport_normal: usize,
+    transport_guarded: usize,
+    transport_congested: usize,
+    transport_severe: usize,
     rooms: Vec<AdminRoomOverview>,
 }
 
@@ -217,6 +269,12 @@ struct AdminStreamOverview {
     fanout_objects: u64,
     fanout_bytes: u64,
     slow_subscribers: u64,
+    ingested_datagram_objects: u64,
+    ingested_datagram_bytes: u64,
+    fanout_datagram_objects: u64,
+    fanout_datagram_send_failures: u64,
+    fanout_stream_objects: u64,
+    transport_state: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -418,6 +476,7 @@ enum QoePressure {
 }
 
 struct QoeSuggestion {
+    room: RoomKey,
     publisher_id: String,
     track: String,
     target_state: &'static str,
@@ -661,12 +720,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let media_certificate_hash = args
-        .media_certificate_hash
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(parse_certificate_hash)
-        .transpose()?;
+    let media_certificate_hash =
+        load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)
+            .await?;
     let registry_store = args.registry_path.map(|path| {
         let registry = RegistryStore::load(&path);
         (
@@ -694,10 +750,21 @@ async fn main() -> anyhow::Result<()> {
             })
         })
         .transpose()?;
+    let relay_pressure = args
+        .relay_pressure_url
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| -> anyhow::Result<RelayPressureConfig> {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()?;
+            Ok(RelayPressureConfig { url, client })
+        })
+        .transpose()?;
     let state = AppState {
         session_service: Arc::new(SessionService {
             media_endpoint: args.media_endpoint,
             media_certificate_hash,
+            media_cert_pem: Some(args.media_cert_pem),
             token_secret: args.media_token_secret,
             token_ttl_seconds: args.media_token_ttl_seconds,
             max_video_profile: VideoProfilePolicy {
@@ -717,7 +784,12 @@ async fn main() -> anyhow::Result<()> {
             .filter(|secret| !secret.trim().is_empty())
             .map(|secret| SessionCreationAuth { secret }),
         admin,
+        relay_pressure,
     };
+
+    if state.relay_pressure.is_some() {
+        tokio::spawn(poll_relay_pressure(state.clone()));
+    }
 
     let web_origin = args.web_origin.parse::<HeaderValue>()?;
     let admin_origin = args.admin_origin.parse::<HeaderValue>()?;
@@ -786,6 +858,169 @@ async fn admin_overview(
     Ok(Json(build_admin_overview(&rooms, relay.as_ref())))
 }
 
+async fn poll_relay_pressure(state: AppState) {
+    let Some(relay_pressure) = state.relay_pressure.clone() else {
+        return;
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        interval.tick().await;
+        let relay: RelayStatsSnapshot =
+            match relay_pressure.client.get(&relay_pressure.url).send().await {
+                Ok(response) if response.status().is_success() => match response.json().await {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        warn!(%error, "relay pressure snapshot decode failed");
+                        continue;
+                    }
+                },
+                Ok(response) => {
+                    warn!(status = %response.status(), "relay pressure snapshot request failed");
+                    continue;
+                }
+                Err(error) => {
+                    warn!(%error, "relay pressure snapshot request unavailable");
+                    continue;
+                }
+            };
+        let room_registry = match state.rooms.lock() {
+            Ok(registry) => registry.clone(),
+            Err(_) => {
+                warn!("room registry lock poisoned; skipping relay pressure poll");
+                continue;
+            }
+        };
+        let mut suggestions = Vec::new();
+        if let Ok(mut controller) = state.qoe_controller.lock() {
+            for track in &relay.track_stats {
+                let Some((room, publisher_id)) = room_for_relay_namespace(&track.namespace) else {
+                    continue;
+                };
+                if room_registry
+                    .rooms
+                    .get(&room)
+                    .and_then(|state| {
+                        state.tracks.values().find(|entry| {
+                            entry.namespace.publisher_id == publisher_id
+                                && entry.track == track.track
+                        })
+                    })
+                    .is_none()
+                {
+                    continue;
+                }
+                let subscribers = relay
+                    .subscriber_stats
+                    .iter()
+                    .filter(|subscriber| {
+                        subscriber.namespace == track.namespace
+                            && (subscriber.track == track.track || subscriber.track == "*")
+                    })
+                    .collect::<Vec<_>>();
+                let pressure = relay_track_pressure(track, &subscribers);
+                if pressure == QoePressure::Normal {
+                    continue;
+                }
+                if let Some(suggestion) = controller.observe_relay_pressure(
+                    room.clone(),
+                    publisher_id.clone(),
+                    track.track.clone(),
+                    pressure,
+                ) {
+                    suggestions.push(suggestion);
+                }
+            }
+        }
+        for suggestion in suggestions {
+            let _ = state.events.send(SignalingEnvelope {
+                room: suggestion.room.clone(),
+                target_publisher_id: Some(suggestion.publisher_id.clone()),
+                text: AdaptationRequest {
+                    event_type: "publisher.adaptation.request",
+                    publisher_id: suggestion.publisher_id,
+                    track: suggestion.track,
+                    target_state: suggestion.target_state,
+                    reason: suggestion.reason,
+                    sample_count: suggestion.sample_count,
+                    bad_sample_count: suggestion.bad_sample_count,
+                    severe_sample_count: suggestion.severe_sample_count,
+                }
+                .to_json(),
+            });
+        }
+    }
+}
+
+fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
+    let parts = namespace.split('/').collect::<Vec<_>>();
+    if parts.len() != 6 {
+        return None;
+    }
+    if parts[0] != "tenant" || parts[2] != "room" || parts[4] != "publisher" {
+        return None;
+    }
+    Some((
+        RoomKey {
+            tenant_id: parts[1].to_string(),
+            room_id: parts[3].to_string(),
+        },
+        parts[5].to_string(),
+    ))
+}
+
+fn relay_track_pressure(
+    track: &RelayTrackStatsSnapshot,
+    subscribers: &[&RelaySubscriberStatsSnapshot],
+) -> QoePressure {
+    let queued_objects = subscribers
+        .iter()
+        .map(|subscriber| subscriber.queued_objects)
+        .sum::<usize>();
+    let queued_bytes = subscribers
+        .iter()
+        .map(|subscriber| subscriber.queued_bytes)
+        .sum::<usize>();
+    let slow_strikes = subscribers
+        .iter()
+        .map(|subscriber| subscriber.slow_strikes)
+        .sum::<u32>();
+    let datagram_attempts = track.fanout_datagram_objects + track.fanout_datagram_send_failures;
+    let datagram_failure_ratio = ratio(
+        track.fanout_datagram_send_failures,
+        datagram_attempts.max(1),
+    );
+    let fanout_delivery = track.fanout_datagram_objects + track.fanout_stream_objects;
+    let stream_fallback_ratio = ratio(track.fanout_stream_objects, fanout_delivery.max(1));
+    if track.slow_subscribers >= 8
+        || queued_objects >= 48
+        || queued_bytes >= 786_432
+        || slow_strikes >= 8
+        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
+            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_SEVERE_RATIO)
+    {
+        return QoePressure::Severe;
+    }
+    if track.slow_subscribers > 0
+        || queued_objects >= 16
+        || queued_bytes >= 262_144
+        || slow_strikes > 0
+        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
+            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO)
+        || (track.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
+            && stream_fallback_ratio >= RELAY_STREAM_FALLBACK_CONGESTED_RATIO)
+    {
+        return QoePressure::Congested;
+    }
+    QoePressure::Normal
+}
+
+fn ratio(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        return 0.0;
+    }
+    numerator as f64 / denominator as f64
+}
+
 fn build_admin_overview(rooms: &RoomRegistry, relay: Option<&RelayStatsSnapshot>) -> AdminOverview {
     let mut room_entries = rooms
         .rooms
@@ -819,9 +1054,28 @@ fn build_admin_overview(rooms: &RoomRegistry, relay: Option<&RelayStatsSnapshot>
         fanout_bytes: 0,
         slow_subscribers: 0,
         slow_subscriber_disconnects: 0,
+        ingested_datagram_objects: 0,
+        ingested_datagram_bytes: 0,
+        fanout_datagram_objects: 0,
+        fanout_datagram_send_failures: 0,
+        fanout_stream_objects: 0,
         track_stats: Vec::new(),
         subscriber_stats: Vec::new(),
     });
+    let mut transport_normal = 0_usize;
+    let mut transport_guarded = 0_usize;
+    let mut transport_congested = 0_usize;
+    let mut transport_severe = 0_usize;
+    for room in &room_entries {
+        for stream in &room.streams {
+            match stream.transport_state {
+                "guarded" => transport_guarded += 1,
+                "congested" => transport_congested += 1,
+                "severe" => transport_severe += 1,
+                _ => transport_normal += 1,
+            }
+        }
+    }
     AdminOverview {
         relay_available,
         active_publishers: relay.active_publishers,
@@ -832,6 +1086,10 @@ fn build_admin_overview(rooms: &RoomRegistry, relay: Option<&RelayStatsSnapshot>
         fanout_bytes: relay.fanout_bytes,
         slow_subscribers: relay.slow_subscribers,
         slow_subscriber_disconnects: relay.slow_subscriber_disconnects,
+        transport_normal,
+        transport_guarded,
+        transport_congested,
+        transport_severe,
         rooms: room_entries,
     }
 }
@@ -862,6 +1120,7 @@ fn admin_stream_overview(
             .iter()
             .find(|candidate| candidate.track == track.track && candidate.namespace == namespace)
     });
+    let transport_state = relay_track.map_or("normal", |stats| relay_transport_state(stats));
     AdminStreamOverview {
         publisher_id: track.namespace.publisher_id.clone(),
         track: track.track.clone(),
@@ -885,7 +1144,38 @@ fn admin_stream_overview(
         fanout_objects: relay_track.map_or(0, |stats| stats.fanout_objects),
         fanout_bytes: relay_track.map_or(0, |stats| stats.fanout_bytes),
         slow_subscribers: relay_track.map_or(0, |stats| stats.slow_subscribers),
+        ingested_datagram_objects: relay_track.map_or(0, |stats| stats.ingested_datagram_objects),
+        ingested_datagram_bytes: relay_track.map_or(0, |stats| stats.ingested_datagram_bytes),
+        fanout_datagram_objects: relay_track.map_or(0, |stats| stats.fanout_datagram_objects),
+        fanout_datagram_send_failures: relay_track
+            .map_or(0, |stats| stats.fanout_datagram_send_failures),
+        fanout_stream_objects: relay_track.map_or(0, |stats| stats.fanout_stream_objects),
+        transport_state,
     }
+}
+
+fn relay_transport_state(track: &RelayTrackStatsSnapshot) -> &'static str {
+    let datagram_attempts = track.fanout_datagram_objects + track.fanout_datagram_send_failures;
+    let datagram_failure_ratio = ratio(
+        track.fanout_datagram_send_failures,
+        datagram_attempts.max(1),
+    );
+    let fanout_delivery = track.fanout_datagram_objects + track.fanout_stream_objects;
+    let stream_fallback_ratio = ratio(track.fanout_stream_objects, fanout_delivery.max(1));
+    if track.slow_subscribers >= 8 || datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_SEVERE_RATIO
+    {
+        return "severe";
+    }
+    if track.slow_subscribers > 0
+        || datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO
+        || stream_fallback_ratio >= RELAY_STREAM_FALLBACK_CONGESTED_RATIO
+    {
+        return "congested";
+    }
+    if datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST {
+        return "guarded";
+    }
+    "normal"
 }
 
 async fn metrics(State(state): State<AppState>) -> String {
@@ -984,6 +1274,30 @@ fn ensure_sha256_hash(bytes: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("certificate hash must be 32 bytes");
     }
     Ok(())
+}
+
+async fn load_media_certificate_hash(
+    configured_hash: Option<&str>,
+    cert_pem: &PathBuf,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    if let Some(value) = configured_hash.filter(|value| !value.trim().is_empty()) {
+        return Ok(Some(parse_certificate_hash(value)?));
+    }
+    if !cert_pem.exists() {
+        return Ok(None);
+    }
+
+    let bytes = fs::read(cert_pem)?;
+    let mut reader = Cursor::new(bytes);
+    let cert = loop {
+        match rustls_pemfile::read_one(&mut reader)? {
+            Some(Item::X509Certificate(cert)) => break cert,
+            Some(_) => continue,
+            None => anyhow::bail!("no certificate found in {}", cert_pem.display()),
+        }
+    };
+    let digest = Sha256::digest(cert.as_ref());
+    Ok(Some(digest.to_vec()))
 }
 
 async fn create_session(
@@ -1551,7 +1865,7 @@ impl QoeController {
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
         let track_key = QoeTrackKey {
-            room,
+            room: room.clone(),
             publisher_id: publisher_id.clone(),
             track: track.clone(),
         };
@@ -1603,6 +1917,76 @@ impl QoeController {
 
         window.last_adaptation_at = Some(now);
         Some(QoeSuggestion {
+            room,
+            publisher_id,
+            track,
+            target_state,
+            reason,
+            sample_count,
+            bad_sample_count,
+            severe_sample_count,
+        })
+    }
+
+    fn observe_relay_pressure(
+        &mut self,
+        room: RoomKey,
+        publisher_id: String,
+        track: String,
+        pressure: QoePressure,
+    ) -> Option<QoeSuggestion> {
+        let now = Instant::now();
+        let track_key = QoeTrackKey {
+            room: room.clone(),
+            publisher_id: publisher_id.clone(),
+            track: track.clone(),
+        };
+        let window = self.tracks.entry(track_key).or_default();
+        window.samples.insert(
+            format!("relay:{track}"),
+            QoeSample {
+                reported_at: now,
+                pressure,
+            },
+        );
+        window
+            .samples
+            .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
+
+        if window
+            .last_adaptation_at
+            .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
+        {
+            return None;
+        }
+
+        let sample_count = window.samples.len();
+        if sample_count == 0 {
+            return None;
+        }
+        let severe_sample_count = window
+            .samples
+            .values()
+            .filter(|sample| sample.pressure == QoePressure::Severe)
+            .count();
+        let bad_sample_count = window
+            .samples
+            .values()
+            .filter(|sample| sample.pressure >= QoePressure::Congested)
+            .count();
+        let bad_threshold = sample_count.div_ceil(2).max(1);
+
+        let (target_state, reason) = if severe_sample_count > 0 {
+            ("severe", "relay_pressure_severe")
+        } else if bad_sample_count >= bad_threshold {
+            ("congested", "relay_pressure_congested")
+        } else {
+            return None;
+        };
+
+        window.last_adaptation_at = Some(now);
+        Some(QoeSuggestion {
+            room,
             publisher_id,
             track,
             target_state,
@@ -1743,6 +2127,23 @@ mod tests {
         }
     }
 
+    fn relay_track() -> RelayTrackStatsSnapshot {
+        RelayTrackStatsSnapshot {
+            namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+            track: "camera/main/video".to_string(),
+            ingested_objects: 0,
+            ingested_bytes: 0,
+            fanout_objects: 0,
+            fanout_bytes: 0,
+            slow_subscribers: 0,
+            ingested_datagram_objects: 0,
+            ingested_datagram_bytes: 0,
+            fanout_datagram_objects: 0,
+            fanout_datagram_send_failures: 0,
+            fanout_stream_objects: 0,
+        }
+    }
+
     #[test]
     fn healthy_qoe_does_not_trigger_adaptation() {
         let mut controller = QoeController::default();
@@ -1847,6 +2248,75 @@ mod tests {
 
         assert_eq!(suggestion.target_state, "severe");
         assert_eq!(suggestion.reason, "subscriber_qoe_aggregate_severe");
+    }
+
+    #[test]
+    fn relay_namespace_maps_to_room_and_publisher() {
+        let (room, publisher_id) =
+            room_for_relay_namespace("tenant/demo/room/live_123/publisher/publisher-1")
+                .expect("valid relay namespace");
+
+        assert_eq!(room.tenant_id, "demo");
+        assert_eq!(room.room_id, "live_123");
+        assert_eq!(publisher_id, "publisher-1");
+        assert!(room_for_relay_namespace("tenant/demo/invalid").is_none());
+    }
+
+    #[test]
+    fn relay_track_pressure_uses_queue_and_slow_viewer_thresholds() {
+        let track = relay_track();
+        let normal_subscriber = RelaySubscriberStatsSnapshot {
+            namespace: track.namespace.clone(),
+            track: track.track.clone(),
+            queued_objects: 4,
+            queued_bytes: 4096,
+            slow_strikes: 0,
+        };
+        assert_eq!(
+            relay_track_pressure(&track, &[&normal_subscriber]),
+            QoePressure::Normal
+        );
+
+        let congested_subscriber = RelaySubscriberStatsSnapshot {
+            queued_objects: 16,
+            ..normal_subscriber.clone()
+        };
+        assert_eq!(
+            relay_track_pressure(&track, &[&congested_subscriber]),
+            QoePressure::Congested
+        );
+
+        let severe_subscriber = RelaySubscriberStatsSnapshot {
+            slow_strikes: 8,
+            ..normal_subscriber
+        };
+        assert_eq!(
+            relay_track_pressure(&track, &[&severe_subscriber]),
+            QoePressure::Severe
+        );
+    }
+
+    #[test]
+    fn relay_datagram_failures_count_as_transport_pressure() {
+        let track = RelayTrackStatsSnapshot {
+            fanout_datagram_objects: 80,
+            fanout_datagram_send_failures: 30,
+            ..relay_track()
+        };
+
+        assert_eq!(relay_track_pressure(&track, &[]), QoePressure::Severe);
+    }
+
+    #[test]
+    fn relay_stream_fallback_counts_as_transport_pressure() {
+        let track = RelayTrackStatsSnapshot {
+            ingested_datagram_objects: 80,
+            fanout_datagram_objects: 40,
+            fanout_stream_objects: 40,
+            ..relay_track()
+        };
+
+        assert_eq!(relay_track_pressure(&track, &[]), QoePressure::Congested);
     }
 
     #[test]
@@ -2216,6 +2686,7 @@ mod tests {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
                 media_certificate_hash: None,
+                media_cert_pem: None,
                 token_secret: None,
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
@@ -2227,6 +2698,7 @@ mod tests {
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
             session_creation_auth: None,
             admin: None,
+            relay_pressure: None,
         };
 
         let output = tokio::runtime::Runtime::new()
@@ -2244,6 +2716,7 @@ mod tests {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
                 media_certificate_hash: None,
+                media_cert_pem: None,
                 token_secret: None,
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
@@ -2255,6 +2728,7 @@ mod tests {
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
             session_creation_auth: None,
             admin: None,
+            relay_pressure: None,
         };
 
         let output = tokio::runtime::Runtime::new()
@@ -2276,6 +2750,11 @@ mod tests {
             fanout_bytes: 2_000,
             slow_subscribers: 1,
             slow_subscriber_disconnects: 0,
+            ingested_datagram_objects: 0,
+            ingested_datagram_bytes: 0,
+            fanout_datagram_objects: 0,
+            fanout_datagram_send_failures: 0,
+            fanout_stream_objects: 0,
             track_stats: vec![RelayTrackStatsSnapshot {
                 namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
                 track: "camera/main/video".to_string(),
@@ -2284,6 +2763,11 @@ mod tests {
                 fanout_objects: 200,
                 fanout_bytes: 2_000,
                 slow_subscribers: 1,
+                ingested_datagram_objects: 0,
+                ingested_datagram_bytes: 0,
+                fanout_datagram_objects: 0,
+                fanout_datagram_send_failures: 0,
+                fanout_stream_objects: 0,
             }],
             subscriber_stats: vec![
                 RelaySubscriberStatsSnapshot {
@@ -2312,6 +2796,66 @@ mod tests {
         assert_eq!(stream.queued_bytes, 500);
         assert_eq!(stream.slow_viewers, 1);
         assert_eq!(stream.fanout_objects, 200);
+        assert_eq!(stream.transport_state, "congested");
+    }
+
+    #[test]
+    fn admin_overview_counts_transport_states() {
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        rooms.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        let relay = RelayStatsSnapshot {
+            active_publishers: 2,
+            active_subscribers: 0,
+            ingested_objects: 0,
+            ingested_bytes: 0,
+            fanout_objects: 0,
+            fanout_bytes: 0,
+            slow_subscribers: 0,
+            slow_subscriber_disconnects: 0,
+            ingested_datagram_objects: 0,
+            ingested_datagram_bytes: 0,
+            fanout_datagram_objects: 0,
+            fanout_datagram_send_failures: 0,
+            fanout_stream_objects: 0,
+            track_stats: vec![
+                RelayTrackStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                    track: "camera/main/video".to_string(),
+                    ingested_objects: 0,
+                    ingested_bytes: 0,
+                    fanout_objects: 0,
+                    fanout_bytes: 0,
+                    slow_subscribers: 0,
+                    ingested_datagram_objects: 30,
+                    ingested_datagram_bytes: 30,
+                    fanout_datagram_objects: 30,
+                    fanout_datagram_send_failures: 0,
+                    fanout_stream_objects: 0,
+                },
+                RelayTrackStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-2".to_string(),
+                    track: "screen/main/video".to_string(),
+                    ingested_objects: 0,
+                    ingested_bytes: 0,
+                    fanout_objects: 0,
+                    fanout_bytes: 0,
+                    slow_subscribers: 0,
+                    ingested_datagram_objects: 0,
+                    ingested_datagram_bytes: 0,
+                    fanout_datagram_objects: 0,
+                    fanout_datagram_send_failures: 4,
+                    fanout_stream_objects: 0,
+                },
+            ],
+            subscriber_stats: Vec::new(),
+        };
+
+        let overview = build_admin_overview(&rooms, Some(&relay));
+        assert_eq!(overview.transport_normal, 0);
+        assert_eq!(overview.transport_guarded, 1);
+        assert_eq!(overview.transport_congested, 0);
+        assert_eq!(overview.transport_severe, 1);
     }
 
     fn registry_store_path(test_name: &str) -> PathBuf {

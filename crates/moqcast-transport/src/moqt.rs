@@ -759,6 +759,16 @@ pub fn encode_subgroup(object: &SubgroupObject) -> Result<Vec<u8>, TransportErro
 }
 
 pub fn decode_subgroup(input: &[u8]) -> Result<SubgroupObject, TransportError> {
+    let (object, consumed) = decode_subgroup_prefix(input)?;
+    if consumed != input.len() {
+        return Err(TransportError::Protocol(
+            "this MOQT subset permits exactly one object per subgroup stream".into(),
+        ));
+    }
+    Ok(object)
+}
+
+pub fn decode_subgroup_prefix(input: &[u8]) -> Result<(SubgroupObject, usize), TransportError> {
     let mut c = VarintCursor::new(input);
     let stream_type = c.varint()?;
     if stream_type != SUBGROUP_HEADER_BASE {
@@ -772,18 +782,16 @@ pub fn decode_subgroup(input: &[u8]) -> Result<SubgroupObject, TransportError> {
     let object_id = c.varint()?;
     let payload_len = c.varint()? as usize;
     let payload = c.bytes_len(payload_len)?.to_vec();
-    if !c.remaining().is_empty() {
-        return Err(TransportError::Protocol(
-            "this MOQT subset permits exactly one object per subgroup stream".into(),
-        ));
-    }
-    Ok(SubgroupObject {
-        track_alias,
-        group_id,
-        object_id,
-        priority,
-        payload,
-    })
+    Ok((
+        SubgroupObject {
+            track_alias,
+            group_id,
+            object_id,
+            priority,
+            payload,
+        },
+        c.offset,
+    ))
 }
 
 pub fn priority_to_moq(priority: ObjectPriority) -> u8 {

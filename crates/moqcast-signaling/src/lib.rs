@@ -5,12 +5,16 @@ use moqcast_core::{
     MediaProtocolVersion, MediaTokenClaims, MediaTokenError, Namespace, SelectedCapabilities,
     VideoCodecCapability, CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
+use rustls_pemfile::Item;
+use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io::Cursor, path::PathBuf};
 use uuid::Uuid;
 
 pub struct SessionService {
     pub media_endpoint: String,
     pub media_certificate_hash: Option<Vec<u8>>,
+    pub media_cert_pem: Option<PathBuf>,
     pub token_secret: Option<String>,
     pub token_ttl_seconds: u64,
     /// Optional control-plane ceiling applied to every publisher capability.
@@ -64,7 +68,10 @@ impl SessionService {
             endpoint: self.media_endpoint.clone(),
             namespace,
             token,
-            media_certificate_hash: self.media_certificate_hash.clone(),
+            media_certificate_hash: self
+                .media_certificate_hash
+                .clone()
+                .or_else(|| self.load_media_certificate_hash()),
             selected: SelectedCapabilities {
                 transport: "webtransport".to_string(),
                 moq_draft: MOQ_DRAFT_VERSION.to_string(),
@@ -81,6 +88,20 @@ impl SessionService {
                 allowed_video_profiles,
             },
         }
+    }
+
+    fn load_media_certificate_hash(&self) -> Option<Vec<u8>> {
+        let cert_pem = self.media_cert_pem.as_ref()?;
+        let bytes = fs::read(cert_pem).ok()?;
+        let mut reader = Cursor::new(bytes);
+        let cert = loop {
+            match rustls_pemfile::read_one(&mut reader).ok()? {
+                Some(Item::X509Certificate(cert)) => break cert,
+                Some(_) => continue,
+                None => return None,
+            }
+        };
+        Some(Sha256::digest(cert.as_ref()).to_vec())
     }
 
     fn create_token(
@@ -210,6 +231,7 @@ mod tests {
         let service = SessionService {
             media_endpoint: "https://relay.example.test/moq".to_string(),
             media_certificate_hash: None,
+            media_cert_pem: None,
             token_secret: None,
             token_ttl_seconds: 3600,
             max_video_profile: VideoProfilePolicy {

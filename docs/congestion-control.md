@@ -17,7 +17,7 @@
 - Relay 侧隔离慢观看者。
 - 当前优先低延迟，不追求每个视频 delta object 必达。
 
-当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报 adaptation signal，以及视频 delta 的 WebTransport datagram 传输。完整自适应传输和恢复/repair 机制仍待继续完善。
+当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报压力摘要，以及视频 delta 的 WebTransport datagram 传输。完整自适应传输和恢复/repair 机制仍待继续完善。
 
 ## 当前实现状态总表
 
@@ -35,16 +35,16 @@
 | Relay | per-subscriber live queue | 已完成 | 每个观看者独立队列，慢观看者不阻塞其他人 |
 | Relay | 队列超限丢旧 delta | 已完成 | 优先删除最旧视频 delta |
 | Relay | slow subscriber 自动断开 | 已完成 | 10s 内 12 次 slow strike 后断开 |
-| Relay | 聚合 stats | 已完成 | 暴露 ingest/fanout/replay/drop/slow 等聚合指标 |
-| Relay | per-track stats | 已完成 | 暴露每个 track 的 ingest/fanout/drop/slow 明细 |
+| Relay | 聚合 stats | 已完成 | 暴露 ingest/fanout/replay/drop/slow/datagram 等聚合指标 |
+| Relay | per-track stats | 已完成 | 暴露每个 track 的 ingest/fanout/drop/slow/datagram 明细 |
 | Relay | per-subscriber stats | 已完成 | 暴露每个 subscriber 的队列、丢弃和 slow strike 明细 |
 | Subscriber | QoE 面板 | 已完成 | Web Demo 本地展示接收、解码、绘制等指标 |
 | Subscriber | QoE 周期上报 | 已完成 | 观看端通过信令周期上报 receive/decode/paint/latency/error 和 Relay 队列压力摘要 |
 | Subscriber | 请求关键帧 | 已完成 | 新观看者、等待关键帧、解码失败时通过信令请求发布端立即出关键帧 |
 | Transport | WebTransport reliable stream | 已完成 | 音频、关键帧和回退 object 走可靠单向 stream |
-| Transport | WebTransport datagram | 已完成 | 视频 delta 已接入 datagram 优先路径，失败时回退可靠 stream |
-| Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE 和 Relay 队列压力摘要，并节流触发保守降级建议 |
-| Control | Relay direct adaptation signal | 进行中 | Relay 已可直接向控制面上报压力，协议和阈值还在收尾验证 |
+| Transport | WebTransport datagram | 已完成 | 视频 delta 已接入 datagram 优先路径，Relay 和 Web Demo 已展示 datagram 入站、下发与失败计数 |
+| Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE、Relay 队列压力和 datagram 传输压力，并节流触发保守降级建议 |
+| Control | Relay direct adaptation signal | 已完成 | Relay 压力通过控制面轮询聚合为标准化 adaptation request |
 | Control | profile 协商 | 已完成 | 信令返回允许的 profile，发布端在建连前应用或校验 |
 | Control | session auth / registry persistence | 已完成 | token 鉴权已接入；`MOQCAST_REGISTRY_PATH` 原子持久化并恢复 room/track catalog，不恢复失效 session |
 
@@ -53,7 +53,7 @@
 | 文件 | 已落地内容 |
 |---|---|
 | [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts) | 发布端拥塞指标、状态机、delta 丢弃、动态视频 profile、Relay stats 明细展示、关键帧请求 |
-| [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、聚合和明细 stats API |
+| [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、聚合和明细 stats API、datagram/stream fanout 统计 |
 | [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs) | 房间级 WebSocket 广播，原子持久 room/track catalog，定向转发关键帧请求，按 room/publisher/track 聚合 Subscriber QoE 并定向生成 adaptation request |
 | [crates/moqcast-relay/src/lib.rs](../crates/moqcast-relay/src/lib.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
 | [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | MOQT PUBLISH/SUBSCRIBE、subgroup 与 opaque application payload 映射 |
@@ -214,6 +214,7 @@ UI 已展示：
 | `slow_subscriber_disconnects` | 因持续 slow 被断开的 subscriber 数 |
 
 Web Demo 已在 Relay stats 面板展示这些指标。
+当前还展示 datagram 上行对象/字节、datagram 下发对象、datagram 下发失败和 reliable stream 下发对象，便于观察 partial reliability 的实际收益。
 
 ### 8. Per-Track / Per-Subscriber 明细 Stats
 
@@ -279,11 +280,12 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - 音频和关键帧继续走可靠 stream。
 - datagram 不可用或过大时会回退到可靠 stream。
 - 观看端已接入 datagram 接收循环。
+- Signaling 已把 Relay datagram 下发失败率和 stream 回退比纳入 Relay pressure 判断：失败率 >= 10% 触发 Congested，>= 25% 触发 Severe；datagram 上行存在但下发 stream 占比 >= 50% 时触发 Congested。
 
 还要继续补：
 
 - 端到端压测 datagram 丢失时的首帧和连续播放表现。
-- 继续收敛 datagram 与 reliable stream 的统计和告警语义。
+- 继续根据公网样本校准 datagram 与 reliable stream 的压力阈值。
 
 ### 2. 分辨率动态缩放
 
@@ -304,7 +306,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 进行中：
 
 - 当前 QoE 已由 Signaling 服务端按 room/publisher/track 做 MVP 内存聚合，`publisher.adaptation.request` 已定向给目标 Publisher。
-- 当前 Relay 队列压力已经可以直接向控制面上报 adaptation signal。
+- 当前 Relay 队列压力已经可以通过控制面轮询聚合成标准化 adaptation request。
 - Signaling 已接入 session 鉴权 token，并支持通过 `MOQCAST_REGISTRY_PATH` 原子持久并恢复 room registry 的 JSON 快照（仅 room/track catalog）。
 - 发布端只做保守降级，QoE 恢复后的升级仍依赖本地稳定状态。
 

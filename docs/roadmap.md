@@ -6,7 +6,11 @@
 
 - Web MVP 主链路已跑通：信令、Relay、WebTransport + MOQT、QoE 面板和关键帧请求已接上。
 - 已完成 Web MVP 第一阶段的 1-16 项任务。
-- 进行中的是 17 和 18：Relay 直接向控制面上报 adaptation signal，以及视频 delta 的 WebTransport datagram / partial reliability 路径。
+- 已完成 Relay 压力进入控制面的第一版闭环：Signaling 可轮询 Relay stats，把队列压力聚合成标准化 adaptation request。
+- 已补齐 Relay / Web Demo 的 datagram 与 reliable stream 传输统计。
+- 已把 Relay datagram 失败率和 stream 回退比纳入控制面自适应判断。
+- 管理后台已经能看到每个流的传输态分布和 datagram / stream 传输压力，首页也能看状态分布。
+- 进行中的是视频 delta 的 WebTransport datagram / partial reliability 公网验证。
 - 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
 
 ## 近期目标
@@ -19,7 +23,7 @@
 
 ### 第一阶段：Web MVP 稳定化
 
-- 完成 Relay adaptation signal 的阈值、节流和失败路径验证。
+- 继续用公网样本调优 Relay pressure -> adaptation request 的阈值、节流和失败路径。
 - 完成视频 delta datagram 的公网验证和回退策略收尾。
 - 统一关键帧请求、QoE 上报和发布端降级逻辑。
 - 继续补齐可观测性，确保弱网问题能定位到 room、publisher 和 track。
