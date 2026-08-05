@@ -1656,8 +1656,7 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         if subscriber.track != track {
             continue;
         }
-        let datagram =
-            object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
+        let datagram = object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
         let frame_result = if datagram {
             object
                 .to_object_datagram(subscriber.track_alias)
