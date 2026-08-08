@@ -15,20 +15,21 @@ NEW_VERSION=$NEW_VERSION LC_ALL=C perl -0pi -e '
   die "workspace.package.version not found in Cargo.toml\n" unless $count == 1;
 ' "$ROOT_DIR/Cargo.toml"
 
-NEW_VERSION=$NEW_VERSION LC_ALL=C perl -0pi -e '
-  my $version = $ENV{"NEW_VERSION"};
-  my %workspace = map { $_ => 1 } qw(
-    moqcast-client
-    moqcast-core
-    moqcast-linux
-    moqcast-relay
-    moqcast-signaling
-    moqcast-transport
-  );
-  s/(\[\[package\]\]\nname = "([^"]+)"\nversion = ")[^"]+(")/
-    $workspace{$2} ? "$1$version$3" : $&
-  /gex;
-' "$ROOT_DIR/Cargo.lock"
+for package in \
+  moqcast-client \
+  moqcast-core \
+  moqcast-linux \
+  moqcast-relay \
+  moqcast-signaling \
+  moqcast-transport
+do
+  PACKAGE=$package NEW_VERSION=$NEW_VERSION LC_ALL=C perl -0pi -e '
+    my $version = $ENV{"NEW_VERSION"};
+    my $package = $ENV{"PACKAGE"};
+    my $count = s/(\[\[package\]\]\nname = "\Q$package\E"\nversion = ")[^"]+(")/$1$version$2/g;
+    die "workspace package $package not found in Cargo.lock\n" unless $count == 1;
+  ' "$ROOT_DIR/Cargo.lock"
+done
 
 if [ "$(workspace_version "$ROOT_DIR")" != "$NEW_VERSION" ]; then
   echo "failed to bump workspace version to $NEW_VERSION" >&2
