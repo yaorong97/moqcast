@@ -266,6 +266,8 @@ const state: {
   audioPlayheadTime?: number;
   activeAudioSources: Set<AudioBufferSourceNode>;
   mediaTransport?: WebTransport;
+  subscriberReconnectTimer?: number;
+  subscriberTransportGeneration: number;
   moqtControlWriter?: WritableStreamDefaultWriter<Uint8Array>;
   moqtControlReader?: ReadableStreamDefaultReader<Uint8Array>;
   moqtPublishedTracks: Map<string, number>;
@@ -380,6 +382,7 @@ const state: {
   moqtSubgroupWriters: new Map(),
   moqtSentSubgroupStreams: new Map(),
   moqtNextRequestId: 0,
+  subscriberTransportGeneration: 0,
   mediaSendQueue: [],
   mediaSendDrainActive: false,
   waitingForKeyframe: true,
@@ -513,6 +516,8 @@ const DELTA_MAX_AGE_BY_STATE: Record<CongestionState, number> = {
 const VIDEO_CODEC = "vp8";
 const VIDEO_WIDTH = 1280;
 const VIDEO_HEIGHT = 720;
+const LOCAL_DEFAULT_VIDEO_PROFILE: VideoProfileId = "p720_mid";
+const PUBLIC_DEFAULT_VIDEO_PROFILE: VideoProfileId = "p720_low";
 const VIDEO_PROFILES: VideoProfile[] = [
   {
     id: "p720_high",
@@ -547,9 +552,8 @@ const VIDEO_PROFILES: VideoProfile[] = [
     bitrateBps: 400_000,
   },
 ];
-const DEFAULT_VIDEO_PROFILE: VideoProfileId = "p720_mid";
 const PROFILE_DOWNGRADE_HOLD_MS = 2_000;
-const PROFILE_UPGRADE_HOLD_MS = 20_000;
+const PROFILE_UPGRADE_HOLD_MS = 30_000;
 const PROFILE_MIN_SWITCH_INTERVAL_MS = 5_000;
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 1_500;
 const QOE_REPORT_INTERVAL_MS = 2_000;
@@ -569,6 +573,11 @@ const CLIENT_CONFIG_STORAGE_KEY = "moqcast.web.client-config";
 let connectionConfig: ConnectionConfig = loadConnectionConfig();
 state.videoProfile = connectionConfig.videoProfile;
 state.useConfiguredVideoSettings = true;
+
+function isPublicDeployment() {
+  const host = window.location.hostname.toLowerCase();
+  return window.location.protocol === "https:" && host !== "localhost" && host !== "127.0.0.1" && host !== "";
+}
 
 function loadConnectionConfig(): ConnectionConfig {
   const saved = localStorage.getItem(CLIENT_CONFIG_STORAGE_KEY);
@@ -592,11 +601,11 @@ function loadConnectionConfig(): ConnectionConfig {
     targetPublisherId: stored.targetPublisherId?.trim() || "web_publisher",
     videoProfile: VIDEO_PROFILES.some((profile) => profile.id === stored.videoProfile)
       ? (stored.videoProfile as VideoProfileId)
-      : DEFAULT_VIDEO_PROFILE,
+      : (isPublicDeployment() ? PUBLIC_DEFAULT_VIDEO_PROFILE : LOCAL_DEFAULT_VIDEO_PROFILE),
     videoWidth: saneNumber(stored.videoWidth, VIDEO_WIDTH),
     videoHeight: saneNumber(stored.videoHeight, VIDEO_HEIGHT),
     videoFps: saneNumber(stored.videoFps, 30),
-    videoBitrateKbps: saneNumber(stored.videoBitrateKbps, 1_000),
+    videoBitrateKbps: saneNumber(stored.videoBitrateKbps, isPublicDeployment() ? 700 : 1000),
   };
 }
 
@@ -1165,6 +1174,26 @@ function readVarint(bytes: Uint8Array, offset: number) {
   return { value, offset: offset + length };
 }
 
+function isIncompleteMoqtFrameError(error: unknown) {
+  const message = String(error);
+  return message.includes("truncated MOQT varint") || message.includes("incomplete MOQT subgroup");
+}
+
+function consumeDecodedMediaObject(
+  header: ReturnType<typeof decodeMoqtSubgroupPrefix>["object"],
+  consumed: number,
+  receivedAtMs: number,
+) {
+  if (header.trackAlias !== undefined && header.trackAlias !== state.moqtSubscribedAlias) {
+    return;
+  }
+  state.receivedObjects += 1;
+  state.receivedBytes += consumed;
+  state.lastReceivedTrack = state.selectedTrack;
+  state.lastLatencyMs = latencySinceCaptureMs(header.captureTimestampUs, receivedAtMs);
+  decodeMediaObject(header, receivedAtMs);
+}
+
 function appendVarintBytes(value: bigint, bytes: Uint8Array) {
   const output: number[] = [];
   writeVarint(value, output);
@@ -1546,6 +1575,7 @@ async function connectSubscriberTransport() {
     throw new Error("当前浏览器缺少 WebTransport");
   }
 
+  const generation = ++state.subscriberTransportGeneration;
   state.mediaTransport?.close();
   const transport = new WebTransport(
     `${endpoint}?role=subscriber&token=${encodeURIComponent(session.token)}`,
@@ -1554,6 +1584,10 @@ async function connectSubscriberTransport() {
   state.mediaTransport = transport;
   await transport.ready;
   const control = await initializeMoqtSession(transport);
+  if (generation !== state.subscriberTransportGeneration) {
+    transport.close();
+    return;
+  }
   state.moqtControlWriter = control.writer;
   state.moqtControlReader = control.reader;
   state.moqtNextRequestId = 0;
@@ -1563,22 +1597,65 @@ async function connectSubscriberTransport() {
   await writer.write(encodeRequest(MOQ_SUBSCRIBE, subscribeRequestId, state.selectedTrack));
   await writer.close();
   state.moqtSubscribedAlias = await readSubscribeOk(request.readable);
+  if (generation !== state.subscriberTransportGeneration) {
+    transport.close();
+    return;
+  }
   log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${state.moqtSubscribedAlias}）。`);
 
-  void readIncomingStreams(transport).catch((error) => {
-    log(`观看接收循环退出：${String(error)}`);
+  void readIncomingStreams(transport, generation).catch((error) => {
+    if (generation === state.subscriberTransportGeneration) {
+      log(`观看接收循环退出：${String(error)}`);
+      scheduleSubscriberReconnect();
+    }
   });
   void readIncomingDatagrams(transport).catch((error) => log(`观看 datagram 接收循环退出：${String(error)}`));
   void requestJoiningFetch(transport, nextMoqtRequestId(), subscribeRequestId).catch((error) => {
-    // A just-created live track can legitimately have no cached group yet.
-    // Its SUBSCRIBE remains valid and will receive the first new keyframe.
-    log(`首帧 joining FETCH 未命中：${String(error)}`);
+    if (generation === state.subscriberTransportGeneration) {
+      // A just-created live track can legitimately have no cached group yet.
+      // Its SUBSCRIBE remains valid and will receive the first new keyframe.
+      log(`首帧 joining FETCH 未命中：${String(error)}`);
+    }
   });
   transport.closed
     .then(() => handleTransportClosed(transport, "观看 WebTransport 已关闭。"))
     .catch((error) =>
       handleTransportClosed(transport, `观看 WebTransport 异常关闭：${String(error)}`),
     );
+}
+
+function scheduleSubscriberReconnect() {
+  if (state.sessionRole !== "subscriber") {
+    return;
+  }
+  if (state.clientState !== "subscribing" && state.clientState !== "connecting_media") {
+    return;
+  }
+  if (state.subscriberReconnectTimer !== undefined) {
+    return;
+  }
+  state.clientState = "reconnecting";
+  render();
+  state.subscriberReconnectTimer = window.setTimeout(() => {
+    state.subscriberReconnectTimer = undefined;
+    if (state.sessionRole !== "subscriber") {
+      return;
+    }
+    if (state.clientState !== "reconnecting") {
+      return;
+    }
+    state.clientState = "connecting_media";
+    render();
+    void connectSubscriberTransport().then(() => {
+      if (state.clientState === "connecting_media") {
+        state.clientState = "subscribing";
+        render();
+      }
+    }).catch((error) => {
+      log(`观看重连失败：${String(error)}`);
+      scheduleSubscriberReconnect();
+    });
+  }, 1000);
 }
 
 function handleTransportClosed(transport: WebTransport, message: string) {
@@ -1591,6 +1668,9 @@ function handleTransportClosed(transport: WebTransport, message: string) {
   state.moqtControlReader?.releaseLock();
   state.moqtControlReader = undefined;
   state.moqtSubscribedAlias = undefined;
+  if (state.clientState === "reconnecting") {
+    return;
+  }
   if (state.clientState === "publishing" || state.clientState === "subscribing") {
     state.clientState = "closed";
     render();
@@ -1606,15 +1686,26 @@ function nextMoqtRequestId() {
   return requestId;
 }
 
-async function readIncomingStreams(transport: WebTransport) {
+async function readIncomingStreams(transport: WebTransport, generation: number) {
   const incoming = transport.incomingUnidirectionalStreams.getReader();
-  while (state.clientState === "subscribing" || state.clientState === "connecting_media") {
-    const { done, value } = await incoming.read();
-    if (done) break;
-    log("收到 Relay 下发的 unidirectional stream。");
-    void readObjectStream(value).catch((error) => log(`观看 stream 读取失败：${String(error)}`));
+  try {
+    while (
+      generation === state.subscriberTransportGeneration &&
+      (state.clientState === "subscribing" || state.clientState === "connecting_media" || state.clientState === "reconnecting")
+    ) {
+      const { done, value } = await incoming.read();
+      if (done) break;
+      log("收到 Relay 下发的 unidirectional stream。");
+      void readObjectStream(value, generation).catch((error) => {
+        if (generation === state.subscriberTransportGeneration) {
+          log(`观看 stream 读取失败：${String(error)}`);
+          scheduleSubscriberReconnect();
+        }
+      });
+    }
+  } finally {
+    incoming.releaseLock();
   }
-  incoming.releaseLock();
 }
 
 async function readIncomingDatagrams(transport: WebTransport) {
@@ -1638,27 +1729,35 @@ async function readIncomingDatagrams(transport: WebTransport) {
   }
 }
 
-async function readObjectStream(stream: ReadableStream<Uint8Array>) {
+async function readObjectStream(stream: ReadableStream<Uint8Array>, generation: number) {
   const reader = stream.getReader();
   let buffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   let streamType: bigint | undefined;
 
-  while (state.clientState === "subscribing" || state.clientState === "connecting_media") {
+  while (
+    generation === state.subscriberTransportGeneration &&
+    (state.clientState === "subscribing" || state.clientState === "connecting_media" || state.clientState === "reconnecting")
+  ) {
     const { done, value } = await reader.read();
     if (done) {
       if (!buffer.byteLength) break;
-      const type = readVarint(buffer, 0).value;
-      const headers = type === BigInt(MOQ_FETCH_HEADER)
-        ? decodeMoqtFetchStream(new Uint8Array(buffer)).objects
-        : [decodeMoqtSubgroup(new Uint8Array(buffer))];
-      for (const header of headers) {
-        if (header.trackAlias !== undefined && header.trackAlias !== state.moqtSubscribedAlias) continue;
-        state.receivedObjects += 1;
-        state.receivedBytes += buffer.byteLength;
-        state.lastReceivedTrack = state.selectedTrack;
-        const receivedAtMs = performance.now() + performance.timeOrigin;
-        state.lastLatencyMs = latencySinceCaptureMs(header.captureTimestampUs, receivedAtMs);
-        decodeMediaObject(header, receivedAtMs);
+      const receivedAtMs = performance.now() + performance.timeOrigin;
+      try {
+        if (streamType === BigInt(MOQ_FETCH_HEADER) || readVarint(buffer, 0).value === BigInt(MOQ_FETCH_HEADER)) {
+          const decoded = decodeMoqtFetchStream(new Uint8Array(buffer));
+          for (const header of decoded.objects) {
+            consumeDecodedMediaObject(header, buffer.byteLength, receivedAtMs);
+          }
+        } else {
+          while (buffer.byteLength > 0) {
+            const decoded = decodeMoqtSubgroupPrefix(new Uint8Array(buffer));
+            buffer = buffer.slice(decoded.consumed);
+            state.receiveBufferedBytes = buffer.byteLength;
+            consumeDecodedMediaObject(decoded.object, decoded.consumed, receivedAtMs);
+          }
+        }
+      } catch (error) {
+        if (!isIncompleteMoqtFrameError(error)) throw error;
       }
       scheduleMetricsRender();
       break;
@@ -1680,19 +1779,13 @@ async function readObjectStream(stream: ReadableStream<Uint8Array>) {
       try {
         decoded = decodeMoqtSubgroupPrefix(new Uint8Array(buffer));
       } catch (error) {
-        if (String(error).includes("incomplete")) break;
+        if (isIncompleteMoqtFrameError(error)) break;
         throw error;
       }
       buffer = buffer.slice(decoded.consumed);
       state.receiveBufferedBytes = buffer.byteLength;
-      const header = decoded.object;
-      if (header.trackAlias !== undefined && header.trackAlias !== state.moqtSubscribedAlias) continue;
-      state.receivedObjects += 1;
-      state.receivedBytes += decoded.consumed;
-      state.lastReceivedTrack = state.selectedTrack;
       const receivedAtMs = performance.now() + performance.timeOrigin;
-      state.lastLatencyMs = latencySinceCaptureMs(header.captureTimestampUs, receivedAtMs);
-      decodeMediaObject(header, receivedAtMs);
+      consumeDecodedMediaObject(decoded.object, decoded.consumed, receivedAtMs);
       scheduleMetricsRender();
     }
   }
@@ -2714,11 +2807,11 @@ function congestionLabel(value: CongestionState) {
 function desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
   switch (congestionState) {
     case "normal":
-      return "p720_high";
-    case "guarded":
       return "p720_mid";
-    case "congested":
+    case "guarded":
       return "p720_low";
+    case "congested":
+      return "p720_floor";
     case "severe":
       return "p720_floor";
   }
@@ -3484,6 +3577,9 @@ function saveConnectionConfig() {
       videoFps,
       videoBitrateKbps,
     };
+    connectionConfig.videoProfile = VIDEO_PROFILES.some((profile) => profile.id === connectionConfig.videoProfile)
+      ? connectionConfig.videoProfile
+      : (isPublicDeployment() ? PUBLIC_DEFAULT_VIDEO_PROFILE : LOCAL_DEFAULT_VIDEO_PROFILE);
     localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
     localStorage.setItem("moqcast.userId", connectionConfig.userId);
     if (state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed") {
