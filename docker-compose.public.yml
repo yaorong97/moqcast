@@ -15,37 +15,37 @@ services:
       - relay
 
   web:
-    image: ghcr.io/your-org/moqcast-web:latest
+    image: ghcr.io/yaorong97/moqcast-web:latest
     restart: unless-stopped
     environment:
-      MOQCAST_SIGNALING_BASE_URL: https://moq.example.com
-      MOQCAST_SIGNALING_WS_URL: wss://moq.example.com/v1/ws
+      MOQCAST_SIGNALING_BASE_URL: https://www.moqcast.tech
+      MOQCAST_SIGNALING_WS_URL: wss://www.moqcast.tech/v1/ws
 
   admin:
-    image: ghcr.io/your-org/moqcast-admin:latest
+    image: ghcr.io/yaorong97/moqcast-admin:latest
     restart: unless-stopped
     environment:
-      MOQCAST_SIGNALING_BASE_URL: https://moq.example.com
+      MOQCAST_SIGNALING_BASE_URL: https://www.moqcast.tech
 
   signaling:
-    image: ghcr.io/your-org/moqcast-signaling:latest
+    image: ghcr.io/yaorong97/moqcast-signaling:latest
     restart: unless-stopped
     environment:
       MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
-      MOQCAST_MEDIA_ENDPOINT: https://moq.example.com/moq
+      MOQCAST_MEDIA_ENDPOINT: https://www.moqcast.tech/moq
       MOQCAST_MEDIA_TOKEN_SECRET: change-me-media-token-secret
       MOQCAST_SESSION_CREATION_SECRET: ""
       MOQCAST_ADMIN_SECRET: ""
       MOQCAST_RELAY_STATS_URL: http://relay:4444/stats
       MOQCAST_RELAY_PRESSURE_URL: http://relay:4444/stats
       MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
-      MOQCAST_WEB_ORIGIN: https://moq.example.com
-      MOQCAST_ADMIN_ORIGIN: https://moq.example.com
+      MOQCAST_WEB_ORIGIN: https://www.moqcast.tech
+      MOQCAST_ADMIN_ORIGIN: https://www.moqcast.tech
     volumes:
       - signaling-data:/var/lib/moqcast
 
   relay:
-    image: ghcr.io/your-org/moqcast-relay:latest
+    image: ghcr.io/yaorong97/moqcast-relay:latest
     restart: unless-stopped
     environment:
       MOQCAST_RELAY_ADDR: 0.0.0.0:4443
@@ -53,7 +53,7 @@ services:
       MOQCAST_RELAY_CERT_PEM: /certs/fullchain.pem
       MOQCAST_RELAY_KEY_PEM: /certs/privkey.pem
       MOQCAST_MEDIA_TOKEN_SECRET: change-me-media-token-secret
-      MOQCAST_WEB_ORIGIN: https://moq.example.com
+      MOQCAST_WEB_ORIGIN: https://www.moqcast.tech
     volumes:
       - ./deploy/certs:/certs:ro
     ports:

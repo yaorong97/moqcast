@@ -53,6 +53,18 @@ fi
 eval "$(sh "$ROOT_DIR/scripts/release/bump-version.sh" "$BUMP")"
 TAG="v$new_version"
 
+# Version bumps often replace same-length strings such as 0.1.2 -> 0.1.3.
+# Refresh mtimes so Git cannot treat Cargo.lock as racily clean after a fast commit.
+sleep 1
+touch "$ROOT_DIR/Cargo.toml" "$ROOT_DIR/Cargo.lock"
+
+for file in Cargo.toml Cargo.lock; do
+  if ! git -C "$ROOT_DIR" diff --name-only -- "$file" | grep -qx "$file"; then
+    echo "$file was not updated for $TAG" >&2
+    exit 1
+  fi
+done
+
 if git -C "$ROOT_DIR" rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
   echo "tag already exists locally: $TAG" >&2
   exit 1
@@ -65,7 +77,17 @@ fi
 git -C "$ROOT_DIR" config user.name 'github-actions[bot]'
 git -C "$ROOT_DIR" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 git -C "$ROOT_DIR" add Cargo.toml Cargo.lock
+for file in Cargo.toml Cargo.lock; do
+  if ! git -C "$ROOT_DIR" diff --cached --name-only -- "$file" | grep -qx "$file"; then
+    echo "$file was not staged for $TAG" >&2
+    exit 1
+  fi
+done
 git -C "$ROOT_DIR" commit -m "chore(release): $TAG"
+if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- Cargo.toml Cargo.lock)" ]; then
+  echo "release version files are dirty after committing $TAG" >&2
+  exit 1
+fi
 git -C "$ROOT_DIR" tag -a "$TAG" -m "$TAG"
 
 if [ "$PUSH" -eq 1 ]; then

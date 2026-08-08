@@ -29,7 +29,6 @@ use wtransport::{
     tls::{Identity, Sha256DigestFmt},
     Endpoint, ServerConfig,
 };
-use x509_parser::prelude::parse_x509_pem;
 
 const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 64;
 const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
@@ -1758,10 +1757,7 @@ async fn load_or_generate_identity(
     cert_pem: &PathBuf,
     key_pem: &PathBuf,
 ) -> anyhow::Result<Identity> {
-    if cert_pem.exists()
-        && key_pem.exists()
-        && certificate_is_webtransport_compatible(cert_pem).await?
-    {
+    if cert_pem.exists() && key_pem.exists() {
         info!(
             cert = %cert_pem.display(),
             key = %key_pem.display(),
@@ -1786,23 +1782,6 @@ async fn load_or_generate_identity(
         "generated relay self-signed identity"
     );
     Ok(identity)
-}
-
-async fn certificate_is_webtransport_compatible(cert_pem: &PathBuf) -> anyhow::Result<bool> {
-    let pem = tokio::fs::read(cert_pem).await?;
-    let cert = match parse_x509_pem(&pem) {
-        Ok((_, pem)) => pem.contents,
-        Err(_) => return Ok(false),
-    };
-    let x509 = match x509_parser::parse_x509_certificate(&cert) {
-        Ok((_, cert)) => cert,
-        Err(_) => return Ok(false),
-    };
-    let validity = x509.validity();
-    let Some(validity_period) = validity.not_after - validity.not_before else {
-        return Ok(false);
-    };
-    Ok(validity_period.whole_seconds() <= 14 * 24 * 60 * 60)
 }
 
 #[cfg(test)]
