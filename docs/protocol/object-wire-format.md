@@ -24,7 +24,7 @@ SUBGROUP_HEADER(track_alias, group_id, subgroup_id=0, publisher_priority)
   Opaque Application Payload
 ```
 
-音频和视频关键帧优先级更高。视频 delta 目前仍走 subgroup，直至标准 `OBJECT_DATAGRAM` 路径和公网弱网回归完成；不存在自定义 datagram 格式。
+音频和视频关键帧优先级更高。视频 delta 优先走标准 `OBJECT_DATAGRAM` 路径，datagram 不可用或过大时回退到 subgroup；不存在自定义 datagram 格式。
 
 ## Opaque Application Payload v1
 

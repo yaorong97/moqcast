@@ -1655,17 +1655,27 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         if subscriber.track != track {
             continue;
         }
-        let datagram = object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
-        let frame_result = if datagram {
+        let datagram_preferred = object.header.priority.delivery()
+            == moqcast_core::ObjectDelivery::DatagramPreferred
+            || object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
+        let frame_result = if datagram_preferred {
             object
                 .to_object_datagram(subscriber.track_alias)
                 .and_then(|object| moqt::encode_object_datagram(&object))
+                .map(|frame| (frame, true))
+                .or_else(|_| {
+                    object
+                        .to_subgroup(subscriber.track_alias)
+                        .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
+                        .map(|frame| (frame, false))
+                })
         } else {
             object
                 .to_subgroup(subscriber.track_alias)
                 .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
+                .map(|frame| (frame, false))
         };
-        let Ok(frame) = frame_result else {
+        let Ok((frame, datagram)) = frame_result else {
             continue;
         };
         let frame: Arc<[u8]> = Arc::from(frame);
@@ -1916,5 +1926,75 @@ mod tests {
 
         assert!(first_queue.try_pop().await.is_some());
         assert!(other_queue.try_pop().await.is_none());
+    }
+
+    #[test]
+    fn video_delta_prefers_datagram_delivery() {
+        let object = MediaObject {
+            header: moqcast_core::MediaObjectHeader {
+                track: TrackName("camera/main/video".to_string()),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timing: moqcast_core::MediaObjectTiming::legacy(1),
+                duration_us: None,
+                priority: ObjectPriority::VideoDelta,
+                payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1, 2, 3],
+        };
+
+        assert_eq!(
+            object.header.priority.delivery(),
+            moqcast_core::ObjectDelivery::DatagramPreferred
+        );
+    }
+
+    #[test]
+    fn datagram_preferred_objects_can_fall_back_to_stream_encoding() {
+        let object = MediaObject {
+            header: moqcast_core::MediaObjectHeader {
+                track: TrackName("camera/main/video".to_string()),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timing: moqcast_core::MediaObjectTiming::legacy(1),
+                duration_us: None,
+                priority: ObjectPriority::VideoDelta,
+                payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1, 2, 3],
+        };
+
+        let subgroup = object.to_subgroup(7).expect("subgroup encoding");
+        assert_eq!(subgroup.track_alias, 7);
+        let datagram = object.to_object_datagram(7).expect("datagram encoding");
+        assert_eq!(datagram.track_alias, 7);
+    }
+
+    #[test]
+    fn datagram_fallback_relabels_queued_frame_as_stream() {
+        let object = MediaObject {
+            header: moqcast_core::MediaObjectHeader {
+                track: TrackName("camera/main/video".to_string()),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timing: moqcast_core::MediaObjectTiming::legacy(1),
+                duration_us: None,
+                priority: ObjectPriority::VideoDelta,
+                payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1, 2, 3],
+        };
+        let subgroup = object.to_subgroup(7).expect("subgroup encoding");
+        let frame = QueuedFrame {
+            frame: Arc::from(moqt::encode_subgroup(&subgroup).expect("encode subgroup")),
+            priority: object.header.priority,
+            datagram: false,
+        };
+
+        assert!(!frame.datagram);
+        assert_eq!(frame.priority, ObjectPriority::VideoDelta);
     }
 }

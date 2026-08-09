@@ -2,7 +2,7 @@
 
 本文记录 MoqCast MVP 的公网低延迟拥塞控制方案、当前代码已经实现的能力、尚未实现的能力和后续迭代顺序。
 
-最后更新：2026-07-26。
+最后更新：2026-08-09。
 
 ## 当前结论
 
@@ -42,7 +42,7 @@
 | Subscriber | QoE 周期上报 | 已完成 | 观看端通过信令周期上报 receive/decode/paint/latency/error 和 Relay 队列压力摘要 |
 | Subscriber | 请求关键帧 | 已完成 | 新观看者、等待关键帧、解码失败时通过信令请求发布端立即出关键帧 |
 | Transport | WebTransport reliable stream | 已完成 | 音频、关键帧和回退 object 走可靠单向 stream |
-| Transport | WebTransport datagram | 已完成 | 视频 delta 已接入 datagram 优先路径，Relay 和 Web Demo 已展示 datagram 入站、下发与失败计数 |
+| Transport | WebTransport datagram | 已完成 | 视频 delta 已接入 datagram 优先路径，Relay 和 Web Demo 已展示 datagram 入站、下发、失败计数和 fallback 统计 |
 | Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE、Relay 队列压力和 datagram 传输压力，并节流触发保守降级建议 |
 | Control | Relay direct adaptation signal | 已完成 | Relay 压力通过控制面轮询聚合为标准化 adaptation request |
 | Control | profile 协商 | 已完成 | 信令返回允许的 profile，发布端在建连前应用或校验 |
@@ -317,16 +317,16 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 ### 4. 服务端允许 Profile 协商
 
-未完成：
+已完成：
 
-- 信令没有返回服务端允许的 profile 列表。
-- Publisher 本地写死 profile。
+- 信令会在 `selected.allowed_video_profiles` 里返回服务端允许的 profile 子集。
+- Web Demo 在发起媒体会话前会应用该白名单，并在本地配置越界时回退到可用的内置 profile。
+- Signaling 可用环境变量限制最大宽度、最大高度、最大 FPS 和最大码率。
 
 后续目标：
 
-- 信令 capability 增加 profile 列表。
-- Relay 或控制面可以限制最大 profile。
-- Subscriber 可以声明 `max_profile` 或 `latency_target_ms`。
+- 继续验证公网场景下的 profile 选择是否足够稳。
+- 如需更细控制，再考虑增加 `max_profile` 或 `latency_target_ms`。
 
 ### 5. 更完整的拥塞控制算法
 
@@ -371,6 +371,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 - Relay/控制面直接输出 adaptation signal 的公网阈值和失败路径验证。
 - 视频 delta datagram / partial reliability 通道的公网弱网验证。
+- 详见 [公网压测记录模板](public-test-record.md)。
 
 ## 验证状态
 

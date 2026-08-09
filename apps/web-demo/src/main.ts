@@ -376,6 +376,7 @@ const state: {
   remoteCongestionState?: CongestionState;
   remoteCongestionReason?: string;
   lastEncodedObjectBytes?: number;
+  datagramDeliveryStats: DatagramDeliveryStats;
   metricsSample: MetricsSample;
   derived: DerivedMetrics;
   logs: string[];
@@ -448,6 +449,7 @@ const state: {
   lastReportedAudioJitterUnderflowFrames: 0,
   lastReportedAudioJitterDroppedFrames: 0,
   avSyncCorrections: 0,
+  datagramDeliveryStats: { preferred: 0, fallback: 0 },
   metricsSample: makeMetricsSample(),
   derived: {
     encodeFps: 0,
@@ -484,6 +486,11 @@ type DerivedMetrics = {
   receiveKbps: number;
   decodeFps: number;
   paintFps: number;
+};
+
+type DatagramDeliveryStats = {
+  preferred: number;
+  fallback: number;
 };
 
 type AudioCodecConfig = {
@@ -2774,6 +2781,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.lastRemoteAdaptationAt = undefined;
   state.remoteCongestionState = undefined;
   state.remoteCongestionReason = undefined;
+  state.datagramDeliveryStats = { preferred: 0, fallback: 0 };
   state.receiveBufferedBytes = 0;
   state.waitingForKeyframe = true;
   state.audioPlayheadTime = undefined;
@@ -3126,8 +3134,19 @@ async function encodeMoqtObjectForSend(
     state.moqtPublishRequests.set(header.track, writer);
     state.moqtPublishedTracks.set(header.track, alias);
   }
-  if (header.payloadKind === "encoded_audio_batch") {
+  const datagramPreferred = deliveryForPriority(header.priority) === "datagram_preferred";
+  if (datagramPreferred && payload.byteLength <= transport.datagrams.maxDatagramSize) {
+    state.datagramDeliveryStats.preferred += 1;
     return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true };
+  }
+  if (header.payloadKind === "encoded_audio_batch") {
+    if (payload.byteLength <= transport.datagrams.maxDatagramSize) {
+      state.datagramDeliveryStats.preferred += 1;
+      return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true };
+    }
+  }
+  if (datagramPreferred) {
+    state.datagramDeliveryStats.fallback += 1;
   }
   return { frame: encodeMoqtSubgroup(header, alias, payload), datagram: false };
 }
@@ -3474,6 +3493,7 @@ function render() {
         <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
         <div><span>WT Datagram</span><strong id="mediaTransportDatagrams">-- / --</strong></div>
         <div><span>WT 丢包</span><strong id="mediaTransportLoss">--</strong></div>
+        <div><span>Datagram 回退</span><strong id="mediaTransportDatagramFallback">0 / 0</strong></div>
       </section>
       <section class="metrics">
         <div><span>首帧</span><strong id="firstFrameMs">-- ms</strong></div>
@@ -3805,6 +3825,10 @@ function updateMetrics() {
     state.mediaTransportStats?.packetsLost === undefined
       ? "--"
       : `${state.mediaTransportStats.packetsLost} packets`,
+  );
+  updateText(
+    "#mediaTransportDatagramFallback",
+    `${state.datagramDeliveryStats.preferred} / ${state.datagramDeliveryStats.fallback}`,
   );
   updateText("#encodedVideoObjects", String(state.encodedVideoObjects));
   updateText("#encodedAudioObjects", String(state.encodedAudioObjects));

@@ -1,6 +1,6 @@
 # MoqCast Roadmap
 
-最后更新：2026-08-02。
+最后更新：2026-08-09。
 
 ## 当前进度
 
@@ -10,7 +10,7 @@
 - 已补齐 Relay / Web Demo 的 datagram 与 reliable stream 传输统计。
 - 已把 Relay datagram 失败率和 stream 回退比纳入控制面自适应判断。
 - 管理后台已经能看到每个流的传输态分布和 datagram / stream 传输压力，首页也能看状态分布。
-- 进行中的是视频 delta 的 WebTransport datagram / partial reliability 公网验证。
+- 视频 delta 的 WebTransport datagram / partial reliability 已接入，正在继续做公网弱网验证和阈值校准。
 - 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
 
 ## 近期目标
@@ -24,7 +24,7 @@
 ### 第一阶段：Web MVP 稳定化
 
 - 继续用公网样本调优 Relay pressure -> adaptation request 的阈值、节流和失败路径。
-- 完成视频 delta datagram 的公网验证和回退策略收尾。
+- 继续用公网样本校准视频 delta datagram 的收益、回退和失败路径。
 - 统一关键帧请求、QoE 上报和发布端降级逻辑。
 - 继续补齐可观测性，确保弱网问题能定位到 room、publisher 和 track。
 
@@ -64,5 +64,5 @@
 - [架构规划](architecture/architecture-plan.md)
 - [Web MVP 执行清单](mvp/web-mvp.md)
 - [公网拥塞控制方案](congestion-control.md)
+- [公网压测记录模板](public-test-record.md)
 - [Docker 部署方案](deployment/docker.md)
-
