@@ -7,3 +7,12 @@ interface Window {
     relayStatsUrl?: string;
   };
 }
+
+interface Navigator {
+  connection?: {
+    effectiveType?: string;
+    downlink?: number;
+    rtt?: number;
+    saveData?: boolean;
+  };
+}

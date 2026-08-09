@@ -242,6 +242,35 @@ type RelayStatsResponse = {
   }>;
 };
 
+type WebTransportStatsSnapshot = {
+  timestamp: number;
+  rttMs?: number;
+  smoothedRttMs?: number;
+  minRttMs?: number;
+  datagramsSent?: number;
+  datagramsReceived?: number;
+  bytesSent?: number;
+  bytesReceived?: number;
+  bytesLost?: number;
+  packetsSent?: number;
+  packetsReceived?: number;
+  packetsLost?: number;
+  estimatedSendRateKbps?: number;
+};
+
+type BrowserConnectionInfo = {
+  effectiveType?: string;
+  downlinkMbps?: number;
+  rttMs?: number;
+  saveData?: boolean;
+};
+
+type NetworkProbeSnapshot = {
+  at: number;
+  signalingHealthMs?: number;
+  browser?: BrowserConnectionInfo;
+};
+
 const state: {
   clientState: ClientState;
   sessionRole?: "publisher" | "subscriber";
@@ -268,6 +297,8 @@ const state: {
   mediaTransport?: WebTransport;
   subscriberReconnectTimer?: number;
   subscriberTransportGeneration: number;
+  mediaTransportStats?: WebTransportStatsSnapshot;
+  networkProbe?: NetworkProbeSnapshot;
   moqtControlWriter?: WritableStreamDefaultWriter<Uint8Array>;
   moqtControlReader?: ReadableStreamDefaultReader<Uint8Array>;
   moqtPublishedTracks: Map<string, number>;
@@ -383,6 +414,7 @@ const state: {
   moqtSentSubgroupStreams: new Map(),
   moqtNextRequestId: 0,
   subscriberTransportGeneration: 0,
+  mediaTransportStats: undefined,
   mediaSendQueue: [],
   mediaSendDrainActive: false,
   waitingForKeyframe: true,
@@ -577,6 +609,116 @@ state.useConfiguredVideoSettings = true;
 function isPublicDeployment() {
   const host = window.location.hostname.toLowerCase();
   return window.location.protocol === "https:" && host !== "localhost" && host !== "127.0.0.1" && host !== "";
+}
+
+function browserConnectionInfo(): BrowserConnectionInfo | undefined {
+  const connection = navigator.connection as
+    | {
+        effectiveType?: string;
+        downlink?: number;
+        rtt?: number;
+        saveData?: boolean;
+      }
+    | undefined;
+  if (!connection) {
+    return undefined;
+  }
+  return {
+    effectiveType: connection.effectiveType,
+    downlinkMbps: connection.downlink,
+    rttMs: connection.rtt,
+    saveData: connection.saveData,
+  };
+}
+
+function formatOptionalNumber(value: number | undefined, suffix = "", digits = 1) {
+  return value === undefined ? "--" : `${value.toFixed(digits)}${suffix}`;
+}
+
+async function probeSignalingHealth() {
+  if (!connectionConfig.signalingBaseUrl) {
+    return;
+  }
+  const startedAt = performance.now();
+  try {
+    const response = await fetch(`${connectionConfig.signalingBaseUrl}/healthz`, { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error(`healthz request failed: ${response.status}`);
+    }
+    state.networkProbe = {
+      at: performance.now(),
+      signalingHealthMs: performance.now() - startedAt,
+      browser: browserConnectionInfo(),
+    };
+  } catch {
+    state.networkProbe = {
+      at: performance.now(),
+      browser: browserConnectionInfo(),
+    };
+  }
+  scheduleMetricsRender();
+}
+
+function updateMediaTransportStats(transport?: WebTransport) {
+  if (!transport) {
+    state.mediaTransportStats = undefined;
+    return;
+  }
+  void readWebTransportStats(transport)?.then((snapshot) => {
+    if (state.mediaTransport === transport) {
+      state.mediaTransportStats = snapshot;
+      scheduleMetricsRender();
+    }
+  });
+}
+
+function readWebTransportStats(transport: WebTransport): Promise<WebTransportStatsSnapshot | undefined> | undefined {
+  const statsGetter = (transport as WebTransport & { getStats?: () => Promise<RTCStatsReport> }).getStats;
+  if (typeof statsGetter !== "function") {
+    return undefined;
+  }
+  return statsGetter.call(transport).then((report) => extractWebTransportStatsReport(report)).catch(() => undefined);
+}
+
+function extractWebTransportStatsReport(report: RTCStatsReport): WebTransportStatsSnapshot | undefined {
+  const snapshot: WebTransportStatsSnapshot = { timestamp: performance.now() };
+  for (const entry of report.values()) {
+    if (!entry || typeof entry !== "object") continue;
+    const stat = entry as RTCStats & Record<string, unknown>;
+    if (stat.type === "transport") {
+      const rtt = stat.roundTripTime;
+      const smoothedRtt = stat.smoothedRoundTripTime;
+      const minRtt = stat.minRoundTripTime;
+      const bytesSent = stat.bytesSent;
+      const bytesReceived = stat.bytesReceived;
+      const bytesLost = stat.bytesLost;
+      const packetsSent = stat.packetsSent;
+      const packetsReceived = stat.packetsReceived;
+      const packetsLost = stat.packetsLost;
+      const estimatedSendRate = stat.estimatedSendRate;
+      if (typeof rtt === "number") snapshot.rttMs = rtt * 1000;
+      if (typeof smoothedRtt === "number") snapshot.smoothedRttMs = smoothedRtt * 1000;
+      if (typeof minRtt === "number") snapshot.minRttMs = minRtt * 1000;
+      if (typeof bytesSent === "number") snapshot.bytesSent = bytesSent;
+      if (typeof bytesReceived === "number") snapshot.bytesReceived = bytesReceived;
+      if (typeof bytesLost === "number") snapshot.bytesLost = bytesLost;
+      if (typeof packetsSent === "number") snapshot.packetsSent = packetsSent;
+      if (typeof packetsReceived === "number") snapshot.packetsReceived = packetsReceived;
+      if (typeof packetsLost === "number") snapshot.packetsLost = packetsLost;
+      if (typeof estimatedSendRate === "number") snapshot.estimatedSendRateKbps = (estimatedSendRate * 8) / 1000;
+    }
+    if (stat.type === "outbound-rtp" && typeof stat.kind === "string" && stat.kind === "video") {
+      const bytesSent = stat.bytesSent;
+      if (typeof bytesSent === "number") snapshot.bytesSent = bytesSent;
+    }
+    if (stat.type === "inbound-rtp" && typeof stat.kind === "string" && stat.kind === "video") {
+      const bytesReceived = stat.bytesReceived;
+      const packetsLost = stat.packetsLost;
+      if (typeof bytesReceived === "number") snapshot.bytesReceived = bytesReceived;
+      if (typeof packetsLost === "number") snapshot.packetsLost = packetsLost;
+    }
+  }
+  return snapshot;
 }
 
 function loadConnectionConfig(): ConnectionConfig {
@@ -1554,6 +1696,7 @@ async function connectPublisherTransport() {
   state.moqtPublishRequests.clear();
   state.moqtSentSubgroupStreams.clear();
   state.moqtNextRequestId = 0;
+  updateMediaTransportStats(transport);
   void readIncomingDatagrams(transport).catch((error) => log(`发布 datagram 接收循环退出：${String(error)}`));
   log("WebTransport 已连接，等待每条 track 的 MOQT PUBLISH。");
 
@@ -1602,6 +1745,7 @@ async function connectSubscriberTransport() {
     return;
   }
   log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${state.moqtSubscribedAlias}）。`);
+  updateMediaTransportStats(transport);
 
   void readIncomingStreams(transport, generation).catch((error) => {
     if (generation === state.subscriberTransportGeneration) {
@@ -1664,6 +1808,7 @@ function handleTransportClosed(transport: WebTransport, message: string) {
     return;
   }
   state.mediaTransport = undefined;
+  state.mediaTransportStats = undefined;
   state.moqtControlWriter = undefined;
   state.moqtControlReader?.releaseLock();
   state.moqtControlReader = undefined;
@@ -3318,6 +3463,19 @@ function render() {
         <summary>高级选项 <span>统计信息、Relay 状态与运行日志</span></summary>
         <div class="advanced-content">
       <section class="metrics">
+        <div><span>信令 RTT</span><strong id="signalHealthMs">-- ms</strong></div>
+        <div><span>浏览器网络</span><strong id="browserNetworkType">--</strong></div>
+        <div><span>浏览器 RTT</span><strong id="browserNetworkRtt">-- ms</strong></div>
+        <div><span>浏览器下行</span><strong id="browserNetworkDownlink">-- Mbps</strong></div>
+        <div><span>Save-Data</span><strong id="browserNetworkSaveData">--</strong></div>
+        <div><span>WT RTT</span><strong id="mediaTransportRtt">-- ms</strong></div>
+        <div><span>WT 平滑 RTT</span><strong id="mediaTransportSmoothedRtt">-- ms</strong></div>
+        <div><span>WT 最小 RTT</span><strong id="mediaTransportMinRtt">-- ms</strong></div>
+        <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
+        <div><span>WT Datagram</span><strong id="mediaTransportDatagrams">-- / --</strong></div>
+        <div><span>WT 丢包</span><strong id="mediaTransportLoss">--</strong></div>
+      </section>
+      <section class="metrics">
         <div><span>首帧</span><strong id="firstFrameMs">-- ms</strong></div>
         <div><span>接收延迟</span><strong id="latencyMs">-- ms</strong></div>
         <div><span>解码延迟</span><strong id="decodeLatencyMs">-- ms</strong></div>
@@ -3621,6 +3779,33 @@ function scheduleMetricsRender() {
 
 function updateMetrics() {
   updateDerivedMetrics();
+  updateText("#signalHealthMs", formatOptionalNumber(state.networkProbe?.signalingHealthMs, " ms"));
+  updateText("#browserNetworkType", state.networkProbe?.browser?.effectiveType ?? "--");
+  updateText("#browserNetworkRtt", formatOptionalNumber(state.networkProbe?.browser?.rttMs, " ms"));
+  updateText(
+    "#browserNetworkDownlink",
+    state.networkProbe?.browser?.downlinkMbps === undefined ? "-- Mbps" : `${state.networkProbe.browser.downlinkMbps.toFixed(1)} Mbps`,
+  );
+  updateText("#browserNetworkSaveData", state.networkProbe?.browser?.saveData === undefined ? "--" : String(state.networkProbe.browser.saveData));
+  updateText("#mediaTransportRtt", formatOptionalNumber(state.mediaTransportStats?.rttMs, " ms"));
+  updateText("#mediaTransportSmoothedRtt", formatOptionalNumber(state.mediaTransportStats?.smoothedRttMs, " ms"));
+  updateText("#mediaTransportMinRtt", formatOptionalNumber(state.mediaTransportStats?.minRttMs, " ms"));
+  updateText(
+    "#mediaTransportSendRate",
+    state.mediaTransportStats?.estimatedSendRateKbps === undefined
+      ? "-- kbps"
+      : `${state.mediaTransportStats.estimatedSendRateKbps.toFixed(1)} kbps`,
+  );
+  updateText(
+    "#mediaTransportDatagrams",
+    `${state.mediaTransportStats?.datagramsSent ?? "--"} / ${state.mediaTransportStats?.datagramsReceived ?? "--"}`,
+  );
+  updateText(
+    "#mediaTransportLoss",
+    state.mediaTransportStats?.packetsLost === undefined
+      ? "--"
+      : `${state.mediaTransportStats.packetsLost} packets`,
+  );
   updateText("#encodedVideoObjects", String(state.encodedVideoObjects));
   updateText("#encodedAudioObjects", String(state.encodedAudioObjects));
   updateText("#sentObjects", String(state.sentObjects));
@@ -3837,9 +4022,12 @@ function escapeHtml(value: string | undefined | null) {
 }
 
 render();
+void probeSignalingHealth();
 void fetchRelayStats();
 window.setInterval(() => {
+  void probeSignalingHealth();
   void fetchRelayStats();
+  updateMediaTransportStats(state.mediaTransport);
   maybeSendQoeReport();
   updateMetrics();
 }, 1000);
