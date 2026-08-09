@@ -523,17 +523,23 @@ const SIGNALING_WS_URL = firstConfiguredValue(
   import.meta.env.VITE_SIGNALING_WS_URL,
   signalingWebSocketUrl(SIGNALING_BASE_URL),
 );
-const RELAY_STATS_URL = firstConfiguredValue(
-  RUNTIME_CONFIG.relayStatsUrl,
-  import.meta.env.VITE_RELAY_STATS_URL,
+const RELAY_STATS_URL = (() => {
+  const runtime = RUNTIME_CONFIG.relayStatsUrl?.trim();
+  if (runtime !== undefined) {
+    return runtime;
+  }
+  const env = import.meta.env.VITE_RELAY_STATS_URL?.trim();
+  if (env) {
+    return env;
+  }
   // Relay stats are intentionally not exposed by the public Caddy endpoint.
   // Keep the direct endpoint only as a local-development default; production
   // observability belongs to the protected admin console.
-  window.location.protocol === "https:"
+  return window.location.protocol === "https:"
     ? ""
-    : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`,
-);
-const KEYFRAME_INTERVAL_MS = 5000;
+    : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`;
+})();
+const KEYFRAME_INTERVAL_MS = 1000;
 const MAX_PENDING_OBJECTS = 90;
 const KEYFRAME_REQUEST_HOLD_MS = 3000;
 const WRITE_SAMPLE_WINDOW = 64;
@@ -3911,7 +3917,10 @@ function updateMetrics() {
 function updateRelayStats() {
   const stats = state.relayStats;
   if (!stats) {
-    updateText("#relayStatsStatus", state.relayStatsError ? "统计不可用" : "等待统计");
+    updateText(
+      "#relayStatsStatus",
+      connectionConfig.relayStatsUrl ? (state.relayStatsError ? "统计不可用" : "等待统计") : "未配置",
+    );
     return;
   }
 

@@ -110,7 +110,7 @@ delta frame: 跟随当前 group
 - Relay 已接入直接向 Signaling 控制面上报 adaptation signal 的路径。
 - Web Demo 已展示发布端拥塞状态、写入耗时、待发送队列、delta 丢弃原因，以及 Relay 侧队列丢弃、慢观看者、慢观看断开和明细 stats。
 - Web Demo 已展示 datagram 发送、接收、回退和 Relay datagram stats。
-- 观看端会在起播、等待关键帧、解码失败时通过信令发送 `video.keyframe.request`，发布端收到后强制下一帧关键帧。
+- 观看端会在起播、等待关键帧、解码失败时通过信令发送 `video.keyframe.request`，发布端收到后强制下一帧关键帧；发布端本地还保留 1s 的自然关键帧节奏，避免公网弱网下恢复过慢。
 - 观看端每 2s 通过信令上报 QoE 和 Relay 队列压力摘要；Signaling 服务端按 room/publisher/track 聚合最近样本并节流触发定向 adaptation request，发布端收到后会保守降一级 profile。
 
 这个策略不是完整拥塞控制。它的目标是防止公网弱网时可靠 stream 队列持续堆积，把“延迟越来越大”控制成“必要时牺牲部分视频流畅度”。datagram 已经降低普通视频 delta 对可靠 stream 的依赖，但仍需要继续公网验证。

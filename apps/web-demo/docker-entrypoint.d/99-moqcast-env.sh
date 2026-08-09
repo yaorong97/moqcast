@@ -7,7 +7,7 @@ escape_js() {
 
 SIGNALING_BASE_URL_ESCAPED=$(escape_js "${MOQCAST_SIGNALING_BASE_URL:-http://127.0.0.1:8080}")
 SIGNALING_WS_URL_ESCAPED=$(escape_js "${MOQCAST_SIGNALING_WS_URL:-ws://127.0.0.1:8080/v1/ws}")
-RELAY_STATS_URL_ESCAPED=$(escape_js "${MOQCAST_RELAY_STATS_URL:-http://127.0.0.1:4444/stats}")
+RELAY_STATS_URL_ESCAPED=$(escape_js "${MOQCAST_RELAY_STATS_URL:-}")
 
 {
   printf 'window.MOQCAST_CONFIG = {\n'

@@ -23,6 +23,7 @@
 | 分辨率 / FPS / 码率 |  |
 | 音频 | Opus 48kHz |
 | Relay stats 来源 | Web Demo / Admin Console / Signaling admin overview |
+| Web Demo Relay stats 配置 | 已配置 / 未配置 |
 | `MOQCAST_RELAY_PRESSURE_URL` | 已配置 / 未配置 |
 | `MOQCAST_MEDIA_TOKEN_SECRET` | 已配置 / 未配置 |
 | `MOQCAST_REGISTRY_PATH` | 已配置 / 未配置 |
