@@ -43,7 +43,3 @@ export function wireToPayloadKind(value: number): PayloadKind {
   if (value === 3) return "metadata_json";
   throw new Error(`unknown application payload kind ${value}`);
 }
-
-export function deliveryForPriority(priority: ObjectPriority) {
-  return priority === "video_delta" ? "datagram_preferred" : "reliable_stream";
-}

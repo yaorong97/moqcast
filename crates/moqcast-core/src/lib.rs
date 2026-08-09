@@ -307,10 +307,11 @@ pub enum ObjectDelivery {
 
 impl ObjectPriority {
     /// Audio and video keyframes are required for decoder recovery. Video
-    /// deltas can prefer partial reliability to prevent queue growth.
+    /// deltas stay on reliable stream by default so public playback stays
+    /// smooth under weak WAN links.
     pub const fn delivery(self) -> ObjectDelivery {
         match self {
-            Self::VideoDelta => ObjectDelivery::DatagramPreferred,
+            Self::VideoDelta => ObjectDelivery::ReliableStream,
             Self::Audio | Self::VideoKeyframe | Self::Metadata => ObjectDelivery::ReliableStream,
         }
     }

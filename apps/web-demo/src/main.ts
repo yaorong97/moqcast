@@ -1,6 +1,5 @@
 import "./styles.css";
 import {
-  deliveryForPriority,
   ENCODED_FRAME_OBJECT_FORMAT,
   MOQ_DRAFT_VERSION,
   MOQ_FETCH,
@@ -376,7 +375,6 @@ const state: {
   remoteCongestionState?: CongestionState;
   remoteCongestionReason?: string;
   lastEncodedObjectBytes?: number;
-  datagramDeliveryStats: DatagramDeliveryStats;
   metricsSample: MetricsSample;
   derived: DerivedMetrics;
   logs: string[];
@@ -449,7 +447,6 @@ const state: {
   lastReportedAudioJitterUnderflowFrames: 0,
   lastReportedAudioJitterDroppedFrames: 0,
   avSyncCorrections: 0,
-  datagramDeliveryStats: { preferred: 0, fallback: 0 },
   metricsSample: makeMetricsSample(),
   derived: {
     encodeFps: 0,
@@ -539,7 +536,7 @@ const RELAY_STATS_URL = (() => {
     ? ""
     : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`;
 })();
-const KEYFRAME_INTERVAL_MS = 1000;
+const KEYFRAME_INTERVAL_MS = 5000;
 const MAX_PENDING_OBJECTS = 90;
 const KEYFRAME_REQUEST_HOLD_MS = 3000;
 const WRITE_SAMPLE_WINDOW = 64;
@@ -2787,7 +2784,6 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.lastRemoteAdaptationAt = undefined;
   state.remoteCongestionState = undefined;
   state.remoteCongestionReason = undefined;
-  state.datagramDeliveryStats = { preferred: 0, fallback: 0 };
   state.receiveBufferedBytes = 0;
   state.waitingForKeyframe = true;
   state.audioPlayheadTime = undefined;
@@ -2842,9 +2838,7 @@ async function closeSubgroupWriters() {
 function recordDrop(priority: ObjectPriority, reason: DropReason) {
   state.droppedObjects += 1;
   state.dropReasons[reason] += 1;
-  if (deliveryForPriority(priority) === "datagram_preferred") {
-    state.droppedVideoDeltaObjects += 1;
-  }
+  if (priority === "video_delta") state.droppedVideoDeltaObjects += 1;
   scheduleMetricsRender();
 }
 
@@ -2919,7 +2913,7 @@ function percentile(values: number[], quantile: number) {
 
 function shouldDropBeforeSend(priority: ObjectPriority, objectAgeMs: number) {
   updateCongestionState();
-  if (deliveryForPriority(priority) === "datagram_preferred") {
+  if (priority === "video_delta") {
     const maxAge = DELTA_MAX_AGE_BY_STATE[state.congestionState];
     if (objectAgeMs >= maxAge) {
       return "object_age";
@@ -3140,19 +3134,10 @@ async function encodeMoqtObjectForSend(
     state.moqtPublishRequests.set(header.track, writer);
     state.moqtPublishedTracks.set(header.track, alias);
   }
-  const datagramPreferred = deliveryForPriority(header.priority) === "datagram_preferred";
-  if (datagramPreferred && payload.byteLength <= transport.datagrams.maxDatagramSize) {
-    state.datagramDeliveryStats.preferred += 1;
-    return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true };
-  }
   if (header.payloadKind === "encoded_audio_batch") {
     if (payload.byteLength <= transport.datagrams.maxDatagramSize) {
-      state.datagramDeliveryStats.preferred += 1;
       return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true };
     }
-  }
-  if (datagramPreferred) {
-    state.datagramDeliveryStats.fallback += 1;
   }
   return { frame: encodeMoqtSubgroup(header, alias, payload), datagram: false };
 }
@@ -3499,7 +3484,6 @@ function render() {
         <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
         <div><span>WT Datagram</span><strong id="mediaTransportDatagrams">-- / --</strong></div>
         <div><span>WT 丢包</span><strong id="mediaTransportLoss">--</strong></div>
-        <div><span>Datagram 回退</span><strong id="mediaTransportDatagramFallback">0 / 0</strong></div>
       </section>
       <section class="metrics">
         <div><span>首帧</span><strong id="firstFrameMs">-- ms</strong></div>
@@ -3831,10 +3815,6 @@ function updateMetrics() {
     state.mediaTransportStats?.packetsLost === undefined
       ? "--"
       : `${state.mediaTransportStats.packetsLost} packets`,
-  );
-  updateText(
-    "#mediaTransportDatagramFallback",
-    `${state.datagramDeliveryStats.preferred} / ${state.datagramDeliveryStats.fallback}`,
   );
   updateText("#encodedVideoObjects", String(state.encodedVideoObjects));
   updateText("#encodedAudioObjects", String(state.encodedAudioObjects));

@@ -95,13 +95,13 @@ delta frame: 跟随当前 group
 15. 增加 subscriber QoE 周期上报和 MVP adaptation request。已完成。
 16. 增加 session 鉴权 token 和持久 room registry。已完成；`MOQCAST_REGISTRY_PATH` 仅恢复 room/track catalog，不恢复失效 session。
 17. 增加 Relay 直接输出 adaptation signal 到控制面。进行中，代码已接入，待继续阈值和失败路径验证。
-18. 增加视频 delta WebTransport datagram / partial reliability 通道。进行中，代码已接入，待继续公网弱网验证。
+18. 增加视频 delta WebTransport datagram / partial reliability 通道。进行中，当前默认关闭，待继续公网弱网验证。
 
 ## 公网低延迟保护
 
-当前 Web MVP 使用 WebTransport 可靠单向 stream + 视频 delta datagram 的混合传输。音频和视频关键帧继续走可靠 stream，普通视频 delta 优先走 datagram；datagram 不可用或 object 过大时回退到可靠 stream。因此 MVP 同时保留应用层媒体感知保护：
+当前 Web MVP 使用 WebTransport 可靠单向 stream 为主的混合传输。音频继续支持 datagram 发送，视频关键帧和视频 delta 默认走可靠 stream；这样公网弱网下优先保稳定画面，而不是依赖 partial reliability。因此 MVP 同时保留应用层媒体感知保护：
 
-- 关键帧间隔：1s，降低新观看者起播和错误恢复等待时间。
+- 关键帧间隔：5s，降低编码器开销；起播和错误恢复仍可通过 `video.keyframe.request` 立即补帧。
 - 发布端使用 `writer.write()` p50/p95、pending object/bytes 和 object age 计算 Normal / Guarded / Congested / Severe 状态。
 - 发布端拥塞时优先跳过普通视频 delta object；音频 object 和视频关键帧不参与主动 delta 丢弃。
 - 发布端根据拥塞状态在 720p30 1.2Mbps、720p30 1.0Mbps、720p24 700kbps、720p15 400kbps 之间自动切换；降级快，升级慢，切换后强制关键帧。
@@ -109,11 +109,11 @@ delta frame: 跟随当前 group
 - Relay 已增加 per-track / per-subscriber 明细 stats，Web Demo 可展示热点 track、慢观看者队列、丢弃和 slow strike。
 - Relay 已接入直接向 Signaling 控制面上报 adaptation signal 的路径。
 - Web Demo 已展示发布端拥塞状态、写入耗时、待发送队列、delta 丢弃原因，以及 Relay 侧队列丢弃、慢观看者、慢观看断开和明细 stats。
-- Web Demo 已展示 datagram 发送、接收、回退和 Relay datagram stats。
-- 观看端会在起播、等待关键帧、解码失败时通过信令发送 `video.keyframe.request`，发布端收到后强制下一帧关键帧；发布端本地还保留 1s 的自然关键帧节奏，避免公网弱网下恢复过慢。
+- Web Demo 已展示 datagram 发送、接收和 Relay datagram stats。
+- 观看端会在起播、等待关键帧、解码失败时通过信令发送 `video.keyframe.request`，发布端收到后强制下一帧关键帧；发布端本地保留 5s 的自然关键帧节奏，避免编码器过于频繁地产生关键帧。
 - 观看端每 2s 通过信令上报 QoE 和 Relay 队列压力摘要；Signaling 服务端按 room/publisher/track 聚合最近样本并节流触发定向 adaptation request，发布端收到后会保守降一级 profile。
 
-这个策略不是完整拥塞控制。它的目标是防止公网弱网时可靠 stream 队列持续堆积，把“延迟越来越大”控制成“必要时牺牲部分视频流畅度”。datagram 已经降低普通视频 delta 对可靠 stream 的依赖，但仍需要继续公网验证。
+这个策略不是完整拥塞控制。它的目标是防止公网弱网时可靠 stream 队列持续堆积，把“延迟越来越大”控制成“必要时牺牲部分视频流畅度”。datagram 仍保留在实现里，但当前默认不用于视频 delta，仍需要继续公网验证后再决定是否重新打开。
 
 完整状态见 [../congestion-control.md](../congestion-control.md)。
 
