@@ -1655,17 +1655,18 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         if subscriber.track != track {
             continue;
         }
-        let frame_result = if object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch {
-            object
-                .to_object_datagram(subscriber.track_alias)
-                .and_then(|object| moqt::encode_object_datagram(&object))
-                .map(|frame| (frame, true))
-        } else {
-            object
-                .to_subgroup(subscriber.track_alias)
-                .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
-                .map(|frame| (frame, false))
-        };
+        let frame_result =
+            if object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch {
+                object
+                    .to_object_datagram(subscriber.track_alias)
+                    .and_then(|object| moqt::encode_object_datagram(&object))
+                    .map(|frame| (frame, true))
+            } else {
+                object
+                    .to_subgroup(subscriber.track_alias)
+                    .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
+                    .map(|frame| (frame, false))
+            };
         let Ok((frame, datagram)) = frame_result else {
             continue;
         };

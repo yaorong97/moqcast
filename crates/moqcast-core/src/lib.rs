@@ -488,7 +488,7 @@ mod tests {
     fn object_priority_selects_the_documented_delivery_policy() {
         assert_eq!(
             ObjectPriority::VideoDelta.delivery(),
-            ObjectDelivery::DatagramPreferred
+            ObjectDelivery::ReliableStream
         );
         assert_eq!(
             ObjectPriority::VideoKeyframe.delivery(),
