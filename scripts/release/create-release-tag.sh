@@ -74,8 +74,6 @@ if git -C "$ROOT_DIR" ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev
   exit 1
 fi
 
-git -C "$ROOT_DIR" config user.name 'github-actions[bot]'
-git -C "$ROOT_DIR" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 git -C "$ROOT_DIR" add Cargo.toml Cargo.lock
 for file in Cargo.toml Cargo.lock; do
   if ! git -C "$ROOT_DIR" diff --cached --name-only -- "$file" | grep -qx "$file"; then
@@ -83,7 +81,7 @@ for file in Cargo.toml Cargo.lock; do
     exit 1
   fi
 done
-git -C "$ROOT_DIR" commit -m "chore(release): $TAG"
+git -C "$ROOT_DIR" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "chore(release): $TAG"
 if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- Cargo.toml Cargo.lock)" ]; then
   echo "release version files are dirty after committing $TAG" >&2
   exit 1
