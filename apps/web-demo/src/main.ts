@@ -1341,7 +1341,11 @@ function readVarint(bytes: Uint8Array, offset: number) {
 
 function isIncompleteMoqtFrameError(error: unknown) {
   const message = String(error);
-  return message.includes("truncated MOQT varint") || message.includes("incomplete MOQT subgroup");
+  return (
+    message.includes("truncated MOQT varint") ||
+    message.includes("incomplete MOQT subgroup") ||
+    message.includes("incomplete MOQT FETCH payload")
+  );
 }
 
 function consumeDecodedMediaObject(
@@ -1603,22 +1607,33 @@ function decodeMoqtFetchStream(bytes: Uint8Array) {
   const requestId = Number(cursor.value);
   const objects: Array<ReturnType<typeof decodeMoqtSubgroup>> = [];
   while (cursor.offset < bytes.byteLength) {
-    cursor = readVarint(bytes, cursor.offset);
-    if (cursor.value !== 0x1fn) throw new Error("unsupported MOQT FETCH serialization flags");
-    cursor = readVarint(bytes, cursor.offset);
-    const groupId = cursor.value;
-    cursor = readVarint(bytes, cursor.offset); // subgroup id
-    cursor = readVarint(bytes, cursor.offset);
-    const objectId = cursor.value;
-    const priority = priorityFromMoq(bytes[cursor.offset++]);
-    cursor = readVarint(bytes, cursor.offset);
-    const appLength = Number(cursor.value);
-    const app = bytes.slice(cursor.offset, cursor.offset + appLength);
-    cursor.offset += appLength;
-    if (app.byteLength < 34 || app[0] !== MOQ_APPLICATION_PAYLOAD_VERSION) throw new Error("invalid MOQT FETCH payload");
-    const view = new DataView(app.buffer, app.byteOffset, app.byteLength);
-    const duration = view.getBigUint64(26, false);
-    objects.push({
+    const decoded = decodeMoqtFetchObjectPrefix(bytes.slice(cursor.offset));
+    cursor = { value: cursor.value, offset: cursor.offset + decoded.consumed };
+    objects.push(decoded.object);
+  }
+  return { requestId, objects };
+}
+
+function decodeMoqtFetchObjectPrefix(bytes: Uint8Array) {
+  let cursor = readVarint(bytes, 0);
+  if (cursor.value !== 0x1fn) throw new Error("unsupported MOQT FETCH serialization flags");
+  cursor = readVarint(bytes, cursor.offset);
+  const groupId = cursor.value;
+  cursor = readVarint(bytes, cursor.offset); // subgroup id
+  cursor = readVarint(bytes, cursor.offset);
+  const objectId = cursor.value;
+  const priority = priorityFromMoq(bytes[cursor.offset++]);
+  cursor = readVarint(bytes, cursor.offset);
+  const appLength = Number(cursor.value);
+  const end = cursor.offset + appLength;
+  if (end > bytes.byteLength) throw new Error("incomplete MOQT FETCH payload");
+  const app = bytes.slice(cursor.offset, end);
+  if (app.byteLength < 34 || app[0] !== MOQ_APPLICATION_PAYLOAD_VERSION) throw new Error("invalid MOQT FETCH payload");
+  const view = new DataView(app.buffer, app.byteOffset, app.byteLength);
+  const duration = view.getBigUint64(26, false);
+  return {
+    consumed: end,
+    object: {
       trackAlias: undefined as unknown as number,
       groupId,
       objectId,
@@ -1631,9 +1646,8 @@ function decodeMoqtFetchStream(bytes: Uint8Array) {
       durationUs: duration === MOQ_NO_DURATION ? undefined : Number(duration),
       payloadLen: app.byteLength - 34,
       payload: app.slice(34),
-    });
-  }
-  return { requestId, objects };
+    },
+  };
 }
 
 function encodeAudioPayload(chunk: EncodedAudioChunk, config: AudioCodecConfig) {
@@ -1770,18 +1784,6 @@ async function connectSubscriberTransport() {
   log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${state.moqtSubscribedAlias}）。`);
   updateMediaTransportStats(transport);
 
-  await requestJoiningFetch(transport, nextMoqtRequestId(), subscribeRequestId).catch((error) => {
-    if (generation === state.subscriberTransportGeneration) {
-      // A just-created live track can legitimately have no cached group yet.
-      // Its SUBSCRIBE remains valid and will receive the first new keyframe.
-      log(`首帧 joining FETCH 未命中：${String(error)}`);
-    }
-  });
-  if (generation !== state.subscriberTransportGeneration) {
-    transport.close();
-    return;
-  }
-
   void readIncomingStreams(transport, generation).catch((error) => {
     if (generation === state.subscriberTransportGeneration) {
       log(`观看接收循环退出：${String(error)}`);
@@ -1789,6 +1791,13 @@ async function connectSubscriberTransport() {
     }
   });
   void readIncomingDatagrams(transport).catch((error) => log(`观看 datagram 接收循环退出：${String(error)}`));
+  void requestJoiningFetch(transport, nextMoqtRequestId(), subscribeRequestId).catch((error) => {
+    if (generation === state.subscriberTransportGeneration) {
+      // A just-created live track can legitimately have no cached group yet.
+      // Its SUBSCRIBE remains valid and will receive the first new keyframe.
+      log(`首帧 joining FETCH 未命中：${String(error)}`);
+    }
+  });
   transport.closed
     .then(() => handleTransportClosed(transport, "观看 WebTransport 已关闭。"))
     .catch((error) =>
@@ -1906,6 +1915,7 @@ async function readObjectStream(stream: ReadableStream<Uint8Array>, generation: 
   const reader = stream.getReader();
   let buffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   let streamType: bigint | undefined;
+  let fetchHeaderConsumed = false;
 
   while (
     generation === state.subscriberTransportGeneration &&
@@ -1913,24 +1923,34 @@ async function readObjectStream(stream: ReadableStream<Uint8Array>, generation: 
   ) {
     const { done, value } = await reader.read();
     if (done) {
-      if (!buffer.byteLength) break;
-      const receivedAtMs = performance.now() + performance.timeOrigin;
-      try {
-        if (streamType === BigInt(MOQ_FETCH_HEADER) || readVarint(buffer, 0).value === BigInt(MOQ_FETCH_HEADER)) {
-          const decoded = decodeMoqtFetchStream(new Uint8Array(buffer));
-          for (const header of decoded.objects) {
-            consumeDecodedMediaObject(header, buffer.byteLength, receivedAtMs);
+      if (buffer.byteLength) {
+        const receivedAtMs = performance.now() + performance.timeOrigin;
+        try {
+          if (streamType === BigInt(MOQ_FETCH_HEADER) || readVarint(buffer, 0).value === BigInt(MOQ_FETCH_HEADER)) {
+            if (!fetchHeaderConsumed) {
+              const headerCursor = readVarint(buffer, 0);
+              const requestIdCursor = readVarint(buffer, headerCursor.offset);
+              buffer = buffer.slice(requestIdCursor.offset);
+              state.receiveBufferedBytes = buffer.byteLength;
+              fetchHeaderConsumed = true;
+            }
+            while (buffer.byteLength > 0) {
+              const decoded = decodeMoqtFetchObjectPrefix(new Uint8Array(buffer));
+              buffer = buffer.slice(decoded.consumed);
+              state.receiveBufferedBytes = buffer.byteLength;
+              consumeDecodedMediaObject(decoded.object, decoded.consumed, receivedAtMs);
+            }
+          } else {
+            while (buffer.byteLength > 0) {
+              const decoded = decodeMoqtSubgroupPrefix(new Uint8Array(buffer));
+              buffer = buffer.slice(decoded.consumed);
+              state.receiveBufferedBytes = buffer.byteLength;
+              consumeDecodedMediaObject(decoded.object, decoded.consumed, receivedAtMs);
+            }
           }
-        } else {
-          while (buffer.byteLength > 0) {
-            const decoded = decodeMoqtSubgroupPrefix(new Uint8Array(buffer));
-            buffer = buffer.slice(decoded.consumed);
-            state.receiveBufferedBytes = buffer.byteLength;
-            consumeDecodedMediaObject(decoded.object, decoded.consumed, receivedAtMs);
-          }
+        } catch (error) {
+          if (!isIncompleteMoqtFrameError(error)) throw error;
         }
-      } catch (error) {
-        if (!isIncompleteMoqtFrameError(error)) throw error;
       }
       scheduleMetricsRender();
       break;
@@ -1945,6 +1965,34 @@ async function readObjectStream(stream: ReadableStream<Uint8Array>, generation: 
       }
     }
     if (streamType === BigInt(MOQ_FETCH_HEADER)) {
+      if (!fetchHeaderConsumed) {
+        try {
+          const headerCursor = readVarint(buffer, 0);
+          const requestIdCursor = readVarint(buffer, headerCursor.offset);
+          buffer = buffer.slice(requestIdCursor.offset);
+          state.receiveBufferedBytes = buffer.byteLength;
+          fetchHeaderConsumed = true;
+        } catch (error) {
+          if (isIncompleteMoqtFrameError(error)) {
+            continue;
+          }
+          throw error;
+        }
+      }
+      while (buffer.byteLength > 0) {
+        let decoded: ReturnType<typeof decodeMoqtFetchObjectPrefix>;
+        try {
+          decoded = decodeMoqtFetchObjectPrefix(new Uint8Array(buffer));
+        } catch (error) {
+          if (isIncompleteMoqtFrameError(error)) break;
+          throw error;
+        }
+        buffer = buffer.slice(decoded.consumed);
+        state.receiveBufferedBytes = buffer.byteLength;
+        const receivedAtMs = performance.now() + performance.timeOrigin;
+        consumeDecodedMediaObject(decoded.object, decoded.consumed, receivedAtMs);
+        scheduleMetricsRender();
+      }
       continue;
     }
     while (buffer.byteLength > 0) {
