@@ -960,6 +960,19 @@ function resetReceiveMetrics() {
   state.avSyncCorrections = 0;
   state.lastAvSyncCorrectionAt = undefined;
   state.videoTimingsByPresentationTimestamp.clear();
+  try {
+    state.videoDecoder?.close();
+  } catch {
+    // Decoder may already be closed.
+  }
+  state.videoDecoder = undefined;
+  try {
+    state.audioDecoder?.close();
+  } catch {
+    // Decoder may already be closed.
+  }
+  state.audioDecoder = undefined;
+  state.audioDecoderConfig = undefined;
   state.lastVideoSequence = -1n;
   state.latestRemoteFrameTiming = undefined;
   state.lastReceivedTrack = undefined;
@@ -1757,6 +1770,18 @@ async function connectSubscriberTransport() {
   log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${state.moqtSubscribedAlias}）。`);
   updateMediaTransportStats(transport);
 
+  await requestJoiningFetch(transport, nextMoqtRequestId(), subscribeRequestId).catch((error) => {
+    if (generation === state.subscriberTransportGeneration) {
+      // A just-created live track can legitimately have no cached group yet.
+      // Its SUBSCRIBE remains valid and will receive the first new keyframe.
+      log(`首帧 joining FETCH 未命中：${String(error)}`);
+    }
+  });
+  if (generation !== state.subscriberTransportGeneration) {
+    transport.close();
+    return;
+  }
+
   void readIncomingStreams(transport, generation).catch((error) => {
     if (generation === state.subscriberTransportGeneration) {
       log(`观看接收循环退出：${String(error)}`);
@@ -1764,13 +1789,6 @@ async function connectSubscriberTransport() {
     }
   });
   void readIncomingDatagrams(transport).catch((error) => log(`观看 datagram 接收循环退出：${String(error)}`));
-  void requestJoiningFetch(transport, nextMoqtRequestId(), subscribeRequestId).catch((error) => {
-    if (generation === state.subscriberTransportGeneration) {
-      // A just-created live track can legitimately have no cached group yet.
-      // Its SUBSCRIBE remains valid and will receive the first new keyframe.
-      log(`首帧 joining FETCH 未命中：${String(error)}`);
-    }
-  });
   transport.closed
     .then(() => handleTransportClosed(transport, "观看 WebTransport 已关闭。"))
     .catch((error) =>
