@@ -7,6 +7,7 @@ Web MVP 的目标是用最小闭环验证 MoqCast 主链路：Web 发布端、We
 - 目标浏览器：Chrome / Edge 最新版。
 - 操作系统：macOS 和 Windows 至少各验证一次。
 - 场景：单节点内每 namespace 单发布者、多观看者；多个 namespace 可并发。
+- 发布源：摄像头、麦克风、共享屏幕；共享屏幕发布可选麦克风，麦克风失败时继续发布屏幕画面。
 - 视频：720p、30fps，MVP 使用 VP8 先跑通浏览器端转发和解码；默认视频码率按公网演示调到 1Mbps。
 - 音频：48kHz Opus，当前使用 one EncodedAudioChunk -> one object 的 MVP 映射。
 - 主链路：HTTPS 信令 + WebSocket 事件 + WebTransport 媒体。
@@ -16,6 +17,7 @@ Web MVP 的目标是用最小闭环验证 MoqCast 主链路：Web 发布端、We
 
 - 本地 HTTPS 开发环境。
 - 摄像头、麦克风枚举与预览。
+- 共享屏幕采集与预览。
 - 创建 session，返回 endpoint、namespace、token、selected capabilities。
 - WebTransport 连接和错误状态机。
 - WebTransport publish/subscribe 最小互通。
@@ -96,6 +98,9 @@ delta frame: 跟随当前 group
 16. 增加 session 鉴权 token 和持久 room registry。已完成；`MOQCAST_REGISTRY_PATH` 仅恢复 room/track catalog，不恢复失效 session。
 17. 增加 Relay 直接输出 adaptation signal 到控制面。进行中，代码已接入，待继续阈值和失败路径验证。
 18. 增加视频 delta WebTransport datagram / partial reliability 通道。进行中，当前默认关闭，待继续公网弱网验证。
+19. 增加共享屏幕发布源，支持屏幕画面 + 麦克风组合发布。已完成。
+20. 固化 Web 端端到端测试清单，覆盖摄像头、共享屏幕、观看、停止、错误诊断和 Docker 本地联调。下一步。
+21. 用标准化 MOQT 子集和第三方实现做 publish / subscribe / fetch 互操作冒烟测试。下一步。
 
 ## 公网低延迟保护
 
@@ -122,6 +127,7 @@ delta frame: 跟随当前 group
 - 音频播放优先使用带线性重采样的 AudioWorklet jitter buffer（40ms 起播、160ms 上限）；不支持 Worklet 的浏览器仍回退 AudioBufferSourceNode。
 - 观看端还没有独立 jitter buffer，目前依赖 WebCodecs 解码队列和关键帧等待。
 - 媒体外层已使用 MOQT PUBLISH/SUBSCRIBE 与 subgroup；标准 OBJECT_DATAGRAM、FETCH 和第三方互操作仍待完成。
+- Web Demo 已支持共享屏幕发布，但仍需要把共享屏幕场景纳入固定端到端测试和公网测试记录。
 - 当前 Relay 为单节点、每 namespace 单活跃发布者模型；可并发承载多个 tenant / room / publisher namespace，尚未形成多节点 Relay mesh。
 - 拥塞控制仍缺少 FEC/NACK/repair 和完整公网压测；动态分辨率和 audio-only profile 本阶段暂不做。
 

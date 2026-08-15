@@ -1,6 +1,6 @@
 # MoqCast Roadmap
 
-最后更新：2026-08-09。
+最后更新：2026-08-15。
 
 ## 当前进度
 
@@ -11,42 +11,72 @@
 - 已把 Relay datagram 失败率和 stream 回退比纳入控制面自适应判断。
 - 管理后台已经能看到每个流的传输态分布和 datagram / stream 传输压力，首页也能看状态分布。
 - 视频 delta 的 WebTransport datagram / partial reliability 已接入，正在继续做公网弱网验证和阈值校准。
+- Web Demo 已增加摄像头 / 共享屏幕发布源切换，方便做会议、屏幕推流和端到端互测。
+- MOQT draft-18 子集已经收敛到明确协议契约，覆盖 `PUBLISH` / `SUBSCRIBE` / `FETCH` / `OBJECT` / `ERROR` 边界。
 - 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
 
 ## 近期目标
 
-1. 把 Web MVP 在公网弱网下跑稳。
-2. 收敛拥塞控制和自适应反馈链路。
-3. 把控制面、媒体面和运维面拆得更清楚。
+1. 把 Web MVP 的摄像头、共享屏幕、观看和停止流程变成固定端到端测试清单。
+2. 用标准化 MOQT 子集和第三方 MoQ 实现做 publish / subscribe / fetch 互操作冒烟测试。
+3. 收敛拥塞控制和自适应反馈链路，先证明单节点公网弱网下稳定。
+4. 启动客户端产品化主线，先把 Web Client 和 Linux 原生客户端做成可持续互测的双端样板。
+
+## 核心判断
+
+MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端实时媒体系统”：客户端决定用户是否愿意用，服务端决定它是否能稳定扩展。但在当前阶段，优先级应该偏向客户端和互操作体验。
+
+原因：
+
+- 用户直接感知的是客户端：采集、共享屏幕、播放、音画同步、延迟、弱网恢复和错误提示。
+- 协议价值需要客户端证明：如果 Web、Linux 和后续移动端都能复用同一套 MoqCast / MOQT 语义，项目才不是一个只服务 Web Demo 的 Relay。
+- 服务端是规模化基础：Relay、Signaling、Catalog、QoE 聚合和多节点调度决定系统上限，但过早做多节点会掩盖客户端媒体质量和协议互通问题。
+
+因此近期资源分配建议是：客户端体验与互操作 50%，单节点服务端稳定性与拥塞控制 35%，部署观测 15%。多节点拓扑等单节点闭环稳定后再进入。
 
 ## 后续怎么做
 
-### 第一阶段：Web MVP 稳定化
+### 第一阶段：端到端稳定化
+
+- 固化 Web Demo 测试矩阵：摄像头发布、共享屏幕发布、同页观看、双浏览器观看、停止共享、释放设备、重连失败提示。
+- 固化 Docker 本地联调路径：Web、Signaling、Relay 一键启动，CORS / HTTPS / WebTransport 证书问题有明确日志。
+- 补一份公网测试记录：网络环境、浏览器、发布源、码率、首帧、端到端延迟、丢帧、Relay 队列和拥塞状态。
+- 每次协议、拥塞控制或客户端改动后，先跑端到端清单，再决定是否进入下一项。
+
+### 第二阶段：MOQT 互操作
+
+- 以 [MOQT 子集规范](protocol/moqt-migration.md) 为唯一 wire 契约。
+- 和 `~/opensource/moq` 做 publish / subscribe / fetch 冒烟互测，记录不兼容点。
+- 把互操作用例沉淀成测试：成功响应、拒绝响应、alias 隔离、subgroup、OBJECT_DATAGRAM、FETCH joining。
+- 在协议稳定前，不继续扩大 discovery、namespace subscription、relay-to-relay forwarding 等协议面。
+
+### 第三阶段：拥塞控制二阶段
 
 - 继续用公网样本调优 Relay pressure -> adaptation request 的阈值、节流和失败路径。
-- 继续用公网样本校准视频 delta datagram 的收益、回退和失败路径。
-- 统一关键帧请求、QoE 上报和发布端降级逻辑。
-- 继续补齐可观测性，确保弱网问题能定位到 room、publisher 和 track。
+- 继续校准视频 delta datagram 的收益、回退和失败路径。
+- 统一 Web、Linux 发布端的关键帧请求、QoE 上报和发布端降级逻辑。
+- 明确下一步是否做 NACK / repair / FEC；没有压测证据前，先不引入复杂恢复机制。
 
-### 第二阶段：控制面和部署收口
+### 第四阶段：客户端产品化
+
+- Web Client：把 Web Demo 从调试面板逐步拆成可嵌入 SDK / 组件，保留高级观测面板。
+- Linux Client：把 `moqcast-linux-watch` 和 `moqcast-linux-publish` 做成稳定互操作样板，补齐关键帧请求、QoE 上报、重连和 A/V 时钟。
+- Android / iOS：先复用 `moqcast-client` 的 signaling、WebTransport、MOQT 和对象优先级逻辑，再接平台采集、硬编、渲染和音频输出。
+- 客户端计划详见 [客户端开发计划](client-development-plan.md)。
+
+### 第五阶段：控制面和部署收口
 
 - 把鉴权、房间目录、token、registry persistence 和管理后台进一步收紧。
 - 完善 Docker、GitHub Actions 和公网部署流程。
 - 明确健康检查、就绪检查、回滚和镜像版本策略。
 
-### 第三阶段：多节点媒体拓扑
+### 第六阶段：多节点媒体拓扑
 
 - 引入多节点 Relay mesh 和 edge 选择。
 - 完成 namespace 归属、跨节点转发和 replay cache 策略。
 - 让发布者和观看者能在不同边缘节点间平滑切换。
 
-### 第四阶段：原生客户端
-
-- 先做 Linux 原生客户端，再扩到 Android 和 iOS。
-- 复用 core、transport 和 signaling 协议。
-- 统一采集、编码、播放和 QoE 上报。
-
-### 第五阶段：录制与回放
+### 第七阶段：录制与回放
 
 - 增加录制入口和对象存储落盘。
 - 接入 CMAF、MP4、HLS 和 DASH 输出。
@@ -54,15 +84,18 @@
 
 ## 里程碑建议
 
-- M1：公网 Web MVP 稳定。
-- M2：单 region 多节点 Relay 可用。
-- M3：Linux 原生客户端可发布可观看。
-- M4：录制、回放和运维闭环完成。
+- M1：Web 摄像头 / 共享屏幕端到端测试稳定。
+- M2：MOQT 子集与第三方实现完成互操作冒烟测试。
+- M3：单节点公网拥塞控制稳定，Web 与 Linux 客户端共用同一反馈链路。
+- M4：Linux 原生客户端可发布可观看，并能和 Web 互测。
+- M5：单 region 多节点 Relay 可用。
+- M6：录制、回放和运维闭环完成。
 
 ## 参考文档
 
 - [架构规划](architecture/architecture-plan.md)
 - [Web MVP 执行清单](mvp/web-mvp.md)
+- [客户端开发计划](client-development-plan.md)
 - [公网拥塞控制方案](congestion-control.md)
 - [公网压测记录模板](public-test-record.md)
 - [Docker 部署方案](deployment/docker.md)
