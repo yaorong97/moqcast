@@ -1,0 +1,232 @@
+export type PublishSource = "camera" | "screen";
+
+export type SessionRole = "publisher" | "subscriber";
+
+export type Namespace = {
+  tenant_id: string;
+  room_id: string;
+  publisher_id: string;
+};
+
+export type SessionResponse = {
+  session_id: string;
+  endpoint: string;
+  namespace: Namespace;
+  token: string;
+  media_certificate_hash?: number[];
+  selected: {
+    transport: string;
+    moq_draft: string;
+    object_format: string;
+    media_protocol?: "moqt";
+    video_codec?: string;
+    audio_codec?: string;
+    allowed_video_profiles: Array<{
+      codec: string;
+      width: number;
+      height: number;
+      fps: number;
+      bitrate_bps: number;
+    }>;
+  };
+};
+
+export type TrackCatalogEntry = {
+  namespace: Namespace;
+  track: string;
+  kind: "video" | "audio" | "data";
+  codec: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  bitrate_bps?: number;
+};
+
+export type SignalingEvent<CongestionState extends string = string> =
+  | {
+      type: "room.snapshot";
+      tracks: TrackCatalogEntry[];
+    }
+  | {
+      type: "track.published";
+      track: TrackCatalogEntry;
+    }
+  | {
+      type: "track.unpublished";
+      track: TrackCatalogEntry;
+    }
+  | {
+      type: "session.closed";
+      session_id: string;
+      role: SessionRole;
+    }
+  | {
+      type: "video.keyframe.request";
+      track: string;
+      publisher_id?: string;
+      reason: string;
+      requested_by?: string;
+    }
+  | {
+      type: "subscriber.qoe.report";
+      session_id?: string;
+      publisher_id?: string;
+      track: string;
+      receive_kbps: number;
+      decode_fps: number;
+      paint_fps: number;
+      latency_ms?: number;
+      receive_latency_ms?: number;
+      decode_latency_ms?: number;
+      paint_latency_ms?: number;
+      audio_playout_queue_ms?: number;
+      audio_playout_latency_ms?: number;
+      av_sync_skew_ms?: number;
+      av_sync_corrections?: number;
+      audio_jitter_underflow_frames?: number;
+      audio_jitter_dropped_frames?: number;
+      decode_errors: number;
+      waiting_for_keyframe: boolean;
+      relay_track_dropped_delta?: number;
+      relay_track_slow_subscribers?: number;
+      relay_subscriber_queued_objects?: number;
+      relay_subscriber_queued_bytes?: number;
+      relay_subscriber_slow_strikes?: number;
+    }
+  | {
+      type: "publisher.adaptation.request";
+      publisher_id: string;
+      track: string;
+      target_state: CongestionState;
+      reason: string;
+      sample_count: number;
+      bad_sample_count: number;
+      severe_sample_count: number;
+    };
+
+export type CreateSessionRequest = {
+  role: SessionRole;
+  tenant_id: string;
+  room_id: string;
+  user_id: string;
+  target_publisher_id?: string;
+  capabilities: {
+    transports: string[];
+    moq_draft: string;
+    object_formats: string[];
+    media_protocols: string[];
+    video_codecs: Array<{
+      codec: string;
+      width: number;
+      height: number;
+      fps: number;
+      bitrate_bps: number;
+    }>;
+    audio_codecs: Array<{
+      codec: string;
+      sample_rate: number;
+      channels: number;
+    }>;
+    tracks: string[];
+  };
+};
+
+export type BrowserClientConfig = {
+  signalingBaseUrl: string;
+  signalingWsUrl: string;
+};
+
+export function trimTrailingSlash(value: string) {
+  return value.replace(/\/+$/, "");
+}
+
+export function firstConfiguredValue(...values: Array<string | undefined>) {
+  for (const value of values) {
+    if (value?.trim()) {
+      return value.trim();
+    }
+  }
+  throw new Error("missing runtime config value");
+}
+
+export function signalingWebSocketUrl(baseUrl: string) {
+  const url = new URL("/v1/ws", baseUrl);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.toString();
+}
+
+export function signalingWebSocketSessionUrl(baseUrl: string, session?: Pick<SessionResponse, "session_id" | "token">) {
+  const url = new URL(baseUrl);
+  if (session?.session_id) {
+    url.searchParams.set("session_id", session.session_id);
+  }
+  if (session?.token) {
+    url.searchParams.set("token", session.token);
+  }
+  return url.toString();
+}
+
+export function isPublishSource(value: unknown): value is PublishSource {
+  return value === "camera" || value === "screen";
+}
+
+export function signalingFetchFailureHint(url: string, pageLocation: Location = window.location) {
+  const target = new URL(url, pageLocation.href);
+  const hints = [`当前页面 Origin=${pageLocation.origin}`];
+  if (pageLocation.protocol === "https:" && target.protocol === "http:") {
+    hints.push("HTTPS 页面不能请求 HTTP 信令地址，请改用 HTTPS/WSS 信令入口");
+  }
+  hints.push("请确认信令服务已启动，并且 CORS 允许当前页面 Origin");
+  return hints.join("；");
+}
+
+export async function fetchSignaling(url: string, init: RequestInit, label: string) {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    throw new Error(`${label} 连接失败：${String(error)}；URL=${url}；${signalingFetchFailureHint(url)}`);
+  }
+}
+
+export class MoqCastBrowserClient {
+  constructor(private readonly config: BrowserClientConfig) {}
+
+  async createSession(request: CreateSessionRequest) {
+    const sessionUrl = `${this.config.signalingBaseUrl}/v1/session`;
+    const response = await fetchSignaling(sessionUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(request),
+    }, "创建信令 session");
+
+    if (!response.ok) {
+      throw new Error(`session request failed: ${response.status}`);
+    }
+
+    return (await response.json()) as SessionResponse;
+  }
+
+  async closeSession(session: SessionResponse) {
+    const response = await fetchSignaling(`${this.config.signalingBaseUrl}/v1/session/${session.session_id}`, {
+      method: "DELETE",
+      headers: {
+        authorization: `Bearer ${session.token}`,
+      },
+    }, "关闭信令 session");
+    return response;
+  }
+
+  connectSignalingSocket(session: SessionResponse) {
+    return new WebSocket(signalingWebSocketSessionUrl(this.config.signalingWsUrl, session));
+  }
+
+  sendSignalingEvent(socket: WebSocket | undefined, event: unknown) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    socket.send(JSON.stringify(event));
+    return true;
+  }
+}
