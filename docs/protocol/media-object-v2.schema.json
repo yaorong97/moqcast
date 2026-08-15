@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://moqcast.dev/schema/moqt-encoded-frame-v1.json",
-  "title": "MoqCast MOQT encoded-frame application payload",
+  "title": "MoqCast MOQT encoded-frame application payload v1",
   "description": "Metadata carried in the opaque payload of a MOQT subgroup object. MOQT owns the track, group, object, alias and delivery wire fields.",
   "type": "object",
   "required": ["track", "group_id", "object_id", "sequence", "timing", "priority", "payload_kind"],
@@ -34,6 +34,9 @@
     "version": 1,
     "byte_order": "big_endian",
     "fixed_header_bytes": 34,
-    "payload_kind_codes": { "encoded_video_chunk": 1, "encoded_audio_batch": 2, "metadata_json": 3 }
+    "payload_kind_codes": { "encoded_video_chunk": 1, "encoded_audio_batch": 2, "metadata_json": 3 },
+    "namespace_format": "tenant/{id}/room/{id}/publisher/{id}",
+    "transport_draft": "draft-18",
+    "media_mapping": "moqt"
   }
 }

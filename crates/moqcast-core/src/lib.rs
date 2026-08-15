@@ -11,6 +11,8 @@ use uuid::Uuid;
 pub const MOQ_DRAFT_VERSION: &str = "draft-18";
 /// Capability value used by clients carrying encoded media objects.
 pub const ENCODED_FRAME_OBJECT_FORMAT: &str = "encoded-frame";
+/// The only application media mapping this workspace currently supports.
+pub const CURRENT_MEDIA_PROTOCOL_CAPABILITY: &str = "moqt";
 
 /// Application media mapping selected during session negotiation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +24,7 @@ pub enum MediaProtocolVersion {
 impl MediaProtocolVersion {
     pub const fn capability(self) -> &'static str {
         match self {
-            Self::Moqt => "moqt",
+            Self::Moqt => CURRENT_MEDIA_PROTOCOL_CAPABILITY,
         }
     }
 }
@@ -211,6 +213,7 @@ pub struct Namespace {
 }
 
 impl Namespace {
+    /// MoqCast's fixed structured namespace shape.
     pub fn as_moq_path(&self) -> String {
         format!(
             "tenant/{}/room/{}/publisher/{}",
@@ -503,7 +506,23 @@ mod tests {
     #[test]
     fn current_media_protocol_exposes_its_capability_name() {
         assert_eq!(CURRENT_MEDIA_PROTOCOL, MediaProtocolVersion::Moqt);
-        assert_eq!(CURRENT_MEDIA_PROTOCOL.capability(), "moqt");
+        assert_eq!(
+            CURRENT_MEDIA_PROTOCOL.capability(),
+            CURRENT_MEDIA_PROTOCOL_CAPABILITY
+        );
+    }
+
+    #[test]
+    fn namespace_uses_the_fixed_structured_shape() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("live_123".to_string()),
+            publisher_id: UserId("web_pub".to_string()),
+        };
+        assert_eq!(
+            namespace.as_moq_path(),
+            "tenant/demo/room/live_123/publisher/web_pub"
+        );
     }
 
     #[test]

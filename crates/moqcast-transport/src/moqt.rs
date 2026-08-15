@@ -1,4 +1,4 @@
-//! Wire codec for the MOQT draft-18 live-media MVP.
+//! Wire codec for the MoqCast MOQT draft-18 subset.
 //!
 //! The module deliberately keeps application payloads opaque, but its control
 //! and data plane encodings are draft-18 encodings.  In particular, request
@@ -1320,5 +1320,72 @@ mod tests {
         assert_eq!(client.next().unwrap(), 2);
         assert!(client.validate_peer(1).is_ok());
         assert!(client.validate_peer(2).is_err());
+    }
+
+    #[test]
+    fn namespace_encoding_is_the_structured_moqcast_shape() {
+        let namespace = Namespace {
+            tenant_id: "demo".into(),
+            room_id: moqcast_core::RoomId("live_123".into()),
+            publisher_id: moqcast_core::UserId("web_pub".into()),
+        };
+        let request = Request {
+            request_id: 1,
+            namespace: namespace.clone(),
+            track: TrackName("camera/main/video".into()),
+            track_alias: Some(3),
+            parameters: Vec::new(),
+            track_properties: Vec::new(),
+        };
+        let encoded = encode_publish(&request).unwrap();
+        let decoded = decode_request(&encoded).unwrap();
+        assert_eq!(decoded.1.namespace, namespace);
+    }
+
+    #[test]
+    fn application_payload_uses_versioned_header() {
+        let payload = encode_application_payload(
+            7,
+            11,
+            13,
+            Some(17),
+            PayloadKind::EncodedVideoChunk,
+            &[1, 2, 3],
+        )
+        .unwrap();
+        assert_eq!(payload[0], APPLICATION_PAYLOAD_VERSION);
+        let decoded = decode_application_payload(&payload).unwrap();
+        assert_eq!(decoded.sequence, 7);
+        assert_eq!(decoded.capture_timestamp_us, 11);
+        assert_eq!(decoded.encode_timestamp_us, 13);
+        assert_eq!(decoded.duration_us, Some(17));
+        assert_eq!(decoded.payload, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn fetch_and_datagram_are_the_supported_fast_paths() {
+        let object = SubgroupObject {
+            track_alias: 2,
+            group_id: 3,
+            object_id: 4,
+            priority: 32,
+            payload: vec![1, 2],
+        };
+        assert_eq!(
+            decode_subgroup(&encode_subgroup(&object).unwrap()).unwrap(),
+            object
+        );
+
+        let datagram = ObjectDatagram {
+            track_alias: 2,
+            group_id: 8,
+            object_id: 3,
+            priority: 128,
+            payload: vec![7, 8, 9],
+        };
+        assert_eq!(
+            decode_object_datagram(&encode_object_datagram(&datagram).unwrap()).unwrap(),
+            datagram
+        );
     }
 }
