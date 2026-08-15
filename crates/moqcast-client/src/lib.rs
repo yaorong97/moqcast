@@ -7,13 +7,14 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use moqcast_core::{
-    ClientCapabilities, CreateSessionRequest, CreateSessionResponse, MediaObjectHeader,
-    MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName,
-    UserId,
+    AudioCodecCapability, ClientCapabilities, CreateSessionRequest, CreateSessionResponse,
+    MediaObjectHeader, MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, RoomId,
+    SessionRole, TrackName, UserId, VideoCodecCapability, CURRENT_MEDIA_PROTOCOL,
+    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
 use moqcast_transport::{moqt, MediaObject};
 use reqwest::Url;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
     tungstenite::protocol::Message as WebSocketMessage, MaybeTlsStream, WebSocketStream,
@@ -23,6 +24,7 @@ use wtransport::{
 };
 
 const RECEIVE_CHANNEL_CAPACITY: usize = 128;
+pub const MCA1_AUDIO_PAYLOAD_HEADER_LEN: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct SessionRequest {
@@ -68,6 +70,242 @@ pub struct NativeClient {
     config: NativeClientConfig,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePublisherSessionConfig {
+    pub tenant_id: String,
+    pub room_id: String,
+    pub user_id: String,
+    pub video_profiles: Vec<NativeVideoProfile>,
+    pub audio_profiles: Vec<NativeAudioProfile>,
+}
+
+pub struct NativePublisherSession {
+    session: CreateSessionResponse,
+    tracks: Vec<TrackCatalogEntry>,
+    publisher: Publisher,
+    signaling: SignalingSocket,
+    tracks_published: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSubscriberSessionConfig {
+    pub tenant_id: String,
+    pub room_id: String,
+    pub user_id: String,
+    pub publisher_id: String,
+    pub video_profiles: Vec<NativeVideoProfile>,
+    pub audio_profiles: Vec<NativeAudioProfile>,
+}
+
+pub struct NativeSubscriberSession {
+    session: CreateSessionResponse,
+    video: Subscriber,
+    audio: Option<Subscriber>,
+}
+
+#[derive(Debug)]
+pub enum ReceivedMediaObject {
+    Video(MediaObject),
+    Audio(MediaObject),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeVideoProfile {
+    pub track: String,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+}
+
+impl NativeVideoProfile {
+    pub fn codec_capability(&self) -> VideoCodecCapability {
+        VideoCodecCapability {
+            codec: normalize_codec_name(&self.codec),
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bitrate_bps: self.bitrate_bps,
+        }
+    }
+
+    pub fn track_name(&self) -> TrackName {
+        TrackName(self.track.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeAudioProfile {
+    pub track: String,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub bitrate_bps: Option<u32>,
+}
+
+impl NativeAudioProfile {
+    pub fn codec_capability(&self) -> AudioCodecCapability {
+        AudioCodecCapability {
+            codec: normalize_codec_name(&self.codec),
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+        }
+    }
+
+    pub fn payload_config(&self) -> AudioPayloadConfig {
+        AudioPayloadConfig {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+        }
+    }
+
+    pub fn track_name(&self) -> TrackName {
+        TrackName(self.track.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioPayloadConfig {
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodedAudioPayload<'a> {
+    pub config: AudioPayloadConfig,
+    pub packet: &'a [u8],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TrackCatalogEntry {
+    pub namespace: Namespace,
+    pub track: String,
+    pub kind: String,
+    pub codec: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<u32>,
+    pub bitrate_bps: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct TrackAnnouncementEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    track: &'a TrackCatalogEntry,
+}
+
+pub fn normalize_codec_name(codec: &str) -> String {
+    codec.trim().to_ascii_lowercase()
+}
+
+pub fn ensure_supported_video_codec(codec: &str) -> Result<String> {
+    let codec = normalize_codec_name(codec);
+    match codec.as_str() {
+        "vp8" | "h264" => Ok(codec),
+        other => anyhow::bail!("unsupported video codec '{other}', expected vp8 or h264"),
+    }
+}
+
+pub fn ensure_supported_audio_codec(codec: &str) -> Result<String> {
+    let codec = normalize_codec_name(codec);
+    match codec.as_str() {
+        "opus" => Ok(codec),
+        other => anyhow::bail!("unsupported audio codec '{other}', expected opus"),
+    }
+}
+
+pub fn native_client_capabilities(
+    video_profiles: &[NativeVideoProfile],
+    audio_profiles: &[NativeAudioProfile],
+) -> ClientCapabilities {
+    let tracks = video_profiles
+        .iter()
+        .map(NativeVideoProfile::track_name)
+        .chain(audio_profiles.iter().map(NativeAudioProfile::track_name))
+        .collect();
+    ClientCapabilities {
+        transports: vec!["webtransport".to_string()],
+        moq_draft: MOQ_DRAFT_VERSION.to_string(),
+        object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+        media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
+        video_codecs: video_profiles
+            .iter()
+            .map(NativeVideoProfile::codec_capability)
+            .collect(),
+        audio_codecs: audio_profiles
+            .iter()
+            .map(NativeAudioProfile::codec_capability)
+            .collect(),
+        tracks,
+    }
+}
+
+pub fn track_catalog_entries(
+    namespace: &Namespace,
+    video_profiles: &[NativeVideoProfile],
+    audio_profiles: &[NativeAudioProfile],
+) -> Vec<TrackCatalogEntry> {
+    let video = video_profiles.iter().map(|profile| TrackCatalogEntry {
+        namespace: namespace.clone(),
+        track: profile.track.clone(),
+        kind: "video".to_string(),
+        codec: normalize_codec_name(&profile.codec),
+        width: Some(profile.width),
+        height: Some(profile.height),
+        fps: Some(profile.fps),
+        bitrate_bps: Some(profile.bitrate_bps),
+    });
+    let audio = audio_profiles.iter().map(|profile| TrackCatalogEntry {
+        namespace: namespace.clone(),
+        track: profile.track.clone(),
+        kind: "audio".to_string(),
+        codec: normalize_codec_name(&profile.codec),
+        width: None,
+        height: None,
+        fps: None,
+        bitrate_bps: profile.bitrate_bps,
+    });
+    video.chain(audio).collect()
+}
+
+pub fn encode_mca1_audio_payload(packet: &[u8], config: AudioPayloadConfig) -> Result<Vec<u8>> {
+    let sample_rate =
+        u16::try_from(config.sample_rate).context("audio sample_rate must fit into MCA1 header")?;
+    if config.channels == 0 {
+        anyhow::bail!("audio channels must be greater than zero");
+    }
+    let mut payload = Vec::with_capacity(MCA1_AUDIO_PAYLOAD_HEADER_LEN + packet.len());
+    payload.extend_from_slice(b"MCA1");
+    payload.extend_from_slice(&sample_rate.to_be_bytes());
+    payload.push(config.channels);
+    payload.push(0);
+    payload.extend_from_slice(packet);
+    Ok(payload)
+}
+
+pub fn decode_mca1_audio_payload(payload: &[u8]) -> Result<DecodedAudioPayload<'_>> {
+    if payload.len() < MCA1_AUDIO_PAYLOAD_HEADER_LEN {
+        anyhow::bail!("audio payload is shorter than its MCA1 header");
+    }
+    if payload[0..4] != *b"MCA1" {
+        anyhow::bail!("unsupported audio payload magic");
+    }
+    let sample_rate = u16::from_be_bytes([payload[4], payload[5]]) as u32;
+    let channels = payload[6];
+    if sample_rate == 0 || channels == 0 || payload[7] != 0 {
+        anyhow::bail!("invalid MCA1 audio configuration");
+    }
+    Ok(DecodedAudioPayload {
+        config: AudioPayloadConfig {
+            sample_rate,
+            channels,
+        },
+        packet: &payload[MCA1_AUDIO_PAYLOAD_HEADER_LEN..],
+    })
+}
+
 impl NativeClient {
     pub fn new(config: NativeClientConfig) -> Self {
         Self {
@@ -93,6 +331,52 @@ impl NativeClient {
             .json()
             .await
             .context("invalid signaling session response")
+    }
+
+    pub async fn start_publisher_session(
+        &self,
+        config: NativePublisherSessionConfig,
+    ) -> Result<NativePublisherSession> {
+        let session = self
+            .create_session(SessionRequest {
+                role: SessionRole::Publisher,
+                tenant_id: config.tenant_id,
+                room_id: config.room_id,
+                user_id: config.user_id,
+                target_publisher_id: None,
+                capabilities: native_client_capabilities(
+                    &config.video_profiles,
+                    &config.audio_profiles,
+                ),
+            })
+            .await?;
+        for profile in &config.video_profiles {
+            if !video_profile_is_allowed(&session, &profile.codec_capability()) {
+                anyhow::bail!(
+                    "signaling server does not allow configured video profile {} {}x{}@{}fps {}bps",
+                    profile.codec,
+                    profile.width,
+                    profile.height,
+                    profile.fps,
+                    profile.bitrate_bps,
+                );
+            }
+        }
+        let publisher = self.connect_publisher(&session).await?;
+        let mut signaling = self.connect_signaling(&session).await?;
+        let tracks = track_catalog_entries(
+            &session.namespace,
+            &config.video_profiles,
+            &config.audio_profiles,
+        );
+        signaling.announce_tracks(&tracks, true).await?;
+        Ok(NativePublisherSession {
+            session,
+            tracks,
+            publisher,
+            signaling,
+            tracks_published: true,
+        })
     }
 
     pub async fn connect_publisher(&self, session: &CreateSessionResponse) -> Result<Publisher> {
@@ -144,6 +428,41 @@ impl NativeClient {
             .await?
             .into_subscriber(session.namespace.clone(), track)
             .await
+    }
+
+    pub async fn start_subscriber_session(
+        &self,
+        config: NativeSubscriberSessionConfig,
+    ) -> Result<NativeSubscriberSession> {
+        let session = self
+            .create_session(SessionRequest {
+                role: SessionRole::Subscriber,
+                tenant_id: config.tenant_id,
+                room_id: config.room_id,
+                user_id: config.user_id,
+                target_publisher_id: Some(config.publisher_id),
+                capabilities: native_client_capabilities(
+                    &config.video_profiles,
+                    &config.audio_profiles,
+                ),
+            })
+            .await?;
+        let video_profile = config
+            .video_profiles
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("subscriber session requires a video profile"))?;
+        let video = self
+            .connect_subscriber(&session, &video_profile.track)
+            .await?;
+        let audio = match config.audio_profiles.first() {
+            Some(profile) => Some(self.connect_subscriber(&session, &profile.track).await?),
+            None => None,
+        };
+        Ok(NativeSubscriberSession {
+            session,
+            video,
+            audio,
+        })
     }
 
     pub async fn close_session(&self, session: &CreateSessionResponse) -> Result<()> {
@@ -202,6 +521,76 @@ impl NativeClient {
     }
 }
 
+impl NativePublisherSession {
+    pub fn session(&self) -> &CreateSessionResponse {
+        &self.session
+    }
+
+    pub fn publisher_id(&self) -> &str {
+        &self.session.namespace.publisher_id.0
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.session.endpoint
+    }
+
+    pub async fn drain_signaling_once(&mut self) -> Result<Option<String>> {
+        self.signaling.next_text().await
+    }
+
+    pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
+        self.publisher.send(object).await
+    }
+
+    pub async fn finish(mut self) -> Result<()> {
+        let publish_result = self.publisher.finish().await;
+        let unannounce_result = self.unannounce_tracks().await;
+        let close_result = self.signaling.close().await;
+        publish_result?;
+        unannounce_result?;
+        close_result
+    }
+
+    async fn unannounce_tracks(&mut self) -> Result<()> {
+        if !self.tracks_published {
+            return Ok(());
+        }
+        self.signaling.announce_tracks(&self.tracks, false).await?;
+        self.tracks_published = false;
+        Ok(())
+    }
+}
+
+impl NativeSubscriberSession {
+    pub fn session(&self) -> &CreateSessionResponse {
+        &self.session
+    }
+
+    pub fn publisher_id(&self) -> &str {
+        &self.session.namespace.publisher_id.0
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.session.endpoint
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    pub async fn next(&mut self) -> Result<Option<ReceivedMediaObject>> {
+        match self.audio.as_mut() {
+            Some(audio) => {
+                tokio::select! {
+                    object = self.video.next() => Ok(object.map(ReceivedMediaObject::Video)),
+                    object = audio.next() => Ok(object.map(ReceivedMediaObject::Audio)),
+                }
+            }
+            None => Ok(self.video.next().await.map(ReceivedMediaObject::Video)),
+        }
+    }
+}
+
 fn ensure_supported_media_protocol(session: &CreateSessionResponse) -> Result<()> {
     let _ = session;
     Ok(())
@@ -218,6 +607,33 @@ impl SignalingSocket {
             .send(WebSocketMessage::Text(event))
             .await
             .context("send signaling event")
+    }
+
+    pub async fn announce_track(
+        &mut self,
+        track: &TrackCatalogEntry,
+        published: bool,
+    ) -> Result<()> {
+        self.send_json(&TrackAnnouncementEvent {
+            event_type: if published {
+                "track.published"
+            } else {
+                "track.unpublished"
+            },
+            track,
+        })
+        .await
+    }
+
+    pub async fn announce_tracks(
+        &mut self,
+        tracks: &[TrackCatalogEntry],
+        published: bool,
+    ) -> Result<()> {
+        for track in tracks {
+            self.announce_track(track, published).await?;
+        }
+        Ok(())
     }
 
     pub async fn close(mut self) -> Result<()> {
@@ -634,6 +1050,58 @@ mod tests {
     }
 
     #[test]
+    fn subscriber_session_config_builds_wire_request() {
+        let config = NativeSubscriberSessionConfig {
+            tenant_id: "demo".to_string(),
+            room_id: "room".to_string(),
+            user_id: "viewer".to_string(),
+            publisher_id: "camera-01".to_string(),
+            video_profiles: vec![NativeVideoProfile {
+                track: "camera/main/video".to_string(),
+                codec: "VP8".to_string(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate_bps: 1_000_000,
+            }],
+            audio_profiles: vec![NativeAudioProfile {
+                track: "microphone/main/audio".to_string(),
+                codec: "Opus".to_string(),
+                sample_rate: 48_000,
+                channels: 2,
+                bitrate_bps: None,
+            }],
+        };
+
+        let request = SessionRequest {
+            role: SessionRole::Subscriber,
+            tenant_id: config.tenant_id,
+            room_id: config.room_id,
+            user_id: config.user_id,
+            target_publisher_id: Some(config.publisher_id),
+            capabilities: native_client_capabilities(
+                &config.video_profiles,
+                &config.audio_profiles,
+            ),
+        }
+        .into_wire();
+
+        assert_eq!(
+            request.target_publisher_id,
+            Some(UserId("camera-01".into()))
+        );
+        assert_eq!(
+            request.capabilities.tracks,
+            vec![
+                TrackName("camera/main/video".to_string()),
+                TrackName("microphone/main/audio".to_string())
+            ]
+        );
+        assert_eq!(request.capabilities.video_codecs[0].codec, "vp8");
+        assert_eq!(request.capabilities.audio_codecs[0].codec, "opus");
+    }
+
+    #[test]
     fn moqt_selection_is_accepted_before_connecting() {
         let session = CreateSessionResponse {
             session_id: "00000000-0000-0000-0000-000000000000"
@@ -660,5 +1128,101 @@ mod tests {
         };
 
         assert!(ensure_supported_media_protocol(&session).is_ok());
+    }
+
+    #[test]
+    fn native_capabilities_are_built_from_media_profiles() {
+        let video = NativeVideoProfile {
+            track: "camera/main/video".to_string(),
+            codec: "VP8".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_bps: 1_000_000,
+        };
+        let audio = NativeAudioProfile {
+            track: "microphone/main/audio".to_string(),
+            codec: "Opus".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_bps: Some(48_000),
+        };
+
+        let capabilities = native_client_capabilities(&[video], &[audio]);
+
+        assert_eq!(capabilities.moq_draft, moqcast_core::MOQ_DRAFT_VERSION);
+        assert_eq!(
+            capabilities.object_formats,
+            vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()]
+        );
+        assert_eq!(capabilities.media_protocols, vec![CURRENT_MEDIA_PROTOCOL]);
+        assert_eq!(capabilities.video_codecs[0].codec, "vp8");
+        assert_eq!(capabilities.audio_codecs[0].codec, "opus");
+        assert_eq!(
+            capabilities.tracks,
+            vec![
+                TrackName("camera/main/video".to_string()),
+                TrackName("microphone/main/audio".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn track_catalog_entries_match_signaling_shape() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("room".to_string()),
+            publisher_id: UserId("publisher".to_string()),
+        };
+        let video = NativeVideoProfile {
+            track: "camera/main/video".to_string(),
+            codec: "h264".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+        };
+        let audio = NativeAudioProfile {
+            track: "microphone/main/audio".to_string(),
+            codec: "opus".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_bps: Some(64_000),
+        };
+
+        let tracks = track_catalog_entries(&namespace, &[video], &[audio]);
+
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].namespace, namespace);
+        assert_eq!(tracks[0].kind, "video");
+        assert_eq!(tracks[0].width, Some(1920));
+        assert_eq!(tracks[1].kind, "audio");
+        assert_eq!(tracks[1].bitrate_bps, Some(64_000));
+    }
+
+    #[test]
+    fn mca1_audio_payload_round_trips() {
+        let payload = encode_mca1_audio_payload(
+            &[1, 2, 3],
+            AudioPayloadConfig {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        )
+        .expect("valid MCA1 payload");
+
+        assert_eq!(
+            payload,
+            vec![b'M', b'C', b'A', b'1', 0xbb, 0x80, 2, 0, 1, 2, 3]
+        );
+        let decoded = decode_mca1_audio_payload(&payload).expect("decode MCA1");
+        assert_eq!(
+            decoded.config,
+            AudioPayloadConfig {
+                sample_rate: 48_000,
+                channels: 2
+            }
+        );
+        assert_eq!(decoded.packet, &[1, 2, 3]);
     }
 }

@@ -12,18 +12,21 @@ mod linux {
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
-    use moqcast_client::{NativeClient, NativeClientConfig, SessionRequest, Subscriber};
-    use moqcast_core::{
-        AudioCodecCapability, ClientCapabilities, MediaObjectHeader, PayloadKind, SessionRole,
-        TrackName, VideoCodecCapability,
+    use moqcast_client::{
+        decode_mca1_audio_payload,
+        ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
+        ensure_supported_video_codec as sdk_ensure_supported_video_codec, normalize_codec_name,
+        AudioPayloadConfig, NativeAudioProfile, NativeClient, NativeClientConfig,
+        NativeSubscriberSession, NativeSubscriberSessionConfig, NativeVideoProfile,
+        ReceivedMediaObject,
     };
+    use moqcast_core::{MediaObjectHeader, PayloadKind};
     use serde::Deserialize;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
 
     const DEFAULT_CONFIG_PATH: &str = "apps/linux/config/watch.toml";
-    const AUDIO_PAYLOAD_CONFIG_LEN: usize = 8;
     const PLAYOUT_MAX_QUEUE_US: u64 = 80_000;
     const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
     const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
@@ -153,24 +156,14 @@ mod linux {
         let mut client_config = NativeClientConfig::new(signaling_url);
         client_config.allow_insecure_certificate = config.session.insecure;
         let client = NativeClient::new(client_config);
-        let session = client
-            .create_session(SessionRequest {
-                role: SessionRole::Subscriber,
-                tenant_id: config.session.tenant_id.clone(),
-                room_id: config.session.room_id.clone(),
-                user_id: config.session.user_id.clone(),
-                target_publisher_id: Some(config.session.publisher_id.clone()),
-                capabilities: capabilities(&config),
-            })
+        let mut subscriber_session = client
+            .start_subscriber_session(subscriber_session_config(&config))
             .await?;
 
         let mut player = MediaPlayer::new(&config)?;
         if !config.video.enabled {
             bail!("video.enabled=false is not supported; the watch client requires a video track");
         }
-        let mut video = client
-            .connect_subscriber(&session, &config.video.track)
-            .await?;
         println!(
             "connected to video track {} codec={}; waiting for a keyframe",
             config.video.track,
@@ -179,16 +172,13 @@ mod linux {
 
         if audio_enabled(&config) {
             let audio_track = audio_track(&config)?;
-            let mut audio = client.connect_subscriber(&session, audio_track).await?;
             println!(
                 "connected to audio track {} codec={}; waiting for audio packets",
                 audio_track,
                 normalized_audio_codec(audio_config_ref(&config)?)
             );
-            run_audio_video(&mut video, &mut audio, &mut player).await
-        } else {
-            run_video(&mut video, &mut player).await
         }
+        run_media(&mut subscriber_session, &mut player).await
     }
 
     fn load_config(path: &Path) -> Result<WatchConfig> {
@@ -222,68 +212,64 @@ mod linux {
         Ok(())
     }
 
-    async fn run_video(video: &mut Subscriber, player: &mut MediaPlayer) -> Result<()> {
-        while let Some(object) = video.next().await {
-            if object.header.payload_kind == PayloadKind::EncodedVideoChunk {
-                player.push_video(&object.header, &object.payload)?;
-            }
-        }
-        Err(anyhow!("video media connection closed"))
-    }
-
-    async fn run_audio_video(
-        video: &mut Subscriber,
-        audio: &mut Subscriber,
+    async fn run_media(
+        subscriber_session: &mut NativeSubscriberSession,
         player: &mut MediaPlayer,
     ) -> Result<()> {
-        loop {
-            tokio::select! {
-                object = video.next() => match object {
-                    Some(object) if object.header.payload_kind == PayloadKind::EncodedVideoChunk => {
-                        player.push_video(&object.header, &object.payload)?;
-                    }
-                    Some(_) => {}
-                    None => return Err(anyhow!("video media connection closed")),
-                },
-                object = audio.next() => match object {
-                    Some(object) if object.header.payload_kind == PayloadKind::EncodedAudioBatch => {
-                        player.push_audio(&object.header, &object.payload)?;
-                    }
-                    Some(_) => {}
-                    None => return Err(anyhow!("audio media connection closed")),
-                },
+        while let Some(object) = subscriber_session.next().await? {
+            match object {
+                ReceivedMediaObject::Video(object)
+                    if object.header.payload_kind == PayloadKind::EncodedVideoChunk =>
+                {
+                    player.push_video(&object.header, &object.payload)?;
+                }
+                ReceivedMediaObject::Audio(object)
+                    if object.header.payload_kind == PayloadKind::EncodedAudioBatch =>
+                {
+                    player.push_audio(&object.header, &object.payload)?;
+                }
+                _ => {}
             }
+        }
+        Err(anyhow!("media connection closed"))
+    }
+
+    fn subscriber_session_config(config: &WatchConfig) -> NativeSubscriberSessionConfig {
+        NativeSubscriberSessionConfig {
+            tenant_id: config.session.tenant_id.clone(),
+            room_id: config.session.room_id.clone(),
+            user_id: config.session.user_id.clone(),
+            publisher_id: config.session.publisher_id.clone(),
+            video_profiles: vec![video_profile(config)],
+            audio_profiles: audio_profiles(config),
         }
     }
 
-    fn capabilities(config: &WatchConfig) -> ClientCapabilities {
-        let mut tracks = vec![TrackName(config.video.track.clone())];
-        let mut audio_codecs = Vec::new();
+    fn video_profile(config: &WatchConfig) -> NativeVideoProfile {
+        NativeVideoProfile {
+            track: config.video.track.clone(),
+            codec: normalized_video_codec(&config.video),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_bps: 1_000_000,
+        }
+    }
 
-        if let Some(audio) = config.audio.as_ref().filter(|audio| audio.enabled) {
-            tracks.push(TrackName(audio.track.clone()));
-            audio_codecs.push(AudioCodecCapability {
+    fn audio_profiles(config: &WatchConfig) -> Vec<NativeAudioProfile> {
+        config
+            .audio
+            .as_ref()
+            .filter(|audio| audio.enabled)
+            .map(|audio| NativeAudioProfile {
+                track: audio.track.clone(),
                 codec: normalized_audio_codec(audio),
                 sample_rate: 48_000,
                 channels: 2,
-            });
-        }
-
-        ClientCapabilities {
-            transports: vec!["webtransport".to_string()],
-            moq_draft: "draft-18".to_string(),
-            object_formats: vec![moqcast_core::ENCODED_FRAME_OBJECT_FORMAT.to_string()],
-            media_protocols: vec![moqcast_core::CURRENT_MEDIA_PROTOCOL],
-            video_codecs: vec![VideoCodecCapability {
-                codec: normalized_video_codec(&config.video),
-                width: 1280,
-                height: 720,
-                fps: 30,
-                bitrate_bps: 1_000_000,
-            }],
-            audio_codecs,
-            tracks,
-        }
+                bitrate_bps: None,
+            })
+            .into_iter()
+            .collect()
     }
 
     struct MediaPlayer {
@@ -494,25 +480,19 @@ mod linux {
     }
 
     fn normalized_video_codec(config: &VideoWatchConfig) -> String {
-        config.codec.trim().to_ascii_lowercase()
+        normalize_codec_name(&config.codec)
     }
 
     fn normalized_audio_codec(config: &AudioWatchConfig) -> String {
-        config.codec.trim().to_ascii_lowercase()
+        normalize_codec_name(&config.codec)
     }
 
     fn ensure_supported_video_codec(config: &VideoWatchConfig) -> Result<()> {
-        match normalized_video_codec(config).as_str() {
-            "vp8" | "h264" => Ok(()),
-            other => bail!("unsupported video codec '{other}', expected vp8 or h264"),
-        }
+        sdk_ensure_supported_video_codec(&config.codec).map(|_| ())
     }
 
     fn ensure_supported_audio_codec(config: &AudioWatchConfig) -> Result<()> {
-        match normalized_audio_codec(config).as_str() {
-            "opus" => Ok(()),
-            other => bail!("unsupported audio codec '{other}', expected opus"),
-        }
+        sdk_ensure_supported_audio_codec(&config.codec).map(|_| ())
     }
 
     fn build_video_decoder(config: &VideoWatchConfig) -> Result<gst::Element> {
@@ -611,24 +591,18 @@ mod linux {
     }
 
     fn decode_audio_payload(payload: &[u8]) -> Result<AudioPayload<'_>> {
-        if payload.len() < AUDIO_PAYLOAD_CONFIG_LEN {
-            return Err(anyhow!("audio payload is shorter than its MCA1 header"));
-        }
-        if payload[0..4] != *b"MCA1" {
-            return Err(anyhow!("unsupported audio payload magic"));
-        }
-        let sample_rate = u16::from_be_bytes([payload[4], payload[5]]) as u32;
-        let channels = payload[6];
-        if sample_rate == 0 || channels == 0 || payload[7] != 0 {
-            return Err(anyhow!("invalid MCA1 audio configuration"));
-        }
+        let decoded = decode_mca1_audio_payload(payload)?;
         Ok(AudioPayload {
-            config: AudioConfig {
-                sample_rate,
-                channels,
-            },
-            packet: &payload[AUDIO_PAYLOAD_CONFIG_LEN..],
+            config: audio_config(decoded.config),
+            packet: decoded.packet,
         })
+    }
+
+    fn audio_config(config: AudioPayloadConfig) -> AudioConfig {
+        AudioConfig {
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+        }
     }
 
     #[cfg(test)]

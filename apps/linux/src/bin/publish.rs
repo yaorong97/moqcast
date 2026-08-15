@@ -13,15 +13,15 @@ mod linux {
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
     use moqcast_client::{
-        media_object, video_profile_is_allowed, NativeClient, NativeClientConfig, Publisher,
-        SessionRequest, SignalingSocket,
+        encode_mca1_audio_payload,
+        ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
+        ensure_supported_video_codec as sdk_ensure_supported_video_codec, media_object,
+        normalize_codec_name, AudioPayloadConfig, NativeAudioProfile, NativeClient,
+        NativeClientConfig, NativePublisherSession, NativePublisherSessionConfig,
+        NativeVideoProfile,
     };
-    use moqcast_core::{
-        AudioCodecCapability, ClientCapabilities, ObjectPriority, PayloadKind, SessionRole,
-        TrackName, VideoCodecCapability,
-    };
+    use moqcast_core::{ObjectPriority, PayloadKind};
     use serde::Deserialize;
-    use serde_json::json;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -39,7 +39,6 @@ mod linux {
     const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
     const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
     const DEBUG_PREFIX_LEN: usize = 12;
-    const AUDIO_PAYLOAD_CONFIG_LEN: usize = 8;
 
     #[derive(Debug, Parser)]
     #[command(name = "moqcast-linux-publish")]
@@ -139,30 +138,9 @@ mod linux {
         let mut client_config = NativeClientConfig::new(signaling_url);
         client_config.allow_insecure_certificate = config.session.insecure;
         let client = NativeClient::new(client_config);
-        let session = client
-            .create_session(SessionRequest {
-                role: SessionRole::Publisher,
-                tenant_id: config.session.tenant_id.clone(),
-                room_id: config.session.room_id.clone(),
-                user_id: config.session.user_id.clone(),
-                target_publisher_id: None,
-                capabilities: capabilities(&config)?,
-            })
+        let mut publisher_session = client
+            .start_publisher_session(publisher_session_config(&config)?)
             .await?;
-        let requested_video_profile = video_capability(&config);
-        if !video_profile_is_allowed(&session, &requested_video_profile) {
-            bail!(
-                "signaling server does not allow configured video profile {} {}x{}@{}fps {}bps",
-                requested_video_profile.codec,
-                requested_video_profile.width,
-                requested_video_profile.height,
-                requested_video_profile.fps,
-                requested_video_profile.bitrate_bps,
-            );
-        }
-        let publisher = client.connect_publisher(&session).await?;
-        let mut signaling = client.connect_signaling(&session).await?;
-        announce_tracks(&mut signaling, &session.namespace, &config, true).await?;
 
         let (video_sender, video_receiver) = mpsc::channel(VIDEO_CAPTURE_QUEUE_CAPACITY);
         let (audio_sender, audio_receiver) = mpsc::channel(AUDIO_CAPTURE_QUEUE_CAPACITY);
@@ -191,18 +169,18 @@ mod linux {
             } else {
                 String::new()
             },
-            session.endpoint
+            publisher_session.endpoint()
         );
         println!(
             "publisher_id={}; viewers can subscribe to {}",
-            session.namespace.publisher_id.0, config.video.track
+            publisher_session.publisher_id(),
+            config.video.track
         );
 
         let result = send_capture(
             video_receiver,
             audio_receiver,
-            publisher,
-            &mut signaling,
+            &mut publisher_session,
             &config,
         )
         .await;
@@ -211,12 +189,12 @@ mod linux {
         if let Some(capture) = audio_capture.as_mut() {
             capture.shutdown();
         }
-        let unpublish_result =
-            announce_tracks(&mut signaling, &session.namespace, &config, false).await;
-        let close_result = signaling.close().await;
-        unpublish_result?;
-        close_result?;
-        result
+        let finish_result = publisher_session.finish().await;
+        match (result, finish_result) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 
     fn load_config(path: &Path) -> Result<PublishConfig> {
@@ -272,8 +250,7 @@ mod linux {
     async fn send_capture(
         mut video_samples: mpsc::Receiver<CapturedFrame>,
         mut audio_samples: mpsc::Receiver<CapturedFrame>,
-        mut publisher: Publisher,
-        signaling: &mut SignalingSocket,
+        publisher_session: &mut NativePublisherSession,
         config: &PublishConfig,
     ) -> Result<()> {
         let mut group_id = 0_u64;
@@ -293,10 +270,9 @@ mod linux {
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
-                    publisher.finish().await?;
-                    return Ok(());
+                    return Ok(())
                 }
-                event = signaling.next_text() => {
+                event = publisher_session.drain_signaling_once() => {
                     if event?.is_none() {
                         return Err(anyhow!("signaling websocket closed"));
                     }
@@ -337,7 +313,7 @@ mod linux {
                                     hex_prefix(&object.payload)
                                 );
                             }
-                            publisher.send(&object).await?;
+                            publisher_session.send(&object).await?;
                             video_object_id = video_object_id.saturating_add(1);
                             video_sequence = video_sequence.saturating_add(1);
                         }
@@ -350,7 +326,10 @@ mod linux {
                             let audio = enabled_audio(config)?
                                 .ok_or_else(|| anyhow!("audio frame received while audio is disabled"))?;
                             let encoding = audio.encoding.as_ref().expect("validated");
-                            let payload = encode_audio_payload(packet.as_slice(), encoding)?;
+                            let payload = encode_mca1_audio_payload(
+                                packet.as_slice(),
+                                audio_payload_config(encoding),
+                            )?;
                             if should_debug_media(audio_sequence, AUDIO_DEBUG_LOG_INTERVAL) {
                                 println!(
                                     "audio object seq={} object={} packet_bytes={} payload_bytes={} duration_us={:?} packet_prefix={} payload_prefix={}",
@@ -374,7 +353,7 @@ mod linux {
                                 PayloadKind::EncodedAudioBatch,
                                 payload,
                             );
-                            publisher.send(&object).await?;
+                            publisher_session.send(&object).await?;
                             audio_object_id = audio_object_id.saturating_add(1);
                             audio_sequence = audio_sequence.saturating_add(1);
                         }
@@ -385,33 +364,19 @@ mod linux {
         }
     }
 
-    fn capabilities(config: &PublishConfig) -> Result<ClientCapabilities> {
-        let mut tracks = vec![TrackName(config.video.track.clone())];
-        let mut audio_codecs = Vec::new();
-
-        if let Some(audio) = enabled_audio(config)? {
-            let encoding = audio.encoding.as_ref().expect("validated");
-            tracks.push(TrackName(audio.track.clone()));
-            audio_codecs.push(AudioCodecCapability {
-                codec: normalized_audio_codec(encoding),
-                sample_rate: encoding.sample_rate,
-                channels: encoding.channels,
-            });
-        }
-
-        Ok(ClientCapabilities {
-            transports: vec!["webtransport".to_string()],
-            moq_draft: "draft-18".to_string(),
-            object_formats: vec![moqcast_core::ENCODED_FRAME_OBJECT_FORMAT.to_string()],
-            media_protocols: vec![moqcast_core::CURRENT_MEDIA_PROTOCOL],
-            video_codecs: vec![video_capability(config)],
-            audio_codecs,
-            tracks,
+    fn publisher_session_config(config: &PublishConfig) -> Result<NativePublisherSessionConfig> {
+        Ok(NativePublisherSessionConfig {
+            tenant_id: config.session.tenant_id.clone(),
+            room_id: config.session.room_id.clone(),
+            user_id: config.session.user_id.clone(),
+            video_profiles: vec![video_profile(config)],
+            audio_profiles: audio_profiles(config)?,
         })
     }
 
-    fn video_capability(config: &PublishConfig) -> VideoCodecCapability {
-        VideoCodecCapability {
+    fn video_profile(config: &PublishConfig) -> NativeVideoProfile {
+        NativeVideoProfile {
+            track: config.video.track.clone(),
             codec: normalized_video_codec(&config.video.encoding),
             width: config.video.encoding.width,
             height: config.video.encoding.height,
@@ -420,51 +385,20 @@ mod linux {
         }
     }
 
-    async fn announce_tracks(
-        signaling: &mut SignalingSocket,
-        namespace: &moqcast_core::Namespace,
-        config: &PublishConfig,
-        published: bool,
-    ) -> Result<()> {
-        let event_type = if published {
-            "track.published"
-        } else {
-            "track.unpublished"
-        };
-        signaling
-            .send_json(&json!({
-                "type": event_type,
-                "track": {
-                    "namespace": namespace,
-                    "track": config.video.track,
-                    "kind": "video",
-                    "codec": normalized_video_codec(&config.video.encoding),
-                    "width": config.video.encoding.width,
-                    "height": config.video.encoding.height,
-                    "fps": config.video.encoding.fps,
-                    "bitrate_bps": config.video.encoding.bitrate_bps,
+    fn audio_profiles(config: &PublishConfig) -> Result<Vec<NativeAudioProfile>> {
+        Ok(enabled_audio(config)?
+            .map(|audio| {
+                let encoding = audio.encoding.as_ref().expect("validated");
+                NativeAudioProfile {
+                    track: audio.track.clone(),
+                    codec: normalized_audio_codec(encoding),
+                    sample_rate: encoding.sample_rate,
+                    channels: encoding.channels,
+                    bitrate_bps: Some(encoding.bitrate_bps),
                 }
-            }))
-            .await?;
-        if let Some(audio) = enabled_audio(config)? {
-            let encoding = audio.encoding.as_ref().expect("validated");
-            signaling
-                .send_json(&json!({
-                    "type": event_type,
-                    "track": {
-                        "namespace": namespace,
-                        "track": audio.track,
-                        "kind": "audio",
-                        "codec": normalized_audio_codec(encoding),
-                        "width": null,
-                        "height": null,
-                        "fps": null,
-                        "bitrate_bps": encoding.bitrate_bps,
-                    }
-                }))
-                .await?;
-        }
-        Ok(())
+            })
+            .into_iter()
+            .collect())
     }
 
     enum CapturedFrame {
@@ -681,25 +615,19 @@ mod linux {
     }
 
     fn normalized_video_codec(encoding: &VideoEncodingConfig) -> String {
-        encoding.codec.trim().to_ascii_lowercase()
+        normalize_codec_name(&encoding.codec)
     }
 
     fn normalized_audio_codec(encoding: &AudioEncodingConfig) -> String {
-        encoding.codec.trim().to_ascii_lowercase()
+        normalize_codec_name(&encoding.codec)
     }
 
     fn ensure_supported_video_codec(encoding: &VideoEncodingConfig) -> Result<()> {
-        match normalized_video_codec(encoding).as_str() {
-            "vp8" | "h264" => Ok(()),
-            other => bail!("unsupported video codec '{other}', expected vp8 or h264"),
-        }
+        sdk_ensure_supported_video_codec(&encoding.codec).map(|_| ())
     }
 
     fn ensure_supported_audio_codec(encoding: &AudioEncodingConfig) -> Result<()> {
-        match normalized_audio_codec(encoding).as_str() {
-            "opus" => Ok(()),
-            other => bail!("unsupported audio codec '{other}', expected opus"),
-        }
+        sdk_ensure_supported_audio_codec(&encoding.codec).map(|_| ())
     }
 
     fn default_video_encoder_candidates(codec: &str) -> Result<&'static [&'static str]> {
@@ -850,16 +778,11 @@ mod linux {
         u64::from(encoding.frame_duration_ms) * 1_000
     }
 
-    fn encode_audio_payload(packet: &[u8], encoding: &AudioEncodingConfig) -> Result<Vec<u8>> {
-        let sample_rate = u16::try_from(encoding.sample_rate)
-            .context("audio sample_rate must fit into MCA1 header")?;
-        let mut payload = Vec::with_capacity(AUDIO_PAYLOAD_CONFIG_LEN + packet.len());
-        payload.extend_from_slice(b"MCA1");
-        payload.extend_from_slice(&sample_rate.to_be_bytes());
-        payload.push(encoding.channels);
-        payload.push(0);
-        payload.extend_from_slice(packet);
-        Ok(payload)
+    fn audio_payload_config(encoding: &AudioEncodingConfig) -> AudioPayloadConfig {
+        AudioPayloadConfig {
+            sample_rate: encoding.sample_rate,
+            channels: encoding.channels,
+        }
     }
 
     fn video_source_caps(config: &PublishConfig) -> gst::Caps {
@@ -988,28 +911,6 @@ mod linux {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn encodes_mca1_audio_payload() {
-            let encoding = AudioEncodingConfig {
-                codec: "opus".to_string(),
-                sample_rate: 48_000,
-                channels: 2,
-                bitrate_bps: 48_000,
-                frame_duration_ms: 20,
-                encoder_factory: None,
-                encoder_properties: BTreeMap::new(),
-            };
-            assert_eq!(
-                encode_audio_payload(&[1, 2], &encoding).expect("payload"),
-                vec![b'M', b'C', b'A', b'1', 0xbb, 0x80, 2, 0, 1, 2]
-            );
-        }
     }
 }
 
