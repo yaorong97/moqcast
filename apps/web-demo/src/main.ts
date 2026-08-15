@@ -34,6 +34,8 @@ type ClientState =
   | "failed"
   | "closed";
 
+type PublishSource = "camera" | "screen";
+
 type SessionResponse = {
   session_id: string;
   endpoint: string;
@@ -172,6 +174,7 @@ type ConnectionConfig = {
   roomId: string;
   userId: string;
   targetPublisherId: string;
+  publishSource: PublishSource;
   videoProfile: VideoProfileId;
   videoWidth: number;
   videoHeight: number;
@@ -274,6 +277,7 @@ const state: {
   clientState: ClientState;
   sessionRole?: "publisher" | "subscriber";
   localStream?: MediaStream;
+  localStreamSource?: PublishSource;
   session?: SessionResponse;
   socket?: WebSocket;
   videoEncoder?: VideoEncoder;
@@ -751,6 +755,7 @@ function loadConnectionConfig(): ConnectionConfig {
     roomId: stored.roomId?.trim() || "live_123",
     userId,
     targetPublisherId: stored.targetPublisherId?.trim() || "web_publisher",
+    publishSource: isPublishSource(stored.publishSource) ? stored.publishSource : "camera",
     videoProfile: VIDEO_PROFILES.some((profile) => profile.id === stored.videoProfile)
       ? (stored.videoProfile as VideoProfileId)
       : (isPublicDeployment() ? PUBLIC_DEFAULT_VIDEO_PROFILE : LOCAL_DEFAULT_VIDEO_PROFILE),
@@ -759,6 +764,10 @@ function loadConnectionConfig(): ConnectionConfig {
     videoFps: saneNumber(stored.videoFps, 30),
     videoBitrateKbps: saneNumber(stored.videoBitrateKbps, isPublicDeployment() ? 700 : 1000),
   };
+}
+
+function isPublishSource(value: unknown): value is PublishSource {
+  return value === "camera" || value === "screen";
 }
 
 function saneNumber(value: unknown, fallback: number) {
@@ -783,6 +792,24 @@ function firstConfiguredValue(...values: Array<string | undefined>) {
 
 function trimTrailingSlash(value: string) {
   return value.replace(/\/+$/, "");
+}
+
+function signalingFetchFailureHint(url: string) {
+  const target = new URL(url, window.location.href);
+  const hints = [`当前页面 Origin=${window.location.origin}`];
+  if (window.location.protocol === "https:" && target.protocol === "http:") {
+    hints.push("HTTPS 页面不能请求 HTTP 信令地址，请改用 HTTPS/WSS 信令入口");
+  }
+  hints.push("请确认信令服务已启动，并且 CORS 允许当前页面 Origin");
+  return hints.join("；");
+}
+
+async function fetchSignaling(url: string, init: RequestInit, label: string) {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    throw new Error(`${label} 连接失败：${String(error)}；URL=${url}；${signalingFetchFailureHint(url)}`);
+  }
 }
 
 function signalingWebSocketUrl(baseUrl: string) {
@@ -1037,7 +1064,31 @@ async function startPreview() {
   state.clientState = "signaling";
   render();
 
-  state.localStream = await navigator.mediaDevices.getUserMedia({
+  if (state.localStream && state.localStreamSource !== connectionConfig.publishSource) {
+    releaseLocalStream();
+  }
+  if (state.localStream) {
+    state.clientState = "idle";
+    render();
+    return;
+  }
+
+  state.localStream =
+    connectionConfig.publishSource === "screen"
+      ? await captureScreenStream()
+      : await captureCameraStream();
+  state.localStreamSource = connectionConfig.publishSource;
+
+  state.clientState = "idle";
+  log(
+    connectionConfig.publishSource === "screen"
+      ? "已获取屏幕画面和麦克风。"
+      : "已获取本地摄像头和麦克风。",
+  );
+}
+
+async function captureCameraStream() {
+  return navigator.mediaDevices.getUserMedia({
     video: {
       width: { ideal: currentVideoProfile().width },
       height: { ideal: currentVideoProfile().height },
@@ -1050,9 +1101,57 @@ async function startPreview() {
       noiseSuppression: true,
     },
   });
+}
 
-  state.clientState = "idle";
-  log("已获取本地摄像头和麦克风。");
+async function captureScreenStream() {
+  if (!navigator.mediaDevices.getDisplayMedia) {
+    throw new Error("当前浏览器不支持屏幕共享");
+  }
+  const videoProfile = currentVideoProfile();
+  const displayStream = await navigator.mediaDevices.getDisplayMedia({
+    video: {
+      width: { ideal: videoProfile.width },
+      height: { ideal: videoProfile.height },
+      frameRate: { ideal: videoProfile.fps, max: videoProfile.fps },
+    },
+    audio: false,
+  });
+  const stream = new MediaStream(displayStream.getVideoTracks());
+  const screenTrack = stream.getVideoTracks()[0];
+  screenTrack?.addEventListener("ended", () => {
+    log("屏幕共享已停止。");
+    if (state.clientState === "publishing") {
+      void stopMediaPipeline(true).catch((error) => log(`停止失败：${String(error)}`));
+    } else {
+      releaseLocalStream();
+      render();
+    }
+  });
+  try {
+    const micStream = await navigator.mediaDevices.getUserMedia({
+      video: false,
+      audio: {
+        channelCount: { ideal: 2 },
+        sampleRate: { ideal: 48000 },
+        echoCancellation: true,
+        noiseSuppression: true,
+      },
+    });
+    micStream.getAudioTracks().forEach((track) => stream.addTrack(track));
+  } catch (error) {
+    log(`麦克风获取失败，继续仅发布屏幕画面：${String(error)}`);
+  }
+  return stream;
+}
+
+function releaseLocalStream() {
+  state.localStream?.getTracks().forEach((track) => track.stop());
+  state.localStream = undefined;
+  state.localStreamSource = undefined;
+  const preview = document.querySelector<HTMLVideoElement>("#localPreview");
+  if (preview) {
+    preview.srcObject = null;
+  }
 }
 
 async function createSession(role: "publisher" | "subscriber") {
@@ -1061,7 +1160,8 @@ async function createSession(role: "publisher" | "subscriber") {
   const videoProfile = currentVideoProfile();
   const selectedTrack = role === "subscriber" ? selectedTrackEntry() : undefined;
 
-  const response = await fetch(`${connectionConfig.signalingBaseUrl}/v1/session`, {
+  const sessionUrl = `${connectionConfig.signalingBaseUrl}/v1/session`;
+  const response = await fetchSignaling(sessionUrl, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -1096,7 +1196,7 @@ async function createSession(role: "publisher" | "subscriber") {
             : [],
       },
     }),
-  });
+  }, "创建信令 session");
 
   if (!response.ok) {
     throw new Error(`session request failed: ${response.status}`);
@@ -1158,12 +1258,12 @@ async function closeSignalingSession() {
     return;
   }
   try {
-    const response = await fetch(`${connectionConfig.signalingBaseUrl}/v1/session/${session.session_id}`, {
+    const response = await fetchSignaling(`${connectionConfig.signalingBaseUrl}/v1/session/${session.session_id}`, {
       method: "DELETE",
       headers: {
         authorization: `Bearer ${session.token}`,
       },
-    });
+    }, "关闭信令 session");
     if (!response.ok && response.status !== 404) {
       log(`信令 session 关闭失败：${response.status}`);
     }
@@ -2812,12 +2912,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
   closeSignalingSocket();
 
   if (stopTracks) {
-    state.localStream?.getTracks().forEach((track) => track.stop());
-    state.localStream = undefined;
-    const preview = document.querySelector<HTMLVideoElement>("#localPreview");
-    if (preview) {
-      preview.srcObject = null;
-    }
+    releaseLocalStream();
   }
 
   latestRemoteFrame?.close();
@@ -2869,7 +2964,7 @@ function closeMediaPipelineOnPageExit() {
     state.moqtSubgroupWriters.clear();
     state.mediaTransport?.close({ closeCode: 0, reason: "page exit" });
     state.mediaTransport = undefined;
-    state.localStream?.getTracks().forEach((track) => track.stop());
+    releaseLocalStream();
   } catch {
     // The browser may already be tearing down page resources.
   }
@@ -3425,7 +3520,7 @@ async function publish() {
     if (state.clientState === "publishing" || state.clientState === "subscribing") {
       await stopMediaPipeline(false);
     }
-    if (!state.localStream) {
+    if (!state.localStream || state.localStreamSource !== connectionConfig.publishSource) {
       await startPreview();
     }
 
@@ -3494,6 +3589,13 @@ function render() {
           </div>
         </div>
         <aside class="control-panel">
+          <label class="field">
+            <span>发布源</span>
+            <select id="publishSource">
+              <option value="camera">摄像头</option>
+              <option value="screen">共享屏幕</option>
+            </select>
+          </label>
           <div class="controls">
             <button id="preview">预览设备</button>
             <button id="publish">开始发布</button>
@@ -3678,6 +3780,22 @@ function render() {
       log(`已选择观看 Track：${state.selectedTrack}`);
       render();
     });
+    document.querySelector("#publishSource")?.addEventListener("change", (event) => {
+      const select = event.currentTarget as HTMLSelectElement;
+      if (!isPublishSource(select.value) || connectionConfig.publishSource === select.value) {
+        return;
+      }
+      connectionConfig = { ...connectionConfig, publishSource: select.value };
+      localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
+      if (
+        state.localStream &&
+        (state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed")
+      ) {
+        releaseLocalStream();
+      }
+      log(`发布源已切换为：${select.value === "screen" ? "共享屏幕" : "摄像头"}。`);
+      render();
+    });
     document.querySelector("#saveConfig")?.addEventListener("click", saveConnectionConfig);
     document.querySelector("#clearLogs")?.addEventListener("click", () => {
       state.logs = [];
@@ -3755,6 +3873,7 @@ function updateConnectionConfigForm() {
     ["#roomId", connectionConfig.roomId],
     ["#userId", connectionConfig.userId],
     ["#targetPublisherId", connectionConfig.targetPublisherId],
+    ["#publishSource", connectionConfig.publishSource],
     ["#videoWidth", String(connectionConfig.videoWidth)],
     ["#videoHeight", String(connectionConfig.videoHeight)],
     ["#videoFps", String(connectionConfig.videoFps)],
@@ -3797,6 +3916,7 @@ function saveConnectionConfig() {
     const videoHeight = requiredPositiveInteger("#videoHeight", "视频分辨率高度", 120, 2160);
     const videoFps = requiredPositiveInteger("#videoFps", "视频帧率", 1, 60);
     const videoBitrateKbps = requiredPositiveInteger("#videoBitrateKbps", "视频码率", 100, 20_000);
+    const publishSource = document.querySelector<HTMLSelectElement>("#publishSource")?.value;
     connectionConfig = {
       signalingBaseUrl,
       signalingWsUrl,
@@ -3805,6 +3925,7 @@ function saveConnectionConfig() {
       roomId: requiredConfigValue("#roomId", "房间 ID"),
       userId: requiredConfigValue("#userId", "发布者 ID"),
       targetPublisherId: requiredConfigValue("#targetPublisherId", "拉流目标发布者 ID"),
+      publishSource: isPublishSource(publishSource) ? publishSource : connectionConfig.publishSource,
       videoProfile: connectionConfig.videoProfile,
       videoWidth,
       videoHeight,
