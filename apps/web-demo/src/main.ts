@@ -59,6 +59,7 @@ type MoqCastSignalingEvent = SignalingEvent<CongestionState>;
 type CongestionState = "normal" | "guarded" | "congested" | "severe";
 type DropReason = "writer_missing" | "pending_limit" | "object_age" | "writer_slow";
 type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
+type VideoDeltaTransportMode = "stream_first" | "datagram_first";
 
 type VideoProfile = {
   id: VideoProfileId;
@@ -78,6 +79,7 @@ type ConnectionConfig = {
   userId: string;
   targetPublisherId: string;
   publishSource: PublishSource;
+  videoDeltaTransportMode: VideoDeltaTransportMode;
   videoProfile: VideoProfileId;
   videoWidth: number;
   videoHeight: number;
@@ -281,6 +283,12 @@ const state: {
   lastRemoteAdaptationAt?: number;
   remoteCongestionState?: CongestionState;
   remoteCongestionReason?: string;
+  remoteCongestionSource?: string;
+  videoDeltaTransportMode: VideoDeltaTransportMode;
+  datagramPreferredObjects: number;
+  datagramFallbackObjects: number;
+  streamSentObjects: number;
+  lastCongestionSummaryAt?: number;
   lastEncodedObjectBytes?: number;
   metricsSample: MetricsSample;
   derived: DerivedMetrics;
@@ -354,6 +362,10 @@ const state: {
   lastReportedAudioJitterUnderflowFrames: 0,
   lastReportedAudioJitterDroppedFrames: 0,
   avSyncCorrections: 0,
+  videoDeltaTransportMode: "stream_first",
+  datagramPreferredObjects: 0,
+  datagramFallbackObjects: 0,
+  streamSentObjects: 0,
   metricsSample: makeMetricsSample(),
   derived: {
     encodeFps: 0,
@@ -392,11 +404,6 @@ type DerivedMetrics = {
   paintFps: number;
 };
 
-type DatagramDeliveryStats = {
-  preferred: number;
-  fallback: number;
-};
-
 type AudioCodecConfig = {
   codec: string;
   sampleRate: number;
@@ -408,6 +415,21 @@ type AudioJitterStats = {
   renderedFrames: number;
   underflowFrames: number;
   droppedFrames: number;
+};
+
+type SenderControllerInput = {
+  priority: ObjectPriority;
+  payloadKind: PayloadKind;
+  payloadBytes: number;
+  maxDatagramSize: number;
+  objectAgeMs: number;
+};
+
+type SenderControllerDecision = {
+  dropReason?: DropReason;
+  preferDatagram: boolean;
+  fallbackToStream: boolean;
+  profileTarget: VideoProfileId;
 };
 
 let hasRenderedShell = false;
@@ -526,6 +548,7 @@ let browserClient = new MoqCastBrowserClient({
 });
 state.videoProfile = connectionConfig.videoProfile;
 state.useConfiguredVideoSettings = true;
+state.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
 
 function isPublicDeployment() {
   const host = window.location.hostname.toLowerCase();
@@ -663,6 +686,9 @@ function loadConnectionConfig(): ConnectionConfig {
     userId,
     targetPublisherId: stored.targetPublisherId?.trim() || "web_publisher",
     publishSource: isPublishSource(stored.publishSource) ? stored.publishSource : "camera",
+    videoDeltaTransportMode: isVideoDeltaTransportMode(stored.videoDeltaTransportMode)
+      ? stored.videoDeltaTransportMode
+      : "stream_first",
     videoProfile: VIDEO_PROFILES.some((profile) => profile.id === stored.videoProfile)
       ? (stored.videoProfile as VideoProfileId)
       : (isPublicDeployment() ? PUBLIC_DEFAULT_VIDEO_PROFILE : LOCAL_DEFAULT_VIDEO_PROFILE),
@@ -675,6 +701,10 @@ function loadConnectionConfig(): ConnectionConfig {
 
 function saneNumber(value: unknown, fallback: number) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function isVideoDeltaTransportMode(value: unknown): value is VideoDeltaTransportMode {
+  return value === "stream_first" || value === "datagram_first";
 }
 
 function connectionNamespace() {
@@ -2162,11 +2192,11 @@ function handleAdaptationRequest(event: Extract<MoqCastSignalingEvent, { type: "
   }
   state.lastRemoteAdaptationAt = now;
   state.qoeAdaptationRequestsReceived += 1;
-  applyRemoteCongestionSuggestion(event.target_state, event.reason);
+  applyRemoteCongestionSuggestion(event.target_state, event.reason, event.source);
   scheduleMetricsRender();
 }
 
-function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: string) {
+function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: string, source = "subscriber_qoe") {
   if (!state.videoEncoder || state.useConfiguredVideoSettings) {
     return;
   }
@@ -2181,8 +2211,34 @@ function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: s
   }
   state.remoteCongestionState = targetState;
   state.remoteCongestionReason = reason;
+  state.remoteCongestionSource = source;
   applyVideoProfile(nextProfile, "downgrade");
-  log(`根据服务端 QoE 聚合建议降级：${congestionLabel(targetState)} (${reason})。`);
+  log(`根据服务端建议降级：${congestionLabel(targetState)} source=${source} reason=${reason}。`);
+}
+
+function maybeLogCongestionSummary() {
+  if (state.clientState !== "publishing") {
+    return;
+  }
+  const now = performance.now();
+  if (state.lastCongestionSummaryAt && now - state.lastCongestionSummaryAt < 5_000) {
+    return;
+  }
+  state.lastCongestionSummaryAt = now;
+  const summary =
+    `cc summary mode=${state.videoDeltaTransportMode}` +
+    ` state=${state.congestionState}` +
+    ` profile=${state.videoProfile}` +
+    ` send=${state.derived.sendKbps.toFixed(0)}kbps` +
+    ` pending=${state.pendingObjects}/${formatBytes(state.pendingBytes)}` +
+    ` write_p95=${state.writeP95Ms.toFixed(1)}ms` +
+    ` age=${(state.lastObjectAgeMs ?? 0).toFixed(1)}ms` +
+    ` drops=${state.droppedObjects}/${state.droppedVideoDeltaObjects}` +
+    ` dgram=${state.datagramPreferredObjects}` +
+    ` fallback=${state.datagramFallbackObjects}` +
+    ` stream=${state.streamSentObjects}`;
+  log(summary);
+  console.debug(`[MoqCast cc] ${summary}`);
 }
 
 async function stopMediaPipeline(stopTracks: boolean) {
@@ -2303,6 +2359,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.maxObjectAgeMs = 0;
   state.videoProfile = connectionConfig.videoProfile;
   state.useConfiguredVideoSettings = true;
+  state.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
   state.videoProfileSince = performance.now();
   state.forceNextKeyframe = false;
   state.keyframeRequestsSent = 0;
@@ -2318,6 +2375,10 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.receiveBufferedBytes = 0;
   state.waitingForKeyframe = true;
   state.audioPlayheadTime = undefined;
+  state.datagramPreferredObjects = 0;
+  state.datagramFallbackObjects = 0;
+  state.streamSentObjects = 0;
+  state.lastCongestionSummaryAt = undefined;
   log(stopTracks ? "已停止发布/观看并释放设备。" : "已停止发布/观看。");
   state.clientState = stopTracks ? "idle" : "closed";
   render();
@@ -2444,22 +2505,13 @@ function percentile(values: number[], quantile: number) {
 
 function shouldDropBeforeSend(priority: ObjectPriority, objectAgeMs: number) {
   updateCongestionState();
-  if (priority === "video_delta") {
-    const maxAge = DELTA_MAX_AGE_BY_STATE[state.congestionState];
-    if (objectAgeMs >= maxAge) {
-      return "object_age";
-    }
-    if (state.pendingObjects >= pendingLimitForState(state.congestionState)) {
-      return "pending_limit";
-    }
-    if (congestionRank(state.congestionState) >= congestionRank("congested")) {
-      return "writer_slow";
-    }
-  }
-  if (state.pendingObjects >= MAX_PENDING_OBJECTS) {
-    return "pending_limit";
-  }
-  return undefined;
+  return senderControllerDecision({
+    priority,
+    payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk",
+    payloadBytes: 0,
+    maxDatagramSize: Number.POSITIVE_INFINITY,
+    objectAgeMs,
+  }).dropReason;
 }
 
 function pendingLimitForState(congestionState: CongestionState) {
@@ -2488,6 +2540,10 @@ function congestionLabel(value: CongestionState) {
   }
 }
 
+function transportModeLabel(value: VideoDeltaTransportMode) {
+  return value === "datagram_first" ? "Datagram-first" : "Stream-first";
+}
+
 function desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
   switch (congestionState) {
     case "normal":
@@ -2501,6 +2557,32 @@ function desiredProfileForCongestion(congestionState: CongestionState): VideoPro
   }
 }
 
+function senderControllerDecision(input: SenderControllerInput): SenderControllerDecision {
+  const profileTarget = desiredProfileForCongestion(state.congestionState);
+  let dropReason: DropReason | undefined;
+  if (input.priority === "video_delta") {
+    const maxAge = DELTA_MAX_AGE_BY_STATE[state.congestionState];
+    if (input.objectAgeMs >= maxAge) {
+      dropReason = "object_age";
+    } else if (state.pendingObjects >= pendingLimitForState(state.congestionState)) {
+      dropReason = "pending_limit";
+    } else if (congestionRank(state.congestionState) >= congestionRank("congested")) {
+      dropReason = "writer_slow";
+    }
+  } else if (state.pendingObjects >= MAX_PENDING_OBJECTS) {
+    dropReason = "pending_limit";
+  }
+  const preferDatagram =
+    input.payloadKind === "encoded_audio_batch" ||
+    (input.priority === "video_delta" && state.videoDeltaTransportMode === "datagram_first");
+  return {
+    dropReason,
+    preferDatagram,
+    fallbackToStream: preferDatagram && input.payloadBytes > input.maxDatagramSize,
+    profileTarget,
+  };
+}
+
 function maybeAdaptVideoProfile() {
   if (state.clientState !== "publishing" || !state.videoEncoder || state.useConfiguredVideoSettings) {
     return;
@@ -2511,7 +2593,15 @@ function maybeAdaptVideoProfile() {
   }
 
   const currentIndex = videoProfileIndex(state.videoProfile);
-  const desiredIndex = videoProfileIndex(desiredProfileForCongestion(state.congestionState));
+  const desiredIndex = videoProfileIndex(
+    senderControllerDecision({
+      priority: "metadata",
+      payloadKind: "metadata_json",
+      payloadBytes: 0,
+      maxDatagramSize: Number.POSITIVE_INFINITY,
+      objectAgeMs: 0,
+    }).profileTarget,
+  );
   if (currentIndex < 0 || desiredIndex < 0 || desiredIndex === currentIndex) {
     return;
   }
@@ -2613,6 +2703,7 @@ async function drainMediaSendQueue() {
           } finally {
             writer.releaseLock();
           }
+          state.datagramPreferredObjects += 1;
         } else {
           const writer = await subgroupWriterForTrack(transport, header.track);
           await writer.write(frame);
@@ -2620,6 +2711,11 @@ async function drainMediaSendQueue() {
             header.track,
             (state.moqtSentSubgroupStreams.get(header.track) ?? 0) + 1,
           );
+          if (encoded.fallbackToStream) {
+            state.datagramFallbackObjects += 1;
+          } else {
+            state.streamSentObjects += 1;
+          }
         }
         const writeMs = performance.now() - writeStartedAt;
         const completedObjectAgeMs = performance.now() - createdAt;
@@ -2669,12 +2765,21 @@ async function encodeMoqtObjectForSend(
     state.moqtPublishRequests.set(header.track, writer);
     state.moqtPublishedTracks.set(header.track, alias);
   }
-  if (header.payloadKind === "encoded_audio_batch") {
-    if (payload.byteLength <= transport.datagrams.maxDatagramSize) {
-      return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true };
-    }
+  const decision = senderControllerDecision({
+    priority: header.priority,
+    payloadKind: header.payloadKind,
+    payloadBytes: payload.byteLength,
+    maxDatagramSize: transport.datagrams.maxDatagramSize,
+    objectAgeMs: 0,
+  });
+  if (decision.preferDatagram && !decision.fallbackToStream) {
+    return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true, fallbackToStream: false };
   }
-  return { frame: encodeMoqtSubgroup(header, alias, payload), datagram: false };
+  return {
+    frame: encodeMoqtSubgroup(header, alias, payload),
+    datagram: false,
+    fallbackToStream: decision.fallbackToStream,
+  };
 }
 
 async function subgroupWriterForTrack(transport: WebTransport, track: string) {
@@ -2902,9 +3007,14 @@ async function publish() {
     state.clientState = "connecting_media";
     await connectPublisherTransport();
     state.clientState = "publishing";
+    state.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
+    state.datagramPreferredObjects = 0;
+    state.datagramFallbackObjects = 0;
+    state.streamSentObjects = 0;
+    state.lastCongestionSummaryAt = undefined;
     await startVideoEncoder();
     await startAudioEncoder();
-    log("开始编码音视频并通过 WebTransport 发送 MoqCast object。");
+    log(`开始编码音视频并通过 WebTransport 发送 MoqCast object，视频 delta=${transportModeLabel(state.videoDeltaTransportMode)}。`);
     render();
   } catch (error) {
     state.clientState = "failed";
@@ -2982,7 +3092,7 @@ function render() {
             <select id="trackSelect"></select>
           </label>
           <dl>
-            <div><dt>目标</dt><dd id="videoProfileSummary">Chrome-first, ${currentVideoProfile().label}</dd></div>
+            <div><dt>目标</dt><dd id="videoProfileSummary">${transportModeLabel(state.videoDeltaTransportMode)}, ${currentVideoProfile().label}</dd></div>
             <div><dt>媒体</dt><dd>WebTransport + WebCodecs + MOQT</dd></div>
             <div><dt>对象</dt><dd>encoded frame per object</dd></div>
             <div><dt>信令</dt><dd id="sessionId">未连接</dd></div>
@@ -3004,6 +3114,13 @@ function render() {
           <label class="field"><span>房间 ID</span><input id="roomId" type="text" required></label>
           <label class="field"><span>发布者 ID</span><input id="userId" type="text" required></label>
           <label class="field"><span>拉流目标发布者 ID</span><input id="targetPublisherId" type="text" required></label>
+          <label class="field">
+            <span>视频 Delta 传输</span>
+            <select id="videoDeltaTransportMode">
+              <option value="stream_first">Stream-first</option>
+              <option value="datagram_first">Datagram-first 实验</option>
+            </select>
+          </label>
           <label class="field"><span>视频分辨率宽度</span><input id="videoWidth" type="number" min="160" max="3840" step="2" required></label>
           <label class="field"><span>视频分辨率高度</span><input id="videoHeight" type="number" min="120" max="2160" step="2" required></label>
           <label class="field"><span>视频帧率</span><input id="videoFps" type="number" min="1" max="60" step="1" required></label>
@@ -3036,6 +3153,10 @@ function render() {
         <div><span>A/V 恢复提示</span><strong id="avSyncCorrections">0</strong></div>
         <div><span>视频 Profile</span><strong id="videoProfile">p720_mid</strong></div>
         <div><span>Profile 持续</span><strong id="videoProfileAge">0s</strong></div>
+        <div><span>Delta 传输</span><strong id="videoDeltaTransportModeMetric">Stream-first</strong></div>
+        <div><span>Datagram 首选</span><strong id="datagramPreferredObjects">0</strong></div>
+        <div><span>Datagram 回退</span><strong id="datagramFallbackObjects">0</strong></div>
+        <div><span>Stream 发送</span><strong id="streamSentObjects">0</strong></div>
         <div><span>编码 FPS</span><strong id="encodeFps">0.0</strong></div>
         <div><span>绘制 FPS</span><strong id="paintFps">0.0</strong></div>
         <div><span>发送码率</span><strong id="sendKbps">0 kbps</strong></div>
@@ -3184,7 +3305,7 @@ function render() {
 
   updateText("#clientStatus", state.clientState);
   updateText("#sessionId", state.session?.session_id ?? "未连接");
-  updateText("#videoProfileSummary", `Chrome-first, ${currentVideoProfile().label}`);
+  updateText("#videoProfileSummary", `${transportModeLabel(state.videoDeltaTransportMode)}, ${currentVideoProfile().label}`);
   updateText("#trackCatalog", trackCatalogText());
   updateText("#watchTrackLabel", state.selectedTrack);
   updateTrackSelect();
@@ -3248,6 +3369,7 @@ function updateConnectionConfigForm() {
     ["#userId", connectionConfig.userId],
     ["#targetPublisherId", connectionConfig.targetPublisherId],
     ["#publishSource", connectionConfig.publishSource],
+    ["#videoDeltaTransportMode", connectionConfig.videoDeltaTransportMode],
     ["#videoWidth", String(connectionConfig.videoWidth)],
     ["#videoHeight", String(connectionConfig.videoHeight)],
     ["#videoFps", String(connectionConfig.videoFps)],
@@ -3291,6 +3413,7 @@ function saveConnectionConfig() {
     const videoFps = requiredPositiveInteger("#videoFps", "视频帧率", 1, 60);
     const videoBitrateKbps = requiredPositiveInteger("#videoBitrateKbps", "视频码率", 100, 20_000);
     const publishSource = document.querySelector<HTMLSelectElement>("#publishSource")?.value;
+    const videoDeltaTransportMode = document.querySelector<HTMLSelectElement>("#videoDeltaTransportMode")?.value;
     connectionConfig = {
       signalingBaseUrl,
       signalingWsUrl,
@@ -3300,6 +3423,9 @@ function saveConnectionConfig() {
       userId: requiredConfigValue("#userId", "发布者 ID"),
       targetPublisherId: requiredConfigValue("#targetPublisherId", "拉流目标发布者 ID"),
       publishSource: isPublishSource(publishSource) ? publishSource : connectionConfig.publishSource,
+      videoDeltaTransportMode: isVideoDeltaTransportMode(videoDeltaTransportMode)
+        ? videoDeltaTransportMode
+        : connectionConfig.videoDeltaTransportMode,
       videoProfile: connectionConfig.videoProfile,
       videoWidth,
       videoHeight,
@@ -3318,6 +3444,7 @@ function saveConnectionConfig() {
     if (state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed") {
       state.videoProfile = connectionConfig.videoProfile;
       state.useConfiguredVideoSettings = true;
+      state.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
     }
     log("推流 / 拉流配置已保存。");
     void fetchRelayStats();
@@ -3427,6 +3554,10 @@ function updateMetrics() {
   updateText("#avSyncCorrections", String(state.avSyncCorrections));
   updateText("#videoProfile", currentVideoProfile().label);
   updateText("#videoProfileAge", `${((performance.now() - state.videoProfileSince) / 1000).toFixed(1)}s`);
+  updateText("#videoDeltaTransportModeMetric", transportModeLabel(state.videoDeltaTransportMode));
+  updateText("#datagramPreferredObjects", String(state.datagramPreferredObjects));
+  updateText("#datagramFallbackObjects", String(state.datagramFallbackObjects));
+  updateText("#streamSentObjects", String(state.streamSentObjects));
   updateText("#encodeFps", state.derived.encodeFps.toFixed(1));
   updateText("#decodeFps", state.derived.decodeFps.toFixed(1));
   updateText("#paintFps", state.derived.paintFps.toFixed(1));
@@ -3454,7 +3585,7 @@ function updateMetrics() {
   updateText(
     "#remoteCongestion",
     state.remoteCongestionState
-      ? `${congestionLabel(state.remoteCongestionState)} / ${state.remoteCongestionReason ?? "--"}`
+      ? `${congestionLabel(state.remoteCongestionState)} / ${state.remoteCongestionSource ?? "--"} / ${state.remoteCongestionReason ?? "--"}`
       : "--",
   );
 }
@@ -3607,6 +3738,7 @@ window.setInterval(() => {
   void fetchRelayStats();
   updateMediaTransportStats(state.mediaTransport);
   maybeSendQoeReport();
+  maybeLogCongestionSummary();
   updateMetrics();
 }, 1000);
 window.addEventListener("pagehide", closeMediaPipelineOnPageExit);

@@ -348,6 +348,7 @@ struct AdaptationRequest {
     publisher_id: String,
     track: String,
     target_state: &'static str,
+    source: &'static str,
     reason: &'static str,
     sample_count: usize,
     bad_sample_count: usize,
@@ -466,6 +467,8 @@ struct TrackQoeWindow {
 struct QoeSample {
     reported_at: Instant,
     pressure: QoePressure,
+    source: &'static str,
+    reason: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -480,10 +483,18 @@ struct QoeSuggestion {
     publisher_id: String,
     track: String,
     target_state: &'static str,
+    source: &'static str,
     reason: &'static str,
     sample_count: usize,
     bad_sample_count: usize,
     severe_sample_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PressureSignal {
+    pressure: QoePressure,
+    source: &'static str,
+    reason: &'static str,
 }
 
 impl SessionRegistry {
@@ -940,6 +951,7 @@ async fn poll_relay_pressure(state: AppState) {
                     publisher_id: suggestion.publisher_id,
                     track: suggestion.track,
                     target_state: suggestion.target_state,
+                    source: suggestion.source,
                     reason: suggestion.reason,
                     sample_count: suggestion.sample_count,
                     bad_sample_count: suggestion.bad_sample_count,
@@ -1819,6 +1831,7 @@ fn adaptation_request_for(
         publisher_id: suggestion.publisher_id,
         track: suggestion.track,
         target_state: suggestion.target_state,
+        source: suggestion.source,
         reason: suggestion.reason,
         sample_count: suggestion.sample_count,
         bad_sample_count: suggestion.bad_sample_count,
@@ -1845,7 +1858,7 @@ impl SignalingEnvelope {
 impl AdaptationRequest {
     fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
-            r#"{"type":"publisher.adaptation.request","publisher_id":"","track":"","target_state":"congested","reason":"serialization_error","sample_count":0,"bad_sample_count":0,"severe_sample_count":0}"#
+            r#"{"type":"publisher.adaptation.request","publisher_id":"","track":"","target_state":"congested","source":"control","reason":"serialization_error","sample_count":0,"bad_sample_count":0,"severe_sample_count":0}"#
                 .to_string()
         })
     }
@@ -1858,7 +1871,7 @@ impl QoeController {
         report: SubscriberQoeReport,
     ) -> Option<QoeSuggestion> {
         let now = Instant::now();
-        let pressure = qoe_pressure(&report);
+        let signal = qoe_pressure_signal(&report);
         let track = report.track.clone();
         let publisher_id = report
             .publisher_id
@@ -1877,7 +1890,9 @@ impl QoeController {
             subscriber,
             QoeSample {
                 reported_at: now,
-                pressure,
+                pressure: signal.pressure,
+                source: signal.source,
+                reason: signal.reason,
             },
         );
         window
@@ -1907,10 +1922,16 @@ impl QoeController {
             .count();
         let bad_threshold = sample_count.div_ceil(2).max(1);
 
-        let (target_state, reason) = if severe_sample_count > 0 {
-            ("severe", "subscriber_qoe_aggregate_severe")
+        let dominant_signal =
+            dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
+                pressure: QoePressure::Congested,
+                source: "subscriber_qoe",
+                reason: "subscriber_qoe_aggregate",
+            });
+        let (target_state, source, reason) = if severe_sample_count > 0 {
+            ("severe", dominant_signal.source, dominant_signal.reason)
         } else if bad_sample_count >= bad_threshold {
-            ("congested", "subscriber_qoe_aggregate_congested")
+            ("congested", dominant_signal.source, dominant_signal.reason)
         } else {
             return None;
         };
@@ -1921,6 +1942,7 @@ impl QoeController {
             publisher_id,
             track,
             target_state,
+            source,
             reason,
             sample_count,
             bad_sample_count,
@@ -1947,6 +1969,8 @@ impl QoeController {
             QoeSample {
                 reported_at: now,
                 pressure,
+                source: "relay_pressure",
+                reason: relay_pressure_reason(pressure),
             },
         );
         window
@@ -1976,10 +2000,16 @@ impl QoeController {
             .count();
         let bad_threshold = sample_count.div_ceil(2).max(1);
 
-        let (target_state, reason) = if severe_sample_count > 0 {
-            ("severe", "relay_pressure_severe")
+        let dominant_signal =
+            dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
+                pressure: QoePressure::Congested,
+                source: "relay_pressure",
+                reason: relay_pressure_reason(QoePressure::Congested),
+            });
+        let (target_state, source, reason) = if severe_sample_count > 0 {
+            ("severe", dominant_signal.source, dominant_signal.reason)
         } else if bad_sample_count >= bad_threshold {
-            ("congested", "relay_pressure_congested")
+            ("congested", dominant_signal.source, dominant_signal.reason)
         } else {
             return None;
         };
@@ -1990,6 +2020,7 @@ impl QoeController {
             publisher_id,
             track,
             target_state,
+            source,
             reason,
             sample_count,
             bad_sample_count,
@@ -1998,7 +2029,34 @@ impl QoeController {
     }
 }
 
-fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
+fn dominant_signal(
+    samples: &HashMap<String, QoeSample>,
+    minimum_pressure: QoePressure,
+) -> Option<PressureSignal> {
+    samples
+        .values()
+        .filter(|sample| sample.pressure >= minimum_pressure)
+        .max_by(|left, right| {
+            left.pressure
+                .cmp(&right.pressure)
+                .then_with(|| left.reported_at.cmp(&right.reported_at))
+        })
+        .map(|sample| PressureSignal {
+            pressure: sample.pressure,
+            source: sample.source,
+            reason: sample.reason,
+        })
+}
+
+fn relay_pressure_reason(pressure: QoePressure) -> &'static str {
+    match pressure {
+        QoePressure::Severe => "relay_pressure_severe",
+        QoePressure::Congested => "relay_pressure_congested",
+        QoePressure::Normal => "relay_pressure_normal",
+    }
+}
+
+fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
     let receive_latency_ms = report
         .receive_latency_ms
         .or(report.latency_ms)
@@ -2016,40 +2074,87 @@ fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
     let relay_slow_strikes = report.relay_subscriber_slow_strikes.unwrap_or_default();
     let relay_track_dropped_delta = report.relay_track_dropped_delta.unwrap_or_default();
     let relay_track_slow_subscribers = report.relay_track_slow_subscribers.unwrap_or_default();
-    if report.waiting_for_keyframe
-        || report.decode_errors >= 3
-        || receive_latency_ms >= 1200
-        || decode_latency_ms >= 1400
-        || paint_latency_ms >= 1500
-        || audio_playout_latency_ms >= 1500
-        || av_sync_skew_ms >= 400
-        || audio_jitter_underflow_frames >= 4_800
-    {
-        return QoePressure::Severe;
+    if report.waiting_for_keyframe {
+        return pressure_signal(
+            QoePressure::Severe,
+            "subscriber_qoe",
+            "waiting_for_keyframe",
+        );
+    }
+    if report.decode_errors >= 3 {
+        return pressure_signal(QoePressure::Severe, "subscriber_qoe", "decode_errors");
+    }
+    if receive_latency_ms >= 1200 || decode_latency_ms >= 1400 || paint_latency_ms >= 1500 {
+        return pressure_signal(
+            QoePressure::Severe,
+            "subscriber_qoe",
+            "media_latency_severe",
+        );
+    }
+    if audio_playout_latency_ms >= 1500 {
+        return pressure_signal(
+            QoePressure::Severe,
+            "subscriber_qoe",
+            "audio_playout_latency_severe",
+        );
+    }
+    if av_sync_skew_ms >= 400 {
+        return pressure_signal(QoePressure::Severe, "subscriber_qoe", "av_sync_severe");
+    }
+    if audio_jitter_underflow_frames >= 4_800 {
+        return pressure_signal(
+            QoePressure::Severe,
+            "subscriber_qoe",
+            "audio_jitter_underflow_severe",
+        );
     }
     if relay_slow_strikes >= 8 || relay_queued_objects >= 48 || relay_queued_bytes >= 786_432 {
-        return QoePressure::Severe;
+        return pressure_signal(
+            QoePressure::Severe,
+            "subscriber_relay_queue",
+            "relay_queue_severe",
+        );
     }
     if report.paint_fps > 0.0 && report.paint_fps < 12.0 {
-        return QoePressure::Congested;
+        return pressure_signal(QoePressure::Congested, "subscriber_qoe", "paint_fps_low");
     }
     if report.decode_fps > 0.0 && report.decode_fps < 12.0 {
-        return QoePressure::Congested;
+        return pressure_signal(QoePressure::Congested, "subscriber_qoe", "decode_fps_low");
     }
-    if receive_latency_ms >= 700
-        || decode_latency_ms >= 850
-        || paint_latency_ms >= 950
-        || audio_playout_latency_ms >= 950
-        || audio_playout_queue_ms >= 140
-        || av_sync_skew_ms >= 180
-        || (av_sync_corrections >= 3 && av_sync_skew_ms >= 120)
-        || audio_jitter_underflow_frames >= 960
-        || audio_jitter_dropped_frames >= 960
-    {
-        return QoePressure::Congested;
+    if receive_latency_ms >= 700 || decode_latency_ms >= 850 || paint_latency_ms >= 950 {
+        return pressure_signal(
+            QoePressure::Congested,
+            "subscriber_qoe",
+            "media_latency_congested",
+        );
+    }
+    if audio_playout_latency_ms >= 950 || audio_playout_queue_ms >= 140 {
+        return pressure_signal(
+            QoePressure::Congested,
+            "subscriber_qoe",
+            "audio_playout_congested",
+        );
+    }
+    if av_sync_skew_ms >= 180 || (av_sync_corrections >= 3 && av_sync_skew_ms >= 120) {
+        return pressure_signal(
+            QoePressure::Congested,
+            "subscriber_qoe",
+            "av_sync_congested",
+        );
+    }
+    if audio_jitter_underflow_frames >= 960 || audio_jitter_dropped_frames >= 960 {
+        return pressure_signal(
+            QoePressure::Congested,
+            "subscriber_qoe",
+            "audio_jitter_congested",
+        );
     }
     if report.receive_kbps > 0.0 && report.receive_kbps < 250.0 {
-        return QoePressure::Congested;
+        return pressure_signal(
+            QoePressure::Congested,
+            "subscriber_qoe",
+            "receive_bitrate_low",
+        );
     }
     if relay_track_dropped_delta > 0
         || relay_track_slow_subscribers > 0
@@ -2057,9 +2162,25 @@ fn qoe_pressure(report: &SubscriberQoeReport) -> QoePressure {
         || relay_queued_objects >= 16
         || relay_queued_bytes >= 262_144
     {
-        return QoePressure::Congested;
+        return pressure_signal(
+            QoePressure::Congested,
+            "subscriber_relay_queue",
+            "relay_queue_congested",
+        );
     }
-    QoePressure::Normal
+    pressure_signal(QoePressure::Normal, "subscriber_qoe", "healthy")
+}
+
+fn pressure_signal(
+    pressure: QoePressure,
+    source: &'static str,
+    reason: &'static str,
+) -> PressureSignal {
+    PressureSignal {
+        pressure,
+        source,
+        reason,
+    }
 }
 
 #[cfg(test)]
@@ -2172,7 +2293,8 @@ mod tests {
             .expect("half of active subscribers are congested");
 
         assert_eq!(suggestion.target_state, "congested");
-        assert_eq!(suggestion.reason, "subscriber_qoe_aggregate_congested");
+        assert_eq!(suggestion.source, "subscriber_qoe");
+        assert_eq!(suggestion.reason, "paint_fps_low");
         assert_eq!(suggestion.sample_count, 2);
         assert_eq!(suggestion.bad_sample_count, 1);
         assert_eq!(suggestion.severe_sample_count, 0);
@@ -2189,7 +2311,8 @@ mod tests {
             .expect("severe sample should trigger immediately");
 
         assert_eq!(suggestion.target_state, "severe");
-        assert_eq!(suggestion.reason, "subscriber_qoe_aggregate_severe");
+        assert_eq!(suggestion.source, "subscriber_qoe");
+        assert_eq!(suggestion.reason, "decode_errors");
         assert_eq!(suggestion.sample_count, 1);
         assert_eq!(suggestion.bad_sample_count, 1);
         assert_eq!(suggestion.severe_sample_count, 1);
@@ -2233,7 +2356,8 @@ mod tests {
             .expect("relay queue pressure should trigger congested adaptation");
 
         assert_eq!(suggestion.target_state, "congested");
-        assert_eq!(suggestion.reason, "subscriber_qoe_aggregate_congested");
+        assert_eq!(suggestion.source, "subscriber_relay_queue");
+        assert_eq!(suggestion.reason, "relay_queue_congested");
     }
 
     #[test]
@@ -2247,7 +2371,8 @@ mod tests {
             .expect("severe relay queue pressure should trigger immediately");
 
         assert_eq!(suggestion.target_state, "severe");
-        assert_eq!(suggestion.reason, "subscriber_qoe_aggregate_severe");
+        assert_eq!(suggestion.source, "subscriber_relay_queue");
+        assert_eq!(suggestion.reason, "relay_queue_severe");
     }
 
     #[test]

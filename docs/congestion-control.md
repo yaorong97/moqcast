@@ -17,7 +17,7 @@
 - Relay 侧隔离慢观看者。
 - 当前优先低延迟，不追求每个视频 delta object 必达。
 
-当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报压力摘要，以及视频 delta 的 WebTransport datagram 传输。完整自适应传输和恢复/repair 机制仍待继续完善。
+当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报压力摘要，以及 WebTransport datagram 传输能力。完整自适应传输和恢复/repair 机制仍待继续完善。
 
 ## 当前实现状态总表
 
@@ -42,8 +42,8 @@
 | Subscriber | QoE 周期上报 | 已完成 | 观看端通过信令周期上报 receive/decode/paint/latency/error 和 Relay 队列压力摘要 |
 | Subscriber | 请求关键帧 | 已完成 | 新观看者、等待关键帧、解码失败时通过信令请求发布端立即出关键帧 |
 | Transport | WebTransport reliable stream | 已完成 | 音频、关键帧和回退 object 走可靠单向 stream |
-| Transport | WebTransport datagram | 已完成 | 视频 delta 已接入 datagram 优先路径，Relay 和 Web Demo 已展示 datagram 入站、下发、失败计数和 fallback 统计 |
-| Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE、Relay 队列压力和 datagram 传输压力，并节流触发保守降级建议 |
+| Transport | WebTransport datagram | 进行中 | Web Demo 默认 `stream-first`，可配置开启视频 delta `datagram-first` 实验；native client 当前视频 delta 走 datagram-first；Relay 和 Web Demo 已展示 datagram 入站、下发、失败计数和 fallback 统计 |
+| Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE、Relay 队列压力和 datagram 传输压力，并节流触发带 source/reason 的保守降级建议 |
 | Control | Relay direct adaptation signal | 已完成 | Relay 压力通过控制面轮询聚合为标准化 adaptation request |
 | Control | profile 协商 | 已完成 | 信令返回允许的 profile，发布端在建连前应用或校验 |
 | Control | session auth / registry persistence | 已完成 | token 鉴权已接入；`MOQCAST_REGISTRY_PATH` 原子持久化并恢复 room/track catalog，不恢复失效 session |
@@ -276,8 +276,9 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 进行中：
 
-- 视频 delta 已优先走 WebTransport datagram。
-- 音频和关键帧继续走可靠 stream。
+- Web Demo 默认视频 delta 走可靠 stream-first，可通过配置开启 datagram-first 实验。
+- native client 当前视频 delta 优先走 WebTransport datagram。
+- 视频关键帧继续走可靠 stream；Web Demo 音频 batch 当前可走 datagram，native 端按各自发送策略实现。
 - datagram 不可用或过大时会回退到可靠 stream。
 - 观看端已接入 datagram 接收循环。
 - Signaling 已把 Relay datagram 下发失败率和 stream 回退比纳入 Relay pressure 判断：失败率 >= 10% 触发 Congested，>= 25% 触发 Severe；datagram 上行存在但下发 stream 占比 >= 50% 时触发 Congested。

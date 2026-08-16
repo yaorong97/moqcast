@@ -98,6 +98,7 @@ export type SignalingEvent<CongestionState extends string = string> =
       publisher_id: string;
       track: string;
       target_state: CongestionState;
+      source?: string;
       reason: string;
       sample_count: number;
       bad_sample_count: number;

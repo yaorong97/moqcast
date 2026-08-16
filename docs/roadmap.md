@@ -10,7 +10,7 @@
 - 已补齐 Relay / Web Demo 的 datagram 与 reliable stream 传输统计。
 - 已把 Relay datagram 失败率和 stream 回退比纳入控制面自适应判断。
 - 管理后台已经能看到每个流的传输态分布和 datagram / stream 传输压力，首页也能看状态分布。
-- 视频 delta 的 WebTransport datagram / partial reliability 已接入，正在继续做公网弱网验证和阈值校准。
+- WebTransport datagram / partial reliability 已接入；Web Demo 默认 video delta stream-first，可配置 datagram-first 实验；native client 当前 video delta datagram-first，正在继续做公网弱网验证和阈值校准。
 - Web Demo 已增加摄像头 / 共享屏幕发布源切换，方便做会议、屏幕推流和端到端互测。
 - MOQT draft-18 子集已经收敛到明确协议契约，覆盖 `PUBLISH` / `SUBSCRIBE` / `FETCH` / `OBJECT` / `ERROR` 边界。
 - 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
