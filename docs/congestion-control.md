@@ -374,7 +374,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
    把 `severe`、`congested`、`guarded` 的触发条件和冷却时间定死，减少单个坏样本带来的抖动。
 
 2. **把 datagram 实验跑成可比对样本**
-   继续做 `stream-first` / `datagram-first` 对照，重点看首帧、连续播放、fallback 比例和 QoE 恢复速度。
+   继续做 `stream-first` / `datagram-first` 对照，重点看首帧、连续播放、fallback 比例、候选态停留时间和 QoE 恢复速度。
 
 3. **把日志闭环标准化**
    统一 `signaling.log` / `relay.log` 的落盘方式，继续让 `scripts/analyze_cc_logs.py` 输出可直接贴到压测记录里的结果。

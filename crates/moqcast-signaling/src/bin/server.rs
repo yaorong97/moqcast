@@ -1620,6 +1620,39 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                             &state.rooms,
                             &state.qoe_controller,
                         );
+                        if let Some(report) = subscriber_qoe_for_event(
+                            &text,
+                            &connection,
+                            &state.rooms,
+                        ) {
+                            info!(
+                                event = "subscriber.qoe.report",
+                                session_id = report.session_id.as_deref().unwrap_or(""),
+                                publisher_id = report.publisher_id.as_deref().unwrap_or(""),
+                                track = %report.track,
+                                receive_kbps = report.receive_kbps,
+                                decode_fps = report.decode_fps,
+                                paint_fps = report.paint_fps,
+                                latency_ms = report.latency_ms.unwrap_or_default(),
+                                receive_latency_ms = report.receive_latency_ms.unwrap_or_default(),
+                                decode_latency_ms = report.decode_latency_ms.unwrap_or_default(),
+                                paint_latency_ms = report.paint_latency_ms.unwrap_or_default(),
+                                audio_playout_queue_ms = report.audio_playout_queue_ms.unwrap_or_default(),
+                                audio_playout_latency_ms = report.audio_playout_latency_ms.unwrap_or_default(),
+                                av_sync_skew_ms = report.av_sync_skew_ms.unwrap_or_default(),
+                                av_sync_corrections = report.av_sync_corrections.unwrap_or_default(),
+                                audio_jitter_underflow_frames = report.audio_jitter_underflow_frames.unwrap_or_default(),
+                                audio_jitter_dropped_frames = report.audio_jitter_dropped_frames.unwrap_or_default(),
+                                decode_errors = report.decode_errors,
+                                waiting_for_keyframe = report.waiting_for_keyframe,
+                                relay_track_dropped_delta = report.relay_track_dropped_delta.unwrap_or_default(),
+                                relay_track_slow_subscribers = report.relay_track_slow_subscribers.unwrap_or_default(),
+                                relay_subscriber_queued_objects = report.relay_subscriber_queued_objects.unwrap_or_default(),
+                                relay_subscriber_queued_bytes = report.relay_subscriber_queued_bytes.unwrap_or_default(),
+                                relay_subscriber_slow_strikes = report.relay_subscriber_slow_strikes.unwrap_or_default(),
+                                "subscriber qoe received"
+                            );
+                        }
                         if let Some(telemetry) = publisher_telemetry_for_event(
                             &text,
                             &connection,
@@ -1973,6 +2006,37 @@ fn adaptation_request_for(
         bad_sample_count: suggestion.bad_sample_count,
         severe_sample_count: suggestion.severe_sample_count,
     })
+}
+
+fn subscriber_qoe_for_event(
+    text: &str,
+    connection: &ConnectionInfo,
+    rooms: &Mutex<RoomRegistry>,
+) -> Option<SubscriberQoeReport> {
+    let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
+        return None;
+    };
+    if connection.role.as_deref() != Some("subscriber") {
+        return None;
+    }
+    let SignalingClientEvent::SubscriberQoeReport(mut report) = event else {
+        return None;
+    };
+    let expected_publisher_id = connection.publisher_id.as_deref()?;
+    if let Some(reported_publisher_id) = report.publisher_id.as_deref() {
+        if reported_publisher_id != expected_publisher_id {
+            return None;
+        }
+    }
+    if let Some(catalog_publisher_id) = publisher_for_track(rooms, &connection.room, &report.track)
+    {
+        if catalog_publisher_id != expected_publisher_id {
+            return None;
+        }
+    }
+    report.publisher_id = Some(expected_publisher_id.to_string());
+    report.session_id = connection.session_id.clone();
+    Some(report)
 }
 
 fn publisher_telemetry_for_event(

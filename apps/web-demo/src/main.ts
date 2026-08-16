@@ -58,6 +58,7 @@ type ClientState =
 type MoqCastSignalingEvent = SignalingEvent<CongestionState>;
 
 type CongestionState = "normal" | "guarded" | "congested" | "severe";
+type CongestionRank = 0 | 1 | 2 | 3;
 type DropReason = "writer_missing" | "pending_limit" | "object_age" | "writer_slow";
 type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
 type VideoDeltaTransportMode = "stream_first" | "datagram_first";
@@ -287,6 +288,8 @@ const state: {
   remoteCongestionState?: CongestionState;
   remoteCongestionReason?: string;
   remoteCongestionSource?: string;
+  congestionCandidateState?: CongestionState;
+  congestionCandidateSince: number;
   videoDeltaTransportMode: VideoDeltaTransportMode;
   datagramPreferredObjects: number;
   datagramFallbackObjects: number;
@@ -352,6 +355,7 @@ const state: {
   writeSamples: [],
   congestionState: "normal",
   congestionStateSince: performance.now(),
+  congestionCandidateSince: performance.now(),
   maxObjectAgeMs: 0,
   videoProfile: "p720_mid",
   useConfiguredVideoSettings: true,
@@ -2286,6 +2290,8 @@ function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: s
   state.remoteCongestionState = targetState;
   state.remoteCongestionReason = reason;
   state.remoteCongestionSource = source;
+  state.congestionCandidateState = targetState;
+  state.congestionCandidateSince = performance.now();
   applyVideoProfile(nextProfile, "downgrade");
   log(`根据服务端建议降级：${congestionLabel(targetState)} source=${source} reason=${reason}。`);
 }
@@ -2429,6 +2435,8 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.writeSamples = [];
   state.congestionState = "normal";
   state.congestionStateSince = performance.now();
+  state.congestionCandidateState = undefined;
+  state.congestionCandidateSince = performance.now();
   state.lastObjectAgeMs = undefined;
   state.maxObjectAgeMs = 0;
   state.videoProfile = connectionConfig.videoProfile;
@@ -2453,6 +2461,8 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.datagramFallbackObjects = 0;
   state.streamSentObjects = 0;
   state.lastCongestionSummaryAt = undefined;
+  state.congestionCandidateState = undefined;
+  state.congestionCandidateSince = performance.now();
   log(stopTracks ? "已停止发布/观看并释放设备。" : "已停止发布/观看。");
   state.clientState = stopTracks ? "idle" : "closed";
   render();
@@ -2508,26 +2518,27 @@ function recordDrop(priority: ObjectPriority, reason: DropReason) {
   scheduleMetricsRender();
 }
 
-function congestionRank(value: CongestionState) {
-  switch (value) {
-    case "normal":
-      return 0;
-    case "guarded":
-      return 1;
-    case "congested":
-      return 2;
-    case "severe":
-      return 3;
-  }
-}
-
 function updateCongestionState() {
   const previous = state.congestionState;
   const next = calculateCongestionState();
+  const now = performance.now();
   if (next !== previous) {
-    state.congestionState = next;
-    state.congestionStateSince = performance.now();
-    log(`拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)}`);
+    if (state.congestionCandidateState !== next) {
+      state.congestionCandidateState = next;
+      state.congestionCandidateSince = now;
+    }
+    const candidateAgeMs = now - state.congestionCandidateSince;
+    const previousRank = congestionRank(previous);
+    const nextRank = congestionRank(next);
+    const promoteHoldMs = nextRank > previousRank ? 2_000 : 5_000;
+    if (candidateAgeMs >= promoteHoldMs) {
+      state.congestionState = next;
+      state.congestionStateSince = now;
+      state.congestionCandidateState = undefined;
+      log(`拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)}`);
+    }
+  } else {
+    state.congestionCandidateState = undefined;
   }
   maybeAdaptVideoProfile();
 }
@@ -2555,6 +2566,19 @@ function calculateCongestionState(): CongestionState {
     return "guarded";
   }
   return "normal";
+}
+
+function congestionRank(value: CongestionState): CongestionRank {
+  switch (value) {
+    case "normal":
+      return 0;
+    case "guarded":
+      return 1;
+    case "congested":
+      return 2;
+    case "severe":
+      return 3;
+  }
 }
 
 function recordWriteSample(writeMs: number) {
@@ -3269,6 +3293,7 @@ function render() {
         <div><span>Object Age</span><strong id="lastObjectAgeMs">-- ms</strong></div>
         <div><span>最高 Age</span><strong id="maxObjectAgeMs">0 ms</strong></div>
         <div><span>拥塞状态</span><strong id="congestionState">Normal</strong></div>
+        <div><span>候选状态</span><strong id="congestionCandidateState">--</strong></div>
         <div><span>状态持续</span><strong id="congestionStateAge">0s</strong></div>
         <div><span>丢弃对象</span><strong id="droppedObjects">0</strong></div>
         <div><span>丢弃 Delta</span><strong id="droppedVideoDeltaObjects">0</strong></div>
@@ -3647,6 +3672,10 @@ function updateMetrics() {
   updateText("#lastObjectAgeMs", state.lastObjectAgeMs === undefined ? "-- ms" : `${state.lastObjectAgeMs.toFixed(1)} ms`);
   updateText("#maxObjectAgeMs", `${state.maxObjectAgeMs.toFixed(1)} ms`);
   updateText("#congestionState", congestionLabel(state.congestionState));
+  updateText(
+    "#congestionCandidateState",
+    state.congestionCandidateState ? congestionLabel(state.congestionCandidateState) : "--",
+  );
   updateText("#congestionStateAge", `${((performance.now() - state.congestionStateSince) / 1000).toFixed(1)}s`);
   updateText("#droppedObjects", String(state.droppedObjects));
   updateText("#droppedVideoDeltaObjects", String(state.droppedVideoDeltaObjects));
