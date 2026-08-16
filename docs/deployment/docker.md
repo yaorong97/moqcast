@@ -92,6 +92,8 @@ docker compose logs -f signaling relay
 如果你想把日志落到宿主机目录，最稳的是给 `signaling` 和 `relay` 挂一个 `./logs` 目录，再让容器输出被采集到文件。公网压测后可以直接跑：
 
 ```bash
+mkdir -p logs
+docker compose logs signaling > logs/signaling.log 2>&1
 python3 scripts/analyze_cc_logs.py logs/signaling.log
 ```
 

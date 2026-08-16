@@ -87,3 +87,14 @@
 - datagram 是否有收益：
 - 主要瓶颈判断：
 - 下一次要调整的阈值或配置：
+
+## 本次样本参考
+
+2026-08-16 公网样本可先按下面结论填写：
+
+- 控制面闭环已打通，`publisher.telemetry.report`、`video.keyframe.request`、`publisher.adaptation.request` 都有。
+- 触发了 81 次 `publisher.adaptation.request`，主要来自 `subscriber_qoe`。
+- 触发过 `waiting_for_keyframe` 和 `paint_fps_low`，说明观看端 QoE 波动仍明显。
+- 发布端最终仍保持 `normal` + `p720_low`，但历史上出现过 `max_write_ms=553.5`、`max_pending_objects=48`、`dropped_video_delta_objects=70`。
+- Relay 侧压力基本没有成为主因。
+- 当前更像是 publisher 写入/排队压力 + 观看端 QoE 波动问题，而不是 Relay fanout 问题。

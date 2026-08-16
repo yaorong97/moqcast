@@ -6,10 +6,14 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+COMPOSE_PREFIX_RE = re.compile(r"^[^|]+\|\s+")
 PAIR_RE = re.compile(r"([A-Za-z0-9_.-]+)=([^\s]+)")
 
 
 def parse_line(line: str):
+    line = ANSI_RE.sub("", line)
+    line = COMPOSE_PREFIX_RE.sub("", line)
     if "publisher.telemetry.report" in line:
         return "telemetry", parse_pairs(line)
     if "publisher.adaptation.request" in line:

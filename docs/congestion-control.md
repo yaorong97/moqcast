@@ -2,7 +2,7 @@
 
 本文记录 MoqCast MVP 的公网低延迟拥塞控制方案、当前代码已经实现的能力、尚未实现的能力和后续迭代顺序。
 
-最后更新：2026-08-09。
+最后更新：2026-08-16。
 
 ## 当前结论
 
@@ -270,6 +270,29 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - Publisher 本地仍保留 5s 最小执行间隔，避免广播重复或多端抖动导致频繁重配编码器。
 - UI 展示 QoE 上报、QoE 接收、QoE 建议和远端压力状态。
 
+### 11. 2026-08-16 公网样本
+
+来源：`/Users/yaorong/signaling.log`，从日志时间戳看约 37 分钟。
+
+这次样本里，控制面闭环已经跑通：
+
+- `publisher.telemetry.report` 持续进入，最后一条 telemetry 里发布端仍处于 `normal`，`video_profile=p720_low`，`write_p95_ms=0.4`。
+- `publisher.adaptation.request` 共 81 次，全部来自 `subscriber_qoe`。
+- `video.keyframe.request` 共 2 次，至少一次来自 `subscriber_join`。
+- Relay 侧 `relay_track_*` / `relay_subscriber_*` 基本保持 0，说明这轮瓶颈不在 Relay fanout。
+
+样本暴露出的主要问题是：
+
+- 观看端 QoE 波动明显，既有 `waiting_for_keyframe`，也有 `paint_fps_low`、`media_latency_*` 和少量 `receive_bitrate_low`。
+- 发布端曾出现明显发送压力，最终 telemetry 里 `max_write_ms=553.5`、`max_pending_objects=48`、`dropped_video_delta_objects=70`。
+- 丢弃原因主要是 `pending_limit=59`，其次是 `writer_slow=11`，说明发送队列保护已经在起作用，但还需要更早、更稳地降载。
+
+结论：
+
+- 当前控制链路是通的。
+- 主要瓶颈更像是发布端写入/排队压力和观看端 QoE 波动，而不是 Relay fanout 压力。
+- 这类样本适合继续拿来调阈值，但还不能算稳定收敛。
+
 ## 未完成
 
 ### 1. 真实 WebTransport Datagram / Partial Reliability
@@ -347,17 +370,17 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 优先顺序：
 
-1. **完成这次补丁的收尾验证**
-   先跑通 token、registry persistence、Relay control signal 和 datagram 的端到端验证。
+1. **收紧控制面语义**
+   把 `severe`、`congested`、`guarded` 的触发条件和冷却时间定死，减少单个坏样本带来的抖动。
 
-2. **收紧控制面语义**
-   让 Relay direct adaptation signal 的阈值、节流和上报格式稳定下来。
+2. **把 datagram 实验跑成可比对样本**
+   继续做 `stream-first` / `datagram-first` 对照，重点看首帧、连续播放、fallback 比例和 QoE 恢复速度。
 
-3. **补 profile 协商**
-   把服务端允许 profile 真正回给发布端。
+3. **把日志闭环标准化**
+   统一 `signaling.log` / `relay.log` 的落盘方式，继续让 `scripts/analyze_cc_logs.py` 输出可直接贴到压测记录里的结果。
 
-4. **继续做公网压测**
-   重点看 datagram 的收益、首帧稳定性和弱网表现。
+4. **再决定要不要上 repair**
+   只有在公网样本里确认 datagram 带来明确收益后，再评估 FEC / NACK / repair，不提前加复杂恢复机制。
 
 ## MVP 边界
 
