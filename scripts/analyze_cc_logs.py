@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+PAIR_RE = re.compile(r"([A-Za-z0-9_.-]+)=([^\s]+)")
+
+
+def parse_line(line: str):
+    if "publisher.telemetry.report" in line:
+        return "telemetry", parse_pairs(line)
+    if "publisher.adaptation.request" in line:
+        return "adaptation", parse_pairs(line)
+    if "video.keyframe.request" in line:
+        return "keyframe", parse_pairs(line)
+    if "cc summary" in line:
+        return "summary", parse_pairs(line)
+    return None, None
+
+
+def parse_pairs(line: str):
+    data = {}
+    for key, raw in PAIR_RE.findall(line):
+        value = raw.rstrip(",")
+        if value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        data[key] = value
+    return data
+
+
+def as_float(value, default=0.0):
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+
+def as_int(value, default=0):
+    try:
+        return int(float(value))
+    except Exception:
+        return default
+
+
+def print_section(title):
+    print(f"\n{title}")
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] in {"-h", "--help"}:
+        print("usage: analyze_cc_logs.py <log-file>", file=sys.stderr)
+        return 0 if len(sys.argv) == 2 else 2
+
+    path = Path(sys.argv[1])
+    if not path.exists():
+        print(f"missing log file: {path}", file=sys.stderr)
+        return 2
+
+    last_telemetry = {}
+    adaptations = Counter()
+    adaptations_by_source = Counter()
+    keyframes = Counter()
+    summaries = []
+
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        kind, data = parse_line(raw_line)
+        if not kind:
+            continue
+        if kind == "telemetry":
+            last_telemetry = data
+        elif kind == "adaptation":
+            adaptations[data.get("reason", "unknown")] += 1
+            adaptations_by_source[data.get("source", "unknown")] += 1
+        elif kind == "keyframe":
+            keyframes[data.get("reason", "unknown")] += 1
+        elif kind == "summary":
+            summaries.append(data)
+
+    print_section("Latest Telemetry")
+    if last_telemetry:
+        print(json.dumps(last_telemetry, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print("no telemetry lines found")
+
+    print_section("Adaptations")
+    for reason, count in adaptations.most_common():
+        print(f"{reason}: {count}")
+    if not adaptations:
+        print("none")
+
+    print_section("Adaptation Sources")
+    for source, count in adaptations_by_source.most_common():
+        print(f"{source}: {count}")
+    if not adaptations_by_source:
+        print("none")
+
+    print_section("Keyframes")
+    for reason, count in keyframes.most_common():
+        print(f"{reason}: {count}")
+    if not keyframes:
+        print("none")
+
+    print_section("Summaries")
+    if summaries:
+        print(json.dumps(summaries[-5:], ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print("none")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

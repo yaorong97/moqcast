@@ -81,6 +81,27 @@ MoqCast relay certificate SHA-256 bytes: [...]
 
 设置 `MOQCAST_RELAY_PRESSURE_URL` 后，Signaling 会每 2s 从 Relay stats 读取 per-track / per-subscriber 队列压力，并把压力聚合成 `publisher.adaptation.request` 发给目标发布端。这个开关独立于 `MOQCAST_ADMIN_SECRET`，不需要启用管理后台。
 
+### 公网日志回收
+
+默认日志走 stdout/stderr，Docker 里可直接用：
+
+```bash
+docker compose logs -f signaling relay
+```
+
+如果你想把日志落到宿主机目录，最稳的是给 `signaling` 和 `relay` 挂一个 `./logs` 目录，再让容器输出被采集到文件。公网压测后可以直接跑：
+
+```bash
+python3 scripts/analyze_cc_logs.py logs/signaling.log
+```
+
+脚本会从结构化日志里汇总：
+
+- 最新 telemetry
+- adaptation 次数和 source
+- keyframe request 次数
+- 最近几条 cc summary
+
 管理后台同样会展示每个流的传输态分布，以及每流的 datagram 上行、datagram 下发、datagram 失败和 stream 下发计数，首页还能直接看正常 / guarded / congested / severe 的流数量，方便对照控制面判断。
 
 ## 管理后台

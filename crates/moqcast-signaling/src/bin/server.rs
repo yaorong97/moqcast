@@ -1898,8 +1898,19 @@ fn target_publisher_for_event(
             let expected_publisher_id = connection.publisher_id.as_deref()?;
             let requested_publisher_id =
                 publisher_id.or_else(|| publisher_for_track(rooms, &connection.room, &track));
-            (requested_publisher_id.as_deref() == Some(expected_publisher_id))
-                .then(|| expected_publisher_id.to_string())
+            if requested_publisher_id.as_deref() == Some(expected_publisher_id) {
+                info!(
+                    event = "video.keyframe.request",
+                    session_id = connection.session_id.as_deref().unwrap_or(""),
+                    publisher_id = expected_publisher_id,
+                    track = %track,
+                    requested_by = connection.role.as_deref().unwrap_or("unknown"),
+                    "keyframe request accepted"
+                );
+                Some(expected_publisher_id.to_string())
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -1938,6 +1949,19 @@ fn adaptation_request_for(
         .lock()
         .ok()?
         .observe_report(connection.room.clone(), report)?;
+    info!(
+        event = "publisher.adaptation.request",
+        session_id = connection.session_id.as_deref().unwrap_or(""),
+        publisher_id = suggestion.publisher_id,
+        track = %suggestion.track,
+        target_state = suggestion.target_state,
+        source = suggestion.source,
+        reason = suggestion.reason,
+        sample_count = suggestion.sample_count,
+        bad_sample_count = suggestion.bad_sample_count,
+        severe_sample_count = suggestion.severe_sample_count,
+        "publisher adaptation requested"
+    );
     Some(AdaptationRequest {
         event_type: "publisher.adaptation.request",
         publisher_id: suggestion.publisher_id,
