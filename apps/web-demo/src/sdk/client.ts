@@ -105,6 +105,58 @@ export type SignalingEvent<CongestionState extends string = string> =
       severe_sample_count: number;
     };
 
+export type PublisherTelemetryReport = {
+  type: "publisher.telemetry.report";
+  session_id?: string;
+  publisher_id?: string;
+  track: string;
+  video_delta_transport_mode: string;
+  congestion_state: string;
+  video_profile: string;
+  profile_age_ms?: number;
+  send_kbps: number;
+  pending_objects: number;
+  pending_bytes: number;
+  max_pending_objects: number;
+  last_write_ms?: number;
+  write_p50_ms: number;
+  write_p95_ms: number;
+  max_write_ms: number;
+  last_object_age_ms?: number;
+  max_object_age_ms: number;
+  dropped_objects: number;
+  dropped_video_delta_objects: number;
+  drop_reason_writer_missing: number;
+  drop_reason_pending_limit: number;
+  drop_reason_object_age: number;
+  drop_reason_writer_slow: number;
+  datagram_preferred_objects: number;
+  datagram_fallback_objects: number;
+  stream_sent_objects: number;
+  qoe_reports_sent: number;
+  qoe_reports_received: number;
+  qoe_adaptation_requests_received: number;
+  browser_rtt_ms?: number;
+  browser_downlink_mbps?: number;
+  media_transport_rtt_ms?: number;
+  media_transport_smoothed_rtt_ms?: number;
+  media_transport_min_rtt_ms?: number;
+  media_transport_estimated_send_rate_kbps?: number;
+  media_transport_datagrams_sent?: number;
+  media_transport_datagrams_received?: number;
+  media_transport_bytes_sent?: number;
+  media_transport_bytes_received?: number;
+  media_transport_packets_lost?: number;
+  relay_track_dropped_delta?: number;
+  relay_track_slow_subscribers?: number;
+  relay_subscriber_queued_objects?: number;
+  relay_subscriber_queued_bytes?: number;
+  relay_subscriber_slow_strikes?: number;
+  remote_congestion_state?: string;
+  remote_congestion_source?: string;
+  remote_congestion_reason?: string;
+};
+
 export type CreateSessionRequest = {
   role: SessionRole;
   tenant_id: string;

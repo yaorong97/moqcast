@@ -20,6 +20,7 @@ import {
   type PublishSource,
   type SessionResponse,
   type SignalingEvent,
+  type PublisherTelemetryReport,
   type TrackCatalogEntry,
 } from "./sdk/client";
 import {
@@ -277,7 +278,9 @@ const state: {
   qoeReportsSent: number;
   qoeReportsReceived: number;
   qoeAdaptationRequestsReceived: number;
+  telemetryReportsSent: number;
   lastQoeReportAt?: number;
+  lastTelemetryReportAt?: number;
   lastReportedAudioJitterUnderflowFrames: number;
   lastReportedAudioJitterDroppedFrames: number;
   lastRemoteAdaptationAt?: number;
@@ -359,6 +362,7 @@ const state: {
   qoeReportsSent: 0,
   qoeReportsReceived: 0,
   qoeAdaptationRequestsReceived: 0,
+  telemetryReportsSent: 0,
   lastReportedAudioJitterUnderflowFrames: 0,
   lastReportedAudioJitterDroppedFrames: 0,
   avSyncCorrections: 0,
@@ -1147,6 +1151,76 @@ async function closeSignalingSession() {
 
 function sendSignalingEvent(event: unknown) {
   return browserClient.sendSignalingEvent(state.socket, event);
+}
+
+function maybeSendPublisherTelemetry() {
+  if (state.sessionRole !== "publisher" || state.clientState !== "publishing") {
+    return;
+  }
+  const socket = state.socket;
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const now = performance.now();
+  if (state.lastTelemetryReportAt && now - state.lastTelemetryReportAt < 10_000) {
+    return;
+  }
+  state.lastTelemetryReportAt = now;
+  state.telemetryReportsSent += 1;
+  const relayPressure = relayPressureForSelectedTrack();
+  const browser = state.networkProbe?.browser;
+  const report: PublisherTelemetryReport = {
+    type: "publisher.telemetry.report",
+    session_id: state.session?.session_id,
+    publisher_id: state.session?.namespace.publisher_id,
+    track: "camera/main/video",
+    video_delta_transport_mode: state.videoDeltaTransportMode,
+    congestion_state: state.congestionState,
+    video_profile: state.videoProfile,
+    profile_age_ms: Math.round(now - state.videoProfileSince),
+    send_kbps: Number(state.derived.sendKbps.toFixed(1)),
+    pending_objects: state.pendingObjects,
+    pending_bytes: state.pendingBytes,
+    max_pending_objects: state.maxPendingObjects,
+    last_write_ms: state.lastWriteMs,
+    write_p50_ms: Number(state.writeP50Ms.toFixed(1)),
+    write_p95_ms: Number(state.writeP95Ms.toFixed(1)),
+    max_write_ms: Number(state.maxWriteMs.toFixed(1)),
+    last_object_age_ms: state.lastObjectAgeMs,
+    max_object_age_ms: Number(state.maxObjectAgeMs.toFixed(1)),
+    dropped_objects: state.droppedObjects,
+    dropped_video_delta_objects: state.droppedVideoDeltaObjects,
+    drop_reason_writer_missing: state.dropReasons.writer_missing,
+    drop_reason_pending_limit: state.dropReasons.pending_limit,
+    drop_reason_object_age: state.dropReasons.object_age,
+    drop_reason_writer_slow: state.dropReasons.writer_slow,
+    datagram_preferred_objects: state.datagramPreferredObjects,
+    datagram_fallback_objects: state.datagramFallbackObjects,
+    stream_sent_objects: state.streamSentObjects,
+    qoe_reports_sent: state.qoeReportsSent,
+    qoe_reports_received: state.qoeReportsReceived,
+    qoe_adaptation_requests_received: state.qoeAdaptationRequestsReceived,
+    browser_rtt_ms: browser?.rttMs,
+    browser_downlink_mbps: browser?.downlinkMbps,
+    media_transport_rtt_ms: state.mediaTransportStats?.rttMs,
+    media_transport_smoothed_rtt_ms: state.mediaTransportStats?.smoothedRttMs,
+    media_transport_min_rtt_ms: state.mediaTransportStats?.minRttMs,
+    media_transport_estimated_send_rate_kbps: state.mediaTransportStats?.estimatedSendRateKbps,
+    media_transport_datagrams_sent: state.mediaTransportStats?.datagramsSent,
+    media_transport_datagrams_received: state.mediaTransportStats?.datagramsReceived,
+    media_transport_bytes_sent: state.mediaTransportStats?.bytesSent,
+    media_transport_bytes_received: state.mediaTransportStats?.bytesReceived,
+    media_transport_packets_lost: state.mediaTransportStats?.packetsLost,
+    relay_track_dropped_delta: relayPressure.trackDroppedDelta,
+    relay_track_slow_subscribers: relayPressure.trackSlowSubscribers,
+    relay_subscriber_queued_objects: relayPressure.subscriberQueuedObjects,
+    relay_subscriber_queued_bytes: relayPressure.subscriberQueuedBytes,
+    relay_subscriber_slow_strikes: relayPressure.subscriberSlowStrikes,
+    remote_congestion_state: state.remoteCongestionState,
+    remote_congestion_source: state.remoteCongestionSource,
+    remote_congestion_reason: state.remoteCongestionReason,
+  };
+  sendSignalingEvent(report);
 }
 
 function announcePublishedTracks() {
@@ -3738,6 +3812,7 @@ window.setInterval(() => {
   void fetchRelayStats();
   updateMediaTransportStats(state.mediaTransport);
   maybeSendQoeReport();
+  maybeSendPublisherTelemetry();
   maybeLogCongestionSummary();
   updateMetrics();
 }, 1000);

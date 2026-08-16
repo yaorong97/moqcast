@@ -291,6 +291,8 @@ enum SignalingClientEvent {
     },
     #[serde(rename = "subscriber.qoe.report")]
     SubscriberQoeReport(SubscriberQoeReport),
+    #[serde(rename = "publisher.telemetry.report")]
+    PublisherTelemetryReport(PublisherTelemetryReport),
     #[serde(other)]
     Other,
 }
@@ -339,6 +341,58 @@ struct SubscriberQoeReport {
     relay_subscriber_queued_objects: Option<u64>,
     relay_subscriber_queued_bytes: Option<u64>,
     relay_subscriber_slow_strikes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublisherTelemetryReport {
+    session_id: Option<String>,
+    publisher_id: Option<String>,
+    track: String,
+    video_delta_transport_mode: String,
+    congestion_state: String,
+    video_profile: String,
+    profile_age_ms: Option<u64>,
+    send_kbps: f64,
+    pending_objects: usize,
+    pending_bytes: usize,
+    max_pending_objects: usize,
+    last_write_ms: Option<f64>,
+    write_p50_ms: f64,
+    write_p95_ms: f64,
+    max_write_ms: f64,
+    last_object_age_ms: Option<f64>,
+    max_object_age_ms: f64,
+    dropped_objects: u64,
+    dropped_video_delta_objects: u64,
+    drop_reason_writer_missing: u64,
+    drop_reason_pending_limit: u64,
+    drop_reason_object_age: u64,
+    drop_reason_writer_slow: u64,
+    datagram_preferred_objects: u64,
+    datagram_fallback_objects: u64,
+    stream_sent_objects: u64,
+    qoe_reports_sent: u64,
+    qoe_reports_received: u64,
+    qoe_adaptation_requests_received: u64,
+    browser_rtt_ms: Option<f64>,
+    browser_downlink_mbps: Option<f64>,
+    media_transport_rtt_ms: Option<f64>,
+    media_transport_smoothed_rtt_ms: Option<f64>,
+    media_transport_min_rtt_ms: Option<f64>,
+    media_transport_estimated_send_rate_kbps: Option<f64>,
+    media_transport_datagrams_sent: Option<u64>,
+    media_transport_datagrams_received: Option<u64>,
+    media_transport_bytes_sent: Option<u64>,
+    media_transport_bytes_received: Option<u64>,
+    media_transport_packets_lost: Option<u64>,
+    relay_track_dropped_delta: Option<u64>,
+    relay_track_slow_subscribers: Option<u64>,
+    relay_subscriber_queued_objects: Option<u64>,
+    relay_subscriber_queued_bytes: Option<u64>,
+    relay_subscriber_slow_strikes: Option<u64>,
+    remote_congestion_state: Option<String>,
+    remote_congestion_source: Option<String>,
+    remote_congestion_reason: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1566,6 +1620,64 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                             &state.rooms,
                             &state.qoe_controller,
                         );
+                        if let Some(telemetry) = publisher_telemetry_for_event(
+                            &text,
+                            &connection,
+                            &state.rooms,
+                        ) {
+                            info!(
+                                event = "publisher.telemetry.report",
+                                session_id = telemetry.session_id.as_deref().unwrap_or(""),
+                                publisher_id = telemetry.publisher_id.as_deref().unwrap_or(""),
+                                track = %telemetry.track,
+                                mode = %telemetry.video_delta_transport_mode,
+                                state = %telemetry.congestion_state,
+                                profile = %telemetry.video_profile,
+                                profile_age_ms = telemetry.profile_age_ms.unwrap_or_default(),
+                                send_kbps = telemetry.send_kbps,
+                                pending_objects = telemetry.pending_objects,
+                                pending_bytes = telemetry.pending_bytes,
+                                max_pending_objects = telemetry.max_pending_objects,
+                                last_write_ms = telemetry.last_write_ms.unwrap_or_default(),
+                                write_p50_ms = telemetry.write_p50_ms,
+                                write_p95_ms = telemetry.write_p95_ms,
+                                max_write_ms = telemetry.max_write_ms,
+                                last_object_age_ms = telemetry.last_object_age_ms.unwrap_or_default(),
+                                max_object_age_ms = telemetry.max_object_age_ms,
+                                dropped_objects = telemetry.dropped_objects,
+                                dropped_video_delta_objects = telemetry.dropped_video_delta_objects,
+                                drop_reason_writer_missing = telemetry.drop_reason_writer_missing,
+                                drop_reason_pending_limit = telemetry.drop_reason_pending_limit,
+                                drop_reason_object_age = telemetry.drop_reason_object_age,
+                                drop_reason_writer_slow = telemetry.drop_reason_writer_slow,
+                                datagram_preferred_objects = telemetry.datagram_preferred_objects,
+                                datagram_fallback_objects = telemetry.datagram_fallback_objects,
+                                stream_sent_objects = telemetry.stream_sent_objects,
+                                qoe_reports_sent = telemetry.qoe_reports_sent,
+                                qoe_reports_received = telemetry.qoe_reports_received,
+                                qoe_adaptation_requests_received = telemetry.qoe_adaptation_requests_received,
+                                browser_rtt_ms = telemetry.browser_rtt_ms.unwrap_or_default(),
+                                browser_downlink_mbps = telemetry.browser_downlink_mbps.unwrap_or_default(),
+                                media_transport_rtt_ms = telemetry.media_transport_rtt_ms.unwrap_or_default(),
+                                media_transport_smoothed_rtt_ms = telemetry.media_transport_smoothed_rtt_ms.unwrap_or_default(),
+                                media_transport_min_rtt_ms = telemetry.media_transport_min_rtt_ms.unwrap_or_default(),
+                                media_transport_estimated_send_rate_kbps = telemetry.media_transport_estimated_send_rate_kbps.unwrap_or_default(),
+                                media_transport_datagrams_sent = telemetry.media_transport_datagrams_sent.unwrap_or_default(),
+                                media_transport_datagrams_received = telemetry.media_transport_datagrams_received.unwrap_or_default(),
+                                media_transport_bytes_sent = telemetry.media_transport_bytes_sent.unwrap_or_default(),
+                                media_transport_bytes_received = telemetry.media_transport_bytes_received.unwrap_or_default(),
+                                media_transport_packets_lost = telemetry.media_transport_packets_lost.unwrap_or_default(),
+                                relay_track_dropped_delta = telemetry.relay_track_dropped_delta.unwrap_or_default(),
+                                relay_track_slow_subscribers = telemetry.relay_track_slow_subscribers.unwrap_or_default(),
+                                relay_subscriber_queued_objects = telemetry.relay_subscriber_queued_objects.unwrap_or_default(),
+                                relay_subscriber_queued_bytes = telemetry.relay_subscriber_queued_bytes.unwrap_or_default(),
+                                relay_subscriber_slow_strikes = telemetry.relay_subscriber_slow_strikes.unwrap_or_default(),
+                                remote_congestion_state = telemetry.remote_congestion_state.as_deref().unwrap_or(""),
+                                remote_congestion_source = telemetry.remote_congestion_source.as_deref().unwrap_or(""),
+                                remote_congestion_reason = telemetry.remote_congestion_reason.as_deref().unwrap_or(""),
+                                "publisher telemetry received"
+                            );
+                        }
                         if observe_room_event(&text, &connection, &state.rooms) {
                             persist_room_registry(&state);
                             let _ = events.send(SignalingEnvelope {
@@ -1837,6 +1949,38 @@ fn adaptation_request_for(
         bad_sample_count: suggestion.bad_sample_count,
         severe_sample_count: suggestion.severe_sample_count,
     })
+}
+
+fn publisher_telemetry_for_event(
+    text: &str,
+    connection: &ConnectionInfo,
+    rooms: &Mutex<RoomRegistry>,
+) -> Option<PublisherTelemetryReport> {
+    let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
+        return None;
+    };
+    if connection.role.as_deref() != Some("publisher") {
+        return None;
+    }
+    let SignalingClientEvent::PublisherTelemetryReport(mut telemetry) = event else {
+        return None;
+    };
+    let expected_publisher_id = connection.publisher_id.as_deref()?;
+    if let Some(reported_publisher_id) = telemetry.publisher_id.as_deref() {
+        if reported_publisher_id != expected_publisher_id {
+            return None;
+        }
+    }
+    if let Some(catalog_publisher_id) =
+        publisher_for_track(rooms, &connection.room, &telemetry.track)
+    {
+        if catalog_publisher_id != expected_publisher_id {
+            return None;
+        }
+    }
+    telemetry.publisher_id = Some(expected_publisher_id.to_string());
+    telemetry.session_id = connection.session_id.clone();
+    Some(telemetry)
 }
 
 fn publisher_for_track(rooms: &Mutex<RoomRegistry>, room: &RoomKey, track: &str) -> Option<String> {
