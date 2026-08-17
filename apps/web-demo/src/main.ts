@@ -3232,6 +3232,7 @@ async function publish() {
     if (state.clientState === "publishing" || state.clientState === "subscribing") {
       await stopMediaPipeline(false);
     }
+    saveConnectionConfig({ silent: true, forceStateSync: true });
     if (!state.localStream || state.localStreamSource !== connectionConfig.publishSource) {
       await startPreview();
     }
@@ -3525,7 +3526,12 @@ function render() {
       log(`发布源已切换为：${select.value === "screen" ? "共享屏幕" : "摄像头"}。`);
       render();
     });
-    document.querySelector("#saveConfig")?.addEventListener("click", saveConnectionConfig);
+    document.querySelector("#videoDeltaTransportMode")?.addEventListener("change", () => {
+      if (state.clientState === "publishing") {
+        log("视频 Delta 传输配置已修改；当前发布会话不会热切换，停止后重新发布生效。");
+      }
+    });
+    document.querySelector("#saveConfig")?.addEventListener("click", () => saveConnectionConfig());
     document.querySelector("#clearLogs")?.addEventListener("click", () => {
       state.logs = [];
       render();
@@ -3634,7 +3640,7 @@ function requiredPositiveInteger(selector: string, label: string, min: number, m
   return value;
 }
 
-function saveConnectionConfig() {
+function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: boolean } = {}) {
   try {
     const signalingBaseUrl = trimTrailingSlash(requiredConfigValue("#signalingBaseUrl", "信令 HTTP 地址"));
     const signalingWsUrl = requiredConfigValue("#signalingWsUrl", "信令 WebSocket 地址");
@@ -3675,16 +3681,26 @@ function saveConnectionConfig() {
     });
     localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
     localStorage.setItem("moqcast.userId", connectionConfig.userId);
-    if (state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed") {
+    if (
+      options.forceStateSync ||
+      state.clientState === "idle" ||
+      state.clientState === "closed" ||
+      state.clientState === "failed"
+    ) {
       state.videoProfile = connectionConfig.videoProfile;
       state.useConfiguredVideoSettings = true;
       state.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
     }
-    log("推流 / 拉流配置已保存。");
+    if (!options.silent) {
+      log("推流 / 拉流配置已保存。");
+    }
     void fetchRelayStats();
     render();
   } catch (error) {
     log(`配置保存失败：${String(error)}`);
+    if (options.silent) {
+      throw error;
+    }
   }
 }
 
