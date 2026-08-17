@@ -137,6 +137,7 @@ Linux 发布端现在优先通过配置文件描述媒体节点和编码参数�
 - `video.encoding.codec` / `audio.encoding.codec`：编码类型；当前视频支持 `vp8`、`h264`，音频支持 `opus`。
 - `video.encoding.width` / `height` / `fps` / `bitrate_bps`：视频编码分辨率、帧率和码率。
 - `video.encoding.encoder_factory` / `audio.encoding.encoder_factory`：显式指定编码器节点，便于切换到硬件编码器。
+- `transport.video_delta_mode`：视频 delta object 的传输实验开关。默认 `stream_first`，与 Web Demo 默认策略对齐；设为 `datagram_first` 可做公网对照实验。音频 batch 仍由 SDK 优先走 datagram，视频关键帧仍走可靠 stream。
 
 发布端会在媒体连接前校验信令响应中的 `allowed_video_profiles`；若配置的编码参数超过服务端策略上限，会直接拒绝发布，而不会在 Relay 侧静默降级。服务端上限见 [信令协议的 Profile 协商](../protocol/signaling.md#视频-profile-协商)。
 
@@ -149,7 +150,7 @@ cargo run -p moqcast-linux --bin moqcast-linux-publish -- \
 
 如果你只是要切换设备和编码参数，通常只需要复制一份配置文件再改 TOML，不需要改命令行或源码。
 
-进程会输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会结束 stream、撤销 track catalog 并关闭媒体连接。发布端会持续消费控制事件；`video.keyframe.request` 与 adaptation request 的实际编码器控制仍待补齐。
+进程会输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会结束 stream、撤销 track catalog 并关闭媒体连接。发布端会通过 SDK 解析并记录 `video.keyframe.request` 与 `publisher.adaptation.request`；实际 force-keyframe 和动态 encoder profile 切换仍待按具体 GStreamer encoder 补齐。
 
 仅发布视频时，把配置文件里的 `audio.enabled` 改为 `false`。音频输入节点、设备选择、回声消除和 PipeWire portal 接入会在产品化阶段继续补齐。
 
@@ -168,10 +169,10 @@ cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
 | --- | --- | --- |
 | `moqcast-core` | 跨端领域模型、session/track/object 类型 | HTTP、QUIC、平台媒体 API |
 | `moqcast-transport` | MOQT request、subgroup 与 application payload 编解码 | socket 生命周期、编解码 |
-| `moqcast-client` | signaling session、token URL、WebTransport、可靠 stream/datagram 选择 | GStreamer、Camera、MediaCodec、渲染 |
+| `moqcast-client` | signaling session、token URL、WebTransport、可靠 stream/datagram 选择、Publisher 控制事件解析 | GStreamer、Camera、MediaCodec、渲染、平台编码器重配 |
 | `apps/linux` | CLI、GStreamer 管线、Linux 生命周期 | 重复实现 MoqCast 协议 |
 
-Android 后续直接复用 `moqcast-client`，只替换外层为 Kotlin/JNI + CameraX/MediaCodec/AudioTrack；不要复制 token、媒体 object 和拥塞优先级逻辑。
+Android 后续直接复用 `moqcast-client`，只替换外层为 Kotlin/JNI + CameraX/MediaCodec/AudioTrack；不要复制 token、媒体 object、stream/datagram 选择和 signaling 控制事件解析逻辑。
 
 ## 下一步顺序
 

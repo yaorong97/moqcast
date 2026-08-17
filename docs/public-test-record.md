@@ -47,6 +47,7 @@
 | 接收缓冲 |  |  |  |  |
 | Jitter 队列 / 欠载 / 丢帧 |  |  |  |  |
 | 拥塞状态 / 远端压力 |  |  |  |  |
+| 恢复评分 / profile 窗口 drop-gap-adaptation |  |  |  |  |
 | QoE 上报 / 建议 |  |  |  |  |
 
 ## Relay / 管理后台快照
@@ -61,6 +62,7 @@
 | Datagram 失败 |  |  |  |  |
 | Stream 下发 |  |  |  |  |
 | Fanout 入队 |  |  |  |  |
+| 连续播放 gap 次数 / 最大 gap |  |  |  |  |
 | 队列丢 Delta / 关键 |  |  |  |  |
 | 慢观看者 / 慢观看断开 |  |  |  |  |
 | Subscriber queue 最大值 |  |  |  |  |
@@ -98,3 +100,4 @@
 - 发布端最终仍保持 `normal` + `p720_low`，但历史上出现过 `max_write_ms=553.5`、`max_pending_objects=48`、`dropped_video_delta_objects=70`。
 - Relay 侧压力基本没有成为主因。
 - 当前更像是 publisher 写入/排队压力 + 观看端 QoE 波动问题，而不是 Relay fanout 问题。
+- 后续对照样本建议固定记录 `first_frame_ms`、连续播放 gap、`datagram_fallback_ratio`、`healthy_recovery_score` 和 profile transition count。

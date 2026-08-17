@@ -226,6 +226,7 @@ const state: {
   paintedFrames: number;
   decodeErrors: number;
   audioDecodeErrors: number;
+  lastPaintedFrameAt?: number;
   lastLatencyMs?: number;
   lastDecodeLatencyMs?: number;
   lastPaintLatencyMs?: number;
@@ -267,11 +268,27 @@ const state: {
   writeSamples: number[];
   congestionState: CongestionState;
   congestionStateSince: number;
+  congestionTransitionCount: number;
+  lastCongestionTransitionFrom?: CongestionState;
+  lastCongestionTransitionTo?: CongestionState;
+  lastCongestionTransitionAt?: number;
+  lastCongestionTransitionDwellMs?: number;
   lastObjectAgeMs?: number;
   maxObjectAgeMs: number;
   videoProfile: VideoProfileId;
   useConfiguredVideoSettings: boolean;
   videoProfileSince: number;
+  videoProfileTransitionCount: number;
+  lastVideoProfileTransitionFrom?: VideoProfileId;
+  lastVideoProfileTransitionTo?: VideoProfileId;
+  lastVideoProfileTransitionReason?: "downgrade" | "upgrade" | "initial";
+  lastVideoProfileTransitionAt?: number;
+  lastVideoProfileTransitionDwellMs?: number;
+  healthyRecoverySince?: number;
+  healthyRecoveryScore: number;
+  lastVideoProfileChangeDrops: number;
+  lastVideoProfileChangePlaybackGaps: number;
+  lastVideoProfileChangeRemoteAdaptations: number;
   forceNextKeyframe: boolean;
   keyframeRequestsSent: number;
   keyframeRequestsReceived: number;
@@ -290,6 +307,9 @@ const state: {
   remoteCongestionSource?: string;
   congestionCandidateState?: CongestionState;
   congestionCandidateSince: number;
+  videoDecodeGapCount: number;
+  videoDecodeMaxGapMs: number;
+  videoContinuousPlaybackGapThresholdMs: number;
   videoDeltaTransportMode: VideoDeltaTransportMode;
   datagramPreferredObjects: number;
   datagramFallbackObjects: number;
@@ -355,11 +375,17 @@ const state: {
   writeSamples: [],
   congestionState: "normal",
   congestionStateSince: performance.now(),
+  congestionTransitionCount: 0,
   congestionCandidateSince: performance.now(),
   maxObjectAgeMs: 0,
   videoProfile: "p720_mid",
   useConfiguredVideoSettings: true,
   videoProfileSince: performance.now(),
+  videoProfileTransitionCount: 0,
+  healthyRecoveryScore: 0,
+  lastVideoProfileChangeDrops: 0,
+  lastVideoProfileChangePlaybackGaps: 0,
+  lastVideoProfileChangeRemoteAdaptations: 0,
   forceNextKeyframe: false,
   keyframeRequestsSent: 0,
   keyframeRequestsReceived: 0,
@@ -374,6 +400,9 @@ const state: {
   datagramPreferredObjects: 0,
   datagramFallbackObjects: 0,
   streamSentObjects: 0,
+  videoDecodeGapCount: 0,
+  videoDecodeMaxGapMs: 0,
+  videoContinuousPlaybackGapThresholdMs: 500,
   metricsSample: makeMetricsSample(),
   derived: {
     encodeFps: 0,
@@ -1180,8 +1209,34 @@ function maybeSendPublisherTelemetry() {
     track: "camera/main/video",
     video_delta_transport_mode: state.videoDeltaTransportMode,
     congestion_state: state.congestionState,
+    congestion_state_since_ms: Math.round(now - state.congestionStateSince),
+    congestion_transition_count: state.congestionTransitionCount,
+    congestion_candidate_state: state.congestionCandidateState,
+    congestion_candidate_age_ms: state.congestionCandidateState
+      ? Math.round(now - state.congestionCandidateSince)
+      : undefined,
+    last_congestion_transition_from: state.lastCongestionTransitionFrom,
+    last_congestion_transition_to: state.lastCongestionTransitionTo,
+    last_congestion_transition_dwell_ms: state.lastCongestionTransitionDwellMs
+      ? Math.round(state.lastCongestionTransitionDwellMs)
+      : undefined,
     video_profile: state.videoProfile,
     profile_age_ms: Math.round(now - state.videoProfileSince),
+    profile_transition_count: state.videoProfileTransitionCount,
+    last_profile_transition_from: state.lastVideoProfileTransitionFrom,
+    last_profile_transition_to: state.lastVideoProfileTransitionTo,
+    last_profile_transition_reason: state.lastVideoProfileTransitionReason,
+    last_profile_transition_dwell_ms: state.lastVideoProfileTransitionDwellMs
+      ? Math.round(state.lastVideoProfileTransitionDwellMs)
+      : undefined,
+    healthy_recovery_score: state.healthyRecoveryScore,
+    healthy_recovery_age_ms: state.healthyRecoverySince
+      ? Math.round(now - state.healthyRecoverySince)
+      : undefined,
+    profile_window_dropped_objects: state.droppedObjects - state.lastVideoProfileChangeDrops,
+    profile_window_playback_gaps: state.videoDecodeGapCount - state.lastVideoProfileChangePlaybackGaps,
+    profile_window_remote_adaptations:
+      state.qoeAdaptationRequestsReceived - state.lastVideoProfileChangeRemoteAdaptations,
     send_kbps: Number(state.derived.sendKbps.toFixed(1)),
     pending_objects: state.pendingObjects,
     pending_bytes: state.pendingBytes,
@@ -1200,10 +1255,20 @@ function maybeSendPublisherTelemetry() {
     drop_reason_writer_slow: state.dropReasons.writer_slow,
     datagram_preferred_objects: state.datagramPreferredObjects,
     datagram_fallback_objects: state.datagramFallbackObjects,
+    datagram_fallback_ratio:
+      state.datagramPreferredObjects + state.datagramFallbackObjects > 0
+        ? Number(
+            (
+              state.datagramFallbackObjects /
+              (state.datagramPreferredObjects + state.datagramFallbackObjects)
+            ).toFixed(3),
+          )
+        : undefined,
     stream_sent_objects: state.streamSentObjects,
     qoe_reports_sent: state.qoeReportsSent,
     qoe_reports_received: state.qoeReportsReceived,
     qoe_adaptation_requests_received: state.qoeAdaptationRequestsReceived,
+    first_frame_ms: state.firstFrameMs,
     browser_rtt_ms: browser?.rttMs,
     browser_downlink_mbps: browser?.downlinkMbps,
     media_transport_rtt_ms: state.mediaTransportStats?.rttMs,
@@ -2054,6 +2119,16 @@ function paintRemoteFrame() {
     return;
   }
 
+  const now = performance.now();
+  if (state.lastPaintedFrameAt !== undefined) {
+    const gapMs = now - state.lastPaintedFrameAt;
+    if (gapMs >= state.videoContinuousPlaybackGapThresholdMs) {
+      state.videoDecodeGapCount += 1;
+      state.videoDecodeMaxGapMs = Math.max(state.videoDecodeMaxGapMs, gapMs);
+    }
+  }
+  state.lastPaintedFrameAt = now;
+
   const displayWidth = frame.displayWidth || VIDEO_WIDTH;
   const displayHeight = frame.displayHeight || VIDEO_HEIGHT;
   if (canvas.width !== displayWidth || canvas.height !== displayHeight) {
@@ -2191,6 +2266,7 @@ function maybeSendQoeReport() {
     session_id: state.session?.session_id,
     publisher_id: track?.namespace.publisher_id,
     track: state.selectedTrack,
+    first_frame_ms: state.firstFrameMs,
     receive_kbps: Number(state.derived.receiveKbps.toFixed(1)),
     decode_fps: Number(state.derived.decodeFps.toFixed(1)),
     paint_fps: Number(state.derived.paintFps.toFixed(1)),
@@ -2204,6 +2280,8 @@ function maybeSendQoeReport() {
     av_sync_corrections: state.avSyncCorrections,
     audio_jitter_underflow_frames: audioUnderflowFrames,
     audio_jitter_dropped_frames: audioDroppedFrames,
+    video_decode_gap_count: state.videoDecodeGapCount,
+    video_decode_max_gap_ms: state.videoDecodeMaxGapMs,
     decode_errors: state.decodeErrors,
     waiting_for_keyframe: state.waitingForKeyframe,
     relay_track_dropped_delta: relayPressure.trackDroppedDelta,
@@ -2443,6 +2521,12 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.useConfiguredVideoSettings = true;
   state.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
   state.videoProfileSince = performance.now();
+  state.videoProfileTransitionCount = 0;
+  state.healthyRecoverySince = undefined;
+  state.healthyRecoveryScore = 0;
+  state.lastVideoProfileChangeDrops = state.droppedObjects;
+  state.lastVideoProfileChangePlaybackGaps = state.videoDecodeGapCount;
+  state.lastVideoProfileChangeRemoteAdaptations = state.qoeAdaptationRequestsReceived;
   state.forceNextKeyframe = false;
   state.keyframeRequestsSent = 0;
   state.keyframeRequestsReceived = 0;
@@ -2460,6 +2544,9 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.datagramPreferredObjects = 0;
   state.datagramFallbackObjects = 0;
   state.streamSentObjects = 0;
+  state.videoDecodeGapCount = 0;
+  state.videoDecodeMaxGapMs = 0;
+  state.lastPaintedFrameAt = undefined;
   state.lastCongestionSummaryAt = undefined;
   state.congestionCandidateState = undefined;
   state.congestionCandidateSince = performance.now();
@@ -2530,12 +2617,22 @@ function updateCongestionState() {
     const candidateAgeMs = now - state.congestionCandidateSince;
     const previousRank = congestionRank(previous);
     const nextRank = congestionRank(next);
-    const promoteHoldMs = nextRank > previousRank ? 2_000 : 5_000;
-    if (candidateAgeMs >= promoteHoldMs) {
+    const promoteHoldMs = nextRank > previousRank ? 2_000 : 8_000;
+    const dwellMs = now - state.congestionStateSince;
+    const requiredHoldMs = nextRank < previousRank ? 15_000 : promoteHoldMs;
+    if (candidateAgeMs >= requiredHoldMs) {
       state.congestionState = next;
       state.congestionStateSince = now;
+      state.congestionTransitionCount += 1;
+      state.lastCongestionTransitionFrom = previous;
+      state.lastCongestionTransitionTo = next;
+      state.lastCongestionTransitionAt = now;
+      state.lastCongestionTransitionDwellMs = dwellMs;
       state.congestionCandidateState = undefined;
-      log(`拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)}`);
+      log(
+        `拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)} ` +
+          `(dwell=${Math.round(dwellMs)}ms, transitions=${state.congestionTransitionCount})`,
+      );
     }
   } else {
     state.congestionCandidateState = undefined;
@@ -2655,6 +2752,28 @@ function desiredProfileForCongestion(congestionState: CongestionState): VideoPro
   }
 }
 
+function updateHealthyRecoveryScore(now = performance.now()) {
+  const healthy =
+    state.congestionState === "normal" &&
+    state.writeP95Ms < GUARDED_WRITE_P95_MS * 0.6 &&
+    state.pendingObjects === 0 &&
+    (state.lastObjectAgeMs ?? 0) < GUARDED_OBJECT_AGE_MS * 0.5 &&
+    state.droppedObjects === state.lastVideoProfileChangeDrops &&
+    state.videoDecodeGapCount === state.lastVideoProfileChangePlaybackGaps &&
+    state.qoeAdaptationRequestsReceived === state.lastVideoProfileChangeRemoteAdaptations;
+
+  if (!healthy) {
+    state.healthyRecoverySince = undefined;
+    state.healthyRecoveryScore = 0;
+    return;
+  }
+
+  if (!state.healthyRecoverySince) {
+    state.healthyRecoverySince = now;
+  }
+  state.healthyRecoveryScore = Math.min(100, Math.floor((now - state.healthyRecoverySince) / 1_000));
+}
+
 function senderControllerDecision(input: SenderControllerInput): SenderControllerDecision {
   const profileTarget = desiredProfileForCongestion(state.congestionState);
   let dropReason: DropReason | undefined;
@@ -2686,6 +2805,7 @@ function maybeAdaptVideoProfile() {
     return;
   }
   const now = performance.now();
+  updateHealthyRecoveryScore(now);
   if (now - state.videoProfileSince < PROFILE_MIN_SWITCH_INTERVAL_MS) {
     return;
   }
@@ -2706,8 +2826,11 @@ function maybeAdaptVideoProfile() {
 
   const stateAgeMs = now - state.congestionStateSince;
   const isDowngrade = desiredIndex > currentIndex;
-  const holdMs = isDowngrade ? PROFILE_DOWNGRADE_HOLD_MS : PROFILE_UPGRADE_HOLD_MS;
+  const holdMs = isDowngrade ? PROFILE_DOWNGRADE_HOLD_MS : Math.max(PROFILE_UPGRADE_HOLD_MS, 45_000);
   if (stateAgeMs < holdMs) {
+    return;
+  }
+  if (!isDowngrade && state.healthyRecoveryScore < 45) {
     return;
   }
 
@@ -2722,15 +2845,27 @@ function maybeAdaptVideoProfile() {
 function applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
   try {
     const previousProfile = currentVideoProfile();
+    const now = performance.now();
     if (reason !== "initial") {
       state.videoEncoder?.reset();
     }
     state.videoEncoder?.configure(videoEncoderConfig(profile));
     state.videoProfile = profile.id;
     state.useConfiguredVideoSettings = false;
-    state.videoProfileSince = performance.now();
+    state.videoProfileSince = now;
     state.forceNextKeyframe = true;
+    state.healthyRecoverySince = undefined;
+    state.healthyRecoveryScore = 0;
+    state.lastVideoProfileChangeDrops = state.droppedObjects;
+    state.lastVideoProfileChangePlaybackGaps = state.videoDecodeGapCount;
+    state.lastVideoProfileChangeRemoteAdaptations = state.qoeAdaptationRequestsReceived;
     if (reason !== "initial") {
+      state.videoProfileTransitionCount += 1;
+      state.lastVideoProfileTransitionFrom = previousProfile.id;
+      state.lastVideoProfileTransitionTo = profile.id;
+      state.lastVideoProfileTransitionReason = reason;
+      state.lastVideoProfileTransitionAt = now;
+      state.lastVideoProfileTransitionDwellMs = now - state.congestionStateSince;
       log(
         `视频 profile ${reason === "downgrade" ? "降级" : "升级"}：${previousProfile.label} -> ${profile.label}`,
       );

@@ -321,6 +321,7 @@ struct SubscriberQoeReport {
     session_id: Option<String>,
     publisher_id: Option<String>,
     track: String,
+    first_frame_ms: Option<u64>,
     receive_kbps: f64,
     decode_fps: f64,
     paint_fps: f64,
@@ -334,6 +335,8 @@ struct SubscriberQoeReport {
     av_sync_corrections: Option<u64>,
     audio_jitter_underflow_frames: Option<u64>,
     audio_jitter_dropped_frames: Option<u64>,
+    video_decode_gap_count: Option<u64>,
+    video_decode_max_gap_ms: Option<u64>,
     decode_errors: u64,
     waiting_for_keyframe: bool,
     relay_track_dropped_delta: Option<u64>,
@@ -350,8 +353,25 @@ struct PublisherTelemetryReport {
     track: String,
     video_delta_transport_mode: String,
     congestion_state: String,
+    congestion_state_since_ms: Option<u64>,
+    congestion_transition_count: Option<u64>,
+    congestion_candidate_state: Option<String>,
+    congestion_candidate_age_ms: Option<u64>,
+    last_congestion_transition_from: Option<String>,
+    last_congestion_transition_to: Option<String>,
+    last_congestion_transition_dwell_ms: Option<u64>,
     video_profile: String,
     profile_age_ms: Option<u64>,
+    profile_transition_count: Option<u64>,
+    last_profile_transition_from: Option<String>,
+    last_profile_transition_to: Option<String>,
+    last_profile_transition_reason: Option<String>,
+    last_profile_transition_dwell_ms: Option<u64>,
+    healthy_recovery_score: Option<u64>,
+    healthy_recovery_age_ms: Option<u64>,
+    profile_window_dropped_objects: Option<u64>,
+    profile_window_playback_gaps: Option<u64>,
+    profile_window_remote_adaptations: Option<u64>,
     send_kbps: f64,
     pending_objects: usize,
     pending_bytes: usize,
@@ -370,10 +390,12 @@ struct PublisherTelemetryReport {
     drop_reason_writer_slow: u64,
     datagram_preferred_objects: u64,
     datagram_fallback_objects: u64,
+    datagram_fallback_ratio: Option<f64>,
     stream_sent_objects: u64,
     qoe_reports_sent: u64,
     qoe_reports_received: u64,
     qoe_adaptation_requests_received: u64,
+    first_frame_ms: Option<u64>,
     browser_rtt_ms: Option<f64>,
     browser_downlink_mbps: Option<f64>,
     media_transport_rtt_ms: Option<f64>,
@@ -407,6 +429,8 @@ struct AdaptationRequest {
     sample_count: usize,
     bad_sample_count: usize,
     severe_sample_count: usize,
+    max_score: u32,
+    avg_score: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -523,6 +547,7 @@ struct QoeSample {
     pressure: QoePressure,
     source: &'static str,
     reason: &'static str,
+    score: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -542,6 +567,8 @@ struct QoeSuggestion {
     sample_count: usize,
     bad_sample_count: usize,
     severe_sample_count: usize,
+    max_score: u32,
+    avg_score: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -549,6 +576,7 @@ struct PressureSignal {
     pressure: QoePressure,
     source: &'static str,
     reason: &'static str,
+    score: u32,
 }
 
 impl SessionRegistry {
@@ -1010,6 +1038,8 @@ async fn poll_relay_pressure(state: AppState) {
                     sample_count: suggestion.sample_count,
                     bad_sample_count: suggestion.bad_sample_count,
                     severe_sample_count: suggestion.severe_sample_count,
+                    max_score: suggestion.max_score,
+                    avg_score: suggestion.avg_score,
                 }
                 .to_json(),
             });
@@ -1630,6 +1660,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                                 session_id = report.session_id.as_deref().unwrap_or(""),
                                 publisher_id = report.publisher_id.as_deref().unwrap_or(""),
                                 track = %report.track,
+                                first_frame_ms = report.first_frame_ms.unwrap_or_default(),
                                 receive_kbps = report.receive_kbps,
                                 decode_fps = report.decode_fps,
                                 paint_fps = report.paint_fps,
@@ -1643,6 +1674,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                                 av_sync_corrections = report.av_sync_corrections.unwrap_or_default(),
                                 audio_jitter_underflow_frames = report.audio_jitter_underflow_frames.unwrap_or_default(),
                                 audio_jitter_dropped_frames = report.audio_jitter_dropped_frames.unwrap_or_default(),
+                                video_decode_gap_count = report.video_decode_gap_count.unwrap_or_default(),
+                                video_decode_max_gap_ms = report.video_decode_max_gap_ms.unwrap_or_default(),
                                 decode_errors = report.decode_errors,
                                 waiting_for_keyframe = report.waiting_for_keyframe,
                                 relay_track_dropped_delta = report.relay_track_dropped_delta.unwrap_or_default(),
@@ -1665,8 +1698,25 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                                 track = %telemetry.track,
                                 mode = %telemetry.video_delta_transport_mode,
                                 state = %telemetry.congestion_state,
+                                congestion_state_since_ms = telemetry.congestion_state_since_ms.unwrap_or_default(),
+                                congestion_transition_count = telemetry.congestion_transition_count.unwrap_or_default(),
+                                congestion_candidate_state = telemetry.congestion_candidate_state.as_deref().unwrap_or(""),
+                                congestion_candidate_age_ms = telemetry.congestion_candidate_age_ms.unwrap_or_default(),
+                                last_congestion_transition_from = telemetry.last_congestion_transition_from.as_deref().unwrap_or(""),
+                                last_congestion_transition_to = telemetry.last_congestion_transition_to.as_deref().unwrap_or(""),
+                                last_congestion_transition_dwell_ms = telemetry.last_congestion_transition_dwell_ms.unwrap_or_default(),
                                 profile = %telemetry.video_profile,
                                 profile_age_ms = telemetry.profile_age_ms.unwrap_or_default(),
+                                profile_transition_count = telemetry.profile_transition_count.unwrap_or_default(),
+                                last_profile_transition_from = telemetry.last_profile_transition_from.as_deref().unwrap_or(""),
+                                last_profile_transition_to = telemetry.last_profile_transition_to.as_deref().unwrap_or(""),
+                                last_profile_transition_reason = telemetry.last_profile_transition_reason.as_deref().unwrap_or(""),
+                                last_profile_transition_dwell_ms = telemetry.last_profile_transition_dwell_ms.unwrap_or_default(),
+                                healthy_recovery_score = telemetry.healthy_recovery_score.unwrap_or_default(),
+                                healthy_recovery_age_ms = telemetry.healthy_recovery_age_ms.unwrap_or_default(),
+                                profile_window_dropped_objects = telemetry.profile_window_dropped_objects.unwrap_or_default(),
+                                profile_window_playback_gaps = telemetry.profile_window_playback_gaps.unwrap_or_default(),
+                                profile_window_remote_adaptations = telemetry.profile_window_remote_adaptations.unwrap_or_default(),
                                 send_kbps = telemetry.send_kbps,
                                 pending_objects = telemetry.pending_objects,
                                 pending_bytes = telemetry.pending_bytes,
@@ -1685,10 +1735,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                                 drop_reason_writer_slow = telemetry.drop_reason_writer_slow,
                                 datagram_preferred_objects = telemetry.datagram_preferred_objects,
                                 datagram_fallback_objects = telemetry.datagram_fallback_objects,
+                                datagram_fallback_ratio = telemetry.datagram_fallback_ratio.unwrap_or_default(),
                                 stream_sent_objects = telemetry.stream_sent_objects,
                                 qoe_reports_sent = telemetry.qoe_reports_sent,
                                 qoe_reports_received = telemetry.qoe_reports_received,
                                 qoe_adaptation_requests_received = telemetry.qoe_adaptation_requests_received,
+                                first_frame_ms = telemetry.first_frame_ms.unwrap_or_default(),
                                 browser_rtt_ms = telemetry.browser_rtt_ms.unwrap_or_default(),
                                 browser_downlink_mbps = telemetry.browser_downlink_mbps.unwrap_or_default(),
                                 media_transport_rtt_ms = telemetry.media_transport_rtt_ms.unwrap_or_default(),
@@ -1993,6 +2045,8 @@ fn adaptation_request_for(
         sample_count = suggestion.sample_count,
         bad_sample_count = suggestion.bad_sample_count,
         severe_sample_count = suggestion.severe_sample_count,
+        max_score = suggestion.max_score,
+        avg_score = suggestion.avg_score,
         "publisher adaptation requested"
     );
     Some(AdaptationRequest {
@@ -2005,6 +2059,8 @@ fn adaptation_request_for(
         sample_count: suggestion.sample_count,
         bad_sample_count: suggestion.bad_sample_count,
         severe_sample_count: suggestion.severe_sample_count,
+        max_score: suggestion.max_score,
+        avg_score: suggestion.avg_score,
     })
 }
 
@@ -2090,7 +2146,7 @@ impl SignalingEnvelope {
 impl AdaptationRequest {
     fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
-            r#"{"type":"publisher.adaptation.request","publisher_id":"","track":"","target_state":"congested","source":"control","reason":"serialization_error","sample_count":0,"bad_sample_count":0,"severe_sample_count":0}"#
+            r#"{"type":"publisher.adaptation.request","publisher_id":"","track":"","target_state":"congested","source":"control","reason":"serialization_error","sample_count":0,"bad_sample_count":0,"severe_sample_count":0,"max_score":0,"avg_score":0}"#
                 .to_string()
         })
     }
@@ -2125,6 +2181,7 @@ impl QoeController {
                 pressure: signal.pressure,
                 source: signal.source,
                 reason: signal.reason,
+                score: signal.score,
             },
         );
         window
@@ -2152,21 +2209,30 @@ impl QoeController {
             .values()
             .filter(|sample| sample.pressure >= QoePressure::Congested)
             .count();
-        let bad_threshold = sample_count.div_ceil(2).max(1);
+        let max_score = window
+            .samples
+            .values()
+            .map(|sample| sample.score)
+            .max()
+            .unwrap_or_default();
+        let avg_score = average_qoe_score(&window.samples);
+        let bad_threshold = sample_count.div_ceil(2).max(2);
 
         let dominant_signal =
             dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
                 pressure: QoePressure::Congested,
                 source: "subscriber_qoe",
                 reason: "subscriber_qoe_aggregate",
+                score: 45,
             });
-        let (target_state, source, reason) = if severe_sample_count > 0 {
-            ("severe", dominant_signal.source, dominant_signal.reason)
-        } else if bad_sample_count >= bad_threshold {
-            ("congested", dominant_signal.source, dominant_signal.reason)
-        } else {
-            return None;
-        };
+        let (target_state, source, reason) =
+            if should_trigger_severe(window, sample_count, severe_sample_count) {
+                ("severe", dominant_signal.source, dominant_signal.reason)
+            } else if bad_sample_count >= bad_threshold {
+                ("congested", dominant_signal.source, dominant_signal.reason)
+            } else {
+                return None;
+            };
 
         window.last_adaptation_at = Some(now);
         Some(QoeSuggestion {
@@ -2179,6 +2245,8 @@ impl QoeController {
             sample_count,
             bad_sample_count,
             severe_sample_count,
+            max_score,
+            avg_score,
         })
     }
 
@@ -2203,6 +2271,7 @@ impl QoeController {
                 pressure,
                 source: "relay_pressure",
                 reason: relay_pressure_reason(pressure),
+                score: relay_pressure_score(pressure),
             },
         );
         window
@@ -2230,21 +2299,30 @@ impl QoeController {
             .values()
             .filter(|sample| sample.pressure >= QoePressure::Congested)
             .count();
-        let bad_threshold = sample_count.div_ceil(2).max(1);
+        let max_score = window
+            .samples
+            .values()
+            .map(|sample| sample.score)
+            .max()
+            .unwrap_or_default();
+        let avg_score = average_qoe_score(&window.samples);
+        let bad_threshold = sample_count.div_ceil(2).max(2);
 
         let dominant_signal =
             dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
                 pressure: QoePressure::Congested,
                 source: "relay_pressure",
                 reason: relay_pressure_reason(QoePressure::Congested),
+                score: relay_pressure_score(QoePressure::Congested),
             });
-        let (target_state, source, reason) = if severe_sample_count > 0 {
-            ("severe", dominant_signal.source, dominant_signal.reason)
-        } else if bad_sample_count >= bad_threshold {
-            ("congested", dominant_signal.source, dominant_signal.reason)
-        } else {
-            return None;
-        };
+        let (target_state, source, reason) =
+            if should_trigger_severe(window, sample_count, severe_sample_count) {
+                ("severe", dominant_signal.source, dominant_signal.reason)
+            } else if bad_sample_count >= bad_threshold {
+                ("congested", dominant_signal.source, dominant_signal.reason)
+            } else {
+                return None;
+            };
 
         window.last_adaptation_at = Some(now);
         Some(QoeSuggestion {
@@ -2257,8 +2335,31 @@ impl QoeController {
             sample_count,
             bad_sample_count,
             severe_sample_count,
+            max_score,
+            avg_score,
         })
     }
+}
+
+fn average_qoe_score(samples: &HashMap<String, QoeSample>) -> u32 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let total: u32 = samples.values().map(|sample| sample.score).sum();
+    total / samples.len() as u32
+}
+
+fn should_trigger_severe(
+    window: &TrackQoeWindow,
+    sample_count: usize,
+    severe_sample_count: usize,
+) -> bool {
+    let severe_threshold = sample_count.div_ceil(2).max(2);
+    let hard_severe = window.samples.values().any(|sample| {
+        sample.pressure == QoePressure::Severe
+            && matches!(sample.reason, "decode_errors" | "relay_queue_severe")
+    });
+    hard_severe || severe_sample_count >= severe_threshold
 }
 
 fn dominant_signal(
@@ -2277,6 +2378,7 @@ fn dominant_signal(
             pressure: sample.pressure,
             source: sample.source,
             reason: sample.reason,
+            score: sample.score,
         })
 }
 
@@ -2285,6 +2387,14 @@ fn relay_pressure_reason(pressure: QoePressure) -> &'static str {
         QoePressure::Severe => "relay_pressure_severe",
         QoePressure::Congested => "relay_pressure_congested",
         QoePressure::Normal => "relay_pressure_normal",
+    }
+}
+
+fn relay_pressure_score(pressure: QoePressure) -> u32 {
+    match pressure {
+        QoePressure::Severe => 90,
+        QoePressure::Congested => 55,
+        QoePressure::Normal => 0,
     }
 }
 
@@ -2306,7 +2416,7 @@ fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
     let relay_slow_strikes = report.relay_subscriber_slow_strikes.unwrap_or_default();
     let relay_track_dropped_delta = report.relay_track_dropped_delta.unwrap_or_default();
     let relay_track_slow_subscribers = report.relay_track_slow_subscribers.unwrap_or_default();
-    if report.waiting_for_keyframe {
+    if report.waiting_for_keyframe && report.decode_errors > 0 {
         return pressure_signal(
             QoePressure::Severe,
             "subscriber_qoe",
@@ -2345,6 +2455,15 @@ fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
             QoePressure::Severe,
             "subscriber_relay_queue",
             "relay_queue_severe",
+        );
+    }
+    if report.video_decode_gap_count.unwrap_or_default() >= 2
+        && report.video_decode_max_gap_ms.unwrap_or_default() >= 500
+    {
+        return pressure_signal(
+            QoePressure::Congested,
+            "subscriber_qoe",
+            "continuous_playback_gap",
         );
     }
     if report.paint_fps > 0.0 && report.paint_fps < 12.0 {
@@ -2412,6 +2531,30 @@ fn pressure_signal(
         pressure,
         source,
         reason,
+        score: pressure_score(pressure, reason),
+    }
+}
+
+fn pressure_score(pressure: QoePressure, reason: &str) -> u32 {
+    match pressure {
+        QoePressure::Normal => 0,
+        QoePressure::Congested => match reason {
+            "media_latency_congested" => 65,
+            "continuous_playback_gap" => 62,
+            "paint_fps_low" | "decode_fps_low" => 58,
+            "audio_playout_congested" | "audio_jitter_congested" => 55,
+            "relay_queue_congested" => 55,
+            "receive_bitrate_low" | "av_sync_congested" => 50,
+            _ => 45,
+        },
+        QoePressure::Severe => match reason {
+            "decode_errors" | "waiting_for_keyframe" => 100,
+            "relay_queue_severe" => 95,
+            "media_latency_severe" => 90,
+            "audio_playout_latency_severe" | "audio_jitter_underflow_severe" => 85,
+            "av_sync_severe" => 80,
+            _ => 75,
+        },
     }
 }
 
@@ -2431,6 +2574,7 @@ mod tests {
             session_id: Some(session_id.to_string()),
             publisher_id: Some("publisher-1".to_string()),
             track: track.to_string(),
+            first_frame_ms: None,
             receive_kbps: 1000.0,
             decode_fps: 30.0,
             paint_fps: 30.0,
@@ -2444,6 +2588,8 @@ mod tests {
             av_sync_corrections: None,
             audio_jitter_underflow_frames: None,
             audio_jitter_dropped_frames: None,
+            video_decode_gap_count: None,
+            video_decode_max_gap_ms: None,
             decode_errors: 0,
             waiting_for_keyframe: false,
             relay_track_dropped_delta: None,
@@ -2512,35 +2658,33 @@ mod tests {
     #[test]
     fn congested_majority_triggers_adaptation() {
         let mut controller = QoeController::default();
-        let mut healthy = report("subscriber-1", "camera/main/video");
-        healthy.paint_fps = 29.0;
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.paint_fps = 8.0;
         let mut congested = report("subscriber-2", "camera/main/video");
         congested.paint_fps = 8.0;
 
-        assert!(controller
-            .observe_report(room("live_123"), healthy)
-            .is_none());
+        assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
             .observe_report(room("live_123"), congested)
-            .expect("half of active subscribers are congested");
+            .expect("confirmed active subscribers are congested");
 
         assert_eq!(suggestion.target_state, "congested");
         assert_eq!(suggestion.source, "subscriber_qoe");
         assert_eq!(suggestion.reason, "paint_fps_low");
         assert_eq!(suggestion.sample_count, 2);
-        assert_eq!(suggestion.bad_sample_count, 1);
+        assert_eq!(suggestion.bad_sample_count, 2);
         assert_eq!(suggestion.severe_sample_count, 0);
     }
 
     #[test]
-    fn severe_sample_triggers_immediately() {
+    fn hard_decode_error_triggers_severe_immediately() {
         let mut controller = QoeController::default();
         let mut severe = report("subscriber-1", "camera/main/video");
         severe.decode_errors = 3;
 
         let suggestion = controller
             .observe_report(room("live_123"), severe)
-            .expect("severe sample should trigger immediately");
+            .expect("decode errors should trigger immediately");
 
         assert_eq!(suggestion.target_state, "severe");
         assert_eq!(suggestion.source, "subscriber_qoe");
@@ -2551,15 +2695,30 @@ mod tests {
     }
 
     #[test]
+    fn single_latency_severe_sample_does_not_trigger_immediately() {
+        let mut controller = QoeController::default();
+        let mut severe = report("subscriber-1", "camera/main/video");
+        severe.paint_latency_ms = Some(1_500);
+
+        assert!(controller
+            .observe_report(room("live_123"), severe)
+            .is_none());
+    }
+
+    #[test]
     fn stage_latency_is_compatible_with_legacy_latency_and_can_trigger_adaptation() {
         let mut controller = QoeController::default();
-        let mut report = report("subscriber-1", "camera/main/video");
-        report.latency_ms = None;
-        report.paint_latency_ms = Some(1_500);
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.latency_ms = None;
+        first.paint_latency_ms = Some(1_500);
+        let mut second = report("subscriber-2", "camera/main/video");
+        second.latency_ms = None;
+        second.paint_latency_ms = Some(1_500);
 
+        assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
-            .observe_report(room("live_123"), report)
-            .expect("stage latency should trigger severe adaptation");
+            .observe_report(room("live_123"), second)
+            .expect("confirmed stage latency should trigger severe adaptation");
 
         assert_eq!(suggestion.target_state, "severe");
     }
@@ -2567,12 +2726,15 @@ mod tests {
     #[test]
     fn audio_jitter_underflow_triggers_congested_adaptation() {
         let mut controller = QoeController::default();
-        let mut report = report("subscriber-1", "camera/main/video");
-        report.audio_jitter_underflow_frames = Some(960);
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.audio_jitter_underflow_frames = Some(960);
+        let mut second = report("subscriber-2", "camera/main/video");
+        second.audio_jitter_underflow_frames = Some(960);
 
+        assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
-            .observe_report(room("live_123"), report)
-            .expect("audio underflow should trigger adaptation");
+            .observe_report(room("live_123"), second)
+            .expect("confirmed audio underflow should trigger adaptation");
 
         assert_eq!(suggestion.target_state, "congested");
     }
@@ -2580,12 +2742,15 @@ mod tests {
     #[test]
     fn relay_queue_pressure_counts_as_congested() {
         let mut controller = QoeController::default();
-        let mut report = report("subscriber-1", "camera/main/video");
-        report.relay_subscriber_queued_objects = Some(16);
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.relay_subscriber_queued_objects = Some(16);
+        let mut second = report("subscriber-2", "camera/main/video");
+        second.relay_subscriber_queued_objects = Some(16);
 
+        assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
-            .observe_report(room("live_123"), report)
-            .expect("relay queue pressure should trigger congested adaptation");
+            .observe_report(room("live_123"), second)
+            .expect("confirmed relay queue pressure should trigger congested adaptation");
 
         assert_eq!(suggestion.target_state, "congested");
         assert_eq!(suggestion.source, "subscriber_relay_queue");
@@ -2683,11 +2848,14 @@ mod tests {
         first.latency_ms = Some(1400);
         let mut second = report("subscriber-2", "camera/main/video");
         second.latency_ms = Some(1400);
+        let mut third = report("subscriber-3", "camera/main/video");
+        third.latency_ms = Some(1400);
 
-        assert!(controller.observe_report(room("live_123"), first).is_some());
+        assert!(controller.observe_report(room("live_123"), first).is_none());
         assert!(controller
             .observe_report(room("live_123"), second)
-            .is_none());
+            .is_some());
+        assert!(controller.observe_report(room("live_123"), third).is_none());
     }
 
     #[test]
@@ -2695,15 +2863,24 @@ mod tests {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
         first.latency_ms = Some(1400);
-        let mut second = report("subscriber-2", "camera/main/video");
+        let mut first_confirm = report("subscriber-2", "camera/main/video");
+        first_confirm.latency_ms = Some(1400);
+        let mut second = report("subscriber-3", "camera/main/video");
         second.publisher_id = Some("publisher-2".to_string());
         second.latency_ms = Some(1400);
+        let mut second_confirm = report("subscriber-4", "camera/main/video");
+        second_confirm.publisher_id = Some("publisher-2".to_string());
+        second_confirm.latency_ms = Some(1400);
 
+        assert!(controller.observe_report(room("live_123"), first).is_none());
         let first_suggestion = controller
-            .observe_report(room("live_123"), first)
+            .observe_report(room("live_123"), first_confirm)
             .expect("first publisher should trigger");
-        let second_suggestion = controller
+        assert!(controller
             .observe_report(room("live_123"), second)
+            .is_none());
+        let second_suggestion = controller
+            .observe_report(room("live_123"), second_confirm)
             .expect("second publisher should have an independent window");
 
         assert_eq!(first_suggestion.publisher_id, "publisher-1");

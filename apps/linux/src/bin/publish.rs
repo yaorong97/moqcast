@@ -17,8 +17,9 @@ mod linux {
         ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
         ensure_supported_video_codec as sdk_ensure_supported_video_codec, media_object,
         normalize_codec_name, AudioPayloadConfig, NativeAudioProfile, NativeClient,
-        NativeClientConfig, NativePublisherSession, NativePublisherSessionConfig,
-        NativeVideoProfile,
+        NativeClientConfig, NativePublisherControlEvent, NativePublisherSession,
+        NativePublisherSessionConfig, NativeSenderControllerConfig, NativeVideoProfile,
+        VideoDeltaTransportMode,
     };
     use moqcast_core::{ObjectPriority, PayloadKind};
     use serde::Deserialize;
@@ -50,9 +51,36 @@ mod linux {
     #[derive(Debug, Deserialize)]
     struct PublishConfig {
         session: SessionConfig,
+        #[serde(default)]
+        transport: TransportConfig,
         video: VideoPublishConfig,
         #[serde(default)]
         audio: Option<AudioPublishConfig>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct TransportConfig {
+        #[serde(default)]
+        video_delta_mode: VideoDeltaTransportModeConfig,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum VideoDeltaTransportModeConfig {
+        #[default]
+        StreamFirst,
+        DatagramFirst,
+    }
+
+    impl From<VideoDeltaTransportModeConfig> for VideoDeltaTransportMode {
+        fn from(value: VideoDeltaTransportModeConfig) -> Self {
+            match value {
+                VideoDeltaTransportModeConfig::StreamFirst => VideoDeltaTransportMode::StreamFirst,
+                VideoDeltaTransportModeConfig::DatagramFirst => {
+                    VideoDeltaTransportMode::DatagramFirst
+                }
+            }
+        }
     }
 
     #[derive(Debug, Deserialize)]
@@ -272,12 +300,11 @@ mod linux {
                 _ = tokio::signal::ctrl_c() => {
                     return Ok(())
                 }
-                event = publisher_session.drain_signaling_once() => {
-                    if event?.is_none() {
+                event = publisher_session.next_control_event() => {
+                    let Some(event) = event? else {
                         return Err(anyhow!("signaling websocket closed"));
-                    }
-                    // Snapshot and control events are drained here. Keyframe and
-                    // adaptation handling follows when platform encoders gain a control channel.
+                    };
+                    handle_publisher_control_event(event);
                 }
                 frame = video_samples.recv() => {
                     match frame.ok_or_else(|| anyhow!("GStreamer video capture pipeline stopped"))? {
@@ -364,6 +391,35 @@ mod linux {
         }
     }
 
+    fn handle_publisher_control_event(event: NativePublisherControlEvent) {
+        match event {
+            NativePublisherControlEvent::KeyframeRequest(request) => {
+                println!(
+                    "publisher control keyframe_request publisher_id={} track={} reason={} requested_by={}",
+                    request.publisher_id.as_deref().unwrap_or(""),
+                    request.track,
+                    request.reason.as_deref().unwrap_or(""),
+                    request.requested_by.as_deref().unwrap_or("")
+                );
+            }
+            NativePublisherControlEvent::AdaptationRequest(request) => {
+                println!(
+                    "publisher control adaptation_request publisher_id={} track={} target_state={} source={} reason={} samples={}/{} severe={} score={}/{}",
+                    request.publisher_id,
+                    request.track,
+                    request.target_state.as_str(),
+                    request.source.as_deref().unwrap_or(""),
+                    request.reason,
+                    request.bad_sample_count,
+                    request.sample_count,
+                    request.severe_sample_count,
+                    request.max_score.unwrap_or_default(),
+                    request.avg_score.unwrap_or_default()
+                );
+            }
+        }
+    }
+
     fn publisher_session_config(config: &PublishConfig) -> Result<NativePublisherSessionConfig> {
         Ok(NativePublisherSessionConfig {
             tenant_id: config.session.tenant_id.clone(),
@@ -371,6 +427,9 @@ mod linux {
             user_id: config.session.user_id.clone(),
             video_profiles: vec![video_profile(config)],
             audio_profiles: audio_profiles(config)?,
+            sender_controller: NativeSenderControllerConfig {
+                video_delta_transport_mode: config.transport.video_delta_mode.into(),
+            },
         })
     }
 

@@ -5,6 +5,10 @@ room_id = "live_123"
 user_id = "linux_camera"
 insecure = false
 
+[transport]
+# Match Web Demo default. Set to "datagram_first" for controlled experiments.
+video_delta_mode = "stream_first"
+
 [video]
 track = "camera/main/video"
 

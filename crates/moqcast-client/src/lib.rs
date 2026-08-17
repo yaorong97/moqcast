@@ -25,6 +25,7 @@ use wtransport::{
 
 const RECEIVE_CHANNEL_CAPACITY: usize = 128;
 pub const MCA1_AUDIO_PAYLOAD_HEADER_LEN: usize = 8;
+const NATIVE_MAX_DATAGRAM_PAYLOAD_BYTES: usize = 1200;
 
 #[derive(Debug, Clone)]
 pub struct SessionRequest {
@@ -77,6 +78,134 @@ pub struct NativePublisherSessionConfig {
     pub user_id: String,
     pub video_profiles: Vec<NativeVideoProfile>,
     pub audio_profiles: Vec<NativeAudioProfile>,
+    pub sender_controller: NativeSenderControllerConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoDeltaTransportMode {
+    #[default]
+    StreamFirst,
+    DatagramFirst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSenderControllerConfig {
+    pub video_delta_transport_mode: VideoDeltaTransportMode,
+}
+
+impl Default for NativeSenderControllerConfig {
+    fn default() -> Self {
+        Self {
+            video_delta_transport_mode: VideoDeltaTransportMode::StreamFirst,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSenderControllerDecision {
+    pub prefer_datagram: bool,
+    pub fallback_to_stream: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSenderController {
+    config: NativeSenderControllerConfig,
+}
+
+impl NativeSenderController {
+    pub fn new(config: NativeSenderControllerConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn decide(
+        &self,
+        priority: ObjectPriority,
+        payload_kind: PayloadKind,
+        payload_bytes: usize,
+        max_datagram_size: usize,
+    ) -> NativeSenderControllerDecision {
+        let prefer_datagram = payload_kind == PayloadKind::EncodedAudioBatch
+            || (priority == ObjectPriority::VideoDelta
+                && self.config.video_delta_transport_mode
+                    == VideoDeltaTransportMode::DatagramFirst);
+        NativeSenderControllerDecision {
+            prefer_datagram,
+            fallback_to_stream: prefer_datagram && payload_bytes > max_datagram_size,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeCongestionState {
+    Normal,
+    Guarded,
+    Congested,
+    Severe,
+}
+
+impl NativeCongestionState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Guarded => "guarded",
+            Self::Congested => "congested",
+            Self::Severe => "severe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub struct NativeKeyframeRequest {
+    pub publisher_id: Option<String>,
+    pub track: String,
+    pub reason: Option<String>,
+    pub requested_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub struct NativeAdaptationRequest {
+    pub publisher_id: String,
+    pub track: String,
+    pub target_state: NativeCongestionState,
+    pub source: Option<String>,
+    pub reason: String,
+    pub sample_count: usize,
+    pub bad_sample_count: usize,
+    pub severe_sample_count: usize,
+    pub max_score: Option<u32>,
+    pub avg_score: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativePublisherControlEvent {
+    KeyframeRequest(NativeKeyframeRequest),
+    AdaptationRequest(NativeAdaptationRequest),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum PublisherControlEventWire {
+    #[serde(rename = "video.keyframe.request")]
+    KeyframeRequest(NativeKeyframeRequest),
+    #[serde(rename = "publisher.adaptation.request")]
+    AdaptationRequest(NativeAdaptationRequest),
+    #[serde(other)]
+    Other,
+}
+
+pub fn parse_publisher_control_event(text: &str) -> Result<Option<NativePublisherControlEvent>> {
+    match serde_json::from_str::<PublisherControlEventWire>(text)
+        .context("parse signaling publisher control event")?
+    {
+        PublisherControlEventWire::KeyframeRequest(event) => {
+            Ok(Some(NativePublisherControlEvent::KeyframeRequest(event)))
+        }
+        PublisherControlEventWire::AdaptationRequest(event) => {
+            Ok(Some(NativePublisherControlEvent::AdaptationRequest(event)))
+        }
+        PublisherControlEventWire::Other => Ok(None),
+    }
 }
 
 pub struct NativePublisherSession {
@@ -337,6 +466,7 @@ impl NativeClient {
         &self,
         config: NativePublisherSessionConfig,
     ) -> Result<NativePublisherSession> {
+        let sender_controller = NativeSenderController::new(config.sender_controller);
         let session = self
             .create_session(SessionRequest {
                 role: SessionRole::Publisher,
@@ -362,7 +492,9 @@ impl NativeClient {
                 );
             }
         }
-        let publisher = self.connect_publisher(&session).await?;
+        let publisher = self
+            .connect_publisher_with_controller(&session, sender_controller)
+            .await?;
         let mut signaling = self.connect_signaling(&session).await?;
         let tracks = track_catalog_entries(
             &session.namespace,
@@ -380,10 +512,22 @@ impl NativeClient {
     }
 
     pub async fn connect_publisher(&self, session: &CreateSessionResponse) -> Result<Publisher> {
+        self.connect_publisher_with_controller(
+            session,
+            NativeSenderController::new(NativeSenderControllerConfig::default()),
+        )
+        .await
+    }
+
+    pub async fn connect_publisher_with_controller(
+        &self,
+        session: &CreateSessionResponse,
+        controller: NativeSenderController,
+    ) -> Result<Publisher> {
         ensure_supported_media_protocol(session)?;
         self.connect(session, false)
             .await?
-            .into_publisher(session.namespace.clone())
+            .into_publisher(session.namespace.clone(), controller)
             .await
     }
 
@@ -538,6 +682,17 @@ impl NativePublisherSession {
         self.signaling.next_text().await
     }
 
+    pub async fn next_control_event(&mut self) -> Result<Option<NativePublisherControlEvent>> {
+        loop {
+            let Some(text) = self.signaling.next_text().await? else {
+                return Ok(None);
+            };
+            if let Some(event) = parse_publisher_control_event(&text)? {
+                return Ok(Some(event));
+            }
+        }
+    }
+
     pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
         self.publisher.send(object).await
     }
@@ -673,11 +828,16 @@ struct NativeConnection {
 }
 
 impl NativeConnection {
-    async fn into_publisher(self, namespace: Namespace) -> Result<Publisher> {
+    async fn into_publisher(
+        self,
+        namespace: Namespace,
+        controller: NativeSenderController,
+    ) -> Result<Publisher> {
         Ok(Publisher {
             connection: self.connection,
             endpoint: self.endpoint,
             namespace,
+            controller,
             aliases: std::collections::HashMap::new(),
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
@@ -735,6 +895,7 @@ pub struct Publisher {
     connection: Connection,
     endpoint: Endpoint<EndpointClient>,
     namespace: Namespace,
+    controller: NativeSenderController,
     aliases: std::collections::HashMap<TrackName, u64>,
     request_ids: moqt::RequestIdAllocator,
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
@@ -753,7 +914,13 @@ impl Publisher {
             self.aliases.insert(track.clone(), alias);
             alias
         };
-        if object.header.priority == ObjectPriority::VideoDelta {
+        let decision = self.controller.decide(
+            object.header.priority,
+            object.header.payload_kind,
+            object.payload.len(),
+            NATIVE_MAX_DATAGRAM_PAYLOAD_BYTES,
+        );
+        if decision.prefer_datagram && !decision.fallback_to_stream {
             self.connection
                 .send_datagram(moqt::encode_object_datagram(
                     &object.to_object_datagram(alias)?,
@@ -1224,5 +1391,138 @@ mod tests {
             }
         );
         assert_eq!(decoded.packet, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn native_sender_controller_defaults_video_delta_to_stream_first() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+
+        let decision = controller.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+        );
+
+        assert!(!decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_can_enable_datagram_first_for_video_delta() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let decision = controller.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+        );
+
+        assert!(decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_falls_back_when_datagram_is_too_large() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let decision = controller.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            2000,
+            1200,
+        );
+
+        assert!(decision.prefer_datagram);
+        assert!(decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_prefers_datagram_for_audio_batches() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+
+        let decision = controller.decide(
+            ObjectPriority::Audio,
+            PayloadKind::EncodedAudioBatch,
+            200,
+            1200,
+        );
+
+        assert!(decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_keeps_keyframes_on_stream() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let decision = controller.decide(
+            ObjectPriority::VideoKeyframe,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+        );
+
+        assert!(!decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn parses_publisher_adaptation_request_control_event() {
+        let event = parse_publisher_control_event(
+            r#"{"type":"publisher.adaptation.request","publisher_id":"camera-01","track":"camera/main/video","target_state":"congested","source":"subscriber_qoe","reason":"subscriber_qoe_aggregate_congested","sample_count":3,"bad_sample_count":2,"severe_sample_count":0,"max_score":62,"avg_score":48}"#,
+        )
+        .expect("parse control event")
+        .expect("known control event");
+
+        assert_eq!(
+            event,
+            NativePublisherControlEvent::AdaptationRequest(NativeAdaptationRequest {
+                publisher_id: "camera-01".to_string(),
+                track: "camera/main/video".to_string(),
+                target_state: NativeCongestionState::Congested,
+                source: Some("subscriber_qoe".to_string()),
+                reason: "subscriber_qoe_aggregate_congested".to_string(),
+                sample_count: 3,
+                bad_sample_count: 2,
+                severe_sample_count: 0,
+                max_score: Some(62),
+                avg_score: Some(48),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_keyframe_request_control_event() {
+        let event = parse_publisher_control_event(
+            r#"{"type":"video.keyframe.request","publisher_id":"camera-01","track":"camera/main/video","reason":"decoder_error","requested_by":"viewer-01"}"#,
+        )
+        .expect("parse control event")
+        .expect("known control event");
+
+        assert_eq!(
+            event,
+            NativePublisherControlEvent::KeyframeRequest(NativeKeyframeRequest {
+                publisher_id: Some("camera-01".to_string()),
+                track: "camera/main/video".to_string(),
+                reason: Some("decoder_error".to_string()),
+                requested_by: Some("viewer-01".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_non_control_signaling_events() {
+        let event = parse_publisher_control_event(r#"{"type":"room.snapshot","tracks":[]}"#)
+            .expect("parse non-control event");
+
+        assert_eq!(event, None);
     }
 }

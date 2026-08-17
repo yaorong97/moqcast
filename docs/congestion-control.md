@@ -53,6 +53,7 @@
 | 文件 | 已落地内容 |
 |---|---|
 | [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts) | 发布端拥塞指标、状态机、delta 丢弃、动态视频 profile、Relay stats 明细展示、关键帧请求 |
+| [crates/moqcast-client/src/lib.rs](../crates/moqcast-client/src/lib.rs) | native SDK sender controller，统一 stream-first / datagram-first 发送决策和 datagram 过大回退语义 |
 | [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、聚合和明细 stats API、datagram/stream fanout 统计 |
 | [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs) | 房间级 WebSocket 广播，原子持久 room/track catalog，定向转发关键帧请求，按 room/publisher/track 聚合 Subscriber QoE 并定向生成 adaptation request |
 | [crates/moqcast-relay/src/lib.rs](../crates/moqcast-relay/src/lib.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
@@ -262,7 +263,8 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - QoE 字段包含 receive bitrate、decode FPS、paint FPS、latency、decode errors、waiting for keyframe。
 - QoE 字段额外包含当前 track 的 Relay delta 丢弃、slow subscriber，以及当前 subscriber 队列 objects/bytes/slow strikes 摘要。
 - Signaling 服务端按 room/publisher/track 保留最近 8s QoE 样本。
-- 严重问题样本会立即触发 `publisher.adaptation.request`；普通拥塞需要达到当前活跃观看者的一半。
+- 硬故障 severe（如连续解码错误、Relay 队列 severe）会立即触发 `publisher.adaptation.request`；普通 severe 需要两条以上样本或多数确认，普通拥塞需要达到当前活跃观看者的一半且至少两条样本。
+- 每条 QoE/Relay pressure 样本会生成 pressure score：healthy 为 0，congested 大致 40-69，severe 大致 70-100；`publisher.adaptation.request` 会携带 `max_score` 和 `avg_score`，用于日志分析和后续调参。
 - 触发条件包含高延迟、低绘制 FPS、低解码 FPS、接收码率过低、持续等待关键帧、解码错误或 Relay 队列压力。
 - 每个 room/publisher/track 的 QoE 建议最小触发间隔 6s，避免连续降级。
 - Signaling 服务端将 `publisher.adaptation.request` 定向给目标 Publisher。
@@ -300,8 +302,8 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 进行中：
 
 - Web Demo 默认视频 delta 走可靠 stream-first，可通过配置开启 datagram-first 实验。
-- native client 当前视频 delta 优先走 WebTransport datagram。
-- 视频关键帧继续走可靠 stream；Web Demo 音频 batch 当前可走 datagram，native 端按各自发送策略实现。
+- native SDK 当前默认与 Web Demo 对齐为 stream-first；Linux publisher 可通过 `[transport] video_delta_mode = "datagram_first"` 开启对照实验。
+- 视频关键帧继续走可靠 stream；音频 batch 优先走 datagram，native 端由 `moqcast-client` 的 `NativeSenderController` 统一决策。
 - datagram 不可用或过大时会回退到可靠 stream。
 - 观看端已接入 datagram 接收循环。
 - Signaling 已把 Relay datagram 下发失败率和 stream 回退比纳入 Relay pressure 判断：失败率 >= 10% 触发 Congested，>= 25% 触发 Severe；datagram 上行存在但下发 stream 占比 >= 50% 时触发 Congested。
@@ -332,7 +334,13 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - 当前 QoE 已由 Signaling 服务端按 room/publisher/track 做 MVP 内存聚合，`publisher.adaptation.request` 已定向给目标 Publisher。
 - 当前 Relay 队列压力已经可以通过控制面轮询聚合成标准化 adaptation request。
 - Signaling 已接入 session 鉴权 token，并支持通过 `MOQCAST_REGISTRY_PATH` 原子持久并恢复 room registry 的 JSON 快照（仅 room/track catalog）。
-- 发布端只做保守降级，QoE 恢复后的升级仍依赖本地稳定状态。
+- 发布端只做保守降级，QoE 恢复后的升级依赖本地 healthy recovery score：要求 normal、write p95/queue/object age 健康，且 profile 窗口内没有新增 drop、连续播放 gap 或远端 adaptation。
+
+SDK 分层评估：
+
+- 已收到 SDK 层：object 语义驱动的发送决策，例如音频 datagram 优先、视频关键帧可靠 stream、视频 delta stream-first/datagram-first、datagram 过大回退。
+- 已收到 SDK 层：Publisher 控制事件解析。`moqcast-client` 会把 signaling JSON 解析成 typed `video.keyframe.request` 和 `publisher.adaptation.request`，native shell 不再需要重复解析控制面字符串。
+- 暂不适合直接收到 SDK 层：动态编码器 profile 切换、关键帧强制、平台采集/编码器重配。这些依赖 WebCodecs 或 GStreamer 等平台能力，SDK 只暴露控制事件和 controller 决策，再由平台 shell 映射到具体 encoder。
 
 还要继续补：
 
@@ -365,6 +373,21 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - 在浏览器指标限制下，用应用层 QoE 做近似控制。
 - 原生端可补更完整的 QUIC/网络指标。
 - 需要 repair 时再评估 FEC/NACK。
+
+### 6. 还能继续优化什么
+
+可以继续，但优先级应放在语义和观测，不是马上上完整新算法：
+
+- 把 `guarded` / `congested` / `severe` 的进入和恢复阈值固定下来，保持 enter fast / exit slow。
+- 给每次状态迁移记录 dwell time、transition count 和最近一次迁移来源，避免只看当前值。
+- 服务端 adaptation 已收紧为硬故障立即触发，普通 severe/congested 需要确认，减少单个坏样本带来的抖动。
+- 服务端已补 pressure score，日志里可以同时看 reason、max score、avg score，后续可逐步从硬阈值过渡到评分触发。
+- 发布端已补 healthy recovery score，升级必须满足连续健康窗口，避免刚恢复就升档再掉回去。
+- 把 `stream-first` / `datagram-first` 持续做成对照实验，统一看首帧、连续播放 gap、fallback 比例和恢复时间。
+- 继续以 `signaling.log` 为主分析源，必要时补 `relay.log`；分析脚本要直接输出可贴进压测记录的结论。
+- 只有在公网样本证明 datagram 明显优于 stream 后，再考虑 FEC / NACK / repair 这类更重的恢复机制。
+
+现在这条线还能继续优化，而且最值得做的不是马上换算法，而是继续收紧控制语义、增加恢复观测和跑对照实验。只要这些指标能从 `signaling.log` 里稳定读出来，后面的调参就会快很多。
 
 ## 建议下一步
 

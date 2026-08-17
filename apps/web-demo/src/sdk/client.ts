@@ -72,6 +72,7 @@ export type SignalingEvent<CongestionState extends string = string> =
       session_id?: string;
       publisher_id?: string;
       track: string;
+      first_frame_ms?: number;
       receive_kbps: number;
       decode_fps: number;
       paint_fps: number;
@@ -85,6 +86,8 @@ export type SignalingEvent<CongestionState extends string = string> =
       av_sync_corrections?: number;
       audio_jitter_underflow_frames?: number;
       audio_jitter_dropped_frames?: number;
+      video_decode_gap_count?: number;
+      video_decode_max_gap_ms?: number;
       decode_errors: number;
       waiting_for_keyframe: boolean;
       relay_track_dropped_delta?: number;
@@ -103,6 +106,8 @@ export type SignalingEvent<CongestionState extends string = string> =
       sample_count: number;
       bad_sample_count: number;
       severe_sample_count: number;
+      max_score?: number;
+      avg_score?: number;
     };
 
 export type PublisherTelemetryReport = {
@@ -112,8 +117,26 @@ export type PublisherTelemetryReport = {
   track: string;
   video_delta_transport_mode: string;
   congestion_state: string;
+  first_frame_ms?: number;
+  congestion_state_since_ms?: number;
+  congestion_transition_count?: number;
+  congestion_candidate_state?: string;
+  congestion_candidate_age_ms?: number;
+  last_congestion_transition_from?: string;
+  last_congestion_transition_to?: string;
+  last_congestion_transition_dwell_ms?: number;
   video_profile: string;
   profile_age_ms?: number;
+  profile_transition_count?: number;
+  last_profile_transition_from?: string;
+  last_profile_transition_to?: string;
+  last_profile_transition_reason?: string;
+  last_profile_transition_dwell_ms?: number;
+  healthy_recovery_score?: number;
+  healthy_recovery_age_ms?: number;
+  profile_window_dropped_objects?: number;
+  profile_window_playback_gaps?: number;
+  profile_window_remote_adaptations?: number;
   send_kbps: number;
   pending_objects: number;
   pending_bytes: number;
@@ -132,6 +155,7 @@ export type PublisherTelemetryReport = {
   drop_reason_writer_slow: number;
   datagram_preferred_objects: number;
   datagram_fallback_objects: number;
+  datagram_fallback_ratio?: number;
   stream_sent_objects: number;
   qoe_reports_sent: number;
   qoe_reports_received: number;
