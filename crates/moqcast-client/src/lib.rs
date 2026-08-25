@@ -8,13 +8,15 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use moqcast_core::{
     AudioCodecCapability, ClientCapabilities, CreateSessionRequest, CreateSessionResponse,
-    MediaObjectHeader, MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, RoomId,
-    SessionRole, TrackName, UserId, VideoCodecCapability, CURRENT_MEDIA_PROTOCOL,
-    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+    MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
+    MediaCongestionTracker, MediaObjectHeader, MediaObjectTiming, MediaTransportSignals, Namespace,
+    ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName, UserId, VideoCodecCapability,
+    CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
 use moqcast_transport::{moqt, MediaObject};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
     tungstenite::protocol::Message as WebSocketMessage, MaybeTlsStream, WebSocketStream,
@@ -26,6 +28,37 @@ use wtransport::{
 const RECEIVE_CHANNEL_CAPACITY: usize = 128;
 pub const MCA1_AUDIO_PAYLOAD_HEADER_LEN: usize = 8;
 const NATIVE_MAX_DATAGRAM_PAYLOAD_BYTES: usize = 1200;
+
+fn object_age_ms(capture_timestamp_us: u64) -> u64 {
+    if capture_timestamp_us == 0 {
+        return 0;
+    }
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(capture_timestamp_us);
+    now_us.saturating_sub(capture_timestamp_us) / 1_000
+}
+
+fn packet_loss_per_mille(previous: Option<(u64, u64)>, sent: u64, lost: u64) -> Option<u16> {
+    previous.and_then(|(previous_sent, previous_lost)| {
+        let sent_delta = sent.saturating_sub(previous_sent);
+        let lost_delta = lost.saturating_sub(previous_lost);
+        (sent_delta > 0).then(|| (lost_delta.saturating_mul(1_000) / sent_delta).min(1_000) as u16)
+    })
+}
+
+fn percentile_ms(values: &[u64], quantile: f64) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let index = ((sorted.len() as f64 * quantile).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[index]
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionRequest {
@@ -105,16 +138,27 @@ impl Default for NativeSenderControllerConfig {
 pub struct NativeSenderControllerDecision {
     pub prefer_datagram: bool,
     pub fallback_to_stream: bool,
+    pub congestion: MediaCongestionDecision,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeSenderController {
     config: NativeSenderControllerConfig,
+    policy: MediaCongestionPolicy,
 }
 
 impl NativeSenderController {
     pub fn new(config: NativeSenderControllerConfig) -> Self {
-        Self { config }
+        Self::with_policy(config, MediaCongestionPolicy::default())
+    }
+
+    /// Uses the policy negotiated by Signaling so native applications do not
+    /// copy media congestion thresholds into every platform shell.
+    pub fn with_policy(
+        config: NativeSenderControllerConfig,
+        policy: MediaCongestionPolicy,
+    ) -> Self {
+        Self { config, policy }
     }
 
     pub fn decide(
@@ -124,6 +168,28 @@ impl NativeSenderController {
         payload_bytes: usize,
         max_datagram_size: usize,
     ) -> NativeSenderControllerDecision {
+        self.decide_with_congestion(
+            priority,
+            payload_kind,
+            payload_bytes,
+            max_datagram_size,
+            MediaCongestionSignals {
+                write_p95_ms: 0,
+                pending_objects: 0,
+                oldest_object_age_ms: 0,
+            },
+        )
+    }
+
+    pub fn decide_with_congestion(
+        &self,
+        priority: ObjectPriority,
+        payload_kind: PayloadKind,
+        payload_bytes: usize,
+        max_datagram_size: usize,
+        signals: MediaCongestionSignals,
+    ) -> NativeSenderControllerDecision {
+        let congestion = self.policy.decide(signals);
         let prefer_datagram = payload_kind == PayloadKind::EncodedAudioBatch
             || (priority == ObjectPriority::VideoDelta
                 && self.config.video_delta_transport_mode
@@ -131,29 +197,58 @@ impl NativeSenderController {
         NativeSenderControllerDecision {
             prefer_datagram,
             fallback_to_stream: prefer_datagram && payload_bytes > max_datagram_size,
+            congestion,
+        }
+    }
+
+    pub fn congestion_decision(&self, signals: MediaCongestionSignals) -> MediaCongestionDecision {
+        self.policy.decide(signals)
+    }
+
+    pub fn congestion_decision_with_transport(
+        &self,
+        signals: MediaCongestionSignals,
+        transport: MediaTransportSignals,
+    ) -> MediaCongestionDecision {
+        self.policy.decide_with_transport(signals, transport)
+    }
+
+    pub fn policy(&self) -> MediaCongestionPolicy {
+        self.policy
+    }
+
+    pub fn observe_congestion(
+        &self,
+        tracker: &mut MediaCongestionTracker,
+        now_ms: u64,
+        signals: MediaCongestionSignals,
+        transport: MediaTransportSignals,
+    ) -> moqcast_core::MediaCongestionUpdate {
+        tracker.observe(&self.policy, now_ms, signals, transport)
+    }
+
+    fn decide_with_media_decision(
+        &self,
+        priority: ObjectPriority,
+        payload_kind: PayloadKind,
+        payload_bytes: usize,
+        max_datagram_size: usize,
+        congestion: MediaCongestionDecision,
+    ) -> NativeSenderControllerDecision {
+        let prefer_datagram = payload_kind == PayloadKind::EncodedAudioBatch
+            || (priority == ObjectPriority::VideoDelta
+                && self.config.video_delta_transport_mode
+                    == VideoDeltaTransportMode::DatagramFirst);
+        NativeSenderControllerDecision {
+            prefer_datagram,
+            fallback_to_stream: prefer_datagram && payload_bytes > max_datagram_size,
+            congestion,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeCongestionState {
-    Normal,
-    Guarded,
-    Congested,
-    Severe,
-}
-
-impl NativeCongestionState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Guarded => "guarded",
-            Self::Congested => "congested",
-            Self::Severe => "severe",
-        }
-    }
-}
+pub type NativeCongestionState = MediaCongestionState;
+pub type NativeCongestionTracker = MediaCongestionTracker;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct NativeKeyframeRequest {
@@ -466,7 +561,6 @@ impl NativeClient {
         &self,
         config: NativePublisherSessionConfig,
     ) -> Result<NativePublisherSession> {
-        let sender_controller = NativeSenderController::new(config.sender_controller);
         let session = self
             .create_session(SessionRequest {
                 role: SessionRole::Publisher,
@@ -480,6 +574,10 @@ impl NativeClient {
                 ),
             })
             .await?;
+        let sender_controller = NativeSenderController::with_policy(
+            config.sender_controller,
+            session.congestion_policy,
+        );
         for profile in &config.video_profiles {
             if !video_profile_is_allowed(&session, &profile.codec_capability()) {
                 anyhow::bail!(
@@ -514,7 +612,10 @@ impl NativeClient {
     pub async fn connect_publisher(&self, session: &CreateSessionResponse) -> Result<Publisher> {
         self.connect_publisher_with_controller(
             session,
-            NativeSenderController::new(NativeSenderControllerConfig::default()),
+            NativeSenderController::with_policy(
+                NativeSenderControllerConfig::default(),
+                session.congestion_policy,
+            ),
         )
         .await
     }
@@ -697,6 +798,21 @@ impl NativePublisherSession {
         self.publisher.send(object).await
     }
 
+    pub fn congestion_decision(&self) -> MediaCongestionDecision {
+        self.publisher.congestion_decision()
+    }
+
+    pub fn congestion_decision_for_state(
+        &self,
+        state: MediaCongestionState,
+    ) -> MediaCongestionDecision {
+        self.publisher.congestion_decision_for_state(state)
+    }
+
+    pub fn congestion_policy(&self) -> MediaCongestionPolicy {
+        self.publisher.congestion_policy()
+    }
+
     pub async fn finish(mut self) -> Result<()> {
         let publish_result = self.publisher.finish().await;
         let unannounce_result = self.unannounce_tracks().await;
@@ -842,6 +958,10 @@ impl NativeConnection {
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
             data_stream_counts: std::collections::HashMap::new(),
+            congestion_tracker: MediaCongestionTracker::new(0),
+            congestion_clock: Instant::now(),
+            transport_baseline: None,
+            write_samples_ms: Vec::new(),
             _control_streams: self.control_streams,
         })
     }
@@ -900,10 +1020,52 @@ pub struct Publisher {
     request_ids: moqt::RequestIdAllocator,
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
     data_stream_counts: std::collections::HashMap<TrackName, u64>,
+    congestion_tracker: MediaCongestionTracker,
+    congestion_clock: Instant,
+    transport_baseline: Option<(u64, u64)>,
+    write_samples_ms: Vec<u64>,
     _control_streams: MoqtControlStreams,
 }
 
 impl Publisher {
+    /// Returns the latest QUIC path signals available from wtransport/quinn.
+    /// Loss is calculated over the interval since the previous sample. PTO is
+    /// not exposed by the current dependency and therefore remains zero.
+    pub fn transport_signals(&mut self) -> MediaTransportSignals {
+        let stats = self.connection.quic_connection().stats();
+        let sent = stats.path.sent_packets;
+        let lost = stats.path.lost_packets;
+        let packet_loss_per_mille = packet_loss_per_mille(self.transport_baseline, sent, lost);
+        self.transport_baseline = Some((sent, lost));
+        MediaTransportSignals {
+            smoothed_rtt_ms: Some(stats.path.rtt.as_millis() as u64),
+            packet_loss_per_mille,
+            estimated_send_rate_kbps: None,
+            pto_count: 0,
+        }
+    }
+
+    pub fn congestion_state(&self) -> MediaCongestionState {
+        self.congestion_tracker.state()
+    }
+
+    pub fn congestion_decision(&self) -> MediaCongestionDecision {
+        self.controller
+            .policy()
+            .decision_for_state(self.congestion_tracker.state())
+    }
+
+    pub fn congestion_decision_for_state(
+        &self,
+        state: MediaCongestionState,
+    ) -> MediaCongestionDecision {
+        self.controller.policy().decision_for_state(state)
+    }
+
+    pub fn congestion_policy(&self) -> MediaCongestionPolicy {
+        self.controller.policy()
+    }
+
     pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
         let track = object.header.track.clone();
         let alias = if let Some(alias) = self.aliases.get(&track) {
@@ -914,20 +1076,45 @@ impl Publisher {
             self.aliases.insert(track.clone(), alias);
             alias
         };
-        let decision = self.controller.decide(
+        let transport_signals = self.transport_signals();
+        let update = self.controller.observe_congestion(
+            &mut self.congestion_tracker,
+            self.congestion_clock.elapsed().as_millis() as u64,
+            MediaCongestionSignals {
+                write_p95_ms: percentile_ms(&self.write_samples_ms, 0.95),
+                pending_objects: 0,
+                oldest_object_age_ms: object_age_ms(object.header.timing.capture_timestamp_us),
+            },
+            transport_signals,
+        );
+        if object.header.priority == ObjectPriority::VideoDelta
+            && update
+                .decision
+                .video_delta_max_age_ms
+                .is_some_and(|max_age_ms| {
+                    object_age_ms(object.header.timing.capture_timestamp_us) >= max_age_ms
+                })
+        {
+            return Ok(());
+        }
+        let decision = self.controller.decide_with_media_decision(
             object.header.priority,
             object.header.payload_kind,
             object.payload.len(),
             NATIVE_MAX_DATAGRAM_PAYLOAD_BYTES,
+            update.decision,
         );
         if decision.prefer_datagram && !decision.fallback_to_stream {
+            let started = Instant::now();
             self.connection
                 .send_datagram(moqt::encode_object_datagram(
                     &object.to_object_datagram(alias)?,
                 )?)
                 .context("send MOQT object datagram")?;
+            self.record_write_sample(started.elapsed());
             return Ok(());
         }
+        let started = Instant::now();
         let bytes = moqt::encode_subgroup(&object.to_subgroup(alias)?)?;
         let mut stream = self.connection.open_uni().await?.await?;
         stream
@@ -939,7 +1126,16 @@ impl Publisher {
             .await
             .context("finish MOQT subgroup stream")?;
         *self.data_stream_counts.entry(track).or_default() += 1;
+        self.record_write_sample(started.elapsed());
         Ok(())
+    }
+
+    fn record_write_sample(&mut self, elapsed: std::time::Duration) {
+        self.write_samples_ms.push(elapsed.as_millis() as u64);
+        const WRITE_SAMPLE_WINDOW: usize = 64;
+        if self.write_samples_ms.len() > WRITE_SAMPLE_WINDOW {
+            self.write_samples_ms.remove(0);
+        }
     }
 
     async fn publish_track(&mut self, track: TrackName, alias: u64) -> Result<()> {
@@ -1189,6 +1385,13 @@ pub fn video_profile_is_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_packet_loss_signal_uses_sampling_delta() {
+        assert_eq!(packet_loss_per_mille(None, 100, 20), None);
+        assert_eq!(packet_loss_per_mille(Some((100, 20)), 200, 30), Some(100));
+        assert_eq!(packet_loss_per_mille(Some((200, 30)), 200, 30), None);
+    }
     use moqcast_core::{CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT};
 
     #[test]
@@ -1283,6 +1486,7 @@ mod tests {
             token: "mcdev.role=publisher;tenant=demo;room=room;publisher=publisher;session=x"
                 .to_string(),
             media_certificate_hash: None,
+            congestion_policy: MediaCongestionPolicy::default(),
             selected: moqcast_core::SelectedCapabilities {
                 transport: "webtransport".to_string(),
                 moq_draft: "draft-18".to_string(),
@@ -1472,6 +1676,25 @@ mod tests {
 
         assert!(!decision.prefer_datagram);
         assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_exposes_the_shared_congestion_policy_decision() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+        let decision = controller.decide_with_congestion(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+            MediaCongestionSignals {
+                write_p95_ms: 140,
+                pending_objects: 0,
+                oldest_object_age_ms: 0,
+            },
+        );
+
+        assert_eq!(decision.congestion.state, MediaCongestionState::Congested);
+        assert_eq!(decision.congestion.video_delta_max_age_ms, Some(300));
     }
 
     #[test]

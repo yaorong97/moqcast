@@ -21,7 +21,9 @@ mod linux {
         NativePublisherSessionConfig, NativeSenderControllerConfig, NativeVideoProfile,
         VideoDeltaTransportMode,
     };
-    use moqcast_core::{ObjectPriority, PayloadKind};
+    use moqcast_core::{
+        MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
+    };
     use serde::Deserialize;
     use std::collections::BTreeMap;
     use std::fs;
@@ -31,7 +33,7 @@ mod linux {
         Arc,
     };
     use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::sync::mpsc;
 
     const DEFAULT_CONFIG_PATH: &str = "apps/linux/config/publish.toml";
@@ -209,6 +211,7 @@ mod linux {
             video_receiver,
             audio_receiver,
             &mut publisher_session,
+            &mut video_capture,
             &config,
         )
         .await;
@@ -279,6 +282,7 @@ mod linux {
         mut video_samples: mpsc::Receiver<CapturedFrame>,
         mut audio_samples: mpsc::Receiver<CapturedFrame>,
         publisher_session: &mut NativePublisherSession,
+        video_capture: &mut VideoCapture,
         config: &PublishConfig,
     ) -> Result<()> {
         let mut group_id = 0_u64;
@@ -304,7 +308,12 @@ mod linux {
                     let Some(event) = event? else {
                         return Err(anyhow!("signaling websocket closed"));
                     };
-                    handle_publisher_control_event(event);
+                    handle_publisher_control_event(
+                        event,
+                        publisher_session,
+                        video_capture,
+                        config.video.encoding.bitrate_bps,
+                    );
                 }
                 frame = video_samples.recv() => {
                     match frame.ok_or_else(|| anyhow!("GStreamer video capture pipeline stopped"))? {
@@ -341,6 +350,10 @@ mod linux {
                                 );
                             }
                             publisher_session.send(&object).await?;
+                            video_capture.apply_congestion_decision(
+                                publisher_session.congestion_decision(),
+                                config.video.encoding.bitrate_bps,
+                            );
                             video_object_id = video_object_id.saturating_add(1);
                             video_sequence = video_sequence.saturating_add(1);
                         }
@@ -391,7 +404,12 @@ mod linux {
         }
     }
 
-    fn handle_publisher_control_event(event: NativePublisherControlEvent) {
+    fn handle_publisher_control_event(
+        event: NativePublisherControlEvent,
+        publisher_session: &NativePublisherSession,
+        video_capture: &mut VideoCapture,
+        nominal_bitrate_bps: u32,
+    ) {
         match event {
             NativePublisherControlEvent::KeyframeRequest(request) => {
                 println!(
@@ -416,8 +434,34 @@ mod linux {
                     request.max_score.unwrap_or_default(),
                     request.avg_score.unwrap_or_default()
                 );
+                apply_remote_congestion_suggestion(
+                    request.target_state,
+                    publisher_session,
+                    video_capture,
+                    nominal_bitrate_bps,
+                );
             }
         }
+    }
+
+    fn apply_remote_congestion_suggestion(
+        target_state: MediaCongestionState,
+        publisher_session: &NativePublisherSession,
+        video_capture: &mut VideoCapture,
+        nominal_bitrate_bps: u32,
+    ) {
+        if target_state.rank() == 0 {
+            return;
+        }
+        let policy = publisher_session.congestion_policy();
+        video_capture.set_remote_congestion_decision(
+            publisher_session.congestion_decision_for_state(target_state),
+            policy.recovery_hold_ms,
+        );
+        video_capture.apply_congestion_decision(
+            publisher_session.congestion_decision(),
+            nominal_bitrate_bps,
+        );
     }
 
     fn publisher_session_config(config: &PublishConfig) -> Result<NativePublisherSessionConfig> {
@@ -474,6 +518,11 @@ mod linux {
 
     struct VideoCapture {
         pipeline: gst::Pipeline,
+        encoder: gst::Element,
+        codec: String,
+        encoder_factory: String,
+        applied_bitrate_bps: u32,
+        remote_decision: Option<(MediaCongestionDecision, Instant)>,
     }
 
     impl VideoCapture {
@@ -549,7 +598,71 @@ mod linux {
             pipeline
                 .set_state(gst::State::Playing)
                 .context("start video capture pipeline")?;
-            Ok(Self { pipeline })
+            let encoder_factory = encoder
+                .factory()
+                .map(|factory| factory.name().to_string())
+                .unwrap_or_default();
+            Ok(Self {
+                pipeline,
+                encoder,
+                codec: normalized_video_codec(&config.video.encoding),
+                encoder_factory,
+                applied_bitrate_bps: config.video.encoding.bitrate_bps,
+                remote_decision: None,
+            })
+        }
+
+        fn set_remote_congestion_decision(
+            &mut self,
+            decision: MediaCongestionDecision,
+            recovery_hold_ms: u64,
+        ) {
+            self.remote_decision = Some((
+                decision,
+                Instant::now() + Duration::from_millis(recovery_hold_ms),
+            ));
+        }
+
+        fn apply_congestion_decision(
+            &mut self,
+            mut decision: MediaCongestionDecision,
+            nominal_bitrate_bps: u32,
+        ) {
+            if let Some((remote_decision, expires_at)) = self.remote_decision {
+                if Instant::now() >= expires_at {
+                    self.remote_decision = None;
+                } else if remote_decision.state.rank() > decision.state.rank() {
+                    decision = remote_decision;
+                }
+            }
+            let target_bitrate_bps = nominal_bitrate_bps
+                .saturating_mul(decision.video_bitrate_scale_per_mille as u32)
+                / 1_000;
+            if target_bitrate_bps == self.applied_bitrate_bps {
+                return;
+            }
+            let updated = match (self.codec.as_str(), self.encoder_factory.as_str()) {
+                ("vp8", "vp8enc") => {
+                    self.encoder
+                        .set_property("target-bitrate", target_bitrate_bps as i32);
+                    true
+                }
+                ("h264", "x264enc") => {
+                    self.encoder
+                        .set_property("bitrate", target_bitrate_bps / 1_000);
+                    true
+                }
+                _ => false,
+            };
+            if updated {
+                self.applied_bitrate_bps = target_bitrate_bps;
+                println!(
+                    "native congestion state={} bitrate={}bps scale={}permille",
+                    decision.state.as_str(),
+                    target_bitrate_bps,
+                    decision.video_bitrate_scale_per_mille,
+                );
+            }
         }
 
         fn shutdown(&mut self) {

@@ -2,7 +2,7 @@
 
 本文记录 MoqCast MVP 的公网低延迟拥塞控制方案、当前代码已经实现的能力、尚未实现的能力和后续迭代顺序。
 
-最后更新：2026-08-16。
+最后更新：2026-08-25。
 
 ## 当前结论
 
@@ -17,7 +17,43 @@
 - Relay 侧隔离慢观看者。
 - 当前优先低延迟，不追求每个视频 delta object 必达。
 
-当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报压力摘要，以及 WebTransport datagram 传输能力。完整自适应传输和恢复/repair 机制仍待继续完善。
+## 公共策略契约
+
+媒体拥塞阈值和由阈值导出的媒体动作定义在
+`moqcast-core::MediaCongestionPolicy`，而不是分别硬编码在 Web、Linux 或
+未来移动端。Signaling 在 `POST /v1/session` 响应中下发
+`congestion_policy`；Native SDK 使用这个协商策略创建 sender controller，
+Web 客户端也优先使用它。旧版 Signaling 响应没有该字段时，客户端才使用与
+`moqcast-core` 默认值相同的兼容默认值。
+
+策略统一定义：
+
+- write p95、pending object 和 oldest object age 对应的四态边界；
+- 状态升级和恢复的滞回时间；
+- 每个状态的 video delta deadline 与 pending limit；
+- video profile 升降级的最小间隔和保持时间；
+- 相对 nominal profile 的下调级数；
+- RTT、丢包千分比和 PTO 的传输层压力边界。
+- 估计发送速率用于 profile 选择时的安全裕量。
+
+客户端仍然负责采样本平台可见的信号、执行编码器重配和渲染 UI；不得另行定义
+与公共策略冲突的拥塞阈值。QUIC 拥塞窗口、pacing、丢包恢复仍由底层 QUIC
+实现负责，公共策略只决定媒体对象是否仍值得发送以及何时请求降低媒体负载。
+
+公共决策会分别计算队列压力和传输压力，取两者中更严重的状态。因此 RTT 或
+丢包先恶化、但发送队列尚未堆积时，客户端也会提前进入 Guarded/Congested；
+这类提前信号只改变媒体负载，不会绕过 QUIC 自身的拥塞控制器。
+
+`moqcast-core::MediaCongestionTracker` 进一步统一状态迁移语义：状态升级使用
+`promote_hold_ms`，恢复使用 `recovery_hold_ms`，并返回当前有效的媒体决策和
+迁移信息。Native SDK 以 `NativeCongestionTracker` 暴露该公共类型；Web 端因运行
+时语言不同，仍需把同一协商策略映射到本地状态机，但不得自行修改这些阈值。
+
+当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Native Publisher 还会读取 Quinn path 的 RTT/丢包统计并复用同一 tracker；Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报压力摘要，以及 WebTransport datagram 传输能力。完整自适应传输和恢复/repair 机制仍待继续完善。
+
+Web 发布端的本地闭环已经补齐：传输丢包按采样窗口增量计算，估计发送速率按公共安全裕量参与 profile 目标选择，恢复判断同时检查队列、RTT、丢包和 PTO，并通过 publisher telemetry 把结果反馈给控制面。
+
+Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口丢包、实际写入 p95 和 object age；公共决策的码率比例会动态应用到 `vp8enc` 或 `x264enc`，服务端 adaptation request 会在公共恢复窗口内作为保守上限保留。
 
 ## 当前实现状态总表
 
@@ -155,7 +191,7 @@ UI 已展示：
 | 动作 | 条件 |
 |---|---|
 | 降级 | 拥塞状态持续 2s，且距离上次 profile 切换 >= 5s |
-| 升级 | 稳定状态持续 20s，且距离上次 profile 切换 >= 5s |
+| 升级 | 稳定状态持续 45s，且距离上次 profile 切换 >= 5s |
 
 当前只动态调整 fps/bitrate，尚未做分辨率缩放。
 
@@ -365,13 +401,15 @@ SDK 分层评估：
 未完成：
 
 - 当前不是 GCC、SCReAM、BBR-like 或完整带宽估计算法。
-- 没有 RTT/loss/cwnd 等底层 QUIC 指标。
+- 公共策略已接收 RTT、丢包千分比和采样窗口内 PTO；浏览器是否暴露这些 WebTransport stats 取决于运行时。
+- 仍没有统一的 cwnd、pacing 和完整带宽估计接口。
 - 没有 FEC/NACK/repair。
 
 后续目标：
 
 - 在浏览器指标限制下，用应用层 QoE 做近似控制。
-- 原生端可补更完整的 QUIC/网络指标。
+- Native Publisher 已接入 Quinn path 的 RTT、发送包数和丢包数；当前 wtransport/quinn API 不提供 PTO 累计值，Native 的 PTO 信号保持为 0。
+- 后续可在依赖升级后补充 PTO 和带宽估计，并继续把写入耗时/pending queue 纳入 Native 的队列信号。
 - 需要 repair 时再评估 FEC/NACK。
 
 ### 6. 还能继续优化什么
@@ -412,7 +450,7 @@ SDK 分层评估：
 - 单节点内每 namespace 单发布者、多观看者；多个 tenant / room / publisher namespace 可并发，尚未实现跨节点 Relay mesh。
 - 低延迟优先，允许牺牲部分视频 delta。
 - 弱网时目标是防止延迟无限堆积，而不是保证画面完整性。
-- 依赖浏览器可观察指标，暂不依赖 QUIC 底层 RTT、loss、cwnd。
+- 依赖浏览器可观察指标；当前使用可见的 RTT/loss/PTO，暂不直接读取 QUIC cwnd、pacing 或实现完整带宽估计。
 
 如果要进入更接近生产的公网环境，至少需要补齐：
 

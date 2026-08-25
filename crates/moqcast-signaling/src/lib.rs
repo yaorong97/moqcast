@@ -2,8 +2,9 @@
 
 use moqcast_core::{
     dev_media_token, sign_media_token, CreateSessionRequest, CreateSessionResponse,
-    MediaProtocolVersion, MediaTokenClaims, MediaTokenError, Namespace, SelectedCapabilities,
-    VideoCodecCapability, CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+    MediaCongestionPolicy, MediaProtocolVersion, MediaTokenClaims, MediaTokenError, Namespace,
+    SelectedCapabilities, VideoCodecCapability, CURRENT_MEDIA_PROTOCOL,
+    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
 use rustls_pemfile::Item;
 use sha2::{Digest, Sha256};
@@ -72,6 +73,7 @@ impl SessionService {
                 .media_certificate_hash
                 .clone()
                 .or_else(|| self.load_media_certificate_hash()),
+            congestion_policy: MediaCongestionPolicy::default(),
             selected: SelectedCapabilities {
                 transport: "webtransport".to_string(),
                 moq_draft: MOQ_DRAFT_VERSION.to_string(),

@@ -164,7 +164,11 @@ type WebTransportStatsSnapshot = {
   packetsSent?: number;
   packetsReceived?: number;
   packetsLost?: number;
+  packetsSentDelta?: number;
+  packetsLostDelta?: number;
   estimatedSendRateKbps?: number;
+  ptoCount?: number;
+  ptoCountDelta?: number;
 };
 
 type BrowserConnectionInfo = {
@@ -469,6 +473,13 @@ type SenderControllerDecision = {
   profileTarget: VideoProfileId;
 };
 
+type CongestionPolicy = NonNullable<SessionResponse["congestion_policy"]>;
+
+type CongestionAction = {
+  videoDeltaMaxAgeMs?: number;
+  profileDownshiftSteps: number;
+};
+
 let hasRenderedShell = false;
 let metricsRenderPending = false;
 let latestRemoteFrame: VideoFrame | undefined;
@@ -503,24 +514,72 @@ const RELAY_STATS_URL = (() => {
     : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`;
 })();
 const KEYFRAME_INTERVAL_MS = 1000;
-const MAX_PENDING_OBJECTS = 90;
 const KEYFRAME_REQUEST_HOLD_MS = 1000;
-const WRITE_SAMPLE_WINDOW = 64;
-const GUARDED_WRITE_P95_MS = 60;
-const CONGESTED_WRITE_P95_MS = 120;
-const SEVERE_WRITE_P95_MS = 250;
-const GUARDED_PENDING_OBJECTS = 10;
-const CONGESTED_PENDING_OBJECTS = 20;
-const SEVERE_PENDING_OBJECTS = 40;
-const GUARDED_OBJECT_AGE_MS = 300;
-const CONGESTED_OBJECT_AGE_MS = 600;
-const SEVERE_OBJECT_AGE_MS = 1000;
-const DELTA_MAX_AGE_BY_STATE: Record<CongestionState, number> = {
-  normal: Number.POSITIVE_INFINITY,
-  guarded: 500,
-  congested: 300,
-  severe: 150,
+// Compatibility fallback for an older Signaling server. Current sessions
+// receive this contract from moqcast-core through POST /v1/session.
+const DEFAULT_CONGESTION_POLICY: CongestionPolicy = {
+  write_sample_window: 64,
+  max_pending_objects: 90,
+  guarded_write_p95_ms: 60,
+  congested_write_p95_ms: 120,
+  severe_write_p95_ms: 250,
+  guarded_rtt_ms: 250,
+  congested_rtt_ms: 500,
+  severe_rtt_ms: 1000,
+  guarded_loss_per_mille: 10,
+  congested_loss_per_mille: 30,
+  severe_loss_per_mille: 100,
+  severe_pto_count: 3,
+  send_rate_safety_margin_per_mille: 800,
+  guarded_pending_objects: 10,
+  congested_pending_objects: 20,
+  severe_pending_objects: 40,
+  severe_pending_limit: 2,
+  guarded_object_age_ms: 300,
+  congested_object_age_ms: 600,
+  severe_object_age_ms: 1000,
+  guarded_delta_max_age_ms: 500,
+  congested_delta_max_age_ms: 300,
+  severe_delta_max_age_ms: 150,
+  guarded_video_profile_downshift_steps: 1,
+  congested_video_profile_downshift_steps: 2,
+  severe_video_profile_downshift_steps: 3,
+  guarded_video_bitrate_scale_per_mille: 800,
+  congested_video_bitrate_scale_per_mille: 600,
+  severe_video_bitrate_scale_per_mille: 400,
+  promote_hold_ms: 2_000,
+  recovery_hold_ms: 15_000,
+  profile_min_switch_interval_ms: 5_000,
+  profile_downgrade_hold_ms: 2_000,
+  profile_upgrade_hold_ms: 45_000,
 };
+
+function congestionPolicy(): CongestionPolicy {
+  return state.session?.congestion_policy ?? DEFAULT_CONGESTION_POLICY;
+}
+
+function congestionAction(congestionState: CongestionState): CongestionAction {
+  const policy = congestionPolicy();
+  switch (congestionState) {
+    case "normal":
+      return { profileDownshiftSteps: 0 };
+    case "guarded":
+      return {
+        videoDeltaMaxAgeMs: policy.guarded_delta_max_age_ms,
+        profileDownshiftSteps: policy.guarded_video_profile_downshift_steps,
+      };
+    case "congested":
+      return {
+        videoDeltaMaxAgeMs: policy.congested_delta_max_age_ms,
+        profileDownshiftSteps: policy.congested_video_profile_downshift_steps,
+      };
+    case "severe":
+      return {
+        videoDeltaMaxAgeMs: policy.severe_delta_max_age_ms,
+        profileDownshiftSteps: policy.severe_video_profile_downshift_steps,
+      };
+  }
+}
 const VIDEO_CODEC = "vp8";
 const VIDEO_WIDTH = 1280;
 const VIDEO_HEIGHT = 720;
@@ -560,9 +619,6 @@ const VIDEO_PROFILES: VideoProfile[] = [
     bitrateBps: 400_000,
   },
 ];
-const PROFILE_DOWNGRADE_HOLD_MS = 2_000;
-const PROFILE_UPGRADE_HOLD_MS = 30_000;
-const PROFILE_MIN_SWITCH_INTERVAL_MS = 5_000;
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 800;
 const QOE_REPORT_INTERVAL_MS = 2_000;
 const AV_SYNC_CORRECTION_MIN_INTERVAL_MS = 1_000;
@@ -647,6 +703,27 @@ function updateMediaTransportStats(transport?: WebTransport) {
   }
   void readWebTransportStats(transport)?.then((snapshot) => {
     if (state.mediaTransport === transport) {
+      const previousPacketsSent = state.mediaTransportStats?.packetsSent;
+      const previousPacketsLost = state.mediaTransportStats?.packetsLost;
+      if (snapshot && snapshot.packetsSent !== undefined && previousPacketsSent !== undefined) {
+        const sentDelta = Math.max(0, snapshot.packetsSent - previousPacketsSent);
+        const lostDelta = previousPacketsLost === undefined || snapshot.packetsLost === undefined
+          ? undefined
+          : Math.max(0, snapshot.packetsLost - previousPacketsLost);
+        snapshot.packetsSentDelta = sentDelta;
+        snapshot.packetsLostDelta = lostDelta;
+      } else if (snapshot) {
+        // Packet counters are cumulative; establish a baseline before using loss.
+        snapshot.packetsSentDelta = 0;
+        snapshot.packetsLostDelta = 0;
+      }
+      const previousPtoCount = state.mediaTransportStats?.ptoCount;
+      if (snapshot && snapshot.ptoCount !== undefined && previousPtoCount !== undefined) {
+        snapshot.ptoCountDelta = Math.max(0, snapshot.ptoCount - previousPtoCount);
+      } else if (snapshot && snapshot.ptoCount !== undefined) {
+        // PTO is cumulative in browser stats; do not treat the baseline as a new event.
+        snapshot.ptoCountDelta = 0;
+      }
       state.mediaTransportStats = snapshot;
       scheduleMetricsRender();
     }
@@ -677,6 +754,7 @@ function extractWebTransportStatsReport(report: RTCStatsReport): WebTransportSta
       const packetsReceived = stat.packetsReceived;
       const packetsLost = stat.packetsLost;
       const estimatedSendRate = stat.estimatedSendRate;
+      const ptoCount = stat.ptoCount;
       if (typeof rtt === "number") snapshot.rttMs = rtt * 1000;
       if (typeof smoothedRtt === "number") snapshot.smoothedRttMs = smoothedRtt * 1000;
       if (typeof minRtt === "number") snapshot.minRttMs = minRtt * 1000;
@@ -687,6 +765,7 @@ function extractWebTransportStatsReport(report: RTCStatsReport): WebTransportSta
       if (typeof packetsReceived === "number") snapshot.packetsReceived = packetsReceived;
       if (typeof packetsLost === "number") snapshot.packetsLost = packetsLost;
       if (typeof estimatedSendRate === "number") snapshot.estimatedSendRateKbps = (estimatedSendRate * 8) / 1000;
+      if (typeof ptoCount === "number") snapshot.ptoCount = ptoCount;
     }
     if (stat.type === "outbound-rtp" && typeof stat.kind === "string" && stat.kind === "video") {
       const bytesSent = stat.bytesSent;
@@ -1280,6 +1359,16 @@ function maybeSendPublisherTelemetry() {
     media_transport_bytes_sent: state.mediaTransportStats?.bytesSent,
     media_transport_bytes_received: state.mediaTransportStats?.bytesReceived,
     media_transport_packets_lost: state.mediaTransportStats?.packetsLost,
+    media_transport_packets_sent_delta: state.mediaTransportStats?.packetsSentDelta,
+    media_transport_packets_lost_delta: state.mediaTransportStats?.packetsLostDelta,
+    media_transport_loss_per_mille:
+      state.mediaTransportStats?.packetsSentDelta && state.mediaTransportStats.packetsLostDelta !== undefined
+        ? Number(
+            ((state.mediaTransportStats.packetsLostDelta / state.mediaTransportStats.packetsSentDelta) * 1000)
+              .toFixed(1),
+          )
+        : undefined,
+    media_transport_pto_count_delta: state.mediaTransportStats?.ptoCountDelta,
     relay_track_dropped_delta: relayPressure.trackDroppedDelta,
     relay_track_slow_subscribers: relayPressure.trackSlowSubscribers,
     relay_subscriber_queued_objects: relayPressure.subscriberQueuedObjects,
@@ -2617,9 +2706,11 @@ function updateCongestionState() {
     const candidateAgeMs = now - state.congestionCandidateSince;
     const previousRank = congestionRank(previous);
     const nextRank = congestionRank(next);
-    const promoteHoldMs = nextRank > previousRank ? 2_000 : 8_000;
     const dwellMs = now - state.congestionStateSince;
-    const requiredHoldMs = nextRank < previousRank ? 15_000 : promoteHoldMs;
+    const policy = congestionPolicy();
+    const requiredHoldMs = nextRank < previousRank
+      ? policy.recovery_hold_ms
+      : policy.promote_hold_ms;
     if (candidateAgeMs >= requiredHoldMs) {
       state.congestionState = next;
       state.congestionStateSince = now;
@@ -2641,27 +2732,42 @@ function updateCongestionState() {
 }
 
 function calculateCongestionState(): CongestionState {
+  const policy = congestionPolicy();
+  const transport = state.mediaTransportStats;
+  const packetLossPerMille = transport?.packetsSentDelta && transport.packetsLostDelta !== undefined
+    ? Math.min(1000, Math.round((transport.packetsLostDelta / Math.max(1, transport.packetsSentDelta)) * 1000))
+    : undefined;
+  const transportSevere = (transport?.smoothedRttMs ?? 0) >= policy.severe_rtt_ms
+    || (packetLossPerMille ?? 0) >= policy.severe_loss_per_mille
+    || (transport?.ptoCountDelta ?? 0) >= policy.severe_pto_count;
+  const transportCongested = (transport?.smoothedRttMs ?? 0) >= policy.congested_rtt_ms
+    || (packetLossPerMille ?? 0) >= policy.congested_loss_per_mille;
+  const transportGuarded = (transport?.smoothedRttMs ?? 0) >= policy.guarded_rtt_ms
+    || (packetLossPerMille ?? 0) >= policy.guarded_loss_per_mille;
+  if (transportSevere) return "severe";
   if (
-    state.writeP95Ms >= SEVERE_WRITE_P95_MS ||
-    state.pendingObjects >= SEVERE_PENDING_OBJECTS ||
-    (state.lastObjectAgeMs ?? 0) >= SEVERE_OBJECT_AGE_MS
+    state.writeP95Ms >= policy.severe_write_p95_ms ||
+    state.pendingObjects >= policy.severe_pending_objects ||
+    (state.lastObjectAgeMs ?? 0) >= policy.severe_object_age_ms
   ) {
     return "severe";
   }
   if (
-    state.writeP95Ms >= CONGESTED_WRITE_P95_MS ||
-    state.pendingObjects >= CONGESTED_PENDING_OBJECTS ||
-    (state.lastObjectAgeMs ?? 0) >= CONGESTED_OBJECT_AGE_MS
+    state.writeP95Ms >= policy.congested_write_p95_ms ||
+    state.pendingObjects >= policy.congested_pending_objects ||
+    (state.lastObjectAgeMs ?? 0) >= policy.congested_object_age_ms
   ) {
     return "congested";
   }
+  if (transportCongested) return "congested";
   if (
-    state.writeP95Ms >= GUARDED_WRITE_P95_MS ||
-    state.pendingObjects >= GUARDED_PENDING_OBJECTS ||
-    (state.lastObjectAgeMs ?? 0) >= GUARDED_OBJECT_AGE_MS
+    state.writeP95Ms >= policy.guarded_write_p95_ms ||
+    state.pendingObjects >= policy.guarded_pending_objects ||
+    (state.lastObjectAgeMs ?? 0) >= policy.guarded_object_age_ms
   ) {
     return "guarded";
   }
+  if (transportGuarded) return "guarded";
   return "normal";
 }
 
@@ -2680,7 +2786,7 @@ function congestionRank(value: CongestionState): CongestionRank {
 
 function recordWriteSample(writeMs: number) {
   state.writeSamples.push(writeMs);
-  if (state.writeSamples.length > WRITE_SAMPLE_WINDOW) {
+  if (state.writeSamples.length > congestionPolicy().write_sample_window) {
     state.writeSamples.shift();
   }
   state.writeP50Ms = percentile(state.writeSamples, 0.5);
@@ -2710,15 +2816,16 @@ function shouldDropBeforeSend(priority: ObjectPriority, objectAgeMs: number) {
 }
 
 function pendingLimitForState(congestionState: CongestionState) {
+  const policy = congestionPolicy();
   switch (congestionState) {
     case "normal":
-      return MAX_PENDING_OBJECTS;
+      return policy.max_pending_objects;
     case "guarded":
-      return GUARDED_PENDING_OBJECTS;
+      return policy.guarded_pending_objects;
     case "congested":
-      return CONGESTED_PENDING_OBJECTS;
+      return policy.congested_pending_objects;
     case "severe":
-      return 2;
+      return policy.severe_pending_limit;
   }
 }
 
@@ -2740,24 +2847,30 @@ function transportModeLabel(value: VideoDeltaTransportMode) {
 }
 
 function desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
-  switch (congestionState) {
-    case "normal":
-      return "p720_mid";
-    case "guarded":
-      return "p720_low";
-    case "congested":
-      return "p720_floor";
-    case "severe":
-      return "p720_floor";
+  const nominalIndex = videoProfileIndex(LOCAL_DEFAULT_VIDEO_PROFILE);
+  let targetIndex = Math.min(
+    VIDEO_PROFILES.length - 1,
+    nominalIndex + congestionAction(congestionState).profileDownshiftSteps,
+  );
+  const sendRateKbps = state.mediaTransportStats?.estimatedSendRateKbps;
+  if (sendRateKbps !== undefined && sendRateKbps > 0) {
+    const capacityKbps = sendRateKbps * (congestionPolicy().send_rate_safety_margin_per_mille / 1000);
+    const capacityIndex = VIDEO_PROFILES.findIndex((profile) => profile.bitrateBps / 1000 <= capacityKbps);
+    targetIndex = Math.max(targetIndex, capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex);
   }
+  return VIDEO_PROFILES[targetIndex]?.id ?? LOCAL_DEFAULT_VIDEO_PROFILE;
 }
 
 function updateHealthyRecoveryScore(now = performance.now()) {
+  const policy = congestionPolicy();
   const healthy =
     state.congestionState === "normal" &&
-    state.writeP95Ms < GUARDED_WRITE_P95_MS * 0.6 &&
+    (state.mediaTransportStats?.smoothedRttMs ?? 0) < policy.guarded_rtt_ms &&
+    (state.mediaTransportStats?.packetsLostDelta ?? 0) < policy.guarded_loss_per_mille &&
+    (state.mediaTransportStats?.ptoCountDelta ?? 0) === 0 &&
+    state.writeP95Ms < policy.guarded_write_p95_ms * 0.6 &&
     state.pendingObjects === 0 &&
-    (state.lastObjectAgeMs ?? 0) < GUARDED_OBJECT_AGE_MS * 0.5 &&
+    (state.lastObjectAgeMs ?? 0) < policy.guarded_object_age_ms * 0.5 &&
     state.droppedObjects === state.lastVideoProfileChangeDrops &&
     state.videoDecodeGapCount === state.lastVideoProfileChangePlaybackGaps &&
     state.qoeAdaptationRequestsReceived === state.lastVideoProfileChangeRemoteAdaptations;
@@ -2778,15 +2891,15 @@ function senderControllerDecision(input: SenderControllerInput): SenderControlle
   const profileTarget = desiredProfileForCongestion(state.congestionState);
   let dropReason: DropReason | undefined;
   if (input.priority === "video_delta") {
-    const maxAge = DELTA_MAX_AGE_BY_STATE[state.congestionState];
-    if (input.objectAgeMs >= maxAge) {
+    const maxAge = congestionAction(state.congestionState).videoDeltaMaxAgeMs;
+    if (maxAge !== undefined && input.objectAgeMs >= maxAge) {
       dropReason = "object_age";
     } else if (state.pendingObjects >= pendingLimitForState(state.congestionState)) {
       dropReason = "pending_limit";
     } else if (congestionRank(state.congestionState) >= congestionRank("congested")) {
       dropReason = "writer_slow";
     }
-  } else if (state.pendingObjects >= MAX_PENDING_OBJECTS) {
+  } else if (state.pendingObjects >= congestionPolicy().max_pending_objects) {
     dropReason = "pending_limit";
   }
   const preferDatagram =
@@ -2806,7 +2919,8 @@ function maybeAdaptVideoProfile() {
   }
   const now = performance.now();
   updateHealthyRecoveryScore(now);
-  if (now - state.videoProfileSince < PROFILE_MIN_SWITCH_INTERVAL_MS) {
+  const policy = congestionPolicy();
+  if (now - state.videoProfileSince < policy.profile_min_switch_interval_ms) {
     return;
   }
 
@@ -2826,7 +2940,7 @@ function maybeAdaptVideoProfile() {
 
   const stateAgeMs = now - state.congestionStateSince;
   const isDowngrade = desiredIndex > currentIndex;
-  const holdMs = isDowngrade ? PROFILE_DOWNGRADE_HOLD_MS : Math.max(PROFILE_UPGRADE_HOLD_MS, 45_000);
+  const holdMs = isDowngrade ? policy.profile_downgrade_hold_ms : policy.profile_upgrade_hold_ms;
   if (stateAgeMs < holdMs) {
     return;
   }
