@@ -69,6 +69,52 @@ type DropReason =
 type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
 type VideoDeltaTransportMode = "stream_first" | "datagram_first";
 
+type PaintLatencySample = {
+  sample_id: number;
+  phase: string;
+  painted_frame: number;
+  capture_timestamp_us: number;
+  painted_at_epoch_ms: number;
+  paint_latency_ms: number;
+  paint_gap_ms?: number;
+  congestion_state: CongestionState;
+  pending_objects: number;
+  video_profile: VideoProfileId;
+  waiting_for_keyframe: boolean;
+};
+
+type MoqCastTestSnapshot = {
+  client_state: ClientState;
+  session_role?: "publisher" | "subscriber";
+  session_id?: string;
+  painted_frames: number;
+  decoded_frames: number;
+  decode_errors: number;
+  first_frame_ms?: number;
+  paint_latency_ms?: number;
+  pending_objects: number;
+  congestion_state: CongestionState;
+  video_profile: VideoProfileId;
+  waiting_for_keyframe: boolean;
+  dropped_objects: number;
+  dropped_video_delta_objects: number;
+};
+
+declare global {
+  interface Window {
+    MOQCAST_TEST: {
+      snapshot: () => MoqCastTestSnapshot;
+      drainPaintSamples: () => PaintLatencySample[];
+      clearPaintSamples: () => void;
+      setPhase: (phase: string) => void;
+      publish: () => Promise<void>;
+      subscribe: () => Promise<void>;
+      stop: (releaseDevices?: boolean) => Promise<void>;
+      setConfig: (patch: Partial<ConnectionConfig>) => ConnectionConfig;
+    };
+  }
+}
+
 type VideoProfile = {
   id: VideoProfileId;
   label: string;
@@ -492,6 +538,10 @@ let hasRenderedShell = false;
 let metricsRenderPending = false;
 let latestRemoteFrame: VideoFrame | undefined;
 let paintScheduled = false;
+const MAX_TEST_PAINT_SAMPLES = 20_000;
+const testPaintSamples: PaintLatencySample[] = [];
+let testPaintSampleId = 0;
+let testPhase = "unlabeled";
 const RUNTIME_CONFIG = window.MOQCAST_CONFIG ?? {};
 const SIGNALING_BASE_URL = trimTrailingSlash(
   firstConfiguredValue(
@@ -2225,8 +2275,9 @@ function paintRemoteFrame() {
   }
 
   const now = performance.now();
+  let gapMs: number | undefined;
   if (state.lastPaintedFrameAt !== undefined) {
-    const gapMs = now - state.lastPaintedFrameAt;
+    gapMs = now - state.lastPaintedFrameAt;
     if (gapMs >= state.videoContinuousPlaybackGapThresholdMs) {
       state.videoDecodeGapCount += 1;
       state.videoDecodeMaxGapMs = Math.max(state.videoDecodeMaxGapMs, gapMs);
@@ -2247,6 +2298,23 @@ function paintRemoteFrame() {
     state.lastPaintLatencyMs = latencySinceCaptureMs(
       state.latestRemoteFrameTiming.captureTimestampUs,
     );
+    testPaintSampleId += 1;
+    testPaintSamples.push({
+      sample_id: testPaintSampleId,
+      phase: testPhase,
+      painted_frame: state.paintedFrames,
+      capture_timestamp_us: state.latestRemoteFrameTiming.captureTimestampUs,
+      painted_at_epoch_ms: performance.timeOrigin + now,
+      paint_latency_ms: state.lastPaintLatencyMs,
+      paint_gap_ms: gapMs,
+      congestion_state: state.congestionState,
+      pending_objects: state.pendingObjects,
+      video_profile: state.videoProfile,
+      waiting_for_keyframe: state.waitingForKeyframe,
+    });
+    if (testPaintSamples.length > MAX_TEST_PAINT_SAMPLES) {
+      testPaintSamples.splice(0, testPaintSamples.length - MAX_TEST_PAINT_SAMPLES);
+    }
   }
   updateAvSyncSkew();
   scheduleMetricsRender();
@@ -4242,6 +4310,45 @@ function escapeHtml(value: string | undefined | null) {
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
 }
+
+function testSnapshot(): MoqCastTestSnapshot {
+  return {
+    client_state: state.clientState,
+    session_role: state.sessionRole,
+    session_id: state.session?.session_id,
+    painted_frames: state.paintedFrames,
+    decoded_frames: state.decodedFrames,
+    decode_errors: state.decodeErrors,
+    first_frame_ms: state.firstFrameMs,
+    paint_latency_ms: state.lastPaintLatencyMs,
+    pending_objects: state.pendingObjects,
+    congestion_state: state.congestionState,
+    video_profile: state.videoProfile,
+    waiting_for_keyframe: state.waitingForKeyframe,
+    dropped_objects: state.droppedObjects,
+    dropped_video_delta_objects: state.droppedVideoDeltaObjects,
+  };
+}
+
+window.MOQCAST_TEST = {
+  snapshot: testSnapshot,
+  drainPaintSamples: () => testPaintSamples.splice(0, testPaintSamples.length),
+  clearPaintSamples: () => {
+    testPaintSamples.length = 0;
+  },
+  setPhase: (phase) => {
+    testPhase = phase.trim() || "unlabeled";
+  },
+  publish,
+  subscribe,
+  stop: (releaseDevices = false) => stopMediaPipeline(releaseDevices),
+  setConfig: (patch) => {
+    connectionConfig = { ...connectionConfig, ...patch };
+    localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
+    render();
+    return { ...connectionConfig };
+  },
+};
 
 render();
 void probeSignalingHealth();

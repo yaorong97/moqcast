@@ -1,5 +1,7 @@
 # MoqCast
 
+端到端逐帧延迟自动化测试见 [docs/testing/latency-automation.md](docs/testing/latency-automation.md)。
+
 MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体方案，把信令和媒体传输分开：信令负责会话、鉴权、房间、权限和能力协商，媒体通过 MOQT 发布和订阅音视频对象。
 
 ## 功能

@@ -1,0 +1,253 @@
+import { exec as execCallback } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import process from "node:process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { analyzeRecovery, summarizeSamples } from "./latency-metrics.mjs";
+
+const exec = promisify(execCallback);
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+let chromium;
+try {
+  ({ chromium } = await import("playwright"));
+} catch {
+  throw new Error("Playwright 未安装：在 apps/web-demo 执行 npm install --no-save playwright");
+}
+
+const baseUrl = process.env.MOQCAST_WEB_URL ?? "http://127.0.0.1:5173";
+const outputDir = path.resolve(
+  process.env.MOQCAST_LATENCY_OUTPUT_DIR ?? "artifacts/test/latency-e2e",
+);
+const targetSamples = integerEnv("MOQCAST_LATENCY_SAMPLES", 1000);
+const warmupSamples = integerEnv("MOQCAST_LATENCY_WARMUP_SAMPLES", 150);
+const weakSamples = integerEnv("MOQCAST_LATENCY_WEAK_SAMPLES", targetSamples);
+const recoverySamples = integerEnv("MOQCAST_LATENCY_RECOVERY_SAMPLES", targetSamples);
+const timeoutMs = integerEnv("MOQCAST_LATENCY_TIMEOUT_MS", 180_000);
+const latencyThresholdMs = integerEnv("MOQCAST_LATENCY_RECOVERY_THRESHOLD_MS", 150);
+const stableSamples = integerEnv("MOQCAST_LATENCY_RECOVERY_STABLE_SAMPLES", 30);
+const weakApplyCommand = process.env.MOQCAST_WEAK_APPLY_COMMAND?.trim();
+const weakClearCommand = process.env.MOQCAST_WEAK_CLEAR_COMMAND?.trim();
+const videoMode = process.env.MOQCAST_VIDEO_DELTA_MODE === "datagram_first"
+  ? "datagram_first"
+  : "stream_first";
+const publisherId = process.env.MOQCAST_E2E_PUBLISHER_ID ?? "latency-publisher";
+const roomId = process.env.MOQCAST_E2E_ROOM_ID ?? `latency-${Date.now()}`;
+
+await fs.mkdir(outputDir, { recursive: true });
+const browser = await chromium.launch({
+  headless: process.env.MOQCAST_E2E_HEADLESS !== "0",
+  args: [
+    "--use-fake-device-for-media-stream",
+    "--use-fake-ui-for-media-stream",
+    "--autoplay-policy=no-user-gesture-required",
+  ],
+});
+const publisherContext = await browser.newContext({ permissions: ["camera", "microphone"] });
+const subscriberContext = await browser.newContext({ permissions: ["camera", "microphone"] });
+const publisher = await publisherContext.newPage();
+const subscriber = await subscriberContext.newPage();
+const allSamples = [];
+let weakApplied = false;
+
+try {
+  await configurePage(publisher, {
+    tenantId: "e2e",
+    roomId,
+    userId: publisherId,
+    targetPublisherId: publisherId,
+    publishSource: "camera",
+    videoDeltaTransportMode: videoMode,
+  });
+  await publisher.evaluate(() => window.MOQCAST_TEST.publish());
+  await publisher.waitForFunction(
+    () => window.MOQCAST_TEST.snapshot().client_state === "publishing",
+    undefined,
+    { timeout: timeoutMs },
+  );
+
+  await configurePage(subscriber, {
+    tenantId: "e2e",
+    roomId,
+    userId: "latency-subscriber",
+    targetPublisherId: publisherId,
+    videoDeltaTransportMode: videoMode,
+  });
+  await subscriber.evaluate(() => window.MOQCAST_TEST.subscribe());
+  await subscriber.waitForFunction(
+    () => window.MOQCAST_TEST.snapshot().painted_frames > 0,
+    undefined,
+    { timeout: timeoutMs },
+  );
+
+  await collectPhase("warmup", warmupSamples, false);
+  await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());
+  const healthy = await collectPhase("healthy", targetSamples, true);
+
+  let weak = [];
+  let recovery = [];
+  let recoveredAtEpochMs;
+  if (weakApplyCommand || weakClearCommand) {
+    if (!weakApplyCommand || !weakClearCommand) {
+      throw new Error("弱网测试必须同时设置 MOQCAST_WEAK_APPLY_COMMAND 和 MOQCAST_WEAK_CLEAR_COMMAND");
+    }
+    await runHook("apply weak network", weakApplyCommand);
+    weakApplied = true;
+    weak = await collectPhase("weak", weakSamples, true);
+    await runHook("clear weak network", weakClearCommand);
+    weakApplied = false;
+    recoveredAtEpochMs = Date.now();
+    recovery = await collectPhase("recovery", recoverySamples, true);
+  }
+
+  const publisherSnapshot = await publisher.evaluate(() => window.MOQCAST_TEST.snapshot());
+  const subscriberSnapshot = await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot());
+  const report = {
+    version: 1,
+    generated_at: new Date().toISOString(),
+    config: {
+      web_url: baseUrl,
+      room_id: roomId,
+      publisher_id: publisherId,
+      video_delta_mode: videoMode,
+      target_samples: targetSamples,
+      warmup_samples: warmupSamples,
+      weak_samples: weakSamples,
+      recovery_samples: recoverySamples,
+      weak_network_enabled: Boolean(weakApplyCommand),
+    },
+    phases: {
+      healthy: summarizeSamples(healthy),
+      ...(weak.length ? { weak: summarizeSamples(weak) } : {}),
+      ...(recovery.length ? { recovery: summarizeSamples(recovery) } : {}),
+    },
+    recovery: recoveredAtEpochMs === undefined
+      ? null
+      : analyzeRecovery(recovery, recoveredAtEpochMs, {
+        latencyThresholdMs,
+        stableSamples,
+        nominalProfile: healthy.at(-1)?.publisher_video_profile,
+      }),
+    final: { publisher: publisherSnapshot, subscriber: subscriberSnapshot },
+  };
+  await writeJson("summary.json", report);
+  await fs.writeFile(path.join(outputDir, "summary.md"), markdownReport(report));
+  await fs.writeFile(
+    path.join(outputDir, "paint-samples.jsonl"),
+    `${allSamples.map((sample) => JSON.stringify(sample)).join("\n")}\n`,
+  );
+  await subscriber.screenshot({ path: path.join(outputDir, "subscriber.png"), fullPage: true });
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+} catch (error) {
+  if (allSamples.length > 0) {
+    await fs.writeFile(
+      path.join(outputDir, "paint-samples.partial.jsonl"),
+      `${allSamples.map((sample) => JSON.stringify(sample)).join("\n")}\n`,
+    );
+  }
+  await writeJson("failure.json", {
+    failed_at: new Date().toISOString(),
+    error: error instanceof Error ? error.stack ?? error.message : String(error),
+    collected_samples: allSamples.length,
+  });
+  throw error;
+} finally {
+  if (weakApplied && weakClearCommand) {
+    await runHook("clear weak network after failure", weakClearCommand).catch(() => undefined);
+  }
+  await Promise.allSettled([
+    publisher.evaluate(() => window.MOQCAST_TEST.stop(true)),
+    subscriber.evaluate(() => window.MOQCAST_TEST.stop(true)),
+  ]);
+  await publisherContext.close();
+  await subscriberContext.close();
+  await browser.close();
+}
+
+async function configurePage(page, config) {
+  await page.goto(baseUrl, { waitUntil: "networkidle" });
+  await page.evaluate((patch) => window.MOQCAST_TEST.setConfig(patch), config);
+}
+
+async function collectPhase(phase, count, keep) {
+  await subscriber.evaluate((value) => window.MOQCAST_TEST.setPhase(value), phase);
+  await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());
+  const samples = [];
+  const deadline = Date.now() + timeoutMs;
+  while (samples.length < count) {
+    if (Date.now() >= deadline) {
+      throw new Error(`阶段 ${phase} 超时：仅采集 ${samples.length}/${count} 个 paint 样本`);
+    }
+    const [batch, publisherSnapshot] = await Promise.all([
+      subscriber.evaluate(() => window.MOQCAST_TEST.drainPaintSamples()),
+      publisher.evaluate(() => window.MOQCAST_TEST.snapshot()),
+    ]);
+    samples.push(...batch.map((sample) => ({
+      ...sample,
+      publisher_pending_objects: publisherSnapshot.pending_objects,
+      publisher_congestion_state: publisherSnapshot.congestion_state,
+      publisher_video_profile: publisherSnapshot.video_profile,
+      publisher_dropped_objects: publisherSnapshot.dropped_objects,
+      publisher_dropped_video_delta_objects: publisherSnapshot.dropped_video_delta_objects,
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const selected = samples.slice(0, count);
+  if (keep) allSamples.push(...selected);
+  return selected;
+}
+
+async function runHook(label, command) {
+  const { stdout, stderr } = await exec(command, { cwd: repoRoot, timeout: timeoutMs });
+  await fs.writeFile(path.join(outputDir, `${label.replaceAll(" ", "-")}.log`), `${stdout}${stderr}`);
+}
+
+async function writeJson(name, value) {
+  await fs.writeFile(path.join(outputDir, name), JSON.stringify(value, null, 2));
+}
+
+function integerEnv(name, fallback) {
+  const parsed = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function markdownReport(report) {
+  const lines = [
+    "# MoqCast 延迟测试报告",
+    "",
+    `- 生成时间：${report.generated_at}`,
+    `- 模式：${report.config.video_delta_mode}`,
+    `- Web：${report.config.web_url}`,
+    "",
+    "| 阶段 | 样本 | P50 | P95 | P99 | >300ms | >500ms | Gap P95 | Gap P99 |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+  ];
+  for (const [phase, summary] of Object.entries(report.phases)) {
+    const latency = summary.paint_latency;
+    const gap = summary.paint_gap;
+    lines.push(
+      `| ${phase} | ${latency.count} | ${ms(latency.p50_ms)} | ${ms(latency.p95_ms)} | ${ms(latency.p99_ms)} | ${percent(latency.over_300_ms_ratio)} (${latency.over_300_ms_count}) | ${percent(latency.over_500_ms_ratio)} (${latency.over_500_ms_count}) | ${ms(gap.p95_ms)} | ${ms(gap.p99_ms)} |`,
+    );
+  }
+  if (report.recovery) {
+    lines.push(
+      "",
+      "## 恢复时间",
+      "",
+      `- 第一帧：${ms(report.recovery.first_paint_ms)}`,
+      `- 延迟稳定：${ms(report.recovery.latency_recovery_ms)}`,
+      `- Publisher 队列清零：${ms(report.recovery.queue_recovery_ms)}`,
+      `- 拥塞状态回 Normal：${ms(report.recovery.normal_state_recovery_ms)}`,
+      `- Profile 恢复：${ms(report.recovery.nominal_profile_recovery_ms)}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function ms(value) {
+  return value === null || value === undefined ? "--" : `${Math.round(value)}ms`;
+}
+
+function percent(value) {
+  return `${(value * 100).toFixed(2)}%`;
+}

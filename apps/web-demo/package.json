@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:latency-metrics": "node --test test/latency-metrics.test.mjs",
+    "test:latency-e2e": "node test/latency-e2e.mjs",
+    "analyze:latency": "node test/analyze-latency-samples.mjs"
   },
   "devDependencies": {
     "@vitejs/plugin-basic-ssl": "^1.2.0",
