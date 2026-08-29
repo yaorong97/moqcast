@@ -59,7 +59,13 @@ type MoqCastSignalingEvent = SignalingEvent<CongestionState>;
 
 type CongestionState = "normal" | "guarded" | "congested" | "severe";
 type CongestionRank = 0 | 1 | 2 | 3;
-type DropReason = "writer_missing" | "pending_limit" | "object_age" | "writer_slow";
+type DropReason =
+  | "writer_missing"
+  | "pending_limit"
+  | "object_age"
+  | "writer_slow"
+  | "encoder_queue"
+  | "decoder_queue";
 type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
 type VideoDeltaTransportMode = "stream_first" | "datagram_first";
 
@@ -369,6 +375,8 @@ const state: {
     pending_limit: 0,
     object_age: 0,
     writer_slow: 0,
+    encoder_queue: 0,
+    decoder_queue: 0,
   },
   pendingObjects: 0,
   pendingBytes: 0,
@@ -519,7 +527,7 @@ const KEYFRAME_REQUEST_HOLD_MS = 1000;
 // receive this contract from moqcast-core through POST /v1/session.
 const DEFAULT_CONGESTION_POLICY: CongestionPolicy = {
   write_sample_window: 64,
-  max_pending_objects: 90,
+  max_pending_objects: 8,
   guarded_write_p95_ms: 60,
   congested_write_p95_ms: 120,
   severe_write_p95_ms: 250,
@@ -531,26 +539,29 @@ const DEFAULT_CONGESTION_POLICY: CongestionPolicy = {
   severe_loss_per_mille: 100,
   severe_pto_count: 3,
   send_rate_safety_margin_per_mille: 800,
-  guarded_pending_objects: 10,
-  congested_pending_objects: 20,
-  severe_pending_objects: 40,
-  severe_pending_limit: 2,
+  guarded_pending_objects: 4,
+  congested_pending_objects: 6,
+  severe_pending_objects: 8,
+  guarded_pending_limit: 6,
+  congested_pending_limit: 4,
+  severe_pending_limit: 1,
   guarded_object_age_ms: 300,
   congested_object_age_ms: 600,
   severe_object_age_ms: 1000,
-  guarded_delta_max_age_ms: 500,
-  congested_delta_max_age_ms: 300,
-  severe_delta_max_age_ms: 150,
+  normal_delta_max_age_ms: 250,
+  guarded_delta_max_age_ms: 180,
+  congested_delta_max_age_ms: 120,
+  severe_delta_max_age_ms: 80,
   guarded_video_profile_downshift_steps: 1,
   congested_video_profile_downshift_steps: 2,
   severe_video_profile_downshift_steps: 3,
   guarded_video_bitrate_scale_per_mille: 800,
   congested_video_bitrate_scale_per_mille: 600,
   severe_video_bitrate_scale_per_mille: 400,
-  promote_hold_ms: 2_000,
+  promote_hold_ms: 500,
   recovery_hold_ms: 15_000,
-  profile_min_switch_interval_ms: 5_000,
-  profile_downgrade_hold_ms: 2_000,
+  profile_min_switch_interval_ms: 1_000,
+  profile_downgrade_hold_ms: 500,
   profile_upgrade_hold_ms: 45_000,
 };
 
@@ -562,7 +573,10 @@ function congestionAction(congestionState: CongestionState): CongestionAction {
   const policy = congestionPolicy();
   switch (congestionState) {
     case "normal":
-      return { profileDownshiftSteps: 0 };
+      return {
+        videoDeltaMaxAgeMs: policy.normal_delta_max_age_ms,
+        profileDownshiftSteps: 0,
+      };
     case "guarded":
       return {
         videoDeltaMaxAgeMs: policy.guarded_delta_max_age_ms,
@@ -1332,6 +1346,8 @@ function maybeSendPublisherTelemetry() {
     drop_reason_pending_limit: state.dropReasons.pending_limit,
     drop_reason_object_age: state.dropReasons.object_age,
     drop_reason_writer_slow: state.dropReasons.writer_slow,
+    drop_reason_encoder_queue: state.dropReasons.encoder_queue,
+    drop_reason_decoder_queue: state.dropReasons.decoder_queue,
     datagram_preferred_objects: state.datagramPreferredObjects,
     datagram_fallback_objects: state.datagramFallbackObjects,
     datagram_fallback_ratio:
@@ -2261,6 +2277,14 @@ function decodeVideoObject(
 
   try {
     const decoder = ensureVideoDecoder();
+    if (object.priority === "video_delta" && decoder.decodeQueueSize >= 3) {
+      state.lastVideoSequence = BigInt(object.sequence);
+      recordDrop("video_delta", "decoder_queue");
+      // VP8 delta frames may depend on the dropped frame. Reset immediately
+      // instead of feeding later deltas into a broken reference chain.
+      resetVideoDecoderForKeyframe("decoder_queue");
+      return;
+    }
     const frameDurationUs =
       object.durationUs !== undefined && object.durationUs > 0 ? object.durationUs : 33333;
     const presentationTimestamp = Number(object.captureTimestampUs);
@@ -2288,6 +2312,18 @@ function decodeVideoObject(
     requestKeyframe("decode_exception");
     log(`视频 object 解码失败：${String(error)}；last=${state.lastVideoDebug ?? "none"}`);
   }
+}
+
+function resetVideoDecoderForKeyframe(reason: string) {
+  state.waitingForKeyframe = true;
+  state.videoTimingsByPresentationTimestamp.clear();
+  try {
+    state.videoDecoder?.close();
+  } catch {
+    // Decoder may already be closed.
+  }
+  state.videoDecoder = undefined;
+  requestKeyframe(reason);
 }
 
 function requestKeyframe(reason: string) {
@@ -2731,6 +2767,23 @@ function updateCongestionState() {
   maybeAdaptVideoProfile();
 }
 
+function promoteCongestionImmediately(target: CongestionState, reason: string) {
+  if (congestionRank(target) <= congestionRank(state.congestionState)) return;
+  const previous = state.congestionState;
+  const now = performance.now();
+  const dwellMs = now - state.congestionStateSince;
+  state.congestionState = target;
+  state.congestionStateSince = now;
+  state.congestionTransitionCount += 1;
+  state.lastCongestionTransitionFrom = previous;
+  state.lastCongestionTransitionTo = target;
+  state.lastCongestionTransitionAt = now;
+  state.lastCongestionTransitionDwellMs = dwellMs;
+  state.congestionCandidateState = undefined;
+  log(`拥塞快速止损：${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`);
+  maybeAdaptVideoProfile();
+}
+
 function calculateCongestionState(): CongestionState {
   const policy = congestionPolicy();
   const transport = state.mediaTransportStats;
@@ -2793,6 +2846,10 @@ function recordWriteSample(writeMs: number) {
   state.writeP95Ms = percentile(state.writeSamples, 0.95);
   state.maxWriteMs = Math.max(state.maxWriteMs, writeMs);
   updateCongestionState();
+  if (writeMs >= congestionPolicy().severe_write_p95_ms) {
+    promoteCongestionImmediately("severe", `write=${writeMs.toFixed(1)}ms`);
+    pruneMediaSendQueue(performance.now());
+  }
 }
 
 function percentile(values: number[], quantile: number) {
@@ -2821,9 +2878,9 @@ function pendingLimitForState(congestionState: CongestionState) {
     case "normal":
       return policy.max_pending_objects;
     case "guarded":
-      return policy.guarded_pending_objects;
+      return policy.guarded_pending_limit;
     case "congested":
-      return policy.congested_pending_objects;
+      return policy.congested_pending_limit;
     case "severe":
       return policy.severe_pending_limit;
   }
@@ -2896,8 +2953,6 @@ function senderControllerDecision(input: SenderControllerInput): SenderControlle
       dropReason = "object_age";
     } else if (state.pendingObjects >= pendingLimitForState(state.congestionState)) {
       dropReason = "pending_limit";
-    } else if (congestionRank(state.congestionState) >= congestionRank("congested")) {
-      dropReason = "writer_slow";
     }
   } else if (state.pendingObjects >= congestionPolicy().max_pending_objects) {
     dropReason = "pending_limit";
@@ -2914,7 +2969,10 @@ function senderControllerDecision(input: SenderControllerInput): SenderControlle
 }
 
 function maybeAdaptVideoProfile() {
-  if (state.clientState !== "publishing" || !state.videoEncoder || state.useConfiguredVideoSettings) {
+  if (state.clientState !== "publishing" || !state.videoEncoder) {
+    return;
+  }
+  if (state.useConfiguredVideoSettings && state.congestionState === "normal") {
     return;
   }
   const now = performance.now();
@@ -3011,7 +3069,17 @@ async function sendObject(
     recordDrop(priority, "writer_missing");
     return;
   }
-  const objectAgeMs = performance.now() - createdAt;
+  const now = performance.now();
+  pruneMediaSendQueue(now);
+  if (priority === "video_keyframe") {
+    discardQueuedVideoDeltas("pending_limit");
+    makeRoomForProtectedMedia();
+  } else if (priority !== "video_delta") {
+    makeRoomForProtectedMedia();
+  } else {
+    enforceLatestVideoDeltaWins();
+  }
+  const objectAgeMs = now - createdAt;
   state.lastObjectAgeMs = objectAgeMs;
   state.maxObjectAgeMs = Math.max(state.maxObjectAgeMs, objectAgeMs);
   const dropReason = shouldDropBeforeSend(priority, objectAgeMs);
@@ -3029,6 +3097,60 @@ async function sendObject(
   scheduleMetricsRender();
 }
 
+function removeQueuedMediaAt(index: number, reason: DropReason) {
+  const [removed] = state.mediaSendQueue.splice(index, 1);
+  if (!removed) return false;
+  state.pendingObjects = Math.max(0, state.pendingObjects - 1);
+  state.pendingBytes = Math.max(0, state.pendingBytes - removed.payload.byteLength);
+  recordDrop(removed.priority, reason);
+  return true;
+}
+
+function pruneMediaSendQueue(now = performance.now()) {
+  const maxAgeMs = congestionAction(state.congestionState).videoDeltaMaxAgeMs
+    ?? congestionPolicy().normal_delta_max_age_ms;
+  for (let index = state.mediaSendQueue.length - 1; index >= 0; index -= 1) {
+    const item = state.mediaSendQueue[index];
+    if (item.priority === "video_delta" && now - item.createdAt >= maxAgeMs) {
+      removeQueuedMediaAt(index, "object_age");
+    }
+  }
+}
+
+function makeRoomForProtectedMedia() {
+  const hardLimit = congestionPolicy().max_pending_objects;
+  while (state.pendingObjects >= hardLimit) {
+    const deltaIndex = state.mediaSendQueue.findIndex((item) => item.priority === "video_delta");
+    if (deltaIndex < 0 || !removeQueuedMediaAt(deltaIndex, "pending_limit")) break;
+  }
+}
+
+function discardQueuedVideoDeltas(reason: DropReason) {
+  for (let index = state.mediaSendQueue.length - 1; index >= 0; index -= 1) {
+    if (state.mediaSendQueue[index].priority === "video_delta") {
+      removeQueuedMediaAt(index, reason);
+    }
+  }
+}
+
+function enforceLatestVideoDeltaWins() {
+  const maxQueuedDeltas = Math.max(2, Math.min(4, pendingLimitForState(state.congestionState) - 1));
+  while (
+    state.mediaSendQueue.filter((item) => item.priority === "video_delta").length >= maxQueuedDeltas
+  ) {
+    const deltaIndex = state.mediaSendQueue.findIndex((item) => item.priority === "video_delta");
+    if (deltaIndex < 0 || !removeQueuedMediaAt(deltaIndex, "pending_limit")) break;
+  }
+}
+
+function nextMediaSendIndex() {
+  for (const priority of ["audio", "video_keyframe", "metadata", "video_delta"] as const) {
+    const index = state.mediaSendQueue.findIndex((item) => item.priority === priority);
+    if (index >= 0) return index;
+  }
+  return 0;
+}
+
 async function drainMediaSendQueue() {
   if (state.mediaSendDrainActive) {
     return;
@@ -3036,9 +3158,17 @@ async function drainMediaSendQueue() {
   state.mediaSendDrainActive = true;
   try {
     while (state.mediaSendQueue.length > 0) {
-      const item = state.mediaSendQueue.shift();
+      pruneMediaSendQueue(performance.now());
+      const [item] = state.mediaSendQueue.splice(nextMediaSendIndex(), 1);
       if (!item) continue;
       const { transport, header, payload, priority, createdAt } = item;
+      const maxAgeMs = congestionAction(state.congestionState).videoDeltaMaxAgeMs;
+      if (priority === "video_delta" && maxAgeMs !== undefined && performance.now() - createdAt >= maxAgeMs) {
+        recordDrop(priority, "object_age");
+        state.pendingObjects = Math.max(0, state.pendingObjects - 1);
+        state.pendingBytes = Math.max(0, state.pendingBytes - payload.byteLength);
+        continue;
+      }
       try {
         const encoded = await encodeMoqtObjectForSend(transport, header, payload);
         const frame = encoded.frame;
@@ -3161,13 +3291,14 @@ async function startVideoEncoder() {
   let objectId = 0n;
   let sequence = 0n;
   let lastKeyframeAt = 0;
-  const captureTimestampsUs: bigint[] = [];
+  const captureTimestampsUs = new Map<number, bigint>();
 
   const encoder = new VideoEncoder({
     output: (chunk) => {
       const createdAt = performance.now();
       const encodeTimestampUs = BigInt(wallClockTimestampUs());
-      const captureTimestampUs = captureTimestampsUs.shift() ?? encodeTimestampUs;
+      const captureTimestampUs = captureTimestampsUs.get(chunk.timestamp) ?? encodeTimestampUs;
+      captureTimestampsUs.delete(chunk.timestamp);
       const payload = new Uint8Array(chunk.byteLength);
       chunk.copyTo(payload);
 
@@ -3214,7 +3345,19 @@ async function startVideoEncoder() {
       if (done) break;
       const now = performance.now();
       const shouldKeyframe = state.forceNextKeyframe || now - lastKeyframeAt >= KEYFRAME_INTERVAL_MS;
-      captureTimestampsUs.push(BigInt(wallClockTimestampUs()));
+      if (!shouldKeyframe && encoder.encodeQueueSize >= 3) {
+        recordDrop("video_delta", "encoder_queue");
+        if (encoder.encodeQueueSize >= 5) {
+          state.forceNextKeyframe = true;
+          promoteCongestionImmediately("severe", `encoder_queue=${encoder.encodeQueueSize}`);
+        }
+        value.close();
+        continue;
+      }
+      if (captureTimestampsUs.size >= 64) {
+        captureTimestampsUs.clear();
+      }
+      captureTimestampsUs.set(value.timestamp, BigInt(wallClockTimestampUs()));
       encoder.encode(value, { keyFrame: shouldKeyframe });
       if (shouldKeyframe) {
         lastKeyframeAt = now;
@@ -4075,6 +4218,8 @@ function dropReasonText() {
     ["pending", state.dropReasons.pending_limit],
     ["age", state.dropReasons.object_age],
     ["slow", state.dropReasons.writer_slow],
+    ["encoder", state.dropReasons.encoder_queue],
+    ["decoder", state.dropReasons.decoder_queue],
   ] satisfies Array<[string, number]>;
   const activeEntries = entries.filter(([, count]) => count > 0);
   if (!activeEntries.length) {

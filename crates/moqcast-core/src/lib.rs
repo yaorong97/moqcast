@@ -349,10 +349,13 @@ pub struct MediaCongestionPolicy {
     pub guarded_pending_objects: usize,
     pub congested_pending_objects: usize,
     pub severe_pending_objects: usize,
+    pub guarded_pending_limit: usize,
+    pub congested_pending_limit: usize,
     pub severe_pending_limit: usize,
     pub guarded_object_age_ms: u64,
     pub congested_object_age_ms: u64,
     pub severe_object_age_ms: u64,
+    pub normal_delta_max_age_ms: u64,
     pub guarded_delta_max_age_ms: u64,
     pub congested_delta_max_age_ms: u64,
     pub severe_delta_max_age_ms: u64,
@@ -373,7 +376,7 @@ impl Default for MediaCongestionPolicy {
     fn default() -> Self {
         Self {
             write_sample_window: 64,
-            max_pending_objects: 90,
+            max_pending_objects: 8,
             guarded_write_p95_ms: 60,
             congested_write_p95_ms: 120,
             severe_write_p95_ms: 250,
@@ -385,26 +388,29 @@ impl Default for MediaCongestionPolicy {
             severe_loss_per_mille: 100,
             severe_pto_count: 3,
             send_rate_safety_margin_per_mille: 800,
-            guarded_pending_objects: 10,
-            congested_pending_objects: 20,
-            severe_pending_objects: 40,
-            severe_pending_limit: 2,
+            guarded_pending_objects: 4,
+            congested_pending_objects: 6,
+            severe_pending_objects: 8,
+            guarded_pending_limit: 6,
+            congested_pending_limit: 4,
+            severe_pending_limit: 1,
             guarded_object_age_ms: 300,
             congested_object_age_ms: 600,
             severe_object_age_ms: 1_000,
-            guarded_delta_max_age_ms: 500,
-            congested_delta_max_age_ms: 300,
-            severe_delta_max_age_ms: 150,
+            normal_delta_max_age_ms: 250,
+            guarded_delta_max_age_ms: 180,
+            congested_delta_max_age_ms: 120,
+            severe_delta_max_age_ms: 80,
             guarded_video_profile_downshift_steps: 1,
             congested_video_profile_downshift_steps: 2,
             severe_video_profile_downshift_steps: 3,
             guarded_video_bitrate_scale_per_mille: 800,
             congested_video_bitrate_scale_per_mille: 600,
             severe_video_bitrate_scale_per_mille: 400,
-            promote_hold_ms: 2_000,
+            promote_hold_ms: 500,
             recovery_hold_ms: 15_000,
-            profile_min_switch_interval_ms: 5_000,
-            profile_downgrade_hold_ms: 2_000,
+            profile_min_switch_interval_ms: 1_000,
+            profile_downgrade_hold_ms: 500,
             profile_upgrade_hold_ms: 45_000,
         }
     }
@@ -616,15 +622,20 @@ impl MediaCongestionPolicy {
             video_profile_downshift_steps,
             video_bitrate_scale_per_mille,
         ) = match state {
-            MediaCongestionState::Normal => (self.max_pending_objects, None, 0, 1_000),
+            MediaCongestionState::Normal => (
+                self.max_pending_objects,
+                Some(self.normal_delta_max_age_ms),
+                0,
+                1_000,
+            ),
             MediaCongestionState::Guarded => (
-                self.guarded_pending_objects,
+                self.guarded_pending_limit,
                 Some(self.guarded_delta_max_age_ms),
                 self.guarded_video_profile_downshift_steps,
                 self.guarded_video_bitrate_scale_per_mille,
             ),
             MediaCongestionState::Congested => (
-                self.congested_pending_objects,
+                self.congested_pending_limit,
                 Some(self.congested_delta_max_age_ms),
                 self.congested_video_profile_downshift_steps,
                 self.congested_video_bitrate_scale_per_mille,
@@ -870,16 +881,16 @@ mod tests {
             oldest_object_age_ms: 0,
         });
         assert_eq!(normal.state, MediaCongestionState::Normal);
-        assert_eq!(normal.video_delta_max_age_ms, None);
+        assert_eq!(normal.video_delta_max_age_ms, Some(250));
 
         let severe = policy.decide(MediaCongestionSignals {
             write_p95_ms: 0,
-            pending_objects: 40,
+            pending_objects: 8,
             oldest_object_age_ms: 0,
         });
         assert_eq!(severe.state, MediaCongestionState::Severe);
-        assert_eq!(severe.pending_limit, 2);
-        assert_eq!(severe.video_delta_max_age_ms, Some(150));
+        assert_eq!(severe.pending_limit, 1);
+        assert_eq!(severe.video_delta_max_age_ms, Some(80));
         assert_eq!(severe.video_profile_downshift_steps, 3);
     }
 

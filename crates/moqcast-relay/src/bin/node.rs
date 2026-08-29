@@ -30,8 +30,10 @@ use wtransport::{
     Endpoint, ServerConfig,
 };
 
-const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 64;
+const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 16;
 const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
+const SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS: usize = 6;
+const SUBSCRIBER_VIDEO_DELTA_MAX_AGE: Duration = Duration::from_millis(250);
 const SUBSCRIBER_SLOW_STRIKE_LIMIT: u32 = 12;
 const SUBSCRIBER_SLOW_STRIKE_WINDOW: Duration = Duration::from_secs(10);
 
@@ -264,6 +266,7 @@ struct QueuedFrame {
     frame: Arc<[u8]>,
     priority: ObjectPriority,
     datagram: bool,
+    enqueued_at: Instant,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -305,6 +308,22 @@ impl SubscriberQueue {
             return result;
         }
 
+        let now = Instant::now();
+        let expired = remove_expired_delta(&mut inner, now);
+        result.dropped_delta += expired;
+        inner.dropped_delta += expired;
+
+        if priority == ObjectPriority::VideoDelta {
+            while queued_video_delta_count(&inner) >= SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS {
+                if remove_oldest_delta(&mut inner) {
+                    result.dropped_delta += 1;
+                    inner.dropped_delta += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
         while queue_exceeds_limits(&inner, frame.len()) {
             if remove_oldest_delta(&mut inner) {
                 result.dropped_delta += 1;
@@ -333,6 +352,7 @@ impl SubscriberQueue {
             frame,
             priority,
             datagram,
+            enqueued_at: now,
         });
         inner.queued_objects += 1;
         result.queued = true;
@@ -355,6 +375,8 @@ impl SubscriberQueue {
 
     async fn try_pop(&self) -> Option<QueuedFrame> {
         let mut inner = self.inner.lock().await;
+        let expired = remove_expired_delta(&mut inner, Instant::now());
+        inner.dropped_delta += expired;
         let frame = inner.frames.pop_front()?;
         inner.bytes = inner.bytes.saturating_sub(frame.frame.len());
         Some(frame)
@@ -418,6 +440,33 @@ fn remove_oldest_delta(inner: &mut SubscriberQueueInner) -> bool {
         return true;
     }
     false
+}
+
+fn queued_video_delta_count(inner: &SubscriberQueueInner) -> usize {
+    inner
+        .frames
+        .iter()
+        .filter(|frame| frame.priority == ObjectPriority::VideoDelta)
+        .count()
+}
+
+fn remove_expired_delta(inner: &mut SubscriberQueueInner, now: Instant) -> u64 {
+    let mut removed_count = 0;
+    let mut index = 0;
+    while index < inner.frames.len() {
+        let expired = inner.frames[index].priority == ObjectPriority::VideoDelta
+            && now.duration_since(inner.frames[index].enqueued_at)
+                >= SUBSCRIBER_VIDEO_DELTA_MAX_AGE;
+        if expired {
+            if let Some(removed) = inner.frames.remove(index) {
+                inner.bytes = inner.bytes.saturating_sub(removed.frame.len());
+                removed_count += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    removed_count
 }
 
 fn record_slow_strike(inner: &mut SubscriberQueueInner) -> bool {

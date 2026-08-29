@@ -31,10 +31,13 @@ export type SessionResponse = {
     guarded_pending_objects: number;
     congested_pending_objects: number;
     severe_pending_objects: number;
+    guarded_pending_limit: number;
+    congested_pending_limit: number;
     severe_pending_limit: number;
     guarded_object_age_ms: number;
     congested_object_age_ms: number;
     severe_object_age_ms: number;
+    normal_delta_max_age_ms: number;
     guarded_delta_max_age_ms: number;
     congested_delta_max_age_ms: number;
     severe_delta_max_age_ms: number;
@@ -189,6 +192,8 @@ export type PublisherTelemetryReport = {
   drop_reason_pending_limit: number;
   drop_reason_object_age: number;
   drop_reason_writer_slow: number;
+  drop_reason_encoder_queue: number;
+  drop_reason_decoder_queue: number;
   datagram_preferred_objects: number;
   datagram_fallback_objects: number;
   datagram_fallback_ratio?: number;
