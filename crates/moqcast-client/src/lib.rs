@@ -1694,7 +1694,7 @@ mod tests {
         );
 
         assert_eq!(decision.congestion.state, MediaCongestionState::Congested);
-        assert_eq!(decision.congestion.video_delta_max_age_ms, Some(300));
+        assert_eq!(decision.congestion.video_delta_max_age_ms, Some(120));
     }
 
     #[test]

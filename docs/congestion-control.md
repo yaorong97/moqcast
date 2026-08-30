@@ -119,9 +119,9 @@ Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口�
 | Guarded write p95 | 60ms |
 | Congested write p95 | 120ms |
 | Severe write p95 | 250ms |
-| Guarded pending object | 10 |
-| Congested pending object | 20 |
-| Severe pending object | 40 |
+| Guarded pending object | 4 |
+| Congested pending object | 6 |
+| Severe pending object | 8 |
 
 ### 2. 发布端拥塞状态机
 
@@ -130,9 +130,9 @@ Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口�
 | 状态 | 进入条件 |
 |---|---|
 | Normal | 未达到拥塞阈值 |
-| Guarded | write p95 >= 60ms，或 pending >= 10，或 object age >= 300ms |
-| Congested | write p95 >= 120ms，或 pending >= 20，或 object age >= 600ms |
-| Severe | write p95 >= 250ms，或 pending >= 40，或 object age >= 1000ms |
+| Guarded | write p95 >= 60ms，或 pending >= 4，或 object age >= 300ms |
+| Congested | write p95 >= 120ms，或 pending >= 6，或 object age >= 600ms |
+| Severe | write p95 >= 250ms，或 pending >= 8，或 object age >= 1000ms |
 
 UI 已展示：
 
@@ -159,10 +159,10 @@ UI 已展示：
 
 | 状态 | delta 最大 age |
 |---|---:|
-| Normal | 不按 age 丢弃 |
-| Guarded | 500ms |
-| Congested | 300ms |
-| Severe | 150ms |
+| Normal | 250ms |
+| Guarded | 180ms |
+| Congested | 120ms |
+| Severe | 80ms |
 
 ### 4. 动态视频 Profile
 
