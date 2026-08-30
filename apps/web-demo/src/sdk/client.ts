@@ -117,8 +117,10 @@ export type SignalingEvent<CongestionState extends string = string> =
       paint_fps: number;
       latency_ms?: number;
       receive_latency_ms?: number;
+      receive_to_decode_ms?: number;
       decode_latency_ms?: number;
       paint_latency_ms?: number;
+      decode_to_paint_ms?: number;
       audio_playout_queue_ms?: number;
       audio_playout_latency_ms?: number;
       av_sync_skew_ms?: number;

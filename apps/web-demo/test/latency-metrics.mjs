@@ -26,8 +26,15 @@ function distribution(values) {
 }
 
 export function summarizeSamples(samples) {
+  const optionalDistribution = (field) => distribution(
+    samples.flatMap((sample) => Number.isFinite(sample[field]) ? [sample[field]] : []),
+  );
   return {
     paint_latency: distribution(samples.map((sample) => sample.paint_latency_ms)),
+    receive_latency: optionalDistribution("receive_latency_ms"),
+    receive_to_decode: optionalDistribution("receive_to_decode_ms"),
+    decode_latency: optionalDistribution("decode_latency_ms"),
+    decode_to_paint: optionalDistribution("decode_to_paint_ms"),
     paint_gap: distribution(
       samples.flatMap((sample) => sample.paint_gap_ms === undefined ? [] : [sample.paint_gap_ms]),
     ),
@@ -37,6 +44,20 @@ export function summarizeSamples(samples) {
       ? 0
       : Math.max(...samples.map(pendingObjects)),
     waiting_for_keyframe_samples: samples.filter((sample) => sample.waiting_for_keyframe).length,
+    decoder_queue_size: distribution(
+      samples.flatMap((sample) => Number.isFinite(sample.decoder_queue_size_at_input)
+        ? [sample.decoder_queue_size_at_input]
+        : []),
+    ),
+    object_priorities: countBy(samples, (sample) => sample.object_priority ?? "unknown"),
+    decoder_queue_drops: samples.filter(
+      (sample) => sample.decoder_queue_drop_count !== undefined,
+    ).length > 0
+      ? Math.max(...samples.map((sample) => sample.decoder_queue_drop_count ?? 0))
+      : 0,
+    keyframe_requests_sent: samples.some((sample) => sample.keyframe_requests_sent !== undefined)
+      ? Math.max(...samples.map((sample) => sample.keyframe_requests_sent ?? 0))
+      : 0,
   };
 }
 

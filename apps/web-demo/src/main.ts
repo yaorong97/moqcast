@@ -76,6 +76,17 @@ type PaintLatencySample = {
   capture_timestamp_us: number;
   painted_at_epoch_ms: number;
   paint_latency_ms: number;
+  received_at_epoch_ms?: number;
+  decoded_at_epoch_ms?: number;
+  receive_latency_ms?: number;
+  receive_to_decode_ms?: number;
+  decode_latency_ms?: number;
+  decode_to_paint_ms?: number;
+  object_sequence?: number;
+  object_priority?: string;
+  decoder_queue_size_at_input?: number;
+  decoder_queue_drop_count: number;
+  keyframe_requests_sent: number;
   paint_gap_ms?: number;
   congestion_state: CongestionState;
   pending_objects: number;
@@ -98,6 +109,8 @@ type MoqCastTestSnapshot = {
   waiting_for_keyframe: boolean;
   dropped_objects: number;
   dropped_video_delta_objects: number;
+  decoder_queue_drops: number;
+  keyframe_requests_sent: number;
   sent_objects: number;
   received_objects: number;
   last_received_track?: string;
@@ -289,15 +302,31 @@ const state: {
   audioDecodeErrors: number;
   lastPaintedFrameAt?: number;
   lastLatencyMs?: number;
+  lastReceiveLatencyMs?: number;
+  lastReceiveToDecodeMs?: number;
   lastDecodeLatencyMs?: number;
   lastPaintLatencyMs?: number;
+  lastDecodeToPaintMs?: number;
   lastAudioPlayoutLatencyMs?: number;
   lastAudioCaptureTimestampUs?: number;
   avSyncSkewMs?: number;
   avSyncCorrections: number;
   lastAvSyncCorrectionAt?: number;
-  videoTimingsByPresentationTimestamp: Map<number, { captureTimestampUs: number; receivedAtMs: number }>;
-  latestRemoteFrameTiming?: { captureTimestampUs: number; receivedAtMs: number };
+  videoTimingsByPresentationTimestamp: Map<number, {
+    captureTimestampUs: number;
+    receivedAtMs: number;
+    sequence: number;
+    priority: string;
+    decoderQueueSizeAtInput: number;
+  }>;
+  latestRemoteFrameTiming?: {
+    captureTimestampUs: number;
+    receivedAtMs: number;
+    decodedAtMs: number;
+    sequence: number;
+    priority: string;
+    decoderQueueSizeAtInput: number;
+  };
   lastVideoSequence: bigint;
   waitingForKeyframe: boolean;
   subscribeStartedAt?: number;
@@ -700,6 +729,13 @@ const AUDIO_CHANNELS = 2;
 const AUDIO_PAYLOAD_CONFIG_LEN = 8;
 const MEDIA_DEBUG_PREFIX_LEN = 12;
 const VIDEO_DEBUG_LOG_INTERVAL = 30;
+// Reliable stream delivery can tolerate a little more decoder queueing before
+// forcing keyframe recovery. Short queue spikes are common on busy browsers,
+// and resetting stream-first at 3 amplified tail latency with avoidable gaps.
+const VIDEO_DECODER_QUEUE_DROP_THRESHOLDS: Record<VideoDeltaTransportMode, number> = {
+  stream_first: 5,
+  datagram_first: 3,
+};
 const AUDIO_DEBUG_LOG_INTERVAL = 50;
 
 const CLIENT_CONFIG_STORAGE_KEY = "moqcast.web.client-config";
@@ -1049,8 +1085,11 @@ function resetReceiveMetrics() {
   state.waitingForKeyframe = true;
   state.firstFrameMs = undefined;
   state.lastLatencyMs = undefined;
+  state.lastReceiveLatencyMs = undefined;
+  state.lastReceiveToDecodeMs = undefined;
   state.lastDecodeLatencyMs = undefined;
   state.lastPaintLatencyMs = undefined;
+  state.lastDecodeToPaintMs = undefined;
   state.lastAudioPlayoutLatencyMs = undefined;
   state.lastAudioCaptureTimestampUs = undefined;
   state.avSyncSkewMs = undefined;
@@ -1403,6 +1442,8 @@ function maybeSendPublisherTelemetry() {
     max_object_age_ms: Number(state.maxObjectAgeMs.toFixed(1)),
     dropped_objects: state.droppedObjects,
     dropped_video_delta_objects: state.droppedVideoDeltaObjects,
+    decoder_queue_drops: state.dropReasons.decoder_queue,
+    keyframe_requests_sent: state.keyframeRequestsSent,
     drop_reason_writer_missing: state.dropReasons.writer_missing,
     drop_reason_pending_limit: state.dropReasons.pending_limit,
     drop_reason_object_age: state.dropReasons.object_age,
@@ -1992,9 +2033,12 @@ function ensureVideoDecoder() {
     output: (frame) => {
       const timing = state.videoTimingsByPresentationTimestamp.get(frame.timestamp);
       state.videoTimingsByPresentationTimestamp.delete(frame.timestamp);
-      state.latestRemoteFrameTiming = timing;
+      const decodedAtMs = performance.now() + performance.timeOrigin;
+      state.latestRemoteFrameTiming = timing
+        ? { ...timing, decodedAtMs }
+        : undefined;
       if (timing) {
-        state.lastDecodeLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs);
+        state.lastDecodeLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs, decodedAtMs);
       }
       latestRemoteFrame?.close();
       latestRemoteFrame = frame;
@@ -2306,17 +2350,41 @@ function paintRemoteFrame() {
   context.drawImage(frame, 0, 0, canvas.width, canvas.height);
   state.paintedFrames += 1;
   if (state.latestRemoteFrameTiming) {
-    state.lastPaintLatencyMs = latencySinceCaptureMs(
-      state.latestRemoteFrameTiming.captureTimestampUs,
+    const timing = state.latestRemoteFrameTiming;
+    const paintedAtEpochMs = performance.timeOrigin + now;
+    state.lastPaintLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs, paintedAtEpochMs);
+    const receiveLatencyMs = Math.max(
+      0,
+      Math.round(timing.receivedAtMs - timing.captureTimestampUs / 1000),
     );
+    const receiveToDecodeMs = Math.max(0, Math.round(timing.decodedAtMs - timing.receivedAtMs));
+    const decodeLatencyMs = Math.max(
+      0,
+      Math.round(timing.decodedAtMs - timing.captureTimestampUs / 1000),
+    );
+    const decodeToPaintMs = Math.max(0, Math.round(paintedAtEpochMs - timing.decodedAtMs));
+    state.lastReceiveLatencyMs = receiveLatencyMs;
+    state.lastReceiveToDecodeMs = receiveToDecodeMs;
+    state.lastDecodeToPaintMs = decodeToPaintMs;
     testPaintSampleId += 1;
     testPaintSamples.push({
       sample_id: testPaintSampleId,
       phase: testPhase,
       painted_frame: state.paintedFrames,
       capture_timestamp_us: state.latestRemoteFrameTiming.captureTimestampUs,
-      painted_at_epoch_ms: performance.timeOrigin + now,
+      painted_at_epoch_ms: paintedAtEpochMs,
       paint_latency_ms: state.lastPaintLatencyMs,
+      received_at_epoch_ms: timing.receivedAtMs,
+      decoded_at_epoch_ms: timing.decodedAtMs,
+      receive_latency_ms: receiveLatencyMs,
+      receive_to_decode_ms: receiveToDecodeMs,
+      decode_latency_ms: decodeLatencyMs,
+      decode_to_paint_ms: decodeToPaintMs,
+      object_sequence: timing.sequence,
+      object_priority: timing.priority,
+      decoder_queue_size_at_input: timing.decoderQueueSizeAtInput,
+      decoder_queue_drop_count: state.dropReasons.decoder_queue,
+      keyframe_requests_sent: state.keyframeRequestsSent,
       paint_gap_ms: gapMs,
       congestion_state: state.congestionState,
       pending_objects: state.pendingObjects,
@@ -2356,7 +2424,10 @@ function decodeVideoObject(
 
   try {
     const decoder = ensureVideoDecoder();
-    if (object.priority === "video_delta" && decoder.decodeQueueSize >= 3) {
+    const decoderQueueSizeAtInput = decoder.decodeQueueSize;
+    const decoderQueueDropThreshold =
+      VIDEO_DECODER_QUEUE_DROP_THRESHOLDS[state.videoDeltaTransportMode];
+    if (object.priority === "video_delta" && decoderQueueSizeAtInput >= decoderQueueDropThreshold) {
       state.lastVideoSequence = BigInt(object.sequence);
       recordDrop("video_delta", "decoder_queue");
       // VP8 delta frames may depend on the dropped frame. Reset immediately
@@ -2375,6 +2446,9 @@ function decodeVideoObject(
     state.videoTimingsByPresentationTimestamp.set(presentationTimestamp, {
       captureTimestampUs: object.captureTimestampUs,
       receivedAtMs,
+      sequence: Number(object.sequence),
+      priority: object.priority,
+      decoderQueueSizeAtInput,
     });
     decoder.decode(
       new EncodedVideoChunk({
@@ -2475,9 +2549,11 @@ function maybeSendQoeReport() {
     decode_fps: Number(state.derived.decodeFps.toFixed(1)),
     paint_fps: Number(state.derived.paintFps.toFixed(1)),
     latency_ms: state.lastLatencyMs,
-    receive_latency_ms: state.lastLatencyMs,
+    receive_latency_ms: state.lastReceiveLatencyMs ?? state.lastLatencyMs,
+    receive_to_decode_ms: state.lastReceiveToDecodeMs,
     decode_latency_ms: state.lastDecodeLatencyMs,
     paint_latency_ms: state.lastPaintLatencyMs,
+    decode_to_paint_ms: state.lastDecodeToPaintMs,
     audio_playout_queue_ms: audioQueueMs,
     audio_playout_latency_ms: state.lastAudioPlayoutLatencyMs,
     av_sync_skew_ms: state.avSyncSkewMs === undefined ? undefined : Math.round(state.avSyncSkewMs),

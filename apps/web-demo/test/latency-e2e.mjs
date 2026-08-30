@@ -258,6 +258,24 @@ function markdownReport(report) {
       `| ${phase} | ${latency.count} | ${ms(latency.p50_ms)} | ${ms(latency.p95_ms)} | ${ms(latency.p99_ms)} | ${percent(latency.over_300_ms_ratio)} (${latency.over_300_ms_count}) | ${percent(latency.over_500_ms_ratio)} (${latency.over_500_ms_count}) | ${ms(gap.p95_ms)} | ${ms(gap.p99_ms)} |`,
     );
   }
+  lines.push(
+    "",
+    "## 延迟分段诊断",
+    "",
+    "| 阶段 | Receive P50/P95/P99 | Receive→Decode P50/P95/P99 | Decode→Paint P50/P95/P99 | Decoder Queue P50/P95/P99 |",
+    "|---|---:|---:|---:|---:|",
+  );
+  for (const [phase, summary] of Object.entries(report.phases)) {
+    lines.push(
+      `| ${phase} | ${triplet(summary.receive_latency)} | ${triplet(summary.receive_to_decode)} | ${triplet(summary.decode_to_paint)} | ${triplet(summary.decoder_queue_size, "")} |`,
+    );
+  }
+  lines.push("", "## 恢复事件诊断", "");
+  for (const [phase, summary] of Object.entries(report.phases)) {
+    lines.push(
+      `- ${phase}：decoder queue drops=${summary.decoder_queue_drops}，keyframe requests=${summary.keyframe_requests_sent}，waiting samples=${summary.waiting_for_keyframe_samples}`,
+    );
+  }
   if (report.recovery) {
     lines.push(
       "",
@@ -271,6 +289,12 @@ function markdownReport(report) {
     );
   }
   return `${lines.join("\n")}\n`;
+}
+
+function triplet(distribution, suffix = "ms", separator = "/") {
+  if (!distribution || distribution.count === 0) return "--";
+  const format = (value) => value === null || value === undefined ? "--" : `${Math.round(value)}${suffix}`;
+  return [format(distribution.p50_ms), format(distribution.p95_ms), format(distribution.p99_ms)].join(separator);
 }
 
 function ms(value) {
