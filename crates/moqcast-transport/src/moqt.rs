@@ -852,7 +852,11 @@ pub fn decode_application_payload(input: &[u8]) -> Result<ApplicationPayload, Tr
     let sequence = u64::from_be_bytes(input[2..10].try_into().expect("slice length"));
     let capture_timestamp_us = u64::from_be_bytes(input[10..18].try_into().expect("slice length"));
     let encode_timestamp_us = u64::from_be_bytes(input[18..26].try_into().expect("slice length"));
-    let header_len = if version == APPLICATION_PAYLOAD_V1 { 34 } else { 42 };
+    let header_len = if version == APPLICATION_PAYLOAD_V1 {
+        34
+    } else {
+        42
+    };
     if input.len() < header_len {
         return Err(TransportError::Protocol(
             "MOQT application payload is too short".into(),
@@ -863,7 +867,11 @@ pub fn decode_application_payload(input: &[u8]) -> Result<ApplicationPayload, Tr
     } else {
         u64::from_be_bytes(input[26..34].try_into().expect("slice length"))
     };
-    let duration_offset = if version == APPLICATION_PAYLOAD_V1 { 26 } else { 34 };
+    let duration_offset = if version == APPLICATION_PAYLOAD_V1 {
+        26
+    } else {
+        34
+    };
     let duration = u64::from_be_bytes(
         input[duration_offset..duration_offset + 8]
             .try_into()
