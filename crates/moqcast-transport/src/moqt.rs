@@ -136,6 +136,7 @@ pub struct ApplicationPayload {
     pub sequence: u64,
     pub capture_timestamp_us: u64,
     pub encode_timestamp_us: u64,
+    pub send_timestamp_us: u64,
     pub duration_us: Option<u64>,
     pub payload_kind: PayloadKind,
     pub payload: Vec<u8>,
@@ -213,7 +214,8 @@ pub enum RequestResponse {
     Error(RequestError),
 }
 
-const APPLICATION_PAYLOAD_VERSION: u8 = 1;
+const APPLICATION_PAYLOAD_VERSION: u8 = 2;
+const APPLICATION_PAYLOAD_V1: u8 = 1;
 const APPLICATION_NO_DURATION: u64 = u64::MAX;
 
 pub fn encode_publish(request: &Request) -> Result<Vec<u8>, TransportError> {
@@ -816,17 +818,19 @@ pub fn encode_application_payload(
     sequence: u64,
     capture_timestamp_us: u64,
     encode_timestamp_us: u64,
+    send_timestamp_us: u64,
     duration_us: Option<u64>,
     payload_kind: PayloadKind,
     payload: &[u8],
 ) -> Result<Vec<u8>, TransportError> {
     super::ensure_payload_len(payload.len())?;
-    let mut output = Vec::with_capacity(34 + payload.len());
+    let mut output = Vec::with_capacity(42 + payload.len());
     output.push(APPLICATION_PAYLOAD_VERSION);
     output.push(payload_kind_to_wire(payload_kind));
     output.extend_from_slice(&sequence.to_be_bytes());
     output.extend_from_slice(&capture_timestamp_us.to_be_bytes());
     output.extend_from_slice(&encode_timestamp_us.to_be_bytes());
+    output.extend_from_slice(&send_timestamp_us.to_be_bytes());
     output.extend_from_slice(&duration_us.unwrap_or(APPLICATION_NO_DURATION).to_be_bytes());
     output.extend_from_slice(payload);
     Ok(output)
@@ -838,7 +842,8 @@ pub fn decode_application_payload(input: &[u8]) -> Result<ApplicationPayload, Tr
             "MOQT application payload is too short".into(),
         ));
     }
-    if input[0] != APPLICATION_PAYLOAD_VERSION {
+    let version = input[0];
+    if version != APPLICATION_PAYLOAD_V1 && version != APPLICATION_PAYLOAD_VERSION {
         return Err(TransportError::Protocol(
             "unsupported MOQT application payload version".into(),
         ));
@@ -847,14 +852,31 @@ pub fn decode_application_payload(input: &[u8]) -> Result<ApplicationPayload, Tr
     let sequence = u64::from_be_bytes(input[2..10].try_into().expect("slice length"));
     let capture_timestamp_us = u64::from_be_bytes(input[10..18].try_into().expect("slice length"));
     let encode_timestamp_us = u64::from_be_bytes(input[18..26].try_into().expect("slice length"));
-    let duration = u64::from_be_bytes(input[26..34].try_into().expect("slice length"));
+    let header_len = if version == APPLICATION_PAYLOAD_V1 { 34 } else { 42 };
+    if input.len() < header_len {
+        return Err(TransportError::Protocol(
+            "MOQT application payload is too short".into(),
+        ));
+    }
+    let send_timestamp_us = if version == APPLICATION_PAYLOAD_V1 {
+        encode_timestamp_us
+    } else {
+        u64::from_be_bytes(input[26..34].try_into().expect("slice length"))
+    };
+    let duration_offset = if version == APPLICATION_PAYLOAD_V1 { 26 } else { 34 };
+    let duration = u64::from_be_bytes(
+        input[duration_offset..duration_offset + 8]
+            .try_into()
+            .expect("slice length"),
+    );
     Ok(ApplicationPayload {
         sequence,
         capture_timestamp_us,
         encode_timestamp_us,
+        send_timestamp_us,
         duration_us: (duration != APPLICATION_NO_DURATION).then_some(duration),
         payload_kind,
-        payload: input[34..].to_vec(),
+        payload: input[header_len..].to_vec(),
     })
 }
 
@@ -1348,6 +1370,7 @@ mod tests {
             7,
             11,
             13,
+            15,
             Some(17),
             PayloadKind::EncodedVideoChunk,
             &[1, 2, 3],
@@ -1358,6 +1381,7 @@ mod tests {
         assert_eq!(decoded.sequence, 7);
         assert_eq!(decoded.capture_timestamp_us, 11);
         assert_eq!(decoded.encode_timestamp_us, 13);
+        assert_eq!(decoded.send_timestamp_us, 15);
         assert_eq!(decoded.duration_us, Some(17));
         assert_eq!(decoded.payload, vec![1, 2, 3]);
     }

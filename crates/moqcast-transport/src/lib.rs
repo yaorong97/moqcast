@@ -102,6 +102,7 @@ impl MediaObject {
                 self.header.sequence,
                 self.header.timing.capture_timestamp_us,
                 self.header.timing.encode_timestamp_us,
+                self.header.timing.send_timestamp_us,
                 self.header.duration_us,
                 self.header.payload_kind,
                 &self.payload,
@@ -123,9 +124,7 @@ impl MediaObject {
                 timing: moqcast_core::MediaObjectTiming {
                     capture_timestamp_us: application.capture_timestamp_us,
                     encode_timestamp_us: application.encode_timestamp_us,
-                    // MOQT does not carry a send timestamp; this is filled at
-                    // ingress so existing QoE consumers retain a safe value.
-                    send_timestamp_us: application.encode_timestamp_us,
+                    send_timestamp_us: application.send_timestamp_us,
                 },
                 duration_us: application.duration_us,
                 priority: moqt::priority_from_moq(subgroup.priority),
@@ -148,6 +147,7 @@ impl MediaObject {
                 self.header.sequence,
                 self.header.timing.capture_timestamp_us,
                 self.header.timing.encode_timestamp_us,
+                self.header.timing.send_timestamp_us,
                 self.header.duration_us,
                 self.header.payload_kind,
                 &self.payload,
@@ -177,6 +177,7 @@ impl EncodedFrame {
         moqt::encode_application_payload(
             self.sequence,
             self.capture_timestamp_us,
+            self.encode_timestamp_us,
             self.encode_timestamp_us,
             self.duration_us,
             self.payload_kind,

@@ -43,9 +43,9 @@ WebCodecs encoded chunk
 - `track` 仍是应用层字符串，不再从 URL query 选择。
 - Relay 必须把 Track Alias 视为 session-local 值。
 
-## 应用 payload v1
+## 应用 payload v2
 
-固定头长度为 34 字节，布局如下：
+固定头长度为 42 字节，解码器仍兼容34字节的v1 payload。布局如下：
 
 | Offset | 字段 | 长度 |
 |---:|---|---:|
@@ -54,8 +54,9 @@ WebCodecs encoded chunk
 | 2 | `sequence` | 8 |
 | 10 | `capture_timestamp_us` | 8 |
 | 18 | `encode_timestamp_us` | 8 |
-| 26 | `duration_us` | 8 |
-| 34 | `payload` | 剩余 |
+| 26 | `send_timestamp_us` | 8 |
+| 34 | `duration_us` | 8 |
+| 42 | `payload` | 剩余 |
 
 `duration_us = u64::MAX` 表示未知。
 

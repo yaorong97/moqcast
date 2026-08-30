@@ -13,7 +13,7 @@ export const MOQ_FETCH_OK = 0x18;
 export const MOQ_FETCH_HEADER = 0x05;
 export const MOQ_SUBGROUP_HEADER = 0x50;
 export const MOQ_OBJECT_DATAGRAM = 0x00;
-export const MOQ_APPLICATION_PAYLOAD_VERSION = 1;
+export const MOQ_APPLICATION_PAYLOAD_VERSION = 2;
 export const MOQ_NO_DURATION = BigInt("18446744073709551615");
 
 export type ObjectPriority = "audio" | "video_keyframe" | "video_delta" | "metadata";

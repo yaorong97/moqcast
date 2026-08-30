@@ -262,12 +262,12 @@ function markdownReport(report) {
     "",
     "## 延迟分段诊断",
     "",
-    "| 阶段 | Receive P50/P95/P99 | Receive→Decode P50/P95/P99 | Decode→Paint P50/P95/P99 | Decoder Queue P50/P95/P99 |",
-    "|---|---:|---:|---:|---:|",
+    "| 阶段 | Capture→Encode P50/P95/P99 | Encode→Send P50/P95/P99 | Send→Receive P50/P95/P99 | Receive P50/P95/P99 | Receive→Decode P50/P95/P99 | Decode→Paint P50/P95/P99 | Decoder Queue P50/P95/P99 |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|",
   );
   for (const [phase, summary] of Object.entries(report.phases)) {
     lines.push(
-      `| ${phase} | ${triplet(summary.receive_latency)} | ${triplet(summary.receive_to_decode)} | ${triplet(summary.decode_to_paint)} | ${triplet(summary.decoder_queue_size, "")} |`,
+      `| ${phase} | ${triplet(summary.capture_to_encode)} | ${triplet(summary.encode_to_send)} | ${triplet(summary.send_to_receive)} | ${triplet(summary.receive_latency)} | ${triplet(summary.receive_to_decode)} | ${triplet(summary.decode_to_paint)} | ${triplet(summary.decoder_queue_size, "")} |`,
     );
   }
   lines.push("", "## 恢复事件诊断", "");

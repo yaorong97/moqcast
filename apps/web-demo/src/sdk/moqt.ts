@@ -188,15 +188,16 @@ export function encodeMoqtSubgroup(header: EncodedObjectHeader, alias: number, p
 }
 
 function encodeApplicationPayload(header: EncodedObjectHeader, payload: Uint8Array) {
-  const app = new Uint8Array(34 + payload.byteLength);
+  const app = new Uint8Array(42 + payload.byteLength);
   const appView = new DataView(app.buffer);
   appView.setUint8(0, MOQ_APPLICATION_PAYLOAD_VERSION);
   appView.setUint8(1, payloadKindToWire(header.payloadKind));
   appView.setBigUint64(2, header.sequence, false);
   appView.setBigUint64(10, header.captureTimestampUs, false);
   appView.setBigUint64(18, header.encodeTimestampUs, false);
-  appView.setBigUint64(26, header.durationUs ?? MOQ_NO_DURATION, false);
-  app.set(payload, 34);
+  appView.setBigUint64(26, header.sendTimestampUs, false);
+  appView.setBigUint64(34, header.durationUs ?? MOQ_NO_DURATION, false);
+  app.set(payload, 42);
   return app;
 }
 
@@ -265,9 +266,17 @@ function decodeApplicationPayload(
   objectId: bigint,
   priority: ObjectPriority,
 ): DecodedMoqtObject {
-  if (app.byteLength < 34 || app[0] !== MOQ_APPLICATION_PAYLOAD_VERSION) throw new Error("invalid MOQT application payload");
+  const version = app[0];
+  if (app.byteLength < 34 || (version !== 1 && version !== 2)) {
+    throw new Error("invalid MOQT application payload");
+  }
   const view = new DataView(app.buffer, app.byteOffset, app.byteLength);
-  const duration = view.getBigUint64(26, false);
+  const headerBytes = version === 1 ? 34 : 42;
+  if (app.byteLength < headerBytes) throw new Error("invalid MOQT application payload");
+  const sendTimestampUs = version === 1
+    ? Number(view.getBigUint64(18, false))
+    : Number(view.getBigUint64(26, false));
+  const duration = view.getBigUint64(version === 1 ? 26 : 34, false);
   return {
     trackAlias,
     groupId,
@@ -277,10 +286,10 @@ function decodeApplicationPayload(
     sequence: Number(view.getBigUint64(2, false)),
     captureTimestampUs: Number(view.getBigUint64(10, false)),
     encodeTimestampUs: Number(view.getBigUint64(18, false)),
-    sendTimestampUs: Number(view.getBigUint64(18, false)),
+    sendTimestampUs,
     durationUs: duration === MOQ_NO_DURATION ? undefined : Number(duration),
-    payloadLen: app.byteLength - 34,
-    payload: app.slice(34),
+    payloadLen: app.byteLength - headerBytes,
+    payload: app.slice(headerBytes),
   };
 }
 

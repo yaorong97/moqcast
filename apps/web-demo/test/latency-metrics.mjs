@@ -31,6 +31,9 @@ export function summarizeSamples(samples) {
   );
   return {
     paint_latency: distribution(samples.map((sample) => sample.paint_latency_ms)),
+    capture_to_encode: optionalDistribution("capture_to_encode_ms"),
+    encode_to_send: optionalDistribution("encode_to_send_ms"),
+    send_to_receive: optionalDistribution("send_to_receive_ms"),
     receive_latency: optionalDistribution("receive_latency_ms"),
     receive_to_decode: optionalDistribution("receive_to_decode_ms"),
     decode_latency: optionalDistribution("decode_latency_ms"),

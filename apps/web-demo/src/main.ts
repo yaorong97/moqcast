@@ -77,7 +77,12 @@ type PaintLatencySample = {
   painted_at_epoch_ms: number;
   paint_latency_ms: number;
   received_at_epoch_ms?: number;
+  encoded_at_epoch_ms?: number;
+  sent_at_epoch_ms?: number;
   decoded_at_epoch_ms?: number;
+  capture_to_encode_ms?: number;
+  encode_to_send_ms?: number;
+  send_to_receive_ms?: number;
   receive_latency_ms?: number;
   receive_to_decode_ms?: number;
   decode_latency_ms?: number;
@@ -315,6 +320,8 @@ const state: {
   videoTimingsByPresentationTimestamp: Map<number, {
     captureTimestampUs: number;
     receivedAtMs: number;
+    encodeTimestampUs: number;
+    sendTimestampUs: number;
     sequence: number;
     priority: string;
     decoderQueueSizeAtInput: number;
@@ -322,6 +329,8 @@ const state: {
   latestRemoteFrameTiming?: {
     captureTimestampUs: number;
     receivedAtMs: number;
+    encodeTimestampUs: number;
+    sendTimestampUs: number;
     decodedAtMs: number;
     sequence: number;
     priority: string;
@@ -2375,7 +2384,21 @@ function paintRemoteFrame() {
       painted_at_epoch_ms: paintedAtEpochMs,
       paint_latency_ms: state.lastPaintLatencyMs,
       received_at_epoch_ms: timing.receivedAtMs,
+      encoded_at_epoch_ms: timing.encodeTimestampUs / 1000,
+      sent_at_epoch_ms: timing.sendTimestampUs / 1000,
       decoded_at_epoch_ms: timing.decodedAtMs,
+      capture_to_encode_ms: Math.max(
+        0,
+        Math.round(timing.encodeTimestampUs / 1000 - timing.captureTimestampUs / 1000),
+      ),
+      encode_to_send_ms: Math.max(
+        0,
+        Math.round(timing.sendTimestampUs / 1000 - timing.encodeTimestampUs / 1000),
+      ),
+      send_to_receive_ms: Math.max(
+        0,
+        Math.round(timing.receivedAtMs - timing.sendTimestampUs / 1000),
+      ),
       receive_latency_ms: receiveLatencyMs,
       receive_to_decode_ms: receiveToDecodeMs,
       decode_latency_ms: decodeLatencyMs,
@@ -2446,6 +2469,8 @@ function decodeVideoObject(
     state.videoTimingsByPresentationTimestamp.set(presentationTimestamp, {
       captureTimestampUs: object.captureTimestampUs,
       receivedAtMs,
+      encodeTimestampUs: object.encodeTimestampUs,
+      sendTimestampUs: object.sendTimestampUs,
       sequence: Number(object.sequence),
       priority: object.priority,
       decoderQueueSizeAtInput,
@@ -3404,11 +3429,15 @@ async function encodeMoqtObjectForSend(
     maxDatagramSize: transport.datagrams.maxDatagramSize,
     objectAgeMs: 0,
   });
+  const sendHeader = {
+    ...header,
+    sendTimestampUs: BigInt(wallClockTimestampUs()),
+  };
   if (decision.preferDatagram && !decision.fallbackToStream) {
-    return { frame: encodeMoqtObjectDatagram(header, alias, payload), datagram: true, fallbackToStream: false };
+    return { frame: encodeMoqtObjectDatagram(sendHeader, alias, payload), datagram: true, fallbackToStream: false };
   }
   return {
-    frame: encodeMoqtSubgroup(header, alias, payload),
+    frame: encodeMoqtSubgroup(sendHeader, alias, payload),
     datagram: false,
     fallbackToStream: decision.fallbackToStream,
   };
