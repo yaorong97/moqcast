@@ -190,6 +190,8 @@ export type PublisherTelemetryReport = {
   max_object_age_ms: number;
   dropped_objects: number;
   dropped_video_delta_objects: number;
+  decoder_queue_drops: number;
+  keyframe_requests_sent: number;
   drop_reason_writer_missing: number;
   drop_reason_pending_limit: number;
   drop_reason_object_age: number;

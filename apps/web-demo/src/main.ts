@@ -4414,6 +4414,8 @@ function testSnapshot(): MoqCastTestSnapshot {
     waiting_for_keyframe: state.waitingForKeyframe,
     dropped_objects: state.droppedObjects,
     dropped_video_delta_objects: state.droppedVideoDeltaObjects,
+    decoder_queue_drops: state.dropReasons.decoder_queue,
+    keyframe_requests_sent: state.keyframeRequestsSent,
     sent_objects: state.sentObjects,
     received_objects: state.receivedObjects,
     last_received_track: state.lastReceivedTrack,
