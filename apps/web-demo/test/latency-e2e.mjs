@@ -49,6 +49,16 @@ const publisher = await publisherContext.newPage();
 const subscriber = await subscriberContext.newPage();
 const allSamples = [];
 let weakApplied = false;
+const pageDiagnostics = {
+  publisher_console: [],
+  publisher_errors: [],
+  subscriber_console: [],
+  subscriber_errors: [],
+};
+publisher.on("console", (message) => pageDiagnostics.publisher_console.push(`${message.type()}: ${message.text()}`));
+publisher.on("pageerror", (error) => pageDiagnostics.publisher_errors.push(String(error)));
+subscriber.on("console", (message) => pageDiagnostics.subscriber_console.push(`${message.type()}: ${message.text()}`));
+subscriber.on("pageerror", (error) => pageDiagnostics.subscriber_errors.push(String(error)));
 
 try {
   await configurePage(publisher, {
@@ -61,7 +71,10 @@ try {
   });
   await publisher.evaluate(() => window.MOQCAST_TEST.publish());
   await publisher.waitForFunction(
-    () => window.MOQCAST_TEST.snapshot().client_state === "publishing",
+    () => {
+      const snapshot = window.MOQCAST_TEST.snapshot();
+      return snapshot.client_state === "publishing" && snapshot.sent_objects > 0;
+    },
     undefined,
     { timeout: timeoutMs },
   );
@@ -74,11 +87,27 @@ try {
     videoDeltaTransportMode: videoMode,
   });
   await subscriber.evaluate(() => window.MOQCAST_TEST.subscribe());
-  await subscriber.waitForFunction(
-    () => window.MOQCAST_TEST.snapshot().painted_frames > 0,
-    undefined,
-    { timeout: timeoutMs },
-  );
+  try {
+    await subscriber.waitForFunction(
+      () => window.MOQCAST_TEST.snapshot().painted_frames > 0,
+      undefined,
+      { timeout: timeoutMs },
+    );
+  } catch (error) {
+    const diagnostics = {
+      publisher: await publisher.evaluate(() => window.MOQCAST_TEST.snapshot()),
+      subscriber: await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot()),
+      page_diagnostics: pageDiagnostics,
+    };
+    await writeJson("首帧超时-diagnostics.json", diagnostics);
+    const subscriberState = diagnostics.subscriber;
+    throw new Error(
+      `Subscriber 首帧超时：state=${subscriberState.client_state}, ` +
+      `received=${subscriberState.received_objects}, decoded=${subscriberState.decoded_frames}, ` +
+      `errors=${subscriberState.decode_errors}, waiting=${subscriberState.waiting_for_keyframe}; ` +
+      `详细信息见 首帧超时-diagnostics.json；原始错误：${String(error)}`,
+    );
+  }
 
   await collectPhase("warmup", warmupSamples, false);
   await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());

@@ -98,6 +98,11 @@ type MoqCastTestSnapshot = {
   waiting_for_keyframe: boolean;
   dropped_objects: number;
   dropped_video_delta_objects: number;
+  sent_objects: number;
+  received_objects: number;
+  last_received_track?: string;
+  available_tracks: string[];
+  logs: string[];
 };
 
 declare global {
@@ -1229,7 +1234,13 @@ async function createSession(role: "publisher" | "subscriber") {
     role,
     ...connectionNamespace(),
     user_id: currentUserId(),
-    target_publisher_id: selectedTrack?.namespace.publisher_id,
+    // A subscriber may create its session before the signaling room snapshot
+    // arrives. Keep the explicitly configured publisher as the fallback so
+    // automated clients and fast joins do not accidentally target themselves.
+    target_publisher_id:
+      role === "subscriber"
+        ? selectedTrack?.namespace.publisher_id ?? connectionConfig.targetPublisherId
+        : undefined,
     capabilities: {
       transports: ["webtransport"],
       moq_draft: MOQ_DRAFT_VERSION,
@@ -4327,6 +4338,11 @@ function testSnapshot(): MoqCastTestSnapshot {
     waiting_for_keyframe: state.waitingForKeyframe,
     dropped_objects: state.droppedObjects,
     dropped_video_delta_objects: state.droppedVideoDeltaObjects,
+    sent_objects: state.sentObjects,
+    received_objects: state.receivedObjects,
+    last_received_track: state.lastReceivedTrack,
+    available_tracks: state.availableTracks.map((track) => track.track),
+    logs: state.logs.slice(-30),
   };
 }
 

@@ -102,6 +102,7 @@ apps/web-demo/artifacts/test/latency-e2e/
 - `paint-samples.jsonl`：逐帧原始数据，可用于画图和二次分析。
 - `subscriber.png`：结束时观看端截图。
 - 弱网 apply/clear 命令的输出日志。
+- 如果首帧超时，`首帧超时-diagnostics.json` 会保存 Publisher/Subscriber 的状态、收发对象数、Track 和最近日志。
 
 已有的逐帧 JSONL 也可以脱离浏览器重新分析：
 
