@@ -1,6 +1,6 @@
 /** MOQT draft-18 helpers shared by the WebTransport media path. */
 export const MOQ_DRAFT_VERSION = "draft-18";
-export const ENCODED_FRAME_OBJECT_FORMAT = "encoded-frame";
+export const ENCODED_FRAME_OBJECT_FORMAT = "encoded-frame-v3";
 export const MOQ_PUBLISH = 0x1d;
 export const MOQ_SUBSCRIBE = 0x03;
 export const MOQ_SUBSCRIBE_OK = 0x04;
@@ -13,7 +13,7 @@ export const MOQ_FETCH_OK = 0x18;
 export const MOQ_FETCH_HEADER = 0x05;
 export const MOQ_SUBGROUP_HEADER = 0x50;
 export const MOQ_OBJECT_DATAGRAM = 0x00;
-export const MOQ_APPLICATION_PAYLOAD_VERSION = 2;
+export const MOQ_APPLICATION_PAYLOAD_VERSION = 3;
 export const MOQ_NO_DURATION = BigInt("18446744073709551615");
 
 export type ObjectPriority = "audio" | "video_keyframe" | "video_delta" | "metadata";

@@ -80,8 +80,13 @@ type PaintLatencySample = {
   encoded_at_epoch_ms?: number;
   sent_at_epoch_ms?: number;
   decoded_at_epoch_ms?: number;
+  relay_ingest_at_epoch_ms?: number;
+  relay_fanout_at_epoch_ms?: number;
   capture_to_encode_ms?: number;
   encode_to_send_ms?: number;
+  publisher_to_relay_ms?: number;
+  relay_queue_ms?: number;
+  relay_to_receive_ms?: number;
   send_to_receive_ms?: number;
   receive_latency_ms?: number;
   receive_to_decode_ms?: number;
@@ -322,6 +327,8 @@ const state: {
     receivedAtMs: number;
     encodeTimestampUs: number;
     sendTimestampUs: number;
+    relayIngestTimestampUs: number;
+    relayFanoutTimestampUs: number;
     sequence: number;
     priority: string;
     decoderQueueSizeAtInput: number;
@@ -331,6 +338,8 @@ const state: {
     receivedAtMs: number;
     encodeTimestampUs: number;
     sendTimestampUs: number;
+    relayIngestTimestampUs: number;
+    relayFanoutTimestampUs: number;
     decodedAtMs: number;
     sequence: number;
     priority: string;
@@ -1060,7 +1069,7 @@ function hexPrefix(bytes: Uint8Array, length = MEDIA_DEBUG_PREFIX_LEN) {
 }
 
 function mediaObjectDebugSummary(object: ReturnType<typeof decodeMoqtSubgroup>) {
-  return `kind=${object.payloadKind} priority=${object.priority} seq=${object.sequence} capture=${object.captureTimestampUs} encode=${object.encodeTimestampUs} dur=${object.durationUs ?? "none"} bytes=${object.payloadLen} prefix=${hexPrefix(object.payload)}`;
+  return `kind=${object.payloadKind} priority=${object.priority} seq=${object.sequence} capture=${object.captureTimestampUs} encode=${object.encodeTimestampUs} send=${object.sendTimestampUs} relay_ingest=${object.relayIngestTimestampUs} relay_fanout=${object.relayFanoutTimestampUs} dur=${object.durationUs ?? "none"} bytes=${object.payloadLen} prefix=${hexPrefix(object.payload)}`;
 }
 
 function makeMetricsSample(): MetricsSample {
@@ -2386,6 +2395,12 @@ function paintRemoteFrame() {
       received_at_epoch_ms: timing.receivedAtMs,
       encoded_at_epoch_ms: timing.encodeTimestampUs / 1000,
       sent_at_epoch_ms: timing.sendTimestampUs / 1000,
+      relay_ingest_at_epoch_ms: timing.relayIngestTimestampUs
+        ? timing.relayIngestTimestampUs / 1000
+        : undefined,
+      relay_fanout_at_epoch_ms: timing.relayFanoutTimestampUs
+        ? timing.relayFanoutTimestampUs / 1000
+        : undefined,
       decoded_at_epoch_ms: timing.decodedAtMs,
       capture_to_encode_ms: Math.max(
         0,
@@ -2395,6 +2410,15 @@ function paintRemoteFrame() {
         0,
         Math.round(timing.sendTimestampUs / 1000 - timing.encodeTimestampUs / 1000),
       ),
+      publisher_to_relay_ms: timing.relayIngestTimestampUs
+        ? Math.max(0, Math.round(timing.relayIngestTimestampUs / 1000 - timing.sendTimestampUs / 1000))
+        : undefined,
+      relay_queue_ms: timing.relayIngestTimestampUs && timing.relayFanoutTimestampUs
+        ? Math.max(0, Math.round(timing.relayFanoutTimestampUs / 1000 - timing.relayIngestTimestampUs / 1000))
+        : undefined,
+      relay_to_receive_ms: timing.relayFanoutTimestampUs
+        ? Math.max(0, Math.round(timing.receivedAtMs - timing.relayFanoutTimestampUs / 1000))
+        : undefined,
       send_to_receive_ms: Math.max(
         0,
         Math.round(timing.receivedAtMs - timing.sendTimestampUs / 1000),
@@ -2471,6 +2495,8 @@ function decodeVideoObject(
       receivedAtMs,
       encodeTimestampUs: object.encodeTimestampUs,
       sendTimestampUs: object.sendTimestampUs,
+      relayIngestTimestampUs: object.relayIngestTimestampUs,
+      relayFanoutTimestampUs: object.relayFanoutTimestampUs,
       sequence: Number(object.sequence),
       priority: object.priority,
       decoderQueueSizeAtInput,

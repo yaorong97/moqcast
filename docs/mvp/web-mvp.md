@@ -72,6 +72,8 @@ delta frame: 跟随当前 group
   "capture_timestamp_us": 123456789,
   "encode_timestamp_us": 123456999,
   "send_timestamp_us": 123457111,
+  "relay_ingest_timestamp_us": 123457222,
+  "relay_fanout_timestamp_us": 123457240,
   "duration_us": 33333,
   "priority": "video_keyframe",
   "payload_kind": "encoded_video_chunk"
@@ -111,6 +113,7 @@ delta frame: 跟随当前 group
 - 发布端拥塞时优先跳过普通视频 delta object；音频 object 和视频关键帧不参与主动 delta 丢弃。
 - 发布端根据拥塞状态在 720p30 1.2Mbps、720p30 1.0Mbps、720p24 700kbps、720p15 400kbps 之间自动切换；降级快，升级慢，切换后强制关键帧。
 - Relay 已增加 per-subscriber live fanout 队列隔离：慢观看者队列超限时优先丢弃旧视频 delta；如果 10s 内累计 12 次 slow strike，会自动断开该观看者。
+- 应用 payload 当前固定为 v3（58 字节头），携带 Publisher→Relay、Relay 内部队列和 Relay→Subscriber 的逐帧 wall-clock 时间戳；v1/v2 客户端不兼容。
 - Relay 已增加 per-track / per-subscriber 明细 stats，Web Demo 可展示热点 track、慢观看者队列、丢弃和 slow strike。
 - Relay 已接入直接向 Signaling 控制面上报 adaptation signal 的路径。
 - Web Demo 已展示发布端拥塞状态、写入耗时、待发送队列、delta 丢弃原因，以及 Relay 侧队列丢弃、慢观看者、慢观看断开和明细 stats。

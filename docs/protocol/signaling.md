@@ -19,7 +19,7 @@ POST /v1/session
   "capabilities": {
     "transports": ["webtransport"],
     "moq_draft": "draft-18",
-    "object_formats": ["encoded-frame"],
+    "object_formats": ["encoded-frame-v3"],
     "media_protocols": ["moqt"],
     "video_codecs": [
       {
@@ -57,7 +57,7 @@ POST /v1/session
   "selected": {
     "transport": "webtransport",
     "moq_draft": "draft-18",
-    "object_format": "encoded-frame",
+    "object_format": "encoded-frame-v3",
     "media_protocol": "moqt",
     "video_codec": "avc1.4d0034",
     "audio_codec": "opus"
@@ -109,7 +109,7 @@ MVP 当前 WebSocket 行为：
 - 前端主动停止时会调用 `DELETE /v1/session/{session_id}`；如果浏览器刷新、关闭 Tab 或网络中断，WebSocket 断线清理会兜底。
 - Subscriber 可发送 `video.keyframe.request`，服务端按 `publisher_id` 定向给目标 Publisher；缺少 `publisher_id` 时会尝试从 track catalog 反查。
 - Subscriber 每 2s 发送 `subscriber.qoe.report`，其中包含观看端 QoE 和从 Relay stats 轮询得到的队列压力摘要。
-- `receive_latency_ms`、`decode_latency_ms` 与 `paint_latency_ms` 均以 `MOQT.capture_timestamp_us` 为起点；`latency_ms` 保留为旧客户端兼容字段，等同于 receive latency。
+- `receive_latency_ms`、`decode_latency_ms` 与 `paint_latency_ms` 均以 `MOQT.capture_timestamp_us` 为起点；当前媒体应用 payload 只支持 v3，并额外提供 Relay ingest/fanout 分段时间戳。
 - `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；`audio_playout_latency_ms` 以 `MOQT.capture_timestamp_us` 为起点估算音频进入输出队列时的总延迟；`av_sync_skew_ms` 为视频绘制延迟减音频输出延迟，正值表示视频较音频晚。underflow / dropped 字段为距上次报告的增量 PCM frame 数；`av_sync_corrections` 是客户端在音频明显落后时限频裁剪少量旧 PCM 的计数。视频较慢时客户端不做强制 seek，而由 jitter buffer 与关键帧恢复保持时钟连续。
 - Signaling 服务端按 `room + publisher_id + track` 保留最近 8s QoE 样本；严重问题立即触发 adaptation request，普通拥塞需要达到当前活跃样本的一半。
 - Signaling 服务端对每个 `room + publisher_id + track` 的 `publisher.adaptation.request` 做 6s 节流，并定向给目标 Publisher。
@@ -131,7 +131,7 @@ X-MoqCast-Publisher-Id: publisher_789
 
 服务端会用这些已认证头覆盖 JSON 中的 `tenant_id`、`room_id`、`user_id` 和订阅目标 publisher；Publisher 请求则强制以自己的 `user_id` 发布。缺失、错误或不合法的头会拒绝请求。该 secret 只能保存在 gateway/服务端，不能下发给浏览器。未配置时仍是本地开发兼容模式。
 
-无论是否开启 gateway，session 创建都会校验身份字段长度与控制字符，并只接受 `webtransport`、`draft-18` 和 `encoded-frame` 的能力组合。能力列表、视频尺寸/FPS/码率以及音频采样率/声道数均有服务端上限；不合法请求返回 `400`。
+无论是否开启 gateway，session 创建都会校验身份字段长度与控制字符，并只接受 `webtransport`、`draft-18` 和 `encoded-frame-v3` 的能力组合。`encoded-frame-v3` 对应 58 字节应用头和 Relay 分段时间戳；v1/v2 客户端不会协商成功。能力列表、视频尺寸/FPS/码率以及音频采样率/声道数均有服务端上限；不合法请求返回 `400`。
 
 `POST /v1/session` 的响应包含短期媒体 token，因此会返回 `Cache-Control: no-store` 与 `Pragma: no-cache`；API gateway 不应缓存或记录响应体中的 token。
 

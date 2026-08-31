@@ -10,6 +10,10 @@
 - `capture_to_encode_ms`：发布端 capture 到 VideoEncoder 输出编码 chunk 的时间。
 - `encode_to_send_ms`：编码完成到 Publisher 开始写入 WebTransport 的时间，用于判断客户端发送队列。
 - `send_to_receive_ms`：Publisher 开始写入到 Subscriber 收到 object 的时间，包含 Publisher 写入、Relay ingest/fanout 和公网传输。
+- `publisher_to_relay_ms`：Publisher 发送时间到 Relay ingest 时间。
+- `relay_queue_ms`：Relay ingest 到 Relay fanout 入队时间。
+- `relay_to_receive_ms`：Relay fanout 到 Subscriber 收到时间。
+- `relay_ingest_at_epoch_ms`、`relay_fanout_at_epoch_ms`：Relay 写入的逐帧 wall-clock 时间戳。
 - `encoded_at_epoch_ms`：编码 chunk 输出的绝对时间戳。
 - `sent_at_epoch_ms`：Publisher 开始为该 object 编码 MOQT payload/写入 WebTransport 的绝对时间戳。
 - `receive_latency_ms`：capture 到浏览器收到编码 object 的时间，用于判断公网/Relay 接收长尾。
@@ -28,7 +32,7 @@
 - `>300ms` 的样本数及比例。
 - `>500ms` 的样本数及比例。
 - gap 的相同分布和阈值比例。
-- capture→encode、encode→send、send→receive、receive、receive→decode、decode、decode→paint 各自的 P50/P95/P99、最大值和阈值比例。
+- capture→encode、encode→send、Publisher→Relay、Relay queue、Relay→Receive、send→receive、receive→decode、decode、decode→paint 各自的 P50/P95/P99、最大值和阈值比例。
 - decoder queue 的分布、object priority 分布和 decoder queue drop 摘要。
 - 最大 pending、拥塞状态/profile 的样本分布、等待关键帧样本数。
 
@@ -116,7 +120,7 @@ Toxiproxy 等主要面向 TCP 的工具不能完整模拟 WebTransport/QUIC 的 
 
 `stream-first` 继续作为默认模式。订阅端会记录每个视频 object 的 sequence、priority、capture/encode/send/receive/decode/paint 时间和送入 decoder 时的 `decodeQueueSize`，因此可以把 `paint_latency_ms` 的长尾拆分为编码、Publisher 发送队列、传输接收、解码排队和绘制调度几类。
 
-`send_to_receive_ms` 使用发送端和接收端的 wall-clock 时间戳。当前端到端脚本在同一台测试机上启动 Publisher 和 Subscriber，结果可直接比较；若两端分布在不同机器，必须启用 NTP/PTP 等时钟同步，否则该字段只能作为近似值。Relay 内部排队仍需要后续服务端 ingest/fanout 埋点才能单独拆出。
+`send_to_receive_ms` 使用发送端和接收端的 wall-clock 时间戳。当前端到端脚本在同一台测试机上启动 Publisher 和 Subscriber，结果可直接比较；若两端分布在不同机器，必须启用 NTP/PTP 等时钟同步，否则该字段只能作为近似值。v3 payload 额外携带 Relay ingest/fanout 时间戳，可进一步拆出 Publisher→Relay、Relay queue 和 Relay→Subscriber。
 
 为避免浏览器短暂忙碌时被过早打断，delta object 只有在 `decodeQueueSize >= 5` 时才触发丢弃当前 delta、重置 decoder 并请求关键帧；3–4 个排队帧会继续正常解码。该阈值是客户端常量，后续可通过公网样本对比 3/5/7 做 A/B 调优。真正发生恢复时，仍会保留 `decoder_queue` 丢弃计数和 `waiting_for_keyframe` 样本，避免把恢复成本隐藏掉。
 
@@ -133,6 +137,7 @@ apps/web-demo/artifacts/test/latency-e2e/
 - `summary.json`：各阶段完整统计和恢复时间。
 - `summary.md`：可直接阅读的对比表和恢复时间。
 - `paint-samples.jsonl`：逐帧原始数据，可用于画图和二次分析。
+- 报告 `version=2` 且 `protocol=encoded-frame-v3`；分析器会按阶段输出各分段的 P50/P95/P99、最大值及 >300/>500ms 比例。
 - `subscriber.png`：结束时观看端截图。
 - 弱网 apply/clear 命令的输出日志。
 - 如果首帧超时，`首帧超时-diagnostics.json` 会保存 Publisher/Subscriber 的状态、收发对象数、Track 和最近日志。

@@ -16,7 +16,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::TcpListener,
@@ -36,6 +36,13 @@ const SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS: usize = 6;
 const SUBSCRIBER_VIDEO_DELTA_MAX_AGE: Duration = Duration::from_millis(250);
 const SUBSCRIBER_SLOW_STRIKE_LIMIT: u32 = 12;
 const SUBSCRIBER_SLOW_STRIKE_WINDOW: Duration = Duration::from_secs(10);
+
+fn wall_clock_timestamp_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "moqcast-relay-node")]
@@ -1380,8 +1387,11 @@ async fn handle_fetch_request(
     response.write_all(&moqt::encode_fetch_ok(&end)?).await?;
     response.finish().await?;
     let fetched = objects
-        .iter()
-        .filter_map(|object| object.to_subgroup(0).ok())
+        .into_iter()
+        .filter_map(|mut object| {
+            object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
+            object.to_subgroup(0).ok()
+        })
         .collect::<Vec<_>>();
     let bytes = moqt::encode_fetch_stream(request_id, &fetched)?;
     let mut stream = connection.open_uni().await?.await?;
@@ -1585,6 +1595,9 @@ async fn ingest_and_broadcast_object(
     object: MediaObject,
     object_len: usize,
 ) {
+    let relay_ingest_timestamp_us = wall_clock_timestamp_us();
+    let mut object = object;
+    object.header.timing.relay_ingest_timestamp_us = relay_ingest_timestamp_us;
     {
         let mut stats = state.stats.lock().await;
         stats.ingested_bytes += object_len as u64;
@@ -1685,7 +1698,11 @@ async fn record_datagram_ingest(
     track_stats.ingested_datagram_bytes += bytes;
 }
 
-async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object: MediaObject) {
+async fn broadcast_object(
+    state: &Arc<RelayState>,
+    namespace: &Namespace,
+    mut object: MediaObject,
+) {
     let subscribers = state.subscribers.lock().await.clone();
     let track = object.header.track.clone();
     let priority = object.header.priority;
@@ -1704,6 +1721,7 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, object
         if subscriber.track != track {
             continue;
         }
+        object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
         let frame_result =
             if object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch {
                 object

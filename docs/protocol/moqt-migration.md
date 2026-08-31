@@ -10,11 +10,11 @@
 
 ## 分层
 
-MoqCast 只把 MOQT 用在传输层和对象分发层。应用层语义仍由 `encoded-frame` payload 承载。
+MoqCast 只把 MOQT 用在传输层和对象分发层。应用层语义仍由 `encoded-frame-v3` payload 承载。
 
 ```text
 WebCodecs encoded chunk
-  -> MoqCast encoded-frame application payload
+  -> MoqCast encoded-frame-v3 application payload
   -> MOQT subgroup object 或 OBJECT_DATAGRAM
   -> WebTransport / QUIC
 ```
@@ -23,7 +23,7 @@ WebCodecs encoded chunk
 
 - 传输草案：`draft-18`
 - 应用媒体映射：`moqt`
-- 应用 payload 版本：`1`
+- 应用 payload 版本：`3`（当前唯一支持版本；不兼容 v1/v2 客户端）
 
 ## 必须支持的 wire 语义
 
@@ -43,9 +43,9 @@ WebCodecs encoded chunk
 - `track` 仍是应用层字符串，不再从 URL query 选择。
 - Relay 必须把 Track Alias 视为 session-local 值。
 
-## 应用 payload v2
+## 应用 payload v3
 
-固定头长度为 42 字节，解码器仍兼容34字节的v1 payload。布局如下：
+固定头长度为 58 字节。本版本不兼容 v1/v2 payload。布局如下：
 
 | Offset | 字段 | 长度 |
 |---:|---|---:|
@@ -55,8 +55,10 @@ WebCodecs encoded chunk
 | 10 | `capture_timestamp_us` | 8 |
 | 18 | `encode_timestamp_us` | 8 |
 | 26 | `send_timestamp_us` | 8 |
-| 34 | `duration_us` | 8 |
-| 42 | `payload` | 剩余 |
+| 34 | `relay_ingest_timestamp_us` | 8 |
+| 42 | `relay_fanout_timestamp_us` | 8 |
+| 50 | `duration_us` | 8 |
+| 58 | `payload` | 剩余 |
 
 `duration_us = u64::MAX` 表示未知。
 
@@ -84,7 +86,7 @@ WebCodecs encoded chunk
 ## 当前实现位置
 
 - 协议编解码：[`crates/moqcast-transport/src/moqt.rs`](../../crates/moqcast-transport/src/moqt.rs)
-- 应用 payload schema：[`docs/protocol/media-object-v2.schema.json`](media-object-v2.schema.json)
+- 应用 payload schema：[`docs/protocol/media-object-v3.schema.json`](media-object-v3.schema.json)
 - 信令协商：[`docs/protocol/signaling.md`](signaling.md)
 
 ## 参考

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub const MOQ_DRAFT_VERSION: &str = "draft-18";
 /// Capability value used by clients carrying encoded media objects.
-pub const ENCODED_FRAME_OBJECT_FORMAT: &str = "encoded-frame";
+pub const ENCODED_FRAME_OBJECT_FORMAT: &str = "encoded-frame-v3";
 /// The only application media mapping this workspace currently supports.
 pub const CURRENT_MEDIA_PROTOCOL_CAPABILITY: &str = "moqt";
 
@@ -276,6 +276,10 @@ pub struct MediaObjectTiming {
     pub encode_timestamp_us: u64,
     /// Time at which the object entered the transport send path.
     pub send_timestamp_us: u64,
+    /// Time at which the Relay completed decoding the publisher object.
+    pub relay_ingest_timestamp_us: u64,
+    /// Time at which the Relay enqueued the object for subscriber fanout.
+    pub relay_fanout_timestamp_us: u64,
 }
 
 impl MediaObjectTiming {
@@ -286,6 +290,8 @@ impl MediaObjectTiming {
             capture_timestamp_us: timestamp_us,
             encode_timestamp_us: timestamp_us,
             send_timestamp_us: timestamp_us,
+            relay_ingest_timestamp_us: 0,
+            relay_fanout_timestamp_us: 0,
         }
     }
 }
@@ -754,7 +760,7 @@ mod tests {
         let selected = SelectedCapabilities {
             transport: "webtransport".to_string(),
             moq_draft: MOQ_DRAFT_VERSION.to_string(),
-            object_format: "encoded-frame".to_string(),
+            object_format: "encoded-frame-v3".to_string(),
             media_protocol: CURRENT_MEDIA_PROTOCOL,
             video_codec: Some("vp8".to_string()),
             audio_codec: Some("opus".to_string()),
