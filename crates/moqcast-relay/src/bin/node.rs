@@ -1698,11 +1698,7 @@ async fn record_datagram_ingest(
     track_stats.ingested_datagram_bytes += bytes;
 }
 
-async fn broadcast_object(
-    state: &Arc<RelayState>,
-    namespace: &Namespace,
-    mut object: MediaObject,
-) {
+async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, mut object: MediaObject) {
     let subscribers = state.subscribers.lock().await.clone();
     let track = object.header.track.clone();
     let priority = object.header.priority;
