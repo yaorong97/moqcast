@@ -1,3 +1,22 @@
+import {
+  decodeMoqtFetchObjectPrefix,
+  decodeMoqtObjectDatagram,
+  decodeMoqtSubgroupPrefix,
+  encodeMoqtObjectDatagram,
+  encodeMoqtSubgroup,
+  encodeRequest,
+  initializeMoqtSession,
+  makeMediaTransportOptions,
+  readMoqtControlMessage,
+  readSubscribeOk,
+  requestJoiningFetch,
+  readVarint,
+  writeVarint,
+  type DecodedMoqtObject,
+  type EncodedObjectHeader,
+} from "./moqt";
+import { MOQ_FETCH_HEADER, MOQ_PUBLISH, MOQ_PUBLISH_DONE, MOQ_REQUEST_ERROR, MOQ_REQUEST_OK, MOQ_SUBSCRIBE } from "../media-protocol";
+
 export type PublishSource = "camera" | "screen";
 
 export type SessionRole = "publisher" | "subscriber";
@@ -262,6 +281,32 @@ export type BrowserClientConfig = {
   signalingWsUrl: string;
 };
 
+export type BrowserClientErrorCode =
+  | "configuration"
+  | "network"
+  | "http"
+  | "protocol"
+  | "closed";
+
+/** Stable error surface for embedders; callers do not need to parse strings. */
+export class MoqCastClientError extends Error {
+  readonly code: BrowserClientErrorCode;
+  readonly status?: number;
+  readonly cause?: unknown;
+
+  constructor(
+    code: BrowserClientErrorCode,
+    message: string,
+    options: { status?: number; cause?: unknown } = {},
+  ) {
+    super(message);
+    this.name = "MoqCastClientError";
+    this.code = code;
+    this.status = options.status;
+    this.cause = options.cause;
+  }
+}
+
 export function trimTrailingSlash(value: string) {
   return value.replace(/\/+$/, "");
 }
@@ -272,7 +317,7 @@ export function firstConfiguredValue(...values: Array<string | undefined>) {
       return value.trim();
     }
   }
-  throw new Error("missing runtime config value");
+  throw new MoqCastClientError("configuration", "missing runtime config value");
 }
 
 export function signalingWebSocketUrl(baseUrl: string) {
@@ -310,12 +355,471 @@ export async function fetchSignaling(url: string, init: RequestInit, label: stri
   try {
     return await fetch(url, init);
   } catch (error) {
-    throw new Error(`${label} 连接失败：${String(error)}；URL=${url}；${signalingFetchFailureHint(url)}`);
+    throw new MoqCastClientError(
+      "network",
+      `${label} 连接失败：${String(error)}；URL=${url}；${signalingFetchFailureHint(url)}`,
+      { cause: error },
+    );
+  }
+}
+
+export type SignalingEventHandler = (event: SignalingEvent, raw: string) => void;
+
+/** A small, lifecycle-aware WebSocket wrapper suitable for UI components. */
+export class BrowserSignalingConnection {
+  private readonly eventHandlers = new Set<SignalingEventHandler>();
+  private readonly closeHandlers = new Set<(event: CloseEvent) => void>();
+  private readonly errorHandlers = new Set<(event: Event) => void>();
+  private settled = false;
+
+  readonly ready: Promise<void>;
+
+  constructor(readonly socket: WebSocket, readonly session: SessionResponse) {
+    this.ready = new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => {
+        this.settled = true;
+        resolve();
+      });
+      socket.addEventListener("error", (event) => {
+        if (!this.settled) {
+          this.settled = true;
+          reject(
+            new MoqCastClientError("network", "信令 WebSocket 连接失败", {
+              cause: event,
+            }),
+          );
+        }
+        for (const handler of this.errorHandlers) handler(event);
+      });
+      socket.addEventListener("message", (event) => {
+        if (typeof event.data !== "string") return;
+        try {
+          const parsed = JSON.parse(event.data) as SignalingEvent;
+          if (!parsed || typeof parsed.type !== "string") {
+            throw new Error("missing event type");
+          }
+          for (const handler of this.eventHandlers) handler(parsed, event.data);
+        } catch (error) {
+          for (const handler of this.errorHandlers) {
+            handler(
+              new ErrorEvent("error", {
+                error: new MoqCastClientError("protocol", "无效的信令事件", {
+                  cause: error,
+                }),
+              }),
+            );
+          }
+        }
+      });
+      socket.addEventListener("close", (event) => {
+        if (!this.settled) {
+          this.settled = true;
+          reject(
+            new MoqCastClientError(
+              "closed",
+              `信令 WebSocket 在连接建立前关闭（code=${event.code}）`,
+            ),
+          );
+        }
+        for (const handler of this.closeHandlers) handler(event);
+      });
+    });
+  }
+
+  onEvent(handler: SignalingEventHandler) {
+    this.eventHandlers.add(handler);
+    return () => this.eventHandlers.delete(handler);
+  }
+
+  onClose(handler: (event: CloseEvent) => void) {
+    this.closeHandlers.add(handler);
+    return () => this.closeHandlers.delete(handler);
+  }
+
+  onError(handler: (event: Event) => void) {
+    this.errorHandlers.add(handler);
+    return () => this.errorHandlers.delete(handler);
+  }
+
+  send(event: unknown) {
+    if (this.socket.readyState !== WebSocket.OPEN) {
+      throw new MoqCastClientError("closed", "信令 WebSocket 尚未连接");
+    }
+    this.socket.send(JSON.stringify(event));
+  }
+
+  close(code?: number, reason?: string) {
+    this.socket.close(code, reason);
+  }
+}
+
+export type BrowserMediaRole = "publisher" | "subscriber";
+
+export type BrowserMediaControl = {
+  writer: WritableStreamDefaultWriter<Uint8Array>;
+  reader: ReadableStreamDefaultReader<Uint8Array>;
+};
+
+export type BrowserMediaObject = {
+  header: EncodedObjectHeader;
+  payload: Uint8Array;
+};
+
+export type BrowserPublisherOptions = {
+  videoDeltaTransportMode?: "stream_first" | "datagram_first";
+  onSend?: (result: BrowserSendResult) => void;
+};
+
+export type BrowserSendResult = {
+  transport: "datagram" | "stream";
+  fallbackToStream: boolean;
+  wireBytes: number;
+};
+
+export type BrowserSubscriberOptions = {
+  onObject?: (object: DecodedMoqtObject) => void;
+  onError?: (error: unknown) => void;
+};
+
+export type BrowserSubscriberState = "idle" | "subscribed" | "closed";
+
+function nextRequestId(value: number) {
+  if (!Number.isSafeInteger(value) || value > Number.MAX_SAFE_INTEGER - 2) {
+    throw new MoqCastClientError("protocol", "MOQT request ID exhausted");
+  }
+  return value;
+}
+
+/** MOQT publisher API: track announcement, object transport and graceful finish. */
+export class BrowserPublisher {
+  private readonly aliases = new Map<string, number>();
+  private readonly publishRequests = new Map<string, WritableStreamDefaultWriter<Uint8Array>>();
+  private readonly subgroupWriters = new Map<string, WritableStreamDefaultWriter<Uint8Array>>();
+  private readonly subgroupTracks = new Set<string>();
+  private requestId = 0;
+  private closed = false;
+
+  constructor(readonly connection: BrowserMediaConnection, readonly options: BrowserPublisherOptions = {}) {}
+
+  get publishedTracks() {
+    return [...this.aliases.keys()];
+  }
+
+  async publishTrack(track: string) {
+    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    const existing = this.aliases.get(track);
+    if (existing !== undefined) return existing;
+    const alias = this.aliases.size;
+    const request = await this.connection.transport.createBidirectionalStream();
+    const writer = request.writable.getWriter();
+    await writer.write(encodeRequest(MOQ_PUBLISH, nextRequestId(this.requestId), this.connection.session.namespace, track, alias));
+    this.requestId += 2;
+    const response = await readMoqtControlMessage(request.readable);
+    if (response[0] === undefined) throw new MoqCastClientError("protocol", "MOQT PUBLISH 响应为空");
+    const responseType = readVarint(response, 0).value;
+    if (responseType === BigInt(MOQ_REQUEST_ERROR)) throw new MoqCastClientError("protocol", "MOQT PUBLISH 被 Relay 拒绝");
+    if (responseType !== BigInt(MOQ_REQUEST_OK)) throw new MoqCastClientError("protocol", "Relay 未返回 MOQT PUBLISH_OK");
+    this.aliases.set(track, alias);
+    this.publishRequests.set(track, writer);
+    return alias;
+  }
+
+  async send(object: BrowserMediaObject) {
+    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    const alias = await this.publishTrack(object.header.track);
+    const sendHeader = { ...object.header, sendTimestampUs: BigInt(Date.now()) * 1000n };
+    const datagramFirst = this.options.videoDeltaTransportMode === "datagram_first";
+    const useDatagram = sendHeader.payloadKind === "encoded_audio_batch" || (datagramFirst && sendHeader.priority === "video_delta");
+    if (useDatagram && encodeMoqtObjectDatagram(sendHeader, alias, object.payload).byteLength <= this.connection.transport.datagrams.maxDatagramSize) {
+      const writer = this.connection.transport.datagrams.writable.getWriter();
+      const frame = encodeMoqtObjectDatagram(sendHeader, alias, object.payload);
+      try {
+        await writer.write(frame);
+      } finally {
+        writer.releaseLock();
+      }
+      const result = { transport: "datagram" as const, fallbackToStream: false, wireBytes: frame.byteLength };
+      this.options.onSend?.(result);
+      return result;
+    }
+    let writer = this.subgroupWriters.get(object.header.track);
+    if (!writer) {
+      writer = (await this.connection.transport.createUnidirectionalStream()).getWriter();
+      this.subgroupWriters.set(object.header.track, writer);
+      this.subgroupTracks.add(object.header.track);
+    }
+    const frame = encodeMoqtSubgroup(sendHeader, alias, object.payload);
+    await writer.write(frame);
+    const result = {
+      transport: "stream" as const,
+      fallbackToStream: useDatagram,
+      wireBytes: frame.byteLength,
+    };
+    this.options.onSend?.(result);
+    return result;
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    await Promise.allSettled([...this.subgroupWriters.values()].map((writer) => writer.close()));
+    const reason = new TextEncoder().encode("publisher finished");
+    await Promise.allSettled([...this.publishRequests.entries()].map(async ([track, writer]) => {
+      const body: number[] = [];
+      writeVarint(2n, body);
+      writeVarint(this.subgroupTracks.has(track) ? 1n : 0n, body);
+      writeVarint(BigInt(reason.byteLength), body);
+      body.push(...reason);
+      await writer.write(new Uint8Array([MOQ_PUBLISH_DONE, body.length >> 8, body.length & 0xff, ...body]));
+      await writer.close();
+    }));
+    this.connection.close();
+  }
+}
+
+/** MOQT subscriber API with a single object callback for stream/datagram delivery. */
+export class BrowserSubscriber {
+  private requestId = 0;
+  private alias?: number;
+  private stopped = false;
+  private subscribedTrack?: string;
+  private readonly onObject?: (object: DecodedMoqtObject) => void;
+  private readonly onError?: (error: unknown) => void;
+
+  constructor(readonly connection: BrowserMediaConnection, options: BrowserSubscriberOptions = {}) {
+    this.onObject = options.onObject;
+    this.onError = options.onError;
+  }
+
+  async subscribeTrack(track: string) {
+    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
+    const subscribeRequestId = nextRequestId(this.requestId);
+    const request = await this.connection.transport.createBidirectionalStream();
+    const writer = request.writable.getWriter();
+    await writer.write(encodeRequest(MOQ_SUBSCRIBE, subscribeRequestId, this.connection.session.namespace, track));
+    this.requestId += 2;
+    await writer.close();
+    this.alias = await readSubscribeOk(request.readable);
+    this.subscribedTrack = track;
+    this.startReaders();
+    return this.alias;
+  }
+
+  get subscribeRequestId() {
+    return this.requestId - 2;
+  }
+
+  get track() {
+    return this.subscribedTrack;
+  }
+
+  get state(): BrowserSubscriberState {
+    return this.stopped ? "closed" : this.alias === undefined ? "idle" : "subscribed";
+  }
+
+  async fetchJoining(joiningRequestId = this.subscribeRequestId) {
+    if (joiningRequestId < 0) {
+      throw new MoqCastClientError("protocol", "缺少有效的 SUBSCRIBE request ID");
+    }
+    await requestJoiningFetch(this.connection.transport, nextRequestId(this.requestId), joiningRequestId);
+    this.requestId += 2;
+  }
+
+  private startReaders() {
+    const transport = this.connection.transport;
+    const datagrams = transport.datagrams.readable.getReader();
+    void (async () => {
+      try {
+        while (!this.stopped) {
+          const { done, value } = await datagrams.read();
+          if (done) break;
+          const object = decodeMoqtObjectDatagram(new Uint8Array(value));
+          if (object.trackAlias === this.alias) this.onObject?.(object);
+        }
+      } catch (error) { this.onError?.(error); }
+      finally { datagrams.releaseLock(); }
+    })();
+    const streams = transport.incomingUnidirectionalStreams.getReader();
+    void (async () => {
+      try {
+        while (!this.stopped) {
+          const { done, value } = await streams.read();
+          if (done) break;
+          void this.readStream(value).catch((error) => this.onError?.(error));
+        }
+      } catch (error) { this.onError?.(error); }
+      finally { streams.releaseLock(); }
+    })();
+  }
+
+  private async readStream(stream: ReadableStream<Uint8Array>) {
+    const reader = stream.getReader();
+    let buffer = new Uint8Array(0);
+    let fetchHeaderConsumed = false;
+    while (!this.stopped) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const next = new Uint8Array(buffer.byteLength + value.byteLength);
+      next.set(buffer); next.set(value, buffer.byteLength); buffer = next;
+      if (!fetchHeaderConsumed && buffer.byteLength && buffer[0] === MOQ_FETCH_HEADER) {
+        try {
+          const header = readVarint(buffer, 0);
+          const request = readVarint(buffer, header.offset);
+          buffer = buffer.slice(request.offset);
+          fetchHeaderConsumed = true;
+        } catch { continue; }
+      }
+      while (buffer.byteLength) {
+        try {
+          const decoded = fetchHeaderConsumed
+            ? decodeMoqtFetchObjectPrefix(buffer)
+            : decodeMoqtSubgroupPrefix(buffer);
+          buffer = buffer.slice(decoded.consumed);
+          if (decoded.object.trackAlias === undefined || decoded.object.trackAlias === this.alias) {
+            this.onObject?.(decoded.object);
+          }
+        } catch { break; }
+      }
+    }
+    reader.releaseLock();
+  }
+
+  close() { this.stopped = true; this.connection.close(); }
+}
+
+/** Owns one WebTransport + MOQT control session for an embeddable client. */
+export class BrowserMediaConnection {
+  readonly transport: WebTransport;
+  readonly ready: Promise<BrowserMediaControl>;
+  private control?: BrowserMediaControl;
+  private closed = false;
+
+  constructor(readonly session: SessionResponse, readonly role: BrowserMediaRole) {
+    if (!("WebTransport" in window)) {
+      throw new MoqCastClientError("configuration", "当前浏览器缺少 WebTransport");
+    }
+    const endpoint = new URL(session.endpoint);
+    endpoint.searchParams.set("token", session.token);
+    if (role === "subscriber") endpoint.searchParams.set("role", "subscriber");
+    this.transport = new WebTransport(endpoint.toString(), makeMediaTransportOptions(session));
+    this.ready = this.connect();
+    void this.transport.closed.finally(() => {
+      this.closed = true;
+    });
+  }
+
+  private async connect() {
+    try {
+      await this.transport.ready;
+      this.control = await initializeMoqtSession(this.transport);
+      return this.control;
+    } catch (error) {
+      this.transport.close();
+      if (error instanceof MoqCastClientError) throw error;
+      throw new MoqCastClientError("network", "建立媒体 WebTransport/MOQT 连接失败", {
+        cause: error,
+      });
+    }
+  }
+
+  get controlStreams() {
+    return this.control;
+  }
+
+  get isClosed() {
+    return this.closed;
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.control?.reader.releaseLock();
+    this.control?.writer.releaseLock();
+    this.transport.close();
+  }
+}
+
+/** Session handle exposed to embeddable Web Client components. */
+export class MoqCastBrowserSession {
+  private signaling?: BrowserSignalingConnection;
+  private media?: BrowserMediaConnection;
+  private closed = false;
+
+  constructor(
+    readonly client: MoqCastBrowserClient,
+    readonly role: SessionRole,
+    readonly session: SessionResponse,
+  ) {}
+
+  connectSignaling() {
+    if (this.closed) {
+      return Promise.reject(
+        new MoqCastClientError("closed", "session 已关闭"),
+      );
+    }
+    if (!this.signaling) {
+      this.signaling = new BrowserSignalingConnection(
+        this.client.connectSignalingSocket(this.session),
+        this.session,
+      );
+    }
+    return this.signaling.ready.then(() => this.signaling!);
+  }
+
+  get signalingConnection() {
+    return this.signaling;
+  }
+
+  connectMedia(role: BrowserMediaRole = this.role) {
+    if (this.closed) {
+      return Promise.reject(new MoqCastClientError("closed", "session 已关闭"));
+    }
+    if (!this.media || this.media.role !== role || this.media.isClosed) {
+      this.media?.close();
+      this.media = new BrowserMediaConnection(this.session, role);
+    }
+    return this.media.ready.then(() => this.media!);
+  }
+
+  async openPublisher(options: BrowserPublisherOptions = {}) {
+    const connection = await this.connectMedia("publisher");
+    return new BrowserPublisher(connection, options);
+  }
+
+  async openSubscriber(options: BrowserSubscriberOptions = {}) {
+    const connection = await this.connectMedia("subscriber");
+    return new BrowserSubscriber(connection, options);
+  }
+
+  get mediaConnection() {
+    return this.media;
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.media?.close();
+    this.signaling?.close(1000, "client closed");
+    return this.client.closeSession(this.session);
   }
 }
 
 export class MoqCastBrowserClient {
-  constructor(private readonly config: BrowserClientConfig) {}
+  constructor(private readonly config: BrowserClientConfig) {
+    try {
+      const signaling = new URL(config.signalingBaseUrl);
+      const websocket = new URL(config.signalingWsUrl);
+      if (!/^https?:$/.test(signaling.protocol)) throw new Error("signalingBaseUrl must use http(s)");
+      if (!/^wss?:$/.test(websocket.protocol)) throw new Error("signalingWsUrl must use ws(s)");
+    } catch (error) {
+      throw new MoqCastClientError("configuration", "无效的信令地址配置", { cause: error });
+    }
+  }
+
+  async openSession(request: CreateSessionRequest) {
+    const session = await this.createSession(request);
+    return new MoqCastBrowserSession(this, request.role, session);
+  }
 
   async createSession(request: CreateSessionRequest) {
     const sessionUrl = `${this.config.signalingBaseUrl}/v1/session`;
@@ -328,10 +832,20 @@ export class MoqCastBrowserClient {
     }, "创建信令 session");
 
     if (!response.ok) {
-      throw new Error(`session request failed: ${response.status}`);
+      const detail = await response.text().catch(() => "");
+      throw new MoqCastClientError(
+        "http",
+        `session request failed: ${response.status}${detail ? ` ${detail}` : ""}`,
+        { status: response.status },
+      );
     }
-
-    return (await response.json()) as SessionResponse;
+    try {
+      return (await response.json()) as SessionResponse;
+    } catch (error) {
+      throw new MoqCastClientError("protocol", "信令 session 响应不是有效 JSON", {
+        cause: error,
+      });
+    }
   }
 
   async closeSession(session: SessionResponse) {
@@ -341,6 +855,13 @@ export class MoqCastBrowserClient {
         authorization: `Bearer ${session.token}`,
       },
     }, "关闭信令 session");
+    if (!response.ok && response.status !== 404) {
+      throw new MoqCastClientError(
+        "http",
+        `关闭信令 session 失败：${response.status}`,
+        { status: response.status },
+      );
+    }
     return response;
   }
 

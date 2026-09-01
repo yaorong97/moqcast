@@ -1,6 +1,6 @@
 # MoqCast Roadmap
 
-最后更新：2026-08-15。
+最后更新：2026-09-01。
 
 ## 当前进度
 
@@ -12,6 +12,8 @@
 - 管理后台已经能看到每个流的传输态分布和 datagram / stream 传输压力，首页也能看状态分布。
 - WebTransport datagram / partial reliability 已接入；Web Demo 默认 video delta stream-first，可配置 datagram-first 实验；native client 当前 video delta datagram-first，正在继续做公网弱网验证和阈值校准。
 - Web Demo 已增加摄像头 / 共享屏幕发布源切换，方便做会议、屏幕推流和端到端互测。
+- 客户端产品化已启动：Web SDK 提供可嵌入的 session、信令与 WebTransport/MOQT 连接生命周期和统一错误分类，Demo 仍保持兼容。
+- Web SDK 已补齐 `BrowserPublisher` / `BrowserSubscriber`、joining FETCH 和对象收发 API，并提供独立使用说明。
 - MOQT draft-18 子集已经收敛到明确协议契约，覆盖 `PUBLISH` / `SUBSCRIBE` / `FETCH` / `OBJECT` / `ERROR` 边界。
 - 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
 
@@ -20,7 +22,7 @@
 1. 把 Web MVP 的摄像头、共享屏幕、观看和停止流程变成固定端到端测试清单。
 2. 用标准化 MOQT 子集和第三方 MoQ 实现做 publish / subscribe / fetch 互操作冒烟测试。
 3. 收敛拥塞控制和自适应反馈链路，先证明单节点公网弱网下稳定。
-4. 启动客户端产品化主线，先把 Web Client 和 Linux 原生客户端做成可持续互测的双端样板。
+4. 完成 Linux 原生客户端与 Web SDK 的双向互测，形成可持续的双端样板。
 
 ## 核心判断
 
@@ -57,11 +59,11 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 - 统一 Web、Linux 发布端的关键帧请求、QoE 上报和发布端降级逻辑。
 - 明确下一步是否做 NACK / repair / FEC；没有压测证据前，先不引入复杂恢复机制。
 
-### 第四阶段：客户端产品化
+### 第四阶段：客户端产品化（进行中）
 
-- Web Client：把 Web Demo 从调试面板逐步拆成可嵌入 SDK / 组件，保留高级观测面板。
-- Linux Client：把 `moqcast-linux-watch` 和 `moqcast-linux-publish` 做成稳定互操作样板，补齐关键帧请求、QoE 上报、重连和 A/V 时钟。
-- Android / iOS：先复用 `moqcast-client` 的 signaling、WebTransport、MOQT 和对象优先级逻辑，再接平台采集、硬编、渲染和音频输出。
+- Web Client：已完成 SDK 收口。Web Demo 已通过 `MoqCastBrowserSession`、`BrowserPublisher` 和 `BrowserSubscriber` 处理信令、WebTransport、MOQT 发布 / 订阅、joining FETCH 与对象收发；页面保留采集、WebCodecs、渲染和高级观测面板。尚待真实浏览器端到端与弱网回归。
+- Linux Client：下一优先级。把 `moqcast-linux-watch` 和 `moqcast-linux-publish` 做成稳定互操作样板，补齐关键帧请求、QoE 上报、重连和 A/V 时钟，并与 Web 连续双向互测。
+- Android / iOS：待 Linux 互操作样板稳定后，复用 `moqcast-client` 的 signaling、WebTransport、MOQT 和对象优先级逻辑，再接平台采集、硬编、渲染和音频输出。
 - 客户端计划详见 [客户端开发计划](client-development-plan.md)。
 
 ### 第五阶段：控制面和部署收口

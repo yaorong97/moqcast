@@ -1,6 +1,6 @@
 # MoqCast 客户端开发计划
 
-最后更新：2026-08-15。
+最后更新：2026-09-01。
 
 本文定义 MoqCast 客户端主线。目标不是堆多个 demo，而是沉淀一套跨 Web、Linux、Android 和 iOS 可复用的实时媒体客户端能力。
 
@@ -10,6 +10,19 @@
 - Web Client 先承担产品体验和公网互测入口。
 - Linux Client 先承担原生端协议互通、GStreamer 管线和嵌入式前置验证。
 - 移动端后续复用 `moqcast-client`，只替换平台采集、编码、渲染和音频输出。
+
+## 当前进度（2026-09-01）
+
+### Web Client / SDK：核心收口完成，待真实环境验收
+
+- Web SDK 入口为 `apps/web-demo/src/sdk/index.ts`；`MoqCastBrowserClient.openSession()` 返回带生命周期的 `MoqCastBrowserSession`。
+- SDK 统一管理 WebSocket 信令、WebTransport、MOQT control stream，以及幂等关闭；`MoqCastClientError` 提供配置、网络、HTTP、协议、关闭五类稳定错误码。
+- `BrowserPublisher` 已封装 track PUBLISH、对象发送、音频 datagram 优先、video delta 可选 datagram-first、超限回退 subgroup stream 与 `PUBLISH_DONE`。
+- `BrowserSubscriber` 已封装 SUBSCRIBE、joining FETCH、datagram、subgroup stream 和 FETCH 对象接收，并通过统一 `onObject` 回调交给平台层。
+- Web Demo 已完全调用 SDK 执行 MOQT 控制与对象收发；页面只保留采集、WebCodecs 编解码、渲染、A/V 同步、QoE / 拥塞策略和调试 UI。
+- SDK 使用说明和最小发布/观看示例见 [Web SDK 使用说明](web-sdk.md)。
+
+已完成静态与协议回归：Web Demo 构建、延迟指标测试、`moqcast-transport` 协议测试均通过。尚待本地或公网真实浏览器端到端回归：双窗口摄像头、共享屏幕、停止释放、断线重连和弱网恢复。
 
 ## 分层边界
 
@@ -24,7 +37,7 @@
 
 客户端禁止复制协议逻辑。平台层只负责媒体设备、编解码、渲染和进程生命周期。
 
-## 第一阶段：Web Client 稳定化
+## 第一阶段：Web Client 稳定化（实现完成，待真实环境回归）
 
 目标：让 Web 成为最稳定的端到端互测入口。
 
@@ -34,7 +47,7 @@
 - 固化观看流程：track catalog、首帧等待、关键帧请求、解码失败恢复。
 - 固化停止流程：停止媒体、释放设备、浏览器停止共享屏幕、页面退出。
 - 固化诊断日志：信令 URL、Origin、CORS、HTTPS/HTTP 混用、WebTransport 连接失败。
-- 把高级观测面板保留下来，但把核心发布 / 观看控件做成更接近可嵌入组件的结构。
+- 高级观测面板已保留；核心发布 / 观看协议逻辑已迁移到可嵌入 SDK。
 
 验收：
 
@@ -43,7 +56,7 @@
 - 关闭共享屏幕后发布端能自动停止，不留下悬挂 encoder 或 track。
 - 信令、Relay、WebTransport 任一环节失败时，页面日志能定位到 URL 和失败阶段。
 
-## 第二阶段：Linux Client 互操作样板
+## 第二阶段：Linux Client 互操作样板（下一优先级）
 
 目标：证明 MoqCast 不是 Web-only，实现 Web 和原生端双向互通。
 
@@ -63,22 +76,22 @@
 - 弱网下 Linux 发布端能响应 Web Subscriber 的关键帧请求和降级建议。
 - `.deb` 包安装后不需要源码即可运行 watch/publish。
 
-## 第三阶段：客户端公共 SDK 收口
+## 第三阶段：客户端公共 SDK 收口（进行中）
 
 目标：把 Web 与 Linux 中已经验证的客户端语义下沉成稳定 API。
 
 必做：
 
-- 明确 `Publisher` / `Subscriber` API：connect、publish_track、subscribe_track、fetch_joining、close。
-- 统一错误类型：信令错误、鉴权错误、WebTransport 错误、MOQT request error、媒体编解码错误。
-- 统一事件回调：track catalog、keyframe request、QoE report、adaptation request、congestion state。
-- 统一对象优先级策略：音频、关键帧、delta、datagram fallback。
+- Web API 已明确：`openSession`、`connectSignaling`、`openPublisher`、`openSubscriber`、`publishTrack`、`subscribeTrack`、`fetchJoining`、`send`、`close`。
+- Web 端已统一 session / 信令 / WebTransport / MOQT request 错误；媒体采集与编解码错误仍由平台层报告。
+- Web 端已具备 track catalog、关键帧请求、QoE、adaptation request 的信令事件与媒体对象回调；下一步需让 Linux SDK 暴露对等事件接口。
+- Web 端已经落地音频优先、关键帧优先、video delta stream-first / 可选 datagram-first 与 datagram 回退；需抽取跨端测试向量。
 - 建立协议互操作测试夹具，能和第三方 MoQ 实现做冒烟测试。
 
 验收：
 
 - Linux Client 只依赖 SDK 暴露的 publish/subscribe API，不直接拼 MOQT wire。
-- Web Client 的协议编解码和 Rust SDK 行为保持测试向量一致。
+- Web Client 与 Rust SDK 的协议编解码保持测试向量一致。
 - 新客户端接入时，不需要重新理解 Relay 内部实现。
 
 ## 第四阶段：Android Client
