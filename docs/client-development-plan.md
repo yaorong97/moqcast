@@ -1,6 +1,6 @@
 # MoqCast 客户端开发计划
 
-最后更新：2026-09-01。
+最后更新：2026-09-02。
 
 本文定义 MoqCast 客户端主线。目标不是堆多个 demo，而是沉淀一套跨 Web、Linux、Android 和 iOS 可复用的实时媒体客户端能力。
 
@@ -23,6 +23,17 @@
 - SDK 使用说明和最小发布/观看示例见 [Web SDK 使用说明](web-sdk.md)。
 
 已完成静态与协议回归：Web Demo 构建、延迟指标测试、`moqcast-transport` 协议测试均通过。尚待本地或公网真实浏览器端到端回归：双窗口摄像头、共享屏幕、停止释放、断线重连和弱网恢复。
+
+### Linux Client：策略与 Web 对齐完成，待实机长稳验收
+
+- `moqcast-client` 现已向平台层返回 `NativePublishOutcome`，集中决定 video delta 过期丢弃、协商 datagram 上限、音频 datagram 优先、video delta 的 stream-first / datagram-first，以及 datagram 回退到 subgroup stream。
+- Linux publisher 已使用该结果记录实际传输路径并驱动 GStreamer 编码器的拥塞配置；不再在 CLI 内复制 MOQT transport 选择。
+- `video.keyframe.request` 现发送 `GstForceKeyUnit` upstream event 给编码器；具体硬件编码器是否接受该事件仍须在目标设备实测。
+- SDK 已提供类型化的发布端 telemetry、订阅端 QoE、关键帧请求、track catalog 事件、重连退避和有界媒体重排缓冲；Linux CLI 不再手写这些信令 payload。
+- Linux watch 每 2 秒上报首帧、接收速率、对象级解码/播放近似帧率、采集时间延迟、jitter 丢失、等待关键帧和 A/V 偏差；音视频 appsrc 使用同一媒体时间原点。
+- Linux publish 每 10 秒上报实际 datagram/stream/fallback、发送速率、对象过期和拥塞状态；信令或 WebTransport 关闭时，watch/publish 均按 1 秒起步、最多 10 秒的退避重建 session。
+- Linux watch 可在等待关键帧或 appsrc 拒绝视频对象时限频请求关键帧；配置可传递完整 video profile（宽高、帧率、码率）给 SDK 的 capability/profile 协商。
+- 已新增 `scripts/test/linux-web-smoke.sh`，以操作员启动的方式覆盖 Web -> Linux 和 Linux -> Web 双向冒烟；真实设备、浏览器和弱网 30 分钟记录仍需在 CI 外环境执行。
 
 ## 分层边界
 
@@ -56,11 +67,11 @@
 - 关闭共享屏幕后发布端能自动停止，不留下悬挂 encoder 或 track。
 - 信令、Relay、WebTransport 任一环节失败时，页面日志能定位到 URL 和失败阶段。
 
-## 第二阶段：Linux Client 互操作样板（下一优先级）
+## 第二阶段：Linux Client 互操作样板（实现完成，待真实环境验收）
 
 目标：证明 MoqCast 不是 Web-only，实现 Web 和原生端双向互通。
 
-必做：
+已实现：
 
 - `moqcast-linux-watch` 能稳定观看 Web 摄像头和共享屏幕发布。
 - `moqcast-linux-publish` 能被 Web Client 观看。
@@ -70,7 +81,7 @@
 - 增加重连状态机：信令断开、WebTransport 断开、Relay 重启。
 - 补独立 jitter buffer 和统一 A/V 时钟，减少音画漂移。
 
-验收：
+尚待实机验收：
 
 - Web 发布 -> Linux 观看，Linux 发布 -> Web 观看，均能连续运行 30 分钟。
 - 弱网下 Linux 发布端能响应 Web Subscriber 的关键帧请求和降级建议。

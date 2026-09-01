@@ -17,9 +17,10 @@ mod linux {
         ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
         ensure_supported_video_codec as sdk_ensure_supported_video_codec, media_object,
         normalize_codec_name, AudioPayloadConfig, NativeAudioProfile, NativeClient,
-        NativeClientConfig, NativePublisherControlEvent, NativePublisherSession,
-        NativePublisherSessionConfig, NativeSenderControllerConfig, NativeVideoProfile,
-        VideoDeltaTransportMode,
+        NativeClientConfig, NativeObjectTransport, NativePublishOutcome,
+        NativePublisherControlEvent, NativePublisherSession, NativePublisherSessionConfig,
+        NativePublisherTelemetryReport, NativeReconnectPolicy, NativeSenderControllerConfig,
+        NativeVideoProfile, VideoDeltaTransportMode,
     };
     use moqcast_core::{
         MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
@@ -42,6 +43,7 @@ mod linux {
     const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
     const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
     const DEBUG_PREFIX_LEN: usize = 12;
+    const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
     #[derive(Debug, Parser)]
     #[command(name = "moqcast-linux-publish")]
@@ -168,9 +170,6 @@ mod linux {
         let mut client_config = NativeClientConfig::new(signaling_url);
         client_config.allow_insecure_certificate = config.session.insecure;
         let client = NativeClient::new(client_config);
-        let mut publisher_session = client
-            .start_publisher_session(publisher_session_config(&config)?)
-            .await?;
 
         let (video_sender, video_receiver) = mpsc::channel(VIDEO_CAPTURE_QUEUE_CAPACITY);
         let (audio_sender, audio_receiver) = mpsc::channel(AUDIO_CAPTURE_QUEUE_CAPACITY);
@@ -182,7 +181,7 @@ mod linux {
         };
 
         println!(
-            "publishing video source={} codec={} {}x{}@{}fps bitrate={}bps{} to {}",
+            "publishing video source={} codec={} {}x{}@{}fps bitrate={}bps{}",
             config.video.source.factory,
             normalized_video_codec(&config.video.encoding),
             config.video.encoding.width,
@@ -198,34 +197,55 @@ mod linux {
                 )
             } else {
                 String::new()
-            },
-            publisher_session.endpoint()
+            }
         );
-        println!(
-            "publisher_id={}; viewers can subscribe to {}",
-            publisher_session.publisher_id(),
-            config.video.track
-        );
-
-        let result = send_capture(
-            video_receiver,
-            audio_receiver,
-            &mut publisher_session,
-            &mut video_capture,
-            &config,
-        )
-        .await;
+        let mut video_receiver = video_receiver;
+        let mut audio_receiver = audio_receiver;
+        let reconnect = NativeReconnectPolicy::default();
+        let mut attempt = 0;
+        let result = loop {
+            match client
+                .start_publisher_session(publisher_session_config(&config)?)
+                .await
+            {
+                Ok(mut publisher_session) => {
+                    attempt = 0;
+                    println!(
+                        "publisher session connected publisher_id={}; endpoint={}; viewers can subscribe to {}",
+                        publisher_session.publisher_id(),
+                        publisher_session.endpoint(),
+                        config.video.track,
+                    );
+                    let session_result = send_capture(
+                        &mut video_receiver,
+                        &mut audio_receiver,
+                        &mut publisher_session,
+                        &mut video_capture,
+                        &config,
+                    )
+                    .await;
+                    let finish_result = publisher_session.finish().await;
+                    match session_result {
+                        Ok(()) => break finish_result,
+                        Err(error) => eprintln!("publisher connection ended: {error:#}"),
+                    }
+                }
+                Err(error) => eprintln!("publisher connection failed: {error:#}"),
+            }
+            let delay = reconnect.delay_for_attempt(attempt);
+            attempt = attempt.saturating_add(1);
+            eprintln!("retrying publisher session in {} ms", delay.as_millis());
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break Ok(()),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        };
 
         video_capture.shutdown();
         if let Some(capture) = audio_capture.as_mut() {
             capture.shutdown();
         }
-        let finish_result = publisher_session.finish().await;
-        match (result, finish_result) {
-            (Err(error), _) => Err(error),
-            (Ok(()), Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
-        }
+        result
     }
 
     fn load_config(path: &Path) -> Result<PublishConfig> {
@@ -279,8 +299,8 @@ mod linux {
     }
 
     async fn send_capture(
-        mut video_samples: mpsc::Receiver<CapturedFrame>,
-        mut audio_samples: mpsc::Receiver<CapturedFrame>,
+        video_samples: &mut mpsc::Receiver<CapturedFrame>,
+        audio_samples: &mut mpsc::Receiver<CapturedFrame>,
         publisher_session: &mut NativePublisherSession,
         video_capture: &mut VideoCapture,
         config: &PublishConfig,
@@ -298,6 +318,10 @@ mod linux {
         let default_audio_duration_us = enabled_audio(config)?
             .map(|audio| audio_default_duration_us(audio.encoding.as_ref().expect("validated")))
             .unwrap_or(20_000);
+        let started_at = Instant::now();
+        let mut metrics = PublisherMetrics::default();
+        let mut telemetry_tick = tokio::time::interval(TELEMETRY_REPORT_INTERVAL);
+        telemetry_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -308,10 +332,14 @@ mod linux {
                     let Some(event) = event? else {
                         return Err(anyhow!("signaling websocket closed"));
                     };
+                    if matches!(event, NativePublisherControlEvent::AdaptationRequest(_)) {
+                        metrics.adaptation_requests_received = metrics.adaptation_requests_received.saturating_add(1);
+                    }
                     handle_publisher_control_event(
                         event,
                         publisher_session,
                         video_capture,
+                        &config.video.track,
                         config.video.encoding.bitrate_bps,
                     );
                 }
@@ -349,9 +377,16 @@ mod linux {
                                     hex_prefix(&object.payload)
                                 );
                             }
-                            publisher_session.send(&object).await?;
+                            let write_started_at = Instant::now();
+                            let outcome = publisher_session.send_with_outcome(&object).await?;
+                            report_publish_outcome("video", video_sequence, outcome);
+                            metrics.record(
+                                outcome,
+                                object_age_ms(object.header.timing.capture_timestamp_us),
+                                write_started_at.elapsed().as_millis() as u64,
+                            );
                             video_capture.apply_congestion_decision(
-                                publisher_session.congestion_decision(),
+                                outcome_congestion_decision(outcome),
                                 config.video.encoding.bitrate_bps,
                             );
                             video_object_id = video_object_id.saturating_add(1);
@@ -393,13 +428,153 @@ mod linux {
                                 PayloadKind::EncodedAudioBatch,
                                 payload,
                             );
-                            publisher_session.send(&object).await?;
+                            let write_started_at = Instant::now();
+                            let outcome = publisher_session.send_with_outcome(&object).await?;
+                            report_publish_outcome("audio", audio_sequence, outcome);
+                            metrics.record(
+                                outcome,
+                                object_age_ms(object.header.timing.capture_timestamp_us),
+                                write_started_at.elapsed().as_millis() as u64,
+                            );
                             audio_object_id = audio_object_id.saturating_add(1);
                             audio_sequence = audio_sequence.saturating_add(1);
                         }
                         CapturedFrame::Video { .. } => {}
                     }
                 }
+                _ = telemetry_tick.tick() => {
+                    let report = metrics.telemetry_report(
+                        config.video.track.clone(),
+                        match config.transport.video_delta_mode {
+                            VideoDeltaTransportModeConfig::StreamFirst => "stream_first",
+                            VideoDeltaTransportModeConfig::DatagramFirst => "datagram_first",
+                        }
+                        .to_string(),
+                        publisher_session
+                            .congestion_decision()
+                            .state
+                            .as_str()
+                            .to_string(),
+                        format!(
+                            "{} {}x{}@{} {}bps",
+                            normalized_video_codec(&config.video.encoding),
+                            config.video.encoding.width,
+                            config.video.encoding.height,
+                            config.video.encoding.fps,
+                            config.video.encoding.bitrate_bps,
+                        ),
+                        started_at,
+                    );
+                    publisher_session.send_telemetry(&report).await?;
+                    metrics.last_report_at = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PublisherMetrics {
+        sent_bytes: u64,
+        sent_objects: u64,
+        dropped_objects: u64,
+        dropped_video_delta_objects: u64,
+        datagram_preferred_objects: u64,
+        datagram_fallback_objects: u64,
+        stream_sent_objects: u64,
+        write_samples_ms: Vec<u64>,
+        max_object_age_ms: u64,
+        last_object_age_ms: Option<u64>,
+        adaptation_requests_received: u64,
+        last_report_at: Option<Instant>,
+    }
+
+    impl PublisherMetrics {
+        fn record(&mut self, outcome: NativePublishOutcome, object_age_ms: u64, write_ms: u64) {
+            self.last_object_age_ms = Some(object_age_ms);
+            self.max_object_age_ms = self.max_object_age_ms.max(object_age_ms);
+            match outcome {
+                NativePublishOutcome::Sent {
+                    transport,
+                    wire_bytes,
+                    ..
+                } => {
+                    self.sent_objects = self.sent_objects.saturating_add(1);
+                    self.sent_bytes = self.sent_bytes.saturating_add(wire_bytes as u64);
+                    self.write_samples_ms.push(write_ms);
+                    if self.write_samples_ms.len() > 64 {
+                        self.write_samples_ms.remove(0);
+                    }
+                    match transport {
+                        NativeObjectTransport::Datagram => {
+                            self.datagram_preferred_objects =
+                                self.datagram_preferred_objects.saturating_add(1);
+                        }
+                        NativeObjectTransport::Stream { datagram_fallback } => {
+                            self.stream_sent_objects = self.stream_sent_objects.saturating_add(1);
+                            if datagram_fallback {
+                                self.datagram_preferred_objects =
+                                    self.datagram_preferred_objects.saturating_add(1);
+                                self.datagram_fallback_objects =
+                                    self.datagram_fallback_objects.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                NativePublishOutcome::DroppedVideoDelta { .. } => {
+                    self.dropped_objects = self.dropped_objects.saturating_add(1);
+                    self.dropped_video_delta_objects =
+                        self.dropped_video_delta_objects.saturating_add(1);
+                }
+            }
+        }
+
+        fn telemetry_report(
+            &self,
+            track: String,
+            video_delta_transport_mode: String,
+            congestion_state: String,
+            video_profile: String,
+            started_at: Instant,
+        ) -> NativePublisherTelemetryReport {
+            let elapsed_seconds = started_at.elapsed().as_secs_f64().max(0.001);
+            let mut samples = self.write_samples_ms.clone();
+            samples.sort_unstable();
+            let percentile = |quantile: f64| -> f64 {
+                if samples.is_empty() {
+                    return 0.0;
+                }
+                let index = ((samples.len() as f64 * quantile).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(samples.len() - 1);
+                samples[index] as f64
+            };
+            NativePublisherTelemetryReport {
+                track,
+                video_delta_transport_mode,
+                congestion_state,
+                video_profile,
+                send_kbps: (self.sent_bytes as f64 * 8.0 / 1_000.0) / elapsed_seconds,
+                pending_objects: 0,
+                pending_bytes: 0,
+                max_pending_objects: 0,
+                last_write_ms: self.write_samples_ms.last().map(|value| *value as f64),
+                write_p50_ms: percentile(0.50),
+                write_p95_ms: percentile(0.95),
+                max_write_ms: samples.last().copied().unwrap_or_default() as f64,
+                last_object_age_ms: self.last_object_age_ms.map(|value| value as f64),
+                max_object_age_ms: self.max_object_age_ms as f64,
+                dropped_objects: self.dropped_objects,
+                dropped_video_delta_objects: self.dropped_video_delta_objects,
+                drop_reason_writer_missing: 0,
+                drop_reason_pending_limit: 0,
+                drop_reason_object_age: self.dropped_video_delta_objects,
+                drop_reason_writer_slow: 0,
+                datagram_preferred_objects: self.datagram_preferred_objects,
+                datagram_fallback_objects: self.datagram_fallback_objects,
+                stream_sent_objects: self.stream_sent_objects,
+                qoe_reports_sent: 0,
+                qoe_reports_received: 0,
+                qoe_adaptation_requests_received: self.adaptation_requests_received,
             }
         }
     }
@@ -408,6 +583,7 @@ mod linux {
         event: NativePublisherControlEvent,
         publisher_session: &NativePublisherSession,
         video_capture: &mut VideoCapture,
+        video_track: &str,
         nominal_bitrate_bps: u32,
     ) {
         match event {
@@ -419,6 +595,14 @@ mod linux {
                     request.reason.as_deref().unwrap_or(""),
                     request.requested_by.as_deref().unwrap_or("")
                 );
+                if request.track == video_track {
+                    video_capture.request_keyframe();
+                } else {
+                    println!(
+                        "ignoring keyframe request for non-video track {}; configured video track is {video_track}",
+                        request.track,
+                    );
+                }
             }
             NativePublisherControlEvent::AdaptationRequest(request) => {
                 println!(
@@ -439,6 +623,52 @@ mod linux {
                     publisher_session,
                     video_capture,
                     nominal_bitrate_bps,
+                );
+            }
+        }
+    }
+
+    fn outcome_congestion_decision(outcome: NativePublishOutcome) -> MediaCongestionDecision {
+        match outcome {
+            NativePublishOutcome::Sent { congestion, .. }
+            | NativePublishOutcome::DroppedVideoDelta { congestion, .. } => congestion,
+        }
+    }
+
+    fn report_publish_outcome(kind: &str, sequence: u64, outcome: NativePublishOutcome) {
+        match outcome {
+            NativePublishOutcome::Sent {
+                transport,
+                wire_bytes,
+                congestion,
+            } => {
+                let transport = match transport {
+                    NativeObjectTransport::Datagram => "datagram",
+                    NativeObjectTransport::Stream {
+                        datagram_fallback: true,
+                    } => "stream(fallback)",
+                    NativeObjectTransport::Stream {
+                        datagram_fallback: false,
+                    } => "stream",
+                };
+                if should_debug_media(
+                    sequence,
+                    if kind == "video" {
+                        VIDEO_DEBUG_LOG_INTERVAL
+                    } else {
+                        AUDIO_DEBUG_LOG_INTERVAL
+                    },
+                ) {
+                    println!(
+                        "{kind} send seq={sequence} transport={transport} wire_bytes={wire_bytes} congestion={}",
+                        congestion.state.as_str(),
+                    );
+                }
+            }
+            NativePublishOutcome::DroppedVideoDelta { age_ms, congestion } => {
+                println!(
+                    "video delta dropped by shared policy seq={sequence} age_ms={age_ms} congestion={}",
+                    congestion.state.as_str(),
                 );
             }
         }
@@ -661,6 +891,25 @@ mod linux {
                     decision.state.as_str(),
                     target_bitrate_bps,
                     decision.video_bitrate_scale_per_mille,
+                );
+            }
+        }
+
+        fn request_keyframe(&self) {
+            let structure = gst::Structure::builder("GstForceKeyUnit")
+                .field("all-headers", true)
+                .field("count", 0_u32)
+                .build();
+            let event = gst::event::CustomUpstream::new(structure);
+            if self.encoder.send_event(event) {
+                println!(
+                    "requested GStreamer force-key-unit on {}",
+                    self.encoder_factory
+                );
+            } else {
+                eprintln!(
+                    "GStreamer encoder {} rejected force-key-unit request",
+                    self.encoder_factory
                 );
             }
         }
@@ -1083,6 +1332,10 @@ mod linux {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64
+    }
+
+    fn object_age_ms(capture_timestamp_us: u64) -> u64 {
+        wall_clock_timestamp_us().saturating_sub(capture_timestamp_us) / 1_000
     }
 }
 

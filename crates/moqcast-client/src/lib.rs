@@ -16,7 +16,10 @@ use moqcast_core::{
 use moqcast_transport::{moqt, MediaObject};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
     tungstenite::protocol::Message as WebSocketMessage, MaybeTlsStream, WebSocketStream,
@@ -27,8 +30,6 @@ use wtransport::{
 
 const RECEIVE_CHANNEL_CAPACITY: usize = 128;
 pub const MCA1_AUDIO_PAYLOAD_HEADER_LEN: usize = 8;
-const NATIVE_MAX_DATAGRAM_PAYLOAD_BYTES: usize = 1200;
-
 fn object_age_ms(capture_timestamp_us: u64) -> u64 {
     if capture_timestamp_us == 0 {
         return 0;
@@ -278,6 +279,276 @@ pub enum NativePublisherControlEvent {
     AdaptationRequest(NativeAdaptationRequest),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeSignalingEvent {
+    RoomSnapshot(Vec<TrackCatalogEntry>),
+    TrackPublished(TrackCatalogEntry),
+    TrackUnpublished(TrackCatalogEntry),
+    SessionClosed { session_id: String, role: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum SignalingEventWire {
+    #[serde(rename = "room.snapshot")]
+    RoomSnapshot { tracks: Vec<TrackCatalogEntry> },
+    #[serde(rename = "track.published")]
+    TrackPublished { track: TrackCatalogEntry },
+    #[serde(rename = "track.unpublished")]
+    TrackUnpublished { track: TrackCatalogEntry },
+    #[serde(rename = "session.closed")]
+    SessionClosed { session_id: String, role: String },
+    #[serde(other)]
+    Other,
+}
+
+pub fn parse_native_signaling_event(text: &str) -> Result<Option<NativeSignalingEvent>> {
+    match serde_json::from_str::<SignalingEventWire>(text).context("parse signaling event")? {
+        SignalingEventWire::RoomSnapshot { tracks } => {
+            Ok(Some(NativeSignalingEvent::RoomSnapshot(tracks)))
+        }
+        SignalingEventWire::TrackPublished { track } => {
+            Ok(Some(NativeSignalingEvent::TrackPublished(track)))
+        }
+        SignalingEventWire::TrackUnpublished { track } => {
+            Ok(Some(NativeSignalingEvent::TrackUnpublished(track)))
+        }
+        SignalingEventWire::SessionClosed { session_id, role } => {
+            Ok(Some(NativeSignalingEvent::SessionClosed {
+                session_id,
+                role,
+            }))
+        }
+        SignalingEventWire::Other => Ok(None),
+    }
+}
+
+/// Shared retry policy for platform shells.  Recreating a session is left to
+/// the shell because capture and playback lifecycles are platform-specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeReconnectPolicy {
+    pub initial_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for NativeReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            // Match the Web demo's first reconnect attempt.
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(10),
+        }
+    }
+}
+
+impl NativeReconnectPolicy {
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        let multiplier = 1_u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
+        self.initial_delay
+            .checked_mul(multiplier)
+            .unwrap_or(self.max_delay)
+            .min(self.max_delay)
+    }
+}
+
+/// A bounded sequence reordering buffer for datagram-capable media tracks.
+/// It adds at most `reorder_window` objects of playout delay and advances past
+/// missing objects once the bounded window fills, so one lost datagram cannot
+/// stall live playback indefinitely.
+#[derive(Debug)]
+pub struct NativeMediaJitterBuffer {
+    pending: BTreeMap<u64, MediaObject>,
+    expected_sequence: Option<u64>,
+    reorder_window: usize,
+    dropped_late_objects: u64,
+    dropped_gap_objects: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeMediaJitterStats {
+    pub queued_objects: usize,
+    pub dropped_late_objects: u64,
+    pub dropped_gap_objects: u64,
+}
+
+impl NativeMediaJitterBuffer {
+    pub fn new(reorder_window: usize) -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            expected_sequence: None,
+            reorder_window: reorder_window.max(1),
+            dropped_late_objects: 0,
+            dropped_gap_objects: 0,
+        }
+    }
+
+    pub fn push(&mut self, object: MediaObject) -> Vec<MediaObject> {
+        let sequence = object.header.sequence;
+        if self
+            .expected_sequence
+            .is_some_and(|expected| sequence < expected)
+        {
+            self.dropped_late_objects = self.dropped_late_objects.saturating_add(1);
+            return Vec::new();
+        }
+        self.expected_sequence.get_or_insert(sequence);
+        if self.pending.insert(sequence, object).is_some() {
+            self.dropped_late_objects = self.dropped_late_objects.saturating_add(1);
+        }
+        self.drain_ready(false)
+    }
+
+    pub fn flush(&mut self) -> Vec<MediaObject> {
+        self.drain_ready(true)
+    }
+
+    pub fn stats(&self) -> NativeMediaJitterStats {
+        NativeMediaJitterStats {
+            queued_objects: self.pending.len(),
+            dropped_late_objects: self.dropped_late_objects,
+            dropped_gap_objects: self.dropped_gap_objects,
+        }
+    }
+
+    fn drain_ready(&mut self, force: bool) -> Vec<MediaObject> {
+        let mut ready = Vec::new();
+        loop {
+            let Some(expected) = self.expected_sequence else {
+                break;
+            };
+            if let Some(object) = self.pending.remove(&expected) {
+                self.expected_sequence = Some(expected.saturating_add(1));
+                ready.push(object);
+                continue;
+            }
+            if !force && self.pending.len() < self.reorder_window {
+                break;
+            }
+            let Some((&next, _)) = self.pending.first_key_value() else {
+                break;
+            };
+            self.dropped_gap_objects = self
+                .dropped_gap_objects
+                .saturating_add(next.saturating_sub(expected));
+            self.expected_sequence = Some(next);
+        }
+        ready
+    }
+}
+
+/// Common wire fields for `subscriber.qoe.report`.  Optional platform-specific
+/// measurements remain optional so a native player never fabricates browser
+/// metrics it cannot observe.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NativeSubscriberQoeReport {
+    pub track: String,
+    pub first_frame_ms: Option<u64>,
+    pub receive_kbps: f64,
+    pub decode_fps: f64,
+    pub paint_fps: f64,
+    pub latency_ms: Option<u64>,
+    pub receive_latency_ms: Option<u64>,
+    pub decode_latency_ms: Option<u64>,
+    pub paint_latency_ms: Option<u64>,
+    pub audio_playout_queue_ms: Option<u64>,
+    pub audio_playout_latency_ms: Option<u64>,
+    pub av_sync_skew_ms: Option<i64>,
+    pub av_sync_corrections: Option<u64>,
+    pub audio_jitter_underflow_frames: Option<u64>,
+    pub audio_jitter_dropped_frames: Option<u64>,
+    pub video_decode_gap_count: Option<u64>,
+    pub video_decode_max_gap_ms: Option<u64>,
+    pub decode_errors: u64,
+    pub waiting_for_keyframe: bool,
+    pub relay_track_dropped_delta: Option<u64>,
+    pub relay_track_slow_subscribers: Option<u64>,
+    pub relay_subscriber_queued_objects: Option<u64>,
+    pub relay_subscriber_queued_bytes: Option<u64>,
+    pub relay_subscriber_slow_strikes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NativePublisherTelemetryReport {
+    pub track: String,
+    pub video_delta_transport_mode: String,
+    pub congestion_state: String,
+    pub video_profile: String,
+    pub send_kbps: f64,
+    pub pending_objects: usize,
+    pub pending_bytes: usize,
+    pub max_pending_objects: usize,
+    pub last_write_ms: Option<f64>,
+    pub write_p50_ms: f64,
+    pub write_p95_ms: f64,
+    pub max_write_ms: f64,
+    pub last_object_age_ms: Option<f64>,
+    pub max_object_age_ms: f64,
+    pub dropped_objects: u64,
+    pub dropped_video_delta_objects: u64,
+    pub drop_reason_writer_missing: u64,
+    pub drop_reason_pending_limit: u64,
+    pub drop_reason_object_age: u64,
+    pub drop_reason_writer_slow: u64,
+    pub datagram_preferred_objects: u64,
+    pub datagram_fallback_objects: u64,
+    pub stream_sent_objects: u64,
+    pub qoe_reports_sent: u64,
+    pub qoe_reports_received: u64,
+    pub qoe_adaptation_requests_received: u64,
+}
+
+#[derive(Serialize)]
+struct SubscriberQoeReportEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    session_id: &'a str,
+    publisher_id: &'a str,
+    #[serde(flatten)]
+    report: &'a NativeSubscriberQoeReport,
+}
+
+#[derive(Serialize)]
+struct PublisherTelemetryReportEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    session_id: &'a str,
+    publisher_id: &'a str,
+    #[serde(flatten)]
+    report: &'a NativePublisherTelemetryReport,
+}
+
+#[derive(Serialize)]
+struct KeyframeRequestEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    publisher_id: &'a str,
+    track: &'a str,
+    reason: &'a str,
+    requested_by: &'a str,
+}
+
+/// Result of applying MoqCast's shared media policy to one encoded object.
+/// Platform shells use this for metrics and encoder decisions, without
+/// duplicating MOQT transport selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativePublishOutcome {
+    Sent {
+        transport: NativeObjectTransport,
+        wire_bytes: usize,
+        congestion: MediaCongestionDecision,
+    },
+    DroppedVideoDelta {
+        age_ms: u64,
+        congestion: MediaCongestionDecision,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeObjectTransport {
+    Datagram,
+    Stream { datagram_fallback: bool },
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 enum PublisherControlEventWire {
@@ -325,6 +596,7 @@ pub struct NativeSubscriberSession {
     session: CreateSessionResponse,
     video: Subscriber,
     audio: Option<Subscriber>,
+    signaling: SignalingSocket,
 }
 
 #[derive(Debug)]
@@ -696,6 +968,16 @@ impl NativeClient {
             .video_profiles
             .first()
             .ok_or_else(|| anyhow::anyhow!("subscriber session requires a video profile"))?;
+        if !video_profile_is_allowed(&session, &video_profile.codec_capability()) {
+            anyhow::bail!(
+                "signaling server does not allow requested video profile {} {}x{}@{}fps {}bps",
+                video_profile.codec,
+                video_profile.width,
+                video_profile.height,
+                video_profile.fps,
+                video_profile.bitrate_bps,
+            );
+        }
         let video = self
             .connect_subscriber(&session, &video_profile.track)
             .await?;
@@ -703,10 +985,12 @@ impl NativeClient {
             Some(profile) => Some(self.connect_subscriber(&session, &profile.track).await?),
             None => None,
         };
+        let signaling = self.connect_signaling(&session).await?;
         Ok(NativeSubscriberSession {
             session,
             video,
             audio,
+            signaling,
         })
     }
 
@@ -795,7 +1079,14 @@ impl NativePublisherSession {
     }
 
     pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
-        self.publisher.send(object).await
+        self.send_with_outcome(object).await.map(|_| ())
+    }
+
+    pub async fn send_with_outcome(
+        &mut self,
+        object: &MediaObject,
+    ) -> Result<NativePublishOutcome> {
+        self.publisher.send_with_outcome(object).await
     }
 
     pub fn congestion_decision(&self) -> MediaCongestionDecision {
@@ -820,6 +1111,19 @@ impl NativePublisherSession {
         publish_result?;
         unannounce_result?;
         close_result
+    }
+
+    pub async fn send_telemetry(&mut self, report: &NativePublisherTelemetryReport) -> Result<()> {
+        let session_id = self.session.session_id.to_string();
+        let publisher_id = self.publisher_id().to_string();
+        self.signaling
+            .send_json(&PublisherTelemetryReportEvent {
+                event_type: "publisher.telemetry.report",
+                session_id: &session_id,
+                publisher_id: &publisher_id,
+                report,
+            })
+            .await
     }
 
     async fn unannounce_tracks(&mut self) -> Result<()> {
@@ -859,6 +1163,48 @@ impl NativeSubscriberSession {
             }
             None => Ok(self.video.next().await.map(ReceivedMediaObject::Video)),
         }
+    }
+
+    pub async fn send_qoe_report(&mut self, report: &NativeSubscriberQoeReport) -> Result<()> {
+        let session_id = self.session.session_id.to_string();
+        let publisher_id = self.publisher_id().to_string();
+        self.signaling
+            .send_json(&SubscriberQoeReportEvent {
+                event_type: "subscriber.qoe.report",
+                session_id: &session_id,
+                publisher_id: &publisher_id,
+                report,
+            })
+            .await
+    }
+
+    pub async fn request_keyframe(&mut self, track: &str, reason: &str) -> Result<()> {
+        let publisher_id = self.publisher_id().to_string();
+        let requested_by = self.session.session_id.to_string();
+        self.signaling
+            .send_json(&KeyframeRequestEvent {
+                event_type: "video.keyframe.request",
+                publisher_id: &publisher_id,
+                track,
+                reason,
+                requested_by: &requested_by,
+            })
+            .await
+    }
+
+    pub async fn next_signaling_event(&mut self) -> Result<Option<NativeSignalingEvent>> {
+        loop {
+            let Some(text) = self.signaling.next_text().await? else {
+                return Ok(None);
+            };
+            if let Some(event) = parse_native_signaling_event(&text)? {
+                return Ok(Some(event));
+            }
+        }
+    }
+
+    pub async fn finish(self) -> Result<()> {
+        self.signaling.close().await
     }
 }
 
@@ -957,7 +1303,7 @@ impl NativeConnection {
             aliases: std::collections::HashMap::new(),
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
-            data_stream_counts: std::collections::HashMap::new(),
+            subgroup_streams: std::collections::HashMap::new(),
             congestion_tracker: MediaCongestionTracker::new(0),
             congestion_clock: Instant::now(),
             transport_baseline: None,
@@ -1019,7 +1365,7 @@ pub struct Publisher {
     aliases: std::collections::HashMap<TrackName, u64>,
     request_ids: moqt::RequestIdAllocator,
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
-    data_stream_counts: std::collections::HashMap<TrackName, u64>,
+    subgroup_streams: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
     congestion_tracker: MediaCongestionTracker,
     congestion_clock: Instant,
     transport_baseline: Option<(u64, u64)>,
@@ -1067,6 +1413,13 @@ impl Publisher {
     }
 
     pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
+        self.send_with_outcome(object).await.map(|_| ())
+    }
+
+    pub async fn send_with_outcome(
+        &mut self,
+        object: &MediaObject,
+    ) -> Result<NativePublishOutcome> {
         let track = object.header.track.clone();
         let alias = if let Some(alias) = self.aliases.get(&track) {
             *alias
@@ -1087,47 +1440,67 @@ impl Publisher {
             },
             transport_signals,
         );
+        let age_ms = object_age_ms(object.header.timing.capture_timestamp_us);
         if object.header.priority == ObjectPriority::VideoDelta
             && update
                 .decision
                 .video_delta_max_age_ms
-                .is_some_and(|max_age_ms| {
-                    object_age_ms(object.header.timing.capture_timestamp_us) >= max_age_ms
-                })
+                .is_some_and(|max_age_ms| age_ms >= max_age_ms)
         {
-            return Ok(());
+            return Ok(NativePublishOutcome::DroppedVideoDelta {
+                age_ms,
+                congestion: update.decision,
+            });
         }
+        let max_datagram_size = self.connection.max_datagram_size().unwrap_or(0);
         let decision = self.controller.decide_with_media_decision(
             object.header.priority,
             object.header.payload_kind,
             object.payload.len(),
-            NATIVE_MAX_DATAGRAM_PAYLOAD_BYTES,
+            max_datagram_size,
             update.decision,
         );
-        if decision.prefer_datagram && !decision.fallback_to_stream {
+        let datagram = if decision.prefer_datagram {
+            Some(moqt::encode_object_datagram(
+                &object.to_object_datagram(alias)?,
+            )?)
+        } else {
+            None
+        };
+        if let Some(datagram) = datagram.filter(|bytes| bytes.len() <= max_datagram_size) {
             let started = Instant::now();
             self.connection
-                .send_datagram(moqt::encode_object_datagram(
-                    &object.to_object_datagram(alias)?,
-                )?)
+                .send_datagram(&datagram)
                 .context("send MOQT object datagram")?;
             self.record_write_sample(started.elapsed());
-            return Ok(());
+            return Ok(NativePublishOutcome::Sent {
+                transport: NativeObjectTransport::Datagram,
+                wire_bytes: datagram.len(),
+                congestion: update.decision,
+            });
         }
         let started = Instant::now();
         let bytes = moqt::encode_subgroup(&object.to_subgroup(alias)?)?;
-        let mut stream = self.connection.open_uni().await?.await?;
+        if !self.subgroup_streams.contains_key(&track) {
+            let stream = self.connection.open_uni().await?.await?;
+            self.subgroup_streams.insert(track.clone(), stream);
+        }
+        let stream = self
+            .subgroup_streams
+            .get_mut(&track)
+            .expect("subgroup stream is inserted above");
         stream
             .write_all(&bytes)
             .await
             .context("write MOQT subgroup object")?;
-        stream
-            .finish()
-            .await
-            .context("finish MOQT subgroup stream")?;
-        *self.data_stream_counts.entry(track).or_default() += 1;
         self.record_write_sample(started.elapsed());
-        Ok(())
+        Ok(NativePublishOutcome::Sent {
+            transport: NativeObjectTransport::Stream {
+                datagram_fallback: decision.prefer_datagram,
+            },
+            wire_bytes: bytes.len(),
+            congestion: update.decision,
+        })
     }
 
     fn record_write_sample(&mut self, elapsed: std::time::Duration) {
@@ -1156,17 +1529,23 @@ impl Publisher {
     }
 
     pub async fn finish(&mut self) -> Result<()> {
+        for stream in self.subgroup_streams.values_mut() {
+            stream
+                .finish()
+                .await
+                .context("finish MOQT subgroup stream")?;
+        }
         for (track, request) in &mut self.requests {
             let done = moqt::encode_publish_done(&moqt::PublishDone {
                 status_code: moqt::PUBLISH_DONE_TRACK_ENDED,
-                stream_count: self.data_stream_counts.get(track).copied().unwrap_or(0),
+                stream_count: u64::from(self.subgroup_streams.contains_key(track)),
                 reason: "publisher finished".into(),
             })?;
             request.write_all(&done).await?;
             request.finish().await?;
         }
         self.requests.clear();
-        self.data_stream_counts.clear();
+        self.subgroup_streams.clear();
         Ok(())
     }
 
@@ -1391,6 +1770,81 @@ mod tests {
         assert_eq!(packet_loss_per_mille(None, 100, 20), None);
         assert_eq!(packet_loss_per_mille(Some((100, 20)), 200, 30), Some(100));
         assert_eq!(packet_loss_per_mille(Some((200, 30)), 200, 30), None);
+    }
+
+    #[test]
+    fn reconnect_policy_starts_with_web_interval_and_caps_growth() {
+        let policy = NativeReconnectPolicy::default();
+        assert_eq!(policy.delay_for_attempt(0), Duration::from_secs(1));
+        assert_eq!(policy.delay_for_attempt(1), Duration::from_secs(2));
+        assert_eq!(policy.delay_for_attempt(20), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn jitter_buffer_reorders_and_skips_a_bounded_missing_sequence() {
+        let mut buffer = NativeMediaJitterBuffer::new(2);
+        let object = |sequence| {
+            media_object(
+                "camera/main/video",
+                0,
+                sequence,
+                sequence,
+                1,
+                Some(1),
+                ObjectPriority::VideoDelta,
+                PayloadKind::EncodedVideoChunk,
+                vec![],
+            )
+        };
+        assert_eq!(buffer.push(object(10)).len(), 1);
+        assert!(buffer.push(object(12)).is_empty());
+        let ready = buffer.push(object(11));
+        assert_eq!(
+            ready
+                .iter()
+                .map(|object| object.header.sequence)
+                .collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+        assert!(buffer.push(object(14)).is_empty());
+        let ready = buffer.push(object(15));
+        assert_eq!(ready[0].header.sequence, 14);
+        assert_eq!(buffer.stats().dropped_gap_objects, 1);
+    }
+
+    #[test]
+    fn qoe_wire_event_has_required_signaling_identity() {
+        let report = NativeSubscriberQoeReport {
+            track: "camera/main/video".into(),
+            receive_kbps: 12.5,
+            decode_fps: 30.0,
+            paint_fps: 30.0,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(SubscriberQoeReportEvent {
+            event_type: "subscriber.qoe.report",
+            session_id: "session",
+            publisher_id: "publisher",
+            report: &report,
+        })
+        .expect("serialize QoE report");
+        assert_eq!(json["type"], "subscriber.qoe.report");
+        assert_eq!(json["session_id"], "session");
+        assert_eq!(json["publisher_id"], "publisher");
+        assert_eq!(json["track"], "camera/main/video");
+    }
+
+    #[test]
+    fn parses_track_catalog_events_for_native_shells() {
+        let event = parse_native_signaling_event(
+            r#"{"type":"track.published","track":{"namespace":{"tenant_id":"demo","room_id":"room","publisher_id":"camera"},"track":"camera/main/video","kind":"video","codec":"vp8","width":1280,"height":720,"fps":30,"bitrate_bps":1000000}}"#,
+        )
+        .expect("parse event");
+        let Some(NativeSignalingEvent::TrackPublished(track)) = event else {
+            panic!("expected published track event");
+        };
+        assert_eq!(track.namespace.publisher_id.0, "camera");
+        assert_eq!(track.track, "camera/main/video");
     }
     use moqcast_core::{CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT};
 
@@ -1695,6 +2149,37 @@ mod tests {
 
         assert_eq!(decision.congestion.state, MediaCongestionState::Congested);
         assert_eq!(decision.congestion.video_delta_max_age_ms, Some(120));
+    }
+
+    #[test]
+    fn native_sender_controller_matches_web_datagram_priority_policy() {
+        let stream_first = NativeSenderController::new(NativeSenderControllerConfig::default());
+        let datagram_first = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let audio = stream_first.decide(
+            ObjectPriority::Audio,
+            PayloadKind::EncodedAudioBatch,
+            400,
+            1_200,
+        );
+        let keyframe = datagram_first.decide(
+            ObjectPriority::VideoKeyframe,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1_200,
+        );
+        let delta = datagram_first.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1_200,
+        );
+
+        assert!(audio.prefer_datagram);
+        assert!(!keyframe.prefer_datagram);
+        assert!(delta.prefer_datagram);
     }
 
     #[test]

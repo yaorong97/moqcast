@@ -17,6 +17,7 @@ mod linux {
         ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
         ensure_supported_video_codec as sdk_ensure_supported_video_codec, normalize_codec_name,
         AudioPayloadConfig, NativeAudioProfile, NativeClient, NativeClientConfig,
+        NativeMediaJitterBuffer, NativeReconnectPolicy, NativeSubscriberQoeReport,
         NativeSubscriberSession, NativeSubscriberSessionConfig, NativeVideoProfile,
         ReceivedMediaObject,
     };
@@ -25,12 +26,16 @@ mod linux {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const DEFAULT_CONFIG_PATH: &str = "apps/linux/config/watch.toml";
     const PLAYOUT_MAX_QUEUE_US: u64 = 80_000;
     const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
     const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
     const DEBUG_PREFIX_LEN: usize = 12;
+    const QOE_REPORT_INTERVAL: Duration = Duration::from_secs(2);
+    const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(800);
+    const MEDIA_REORDER_WINDOW: usize = 3;
 
     #[derive(Debug, Parser)]
     #[command(name = "moqcast-linux-watch")]
@@ -66,6 +71,14 @@ mod linux {
         track: String,
         #[serde(default = "default_video_codec")]
         codec: String,
+        #[serde(default = "default_video_width")]
+        width: u32,
+        #[serde(default = "default_video_height")]
+        height: u32,
+        #[serde(default = "default_video_fps")]
+        fps: u32,
+        #[serde(default = "default_video_bitrate_bps")]
+        bitrate_bps: u32,
         #[serde(default)]
         decoder_factory: Option<String>,
         #[serde(default)]
@@ -117,6 +130,19 @@ mod linux {
         "vp8".to_string()
     }
 
+    fn default_video_width() -> u32 {
+        1280
+    }
+    fn default_video_height() -> u32 {
+        720
+    }
+    fn default_video_fps() -> u32 {
+        30
+    }
+    fn default_video_bitrate_bps() -> u32 {
+        1_000_000
+    }
+
     fn default_audio_codec() -> String {
         "opus".to_string()
     }
@@ -156,10 +182,6 @@ mod linux {
         let mut client_config = NativeClientConfig::new(signaling_url);
         client_config.allow_insecure_certificate = config.session.insecure;
         let client = NativeClient::new(client_config);
-        let mut subscriber_session = client
-            .start_subscriber_session(subscriber_session_config(&config))
-            .await?;
-
         let mut player = MediaPlayer::new(&config)?;
         if !config.video.enabled {
             bail!("video.enabled=false is not supported; the watch client requires a video track");
@@ -178,7 +200,36 @@ mod linux {
                 normalized_audio_codec(audio_config_ref(&config)?)
             );
         }
-        run_media(&mut subscriber_session, &mut player).await
+        let reconnect = NativeReconnectPolicy::default();
+        let mut attempt = 0;
+        loop {
+            match client
+                .start_subscriber_session(subscriber_session_config(&config))
+                .await
+            {
+                Ok(mut subscriber_session) => {
+                    attempt = 0;
+                    println!(
+                        "subscriber WebTransport connected to {}",
+                        subscriber_session.endpoint()
+                    );
+                    let result = run_media(&mut subscriber_session, &mut player, &config).await;
+                    let _ = subscriber_session.finish().await;
+                    match result {
+                        Ok(()) => return Ok(()),
+                        Err(error) => eprintln!("subscriber connection ended: {error:#}"),
+                    }
+                }
+                Err(error) => eprintln!("subscriber connection failed: {error:#}"),
+            }
+            let delay = reconnect.delay_for_attempt(attempt);
+            attempt = attempt.saturating_add(1);
+            eprintln!("retrying subscriber session in {} ms", delay.as_millis());
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
     }
 
     fn load_config(path: &Path) -> Result<WatchConfig> {
@@ -215,18 +266,90 @@ mod linux {
     async fn run_media(
         subscriber_session: &mut NativeSubscriberSession,
         player: &mut MediaPlayer,
+        config: &WatchConfig,
     ) -> Result<()> {
-        while let Some(object) = subscriber_session.next().await? {
+        let started_at = Instant::now();
+        let mut metrics = WatchMetrics {
+            // A late subscriber must never try to feed a delta frame into a
+            // fresh decoder. This mirrors the Web viewer's initial state.
+            waiting_for_keyframe: true,
+            ..Default::default()
+        };
+        let mut video_jitter = NativeMediaJitterBuffer::new(MEDIA_REORDER_WINDOW);
+        let mut audio_jitter = NativeMediaJitterBuffer::new(MEDIA_REORDER_WINDOW);
+        let mut last_keyframe_request = None;
+        let mut qoe_tick = tokio::time::interval(QOE_REPORT_INTERVAL);
+        qoe_tick.tick().await;
+        loop {
+            let object = tokio::select! {
+                object = subscriber_session.next() => object?,
+                _ = qoe_tick.tick() => {
+                    let video_jitter_stats = video_jitter.stats();
+                    let audio_jitter_stats = audio_jitter.stats();
+                    let report = metrics.qoe_report(
+                        config.video.track.clone(),
+                        started_at,
+                        player,
+                        video_jitter_stats.dropped_gap_objects,
+                        audio_jitter_stats.dropped_late_objects + audio_jitter_stats.dropped_gap_objects,
+                    );
+                    subscriber_session.send_qoe_report(&report).await?;
+                    metrics.last_report_at = Some(Instant::now());
+                    continue;
+                }
+            };
+            let Some(object) = object else {
+                break;
+            };
             match object {
                 ReceivedMediaObject::Video(object)
                     if object.header.payload_kind == PayloadKind::EncodedVideoChunk =>
                 {
-                    player.push_video(&object.header, &object.payload)?;
+                    for object in video_jitter.push(object) {
+                        metrics.record_receive(&object.header, object.payload.len());
+                        if object.header.priority == moqcast_core::ObjectPriority::VideoKeyframe {
+                            metrics.waiting_for_keyframe = false;
+                        } else if metrics.waiting_for_keyframe {
+                            metrics.video_decode_gap_count =
+                                metrics.video_decode_gap_count.saturating_add(1);
+                            maybe_request_keyframe(
+                                subscriber_session,
+                                &config.video.track,
+                                "waiting_for_keyframe",
+                                &mut last_keyframe_request,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        if let Err(error) = player.push_video(&object.header, &object.payload) {
+                            metrics.decode_errors = metrics.decode_errors.saturating_add(1);
+                            metrics.waiting_for_keyframe = true;
+                            eprintln!("video playout rejected object: {error:#}");
+                            maybe_request_keyframe(
+                                subscriber_session,
+                                &config.video.track,
+                                "video_decode_error",
+                                &mut last_keyframe_request,
+                            )
+                            .await?;
+                        } else {
+                            metrics.video_frames = metrics.video_frames.saturating_add(1);
+                            metrics.first_frame_at.get_or_insert_with(Instant::now);
+                        }
+                    }
                 }
                 ReceivedMediaObject::Audio(object)
                     if object.header.payload_kind == PayloadKind::EncodedAudioBatch =>
                 {
-                    player.push_audio(&object.header, &object.payload)?;
+                    for object in audio_jitter.push(object) {
+                        metrics.record_receive(&object.header, object.payload.len());
+                        if let Err(error) = player.push_audio(&object.header, &object.payload) {
+                            metrics.decode_errors = metrics.decode_errors.saturating_add(1);
+                            eprintln!("audio playout rejected object: {error:#}");
+                        } else {
+                            metrics.audio_frames = metrics.audio_frames.saturating_add(1);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -249,10 +372,10 @@ mod linux {
         NativeVideoProfile {
             track: config.video.track.clone(),
             codec: normalized_video_codec(&config.video),
-            width: 1280,
-            height: 720,
-            fps: 30,
-            bitrate_bps: 1_000_000,
+            width: config.video.width,
+            height: config.video.height,
+            fps: config.video.fps,
+            bitrate_bps: config.video.bitrate_bps,
         }
     }
 
@@ -272,12 +395,109 @@ mod linux {
             .collect()
     }
 
+    #[derive(Default)]
+    struct WatchMetrics {
+        received_bytes: u64,
+        received_objects: u64,
+        video_frames: u64,
+        audio_frames: u64,
+        decode_errors: u64,
+        video_decode_gap_count: u64,
+        waiting_for_keyframe: bool,
+        first_frame_at: Option<Instant>,
+        last_capture_timestamp_us: Option<u64>,
+        last_report_at: Option<Instant>,
+    }
+
+    impl WatchMetrics {
+        fn record_receive(&mut self, header: &MediaObjectHeader, payload_len: usize) {
+            self.received_objects = self.received_objects.saturating_add(1);
+            self.received_bytes = self.received_bytes.saturating_add(payload_len as u64);
+            self.last_capture_timestamp_us = Some(header.timing.capture_timestamp_us);
+        }
+
+        fn qoe_report(
+            &self,
+            track: String,
+            started_at: Instant,
+            player: &MediaPlayer,
+            video_gap_drops: u64,
+            audio_jitter_drops: u64,
+        ) -> NativeSubscriberQoeReport {
+            let elapsed_seconds = started_at.elapsed().as_secs_f64().max(0.001);
+            let latency_ms = self.last_capture_timestamp_us.map(capture_latency_ms);
+            let av_sync_skew_ms = player.av_sync_skew_ms();
+            NativeSubscriberQoeReport {
+                track,
+                first_frame_ms: self
+                    .first_frame_at
+                    .map(|at| at.duration_since(started_at).as_millis() as u64),
+                receive_kbps: (self.received_bytes as f64 * 8.0 / 1_000.0) / elapsed_seconds,
+                // appsrc hands one encoded MoqCast object to the decoder per
+                // successful push. GStreamer does not expose an accurate
+                // cross-plugin decoded-frame count, so this is intentionally
+                // a conservative ingest/paint approximation.
+                decode_fps: self.video_frames as f64 / elapsed_seconds,
+                paint_fps: self.video_frames as f64 / elapsed_seconds,
+                latency_ms,
+                receive_latency_ms: latency_ms,
+                decode_latency_ms: None,
+                paint_latency_ms: latency_ms,
+                audio_playout_queue_ms: player.audio_queue_ms(),
+                audio_playout_latency_ms: player.audio_latency_ms(),
+                av_sync_skew_ms,
+                av_sync_corrections: Some(player.av_sync_corrections),
+                audio_jitter_underflow_frames: Some(0),
+                audio_jitter_dropped_frames: Some(audio_jitter_drops),
+                video_decode_gap_count: Some(
+                    self.video_decode_gap_count.saturating_add(video_gap_drops),
+                ),
+                video_decode_max_gap_ms: None,
+                decode_errors: self.decode_errors,
+                waiting_for_keyframe: self.waiting_for_keyframe,
+                relay_track_dropped_delta: None,
+                relay_track_slow_subscribers: None,
+                relay_subscriber_queued_objects: None,
+                relay_subscriber_queued_bytes: None,
+                relay_subscriber_slow_strikes: None,
+            }
+        }
+    }
+
+    fn capture_latency_ms(capture_timestamp_us: u64) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|now| now.as_micros() as u64)
+            .unwrap_or(capture_timestamp_us)
+            .saturating_sub(capture_timestamp_us)
+            / 1_000
+    }
+
+    async fn maybe_request_keyframe(
+        subscriber_session: &mut NativeSubscriberSession,
+        track: &str,
+        reason: &str,
+        last_requested: &mut Option<Instant>,
+    ) -> Result<()> {
+        if last_requested.is_some_and(|at| at.elapsed() < KEYFRAME_REQUEST_MIN_INTERVAL) {
+            return Ok(());
+        }
+        subscriber_session.request_keyframe(track, reason).await?;
+        *last_requested = Some(Instant::now());
+        println!("requested publisher keyframe track={track} reason={reason}");
+        Ok(())
+    }
+
     struct MediaPlayer {
         video: AppSrcPipeline,
         audio: Option<(AudioConfig, AppSrcPipeline)>,
         audio_sink: Option<ElementNodeConfig>,
         audio_decoder_factory: Option<String>,
         audio_decoder_properties: BTreeMap<String, toml::Value>,
+        timeline_origin_us: Option<u64>,
+        last_video_timestamp_us: Option<u64>,
+        last_audio_timestamp_us: Option<u64>,
+        av_sync_corrections: u64,
     }
 
     impl MediaPlayer {
@@ -296,6 +516,10 @@ mod linux {
                     .as_ref()
                     .map(|audio| audio.decoder_properties.clone())
                     .unwrap_or_default(),
+                timeline_origin_us: None,
+                last_video_timestamp_us: None,
+                last_audio_timestamp_us: None,
+                av_sync_corrections: 0,
             })
         }
 
@@ -312,10 +536,15 @@ mod linux {
                     hex_prefix(payload)
                 );
             }
+            self.last_video_timestamp_us = Some(header.timing.capture_timestamp_us);
+            let origin = *self
+                .timeline_origin_us
+                .get_or_insert(header.timing.capture_timestamp_us);
             self.video.push(
                 header.timing.capture_timestamp_us,
                 header.duration_us.unwrap_or(33_333),
                 payload,
+                origin,
             )
         }
 
@@ -355,19 +584,39 @@ mod linux {
                     audio.config.sample_rate, audio.config.channels
                 );
             }
+            self.last_audio_timestamp_us = Some(header.timing.capture_timestamp_us);
             let (_, pipeline) = self.audio.as_mut().expect("audio pipeline is initialized");
+            let origin = *self
+                .timeline_origin_us
+                .get_or_insert(header.timing.capture_timestamp_us);
             pipeline.push(
                 header.timing.capture_timestamp_us,
                 header.duration_us.unwrap_or(20_000),
                 audio.packet,
+                origin,
             )
+        }
+
+        fn audio_queue_ms(&self) -> Option<u64> {
+            self.audio.as_ref().map(|_| PLAYOUT_MAX_QUEUE_US / 1_000)
+        }
+
+        fn audio_latency_ms(&self) -> Option<u64> {
+            self.last_audio_timestamp_us
+                .map(capture_latency_ms)
+                .map(|latency| latency.saturating_add(PLAYOUT_MAX_QUEUE_US / 1_000))
+        }
+
+        fn av_sync_skew_ms(&self) -> Option<i64> {
+            let video_latency = self.last_video_timestamp_us.map(capture_latency_ms)? as i64;
+            let audio_latency = self.audio_latency_ms()? as i64;
+            Some(video_latency.saturating_sub(audio_latency))
         }
     }
 
     struct AppSrcPipeline {
         pipeline: gst::Pipeline,
         source: gst_app::AppSrc,
-        first_timestamp_us: Option<u64>,
     }
 
     impl AppSrcPipeline {
@@ -420,16 +669,17 @@ mod linux {
             pipeline
                 .set_state(gst::State::Playing)
                 .context("start GStreamer playback pipeline")?;
-            Ok(Self {
-                pipeline,
-                source,
-                first_timestamp_us: None,
-            })
+            Ok(Self { pipeline, source })
         }
 
-        fn push(&mut self, timestamp_us: u64, duration_us: u64, payload: &[u8]) -> Result<()> {
-            let base = self.first_timestamp_us.get_or_insert(timestamp_us);
-            let relative_timestamp_us = timestamp_us.saturating_sub(*base);
+        fn push(
+            &mut self,
+            timestamp_us: u64,
+            duration_us: u64,
+            payload: &[u8],
+            timeline_origin_us: u64,
+        ) -> Result<()> {
+            let relative_timestamp_us = timestamp_us.saturating_sub(timeline_origin_us);
             let mut buffer =
                 gst::Buffer::with_size(payload.len()).context("allocate GStreamer input buffer")?;
             {
