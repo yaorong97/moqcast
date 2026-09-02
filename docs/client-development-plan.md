@@ -35,6 +35,12 @@
 - Linux watch 可在等待关键帧或 appsrc 拒绝视频对象时限频请求关键帧；配置可传递完整 video profile（宽高、帧率、码率）给 SDK 的 capability/profile 协商。
 - 已新增 `scripts/test/linux-web-smoke.sh`，以操作员启动的方式覆盖 Web -> Linux 和 Linux -> Web 双向冒烟；真实设备、浏览器和弱网 30 分钟记录仍需在 CI 外环境执行。
 
+### Android Client：发布/观看首版，待设备互操作验收
+
+- Android 专属实现统一放在 `apps/android`（`app`、`sdk`、`native`）；App 已接通 CameraX YUV → MediaCodec H.264、AudioRecord → Opus 发布，以及 `MoqCastAndroidSubscriber` → MediaCodec/SurfaceView + AudioTrack 观看，Rust 继续复用 `crates/moqcast-client`。
+- 已打通 Publisher/Subscriber 配置、MCA1 音频封装、关键帧分组、生命周期关闭和 `arm64-v8a` native 构建；Gradle debug APK 已可在本机离线构建。
+- 尚待真机与 Web 互操作、首帧/解码失败关键帧请求、自动重连、后台/熄屏、网络切换和 QoE 上报验收。
+
 ## 分层边界
 
 | 层 | 责任 | 产物 |

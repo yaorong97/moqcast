@@ -3,6 +3,7 @@ members = [
   "crates/moqcast-core",
   "crates/moqcast-transport",
   "crates/moqcast-client",
+  "apps/android/native",
   "crates/moqcast-signaling",
   "crates/moqcast-relay",
   "apps/linux",
