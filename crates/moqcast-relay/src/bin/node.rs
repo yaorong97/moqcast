@@ -21,6 +21,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify},
+    time::timeout,
 };
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
@@ -34,6 +35,8 @@ const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 16;
 const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
 const SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS: usize = 6;
 const SUBSCRIBER_VIDEO_DELTA_MAX_AGE: Duration = Duration::from_millis(250);
+const SUBSCRIBER_STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const SUBSCRIBER_STREAM_RESET_CODE: u32 = 0x4d43;
 const SUBSCRIBER_SLOW_STRIKE_LIMIT: u32 = 12;
 const SUBSCRIBER_SLOW_STRIKE_WINDOW: Duration = Duration::from_secs(10);
 
@@ -266,6 +269,7 @@ struct SubscriberQueueInner {
     dropped_delta: u64,
     dropped_non_delta: u64,
     slow_events: u64,
+    video_dependency_broken: bool,
 }
 
 #[derive(Clone)]
@@ -274,6 +278,7 @@ struct QueuedFrame {
     priority: ObjectPriority,
     datagram: bool,
     enqueued_at: Instant,
+    discard_previous_stream: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -319,12 +324,21 @@ impl SubscriberQueue {
         let expired = remove_expired_delta(&mut inner, now);
         result.dropped_delta += expired;
         inner.dropped_delta += expired;
+        inner.video_dependency_broken |= expired > 0;
 
-        if priority == ObjectPriority::VideoDelta {
+        if priority == ObjectPriority::VideoKeyframe {
+            // A new keyframe starts a decodable GOP. Do not let deltas from an
+            // older GOP sit in front of it and consume the live latency budget.
+            let stale = remove_all_video_deltas(&mut inner);
+            result.dropped_delta += stale;
+            inner.dropped_delta += stale;
+            inner.video_dependency_broken |= stale > 0;
+        } else if priority == ObjectPriority::VideoDelta {
             while queued_video_delta_count(&inner) >= SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS {
                 if remove_oldest_delta(&mut inner) {
                     result.dropped_delta += 1;
                     inner.dropped_delta += 1;
+                    inner.video_dependency_broken = true;
                 } else {
                     break;
                 }
@@ -335,6 +349,7 @@ impl SubscriberQueue {
             if remove_oldest_delta(&mut inner) {
                 result.dropped_delta += 1;
                 inner.dropped_delta += 1;
+                inner.video_dependency_broken = true;
             } else {
                 break;
             }
@@ -347,6 +362,7 @@ impl SubscriberQueue {
             if priority == ObjectPriority::VideoDelta {
                 result.dropped_delta += 1;
                 inner.dropped_delta += 1;
+                inner.video_dependency_broken = true;
             } else {
                 result.dropped_non_delta += 1;
                 inner.dropped_non_delta += 1;
@@ -360,6 +376,7 @@ impl SubscriberQueue {
             priority,
             datagram,
             enqueued_at: now,
+            discard_previous_stream: false,
         });
         inner.queued_objects += 1;
         result.queued = true;
@@ -384,7 +401,12 @@ impl SubscriberQueue {
         let mut inner = self.inner.lock().await;
         let expired = remove_expired_delta(&mut inner, Instant::now());
         inner.dropped_delta += expired;
-        let frame = inner.frames.pop_front()?;
+        inner.video_dependency_broken |= expired > 0;
+        let mut frame = inner.frames.pop_front()?;
+        if frame.priority == ObjectPriority::VideoKeyframe {
+            frame.discard_previous_stream = inner.video_dependency_broken;
+            inner.video_dependency_broken = false;
+        }
         inner.bytes = inner.bytes.saturating_sub(frame.frame.len());
         Some(frame)
     }
@@ -396,6 +418,26 @@ impl SubscriberQueue {
         inner.bytes = 0;
         drop(inner);
         self.notify.notify_waiters();
+    }
+
+    async fn drop_all_video_deltas(&self) -> u64 {
+        let mut inner = self.inner.lock().await;
+        let dropped = remove_all_video_deltas(&mut inner);
+        inner.dropped_delta += dropped;
+        inner.video_dependency_broken |= dropped > 0;
+        dropped
+    }
+
+    async fn record_dropped_object(&self, priority: ObjectPriority) -> (u64, u64) {
+        let mut inner = self.inner.lock().await;
+        if priority == ObjectPriority::VideoDelta {
+            inner.dropped_delta += 1;
+            inner.video_dependency_broken = true;
+            (1, 0)
+        } else {
+            inner.dropped_non_delta += 1;
+            (0, 1)
+        }
     }
 
     async fn is_closed(&self) -> bool {
@@ -447,6 +489,22 @@ fn remove_oldest_delta(inner: &mut SubscriberQueueInner) -> bool {
         return true;
     }
     false
+}
+
+fn remove_all_video_deltas(inner: &mut SubscriberQueueInner) -> u64 {
+    let mut removed_count = 0;
+    let mut index = 0;
+    while index < inner.frames.len() {
+        if inner.frames[index].priority == ObjectPriority::VideoDelta {
+            if let Some(removed) = inner.frames.remove(index) {
+                inner.bytes = inner.bytes.saturating_sub(removed.frame.len());
+                removed_count += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    removed_count
 }
 
 fn queued_video_delta_count(inner: &SubscriberQueueInner) -> usize {
@@ -1117,6 +1175,7 @@ async fn handle_subscriber(
 
     let mut sent_streams = 0_u64;
     let mut stream: Option<wtransport::stream::SendStream> = None;
+    let mut waiting_for_keyframe = false;
     while let Some(queued) = queue.pop().await {
         if queued.datagram {
             if let Err(error) = connection.send_datagram(queued.frame.as_ref()) {
@@ -1125,6 +1184,40 @@ async fn handle_subscriber(
                 continue;
             }
         } else {
+            if waiting_for_keyframe && queued.priority == ObjectPriority::VideoDelta {
+                let (dropped_delta, dropped_non_delta) =
+                    queue.record_dropped_object(queued.priority).await;
+                record_subscriber_stream_recovery(
+                    &state,
+                    &namespace,
+                    &track,
+                    dropped_delta,
+                    dropped_non_delta,
+                    false,
+                )
+                .await;
+                continue;
+            }
+            if queued.priority == ObjectPriority::VideoKeyframe {
+                if let Some(mut previous_stream) = stream.take() {
+                    if queued.discard_previous_stream {
+                        let _ = previous_stream
+                            .reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
+                    } else {
+                        tokio::spawn(async move {
+                            if timeout(SUBSCRIBER_STREAM_WRITE_TIMEOUT, previous_stream.finish())
+                                .await
+                                .is_err()
+                            {
+                                let _ = previous_stream.reset(wtransport::VarInt::from_u32(
+                                    SUBSCRIBER_STREAM_RESET_CODE,
+                                ));
+                            }
+                        });
+                    }
+                }
+                waiting_for_keyframe = false;
+            }
             if stream.is_none() {
                 stream = match connection.open_uni().await {
                     Ok(opening) => match opening.await {
@@ -1143,13 +1236,52 @@ async fn handle_subscriber(
                     }
                 };
             }
-            let Some(stream) = stream.as_mut() else {
-                break;
+            let write_result = {
+                let Some(active_stream) = stream.as_mut() else {
+                    break;
+                };
+                timeout(
+                    SUBSCRIBER_STREAM_WRITE_TIMEOUT,
+                    active_stream.write_all(queued.frame.as_ref()),
+                )
+                .await
             };
-            if let Err(error) = stream.write_all(queued.frame.as_ref()).await {
-                warn!(subscriber_id, %error, "subscriber stream write failed");
-                break;
+            match write_result {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => {
+                    warn!(
+                        subscriber_id,
+                        %error,
+                        "subscriber stream write failed; replacing media stream"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        subscriber_id,
+                        timeout_ms = SUBSCRIBER_STREAM_WRITE_TIMEOUT.as_millis(),
+                        "subscriber stream write exceeded live latency budget; resetting stale stream"
+                    );
+                }
             }
+            if let Some(mut stale_stream) = stream.take() {
+                let _ =
+                    stale_stream.reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
+            }
+            let mut dropped_delta = queue.drop_all_video_deltas().await;
+            let (current_delta, dropped_non_delta) =
+                queue.record_dropped_object(queued.priority).await;
+            dropped_delta += current_delta;
+            record_subscriber_stream_recovery(
+                &state,
+                &namespace,
+                &track,
+                dropped_delta,
+                dropped_non_delta,
+                true,
+            )
+            .await;
+            waiting_for_keyframe = true;
+            continue;
         }
     }
     if let Some(mut stream) = stream {
@@ -1184,6 +1316,36 @@ async fn handle_subscriber(
     }
     println!("Relay subscriber {subscriber_id} disconnected");
     Ok(())
+}
+
+async fn record_subscriber_stream_recovery(
+    state: &Arc<RelayState>,
+    namespace: &Namespace,
+    track: &TrackName,
+    dropped_delta: u64,
+    dropped_non_delta: u64,
+    slow_event: bool,
+) {
+    let mut stats = state.stats.lock().await;
+    stats.subscriber_queue_dropped_delta += dropped_delta;
+    stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
+    if slow_event {
+        stats.slow_subscribers += 1;
+    }
+    let namespace_path = namespace.as_moq_path();
+    let track_stats = stats
+        .tracks
+        .entry(format!("{namespace_path}/track/{}", track.0))
+        .or_insert_with(|| RelayTrackStats {
+            namespace: namespace_path,
+            track: track.0.clone(),
+            ..RelayTrackStats::default()
+        });
+    track_stats.subscriber_queue_dropped_delta += dropped_delta;
+    track_stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
+    if slow_event {
+        track_stats.slow_subscribers += 1;
+    }
 }
 
 async fn record_datagram_fanout_failure(
@@ -1981,6 +2143,36 @@ mod tests {
 
         assert!(first_queue.try_pop().await.is_some());
         assert!(other_queue.try_pop().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn keyframe_evicts_queued_deltas_from_the_previous_gop() {
+        let queue = SubscriberQueue::new();
+        let delta: Arc<[u8]> = Arc::from(vec![1_u8]);
+        let audio: Arc<[u8]> = Arc::from(vec![2_u8]);
+        let keyframe: Arc<[u8]> = Arc::from(vec![3_u8]);
+
+        assert!(
+            queue
+                .push(delta, ObjectPriority::VideoDelta, false)
+                .await
+                .queued
+        );
+        assert!(queue.push(audio, ObjectPriority::Audio, true).await.queued);
+        let result = queue
+            .push(keyframe, ObjectPriority::VideoKeyframe, false)
+            .await;
+
+        assert!(result.queued);
+        assert_eq!(result.dropped_delta, 1);
+        assert_eq!(
+            queue.try_pop().await.unwrap().priority,
+            ObjectPriority::Audio
+        );
+        let queued_keyframe = queue.try_pop().await.unwrap();
+        assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
+        assert!(queued_keyframe.discard_previous_stream);
+        assert!(queue.try_pop().await.is_none());
     }
 
     #[test]

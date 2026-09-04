@@ -64,6 +64,7 @@ type DropReason =
   | "pending_limit"
   | "object_age"
   | "writer_slow"
+  | "dependency"
   | "encoder_queue"
   | "decoder_queue";
 type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
@@ -298,6 +299,7 @@ const state: {
   moqtPublishedTracks: Map<string, number>;
   moqtPublishRequests: Map<string, WritableStreamDefaultWriter<Uint8Array>>;
   moqtSubgroupWriters: Map<string, WritableStreamDefaultWriter<Uint8Array>>;
+  retiringMoqtSubgroupWriters: Set<WritableStreamDefaultWriter<Uint8Array>>;
   moqtSentSubgroupStreams: Map<string, number>;
   moqtNextRequestId: number;
   moqtSubscribedAlias?: number;
@@ -398,6 +400,7 @@ const state: {
   lastVideoProfileChangePlaybackGaps: number;
   lastVideoProfileChangeRemoteAdaptations: number;
   forceNextKeyframe: boolean;
+  dropVideoDeltasUntilKeyframe: boolean;
   keyframeRequestsSent: number;
   keyframeRequestsReceived: number;
   lastKeyframeRequestAt?: number;
@@ -459,6 +462,7 @@ const state: {
   moqtPublishedTracks: new Map(),
   moqtPublishRequests: new Map(),
   moqtSubgroupWriters: new Map(),
+  retiringMoqtSubgroupWriters: new Set(),
   moqtSentSubgroupStreams: new Map(),
   moqtNextRequestId: 0,
   subscriberTransportGeneration: 0,
@@ -473,6 +477,7 @@ const state: {
     pending_limit: 0,
     object_age: 0,
     writer_slow: 0,
+    dependency: 0,
     encoder_queue: 0,
     decoder_queue: 0,
   },
@@ -497,6 +502,7 @@ const state: {
   lastVideoProfileChangePlaybackGaps: 0,
   lastVideoProfileChangeRemoteAdaptations: 0,
   forceNextKeyframe: false,
+  dropVideoDeltasUntilKeyframe: false,
   keyframeRequestsSent: 0,
   keyframeRequestsReceived: 0,
   qoeReportsSent: 0,
@@ -1466,6 +1472,7 @@ function maybeSendPublisherTelemetry() {
     drop_reason_pending_limit: state.dropReasons.pending_limit,
     drop_reason_object_age: state.dropReasons.object_age,
     drop_reason_writer_slow: state.dropReasons.writer_slow,
+    drop_reason_dependency: state.dropReasons.dependency,
     drop_reason_encoder_queue: state.dropReasons.encoder_queue,
     drop_reason_decoder_queue: state.dropReasons.decoder_queue,
     datagram_preferred_objects: state.datagramPreferredObjects,
@@ -1891,7 +1898,11 @@ async function readIncomingStreams(transport: WebTransport, generation: number) 
       void readObjectStream(value, generation).catch((error) => {
         if (generation === state.subscriberTransportGeneration) {
           log(`观看 stream 读取失败：${String(error)}`);
-          scheduleSubscriberReconnect();
+          // A relay may intentionally reset an over-budget media stream to
+          // discard stale reliable bytes. Keep the WebTransport session and
+          // decoder alive: the replacement stream carries a keyframe, and a
+          // late reset from the old stream must not discard that newer frame.
+          requestKeyframe("stream_reset");
         }
       });
     }
@@ -2684,7 +2695,7 @@ function handleAdaptationRequest(event: Extract<MoqCastSignalingEvent, { type: "
 }
 
 function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: string, source = "subscriber_qoe") {
-  if (!state.videoEncoder || state.useConfiguredVideoSettings) {
+  if (!state.videoEncoder) {
     return;
   }
   const currentIndex = videoProfileIndex(state.videoProfile);
@@ -2859,6 +2870,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.lastVideoProfileChangePlaybackGaps = state.videoDecodeGapCount;
   state.lastVideoProfileChangeRemoteAdaptations = state.qoeAdaptationRequestsReceived;
   state.forceNextKeyframe = false;
+  state.dropVideoDeltasUntilKeyframe = false;
   state.keyframeRequestsSent = 0;
   state.keyframeRequestsReceived = 0;
   state.lastKeyframeRequestAt = undefined;
@@ -2891,10 +2903,15 @@ function closeMediaPipelineOnPageExit() {
     state.clientState = "closed";
     closeSignalingSocket();
     state.mediaSendQueue = [];
+    state.dropVideoDeltasUntilKeyframe = false;
     state.moqtSubgroupWriters.forEach((writer) => {
       void writer.close().catch(() => undefined);
     });
     state.moqtSubgroupWriters.clear();
+    state.retiringMoqtSubgroupWriters.forEach((writer) => {
+      void writer.abort("page exit").catch(() => undefined);
+    });
+    state.retiringMoqtSubgroupWriters.clear();
     state.mediaTransport?.close({ closeCode: 0, reason: "page exit" });
     state.mediaTransport = undefined;
     releaseLocalStream();
@@ -2909,7 +2926,7 @@ async function finishMoqtPublishes() {
   const requests = [...state.moqtPublishRequests.entries()];
   state.moqtPublishRequests.clear();
   await Promise.allSettled(requests.map(async ([track, writer]) => {
-    const count = state.moqtSentSubgroupStreams.has(track) ? 1 : 0;
+    const count = state.moqtSentSubgroupStreams.get(track) ?? 0;
     const doneBody: number[] = [];
     writeVarint(2n, doneBody); // TRACK_ENDED
     writeVarint(BigInt(count), doneBody);
@@ -2924,8 +2941,12 @@ async function finishMoqtPublishes() {
 }
 
 async function closeSubgroupWriters() {
-  const writers = [...state.moqtSubgroupWriters.values()];
+  const writers = [
+    ...state.moqtSubgroupWriters.values(),
+    ...state.retiringMoqtSubgroupWriters.values(),
+  ];
   state.moqtSubgroupWriters.clear();
+  state.retiringMoqtSubgroupWriters.clear();
   await Promise.allSettled(writers.map((writer) => writer.close()));
 }
 
@@ -3232,6 +3253,10 @@ function applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade
     state.useConfiguredVideoSettings = false;
     state.videoProfileSince = now;
     state.forceNextKeyframe = true;
+    if (reason !== "initial") {
+      requireFreshVideoKeyframe("camera/main/video", "video profile changed");
+      discardQueuedVideoDeltas("dependency", false);
+    }
     state.healthyRecoverySince = undefined;
     state.healthyRecoveryScore = 0;
     state.lastVideoProfileChangeDrops = state.droppedObjects;
@@ -3264,6 +3289,38 @@ function videoEncoderConfig(profile: VideoProfile): VideoEncoderConfig {
   };
 }
 
+function resetReliableTrackWriter(track: string, reason: string) {
+  const writer = state.moqtSubgroupWriters.get(track);
+  if (!writer) return;
+  state.moqtSubgroupWriters.delete(track);
+  void writer.abort(reason).catch(() => undefined);
+}
+
+function resetRetiringReliableTrackWriters(reason: string) {
+  const writers = [...state.retiringMoqtSubgroupWriters];
+  state.retiringMoqtSubgroupWriters.clear();
+  writers.forEach((writer) => {
+    void writer.abort(reason).catch(() => undefined);
+  });
+}
+
+function finishReliableTrackWriter(track: string) {
+  const writer = state.moqtSubgroupWriters.get(track);
+  if (!writer) return;
+  state.moqtSubgroupWriters.delete(track);
+  state.retiringMoqtSubgroupWriters.add(writer);
+  void writer.close()
+    .catch(() => undefined)
+    .finally(() => state.retiringMoqtSubgroupWriters.delete(writer));
+}
+
+function requireFreshVideoKeyframe(track: string, reason: string) {
+  state.dropVideoDeltasUntilKeyframe = true;
+  state.forceNextKeyframe = true;
+  resetReliableTrackWriter(track, reason);
+  resetRetiringReliableTrackWriters(reason);
+}
+
 async function sendObject(
   header: EncodedObjectHeader,
   payload: Uint8Array,
@@ -3273,15 +3330,35 @@ async function sendObject(
   const transport = state.mediaTransport;
   if (!transport) {
     recordDrop(priority, "writer_missing");
+    if (priority === "video_delta" || priority === "video_keyframe") {
+      requireFreshVideoKeyframe(header.track, "media transport missing");
+    }
     return;
   }
   const now = performance.now();
   pruneMediaSendQueue(now);
   if (priority === "video_keyframe") {
-    discardQueuedVideoDeltas("pending_limit");
+    // Give every GOP its own reliable stream so a new keyframe is not ordered
+    // behind the previous GOP. Under congestion/recovery, reset that preceding
+    // stream as well so its unacknowledged bytes become obsolete.
+    const discardPreviousStream =
+      state.dropVideoDeltasUntilKeyframe ||
+      congestionRank(state.congestionState) >= 2 ||
+      state.mediaSendQueue.some((item) => item.priority === "video_delta");
+    state.dropVideoDeltasUntilKeyframe = true;
+    if (discardPreviousStream) {
+      resetReliableTrackWriter(header.track, "superseded by a recovery keyframe");
+      resetRetiringReliableTrackWriters("superseded by a recovery keyframe");
+    } else {
+      finishReliableTrackWriter(header.track);
+    }
+    discardQueuedVideoDeltas("dependency", false);
     makeRoomForProtectedMedia();
   } else if (priority !== "video_delta") {
     makeRoomForProtectedMedia();
+  } else if (state.dropVideoDeltasUntilKeyframe) {
+    recordDrop(priority, "dependency");
+    return;
   } else {
     enforceLatestVideoDeltaWins();
   }
@@ -3291,6 +3368,9 @@ async function sendObject(
   const dropReason = shouldDropBeforeSend(priority, objectAgeMs);
   if (dropReason) {
     recordDrop(priority, dropReason);
+    if (priority === "video_delta" || priority === "video_keyframe") {
+      requireFreshVideoKeyframe(header.track, `media object dropped: ${dropReason}`);
+    }
     return;
   }
 
@@ -3303,12 +3383,18 @@ async function sendObject(
   scheduleMetricsRender();
 }
 
-function removeQueuedMediaAt(index: number, reason: DropReason) {
+function removeQueuedMediaAt(index: number, reason: DropReason, requireKeyframe = true) {
   const [removed] = state.mediaSendQueue.splice(index, 1);
   if (!removed) return false;
   state.pendingObjects = Math.max(0, state.pendingObjects - 1);
   state.pendingBytes = Math.max(0, state.pendingBytes - removed.payload.byteLength);
   recordDrop(removed.priority, reason);
+  if (
+    requireKeyframe &&
+    (removed.priority === "video_delta" || removed.priority === "video_keyframe")
+  ) {
+    requireFreshVideoKeyframe(removed.header.track, `queued media dropped: ${reason}`);
+  }
   return true;
 }
 
@@ -3331,10 +3417,10 @@ function makeRoomForProtectedMedia() {
   }
 }
 
-function discardQueuedVideoDeltas(reason: DropReason) {
+function discardQueuedVideoDeltas(reason: DropReason, requireKeyframe = true) {
   for (let index = state.mediaSendQueue.length - 1; index >= 0; index -= 1) {
     if (state.mediaSendQueue[index].priority === "video_delta") {
-      removeQueuedMediaAt(index, reason);
+      removeQueuedMediaAt(index, reason, requireKeyframe);
     }
   }
 }
@@ -3368,11 +3454,26 @@ async function drainMediaSendQueue() {
       const [item] = state.mediaSendQueue.splice(nextMediaSendIndex(), 1);
       if (!item) continue;
       const { transport, header, payload, priority, createdAt } = item;
-      const maxAgeMs = congestionAction(state.congestionState).videoDeltaMaxAgeMs;
-      if (priority === "video_delta" && maxAgeMs !== undefined && performance.now() - createdAt >= maxAgeMs) {
-        recordDrop(priority, "object_age");
+      if (priority === "video_delta" && state.dropVideoDeltasUntilKeyframe) {
+        recordDrop(priority, "dependency");
         state.pendingObjects = Math.max(0, state.pendingObjects - 1);
         state.pendingBytes = Math.max(0, state.pendingBytes - payload.byteLength);
+        updateCongestionState();
+        scheduleMetricsRender();
+        continue;
+      }
+      const maxAgeMs = congestionAction(state.congestionState).videoDeltaMaxAgeMs;
+      if (
+        priority === "video_delta" &&
+        maxAgeMs !== undefined &&
+        performance.now() - createdAt >= maxAgeMs
+      ) {
+        recordDrop(priority, "object_age");
+        requireFreshVideoKeyframe(header.track, "media object expired before write");
+        state.pendingObjects = Math.max(0, state.pendingObjects - 1);
+        state.pendingBytes = Math.max(0, state.pendingBytes - payload.byteLength);
+        updateCongestionState();
+        scheduleMetricsRender();
         continue;
       }
       try {
@@ -3388,12 +3489,7 @@ async function drainMediaSendQueue() {
           }
           state.datagramPreferredObjects += 1;
         } else {
-          const writer = await subgroupWriterForTrack(transport, header.track);
-          await writer.write(frame);
-          state.moqtSentSubgroupStreams.set(
-            header.track,
-            (state.moqtSentSubgroupStreams.get(header.track) ?? 0) + 1,
-          );
+          await writeReliableFrameWithDeadline(transport, header.track, frame);
           if (encoded.fallbackToStream) {
             state.datagramFallbackObjects += 1;
           } else {
@@ -3408,11 +3504,14 @@ async function drainMediaSendQueue() {
         recordWriteSample(writeMs);
         state.sentObjects += 1;
         state.sentBytes += frame.byteLength;
+        if (priority === "video_keyframe") {
+          state.dropVideoDeltasUntilKeyframe = false;
+        }
       } catch (error) {
         log(`媒体 object 发送失败：${String(error)}`);
         recordDrop(priority, "writer_slow");
-        if (priority === "video_keyframe") {
-          state.forceNextKeyframe = false;
+        if (priority === "video_delta" || priority === "video_keyframe") {
+          requireFreshVideoKeyframe(header.track, "reliable media write failed");
         }
       } finally {
         state.pendingObjects -= 1;
@@ -3477,7 +3576,40 @@ async function subgroupWriterForTrack(transport: WebTransport, track: string) {
   const stream = await transport.createUnidirectionalStream();
   const writer = stream.getWriter();
   state.moqtSubgroupWriters.set(track, writer);
+  state.moqtSentSubgroupStreams.set(
+    track,
+    (state.moqtSentSubgroupStreams.get(track) ?? 0) + 1,
+  );
   return writer;
+}
+
+async function writeReliableFrameWithDeadline(
+  transport: WebTransport,
+  track: string,
+  frame: Uint8Array,
+) {
+  const writer = await subgroupWriterForTrack(transport, track);
+  const timeoutMs = congestionPolicy().severe_write_p95_ms;
+  let timeoutId: number | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timeoutId = window.setTimeout(
+        () => reject(new Error(`reliable media write exceeded ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+      writer.write(frame).then(resolve, reject);
+    });
+  } catch (error) {
+    if (state.moqtSubgroupWriters.get(track) === writer) {
+      state.moqtSubgroupWriters.delete(track);
+    }
+    void writer.abort("reliable media write exceeded live latency budget").catch(() => undefined);
+    throw error;
+  } finally {
+    if (timeoutId !== undefined) {
+      window.clearTimeout(timeoutId);
+    }
+  }
 }
 
 async function startVideoEncoder() {
@@ -3496,6 +3628,7 @@ async function startVideoEncoder() {
   state.useConfiguredVideoSettings = true;
   state.videoProfileSince = performance.now();
   state.forceNextKeyframe = true;
+  state.dropVideoDeltasUntilKeyframe = false;
 
   let groupId = 0n;
   let objectId = 0n;
@@ -4428,6 +4561,7 @@ function dropReasonText() {
     ["pending", state.dropReasons.pending_limit],
     ["age", state.dropReasons.object_age],
     ["slow", state.dropReasons.writer_slow],
+    ["dependency", state.dropReasons.dependency],
     ["encoder", state.dropReasons.encoder_queue],
     ["decoder", state.dropReasons.decoder_queue],
   ] satisfies Array<[string, number]>;

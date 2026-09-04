@@ -388,6 +388,8 @@ struct PublisherTelemetryReport {
     drop_reason_pending_limit: u64,
     drop_reason_object_age: u64,
     drop_reason_writer_slow: u64,
+    #[serde(default)]
+    drop_reason_dependency: u64,
     datagram_preferred_objects: u64,
     datagram_fallback_objects: u64,
     datagram_fallback_ratio: Option<f64>,
@@ -552,6 +554,8 @@ struct QoeSample {
     source: &'static str,
     reason: &'static str,
     score: u32,
+    consecutive_bad_reports: u32,
+    consecutive_severe_reports: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1737,6 +1741,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                                 drop_reason_pending_limit = telemetry.drop_reason_pending_limit,
                                 drop_reason_object_age = telemetry.drop_reason_object_age,
                                 drop_reason_writer_slow = telemetry.drop_reason_writer_slow,
+                                drop_reason_dependency = telemetry.drop_reason_dependency,
                                 datagram_preferred_objects = telemetry.datagram_preferred_objects,
                                 datagram_fallback_objects = telemetry.datagram_fallback_objects,
                                 datagram_fallback_ratio = telemetry.datagram_fallback_ratio.unwrap_or_default(),
@@ -2182,6 +2187,26 @@ impl QoeController {
             .session_id
             .unwrap_or_else(|| format!("anonymous:{}", report.track));
         let window = self.tracks.entry(track_key).or_default();
+        let previous = window
+            .samples
+            .get(&subscriber)
+            .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
+        let consecutive_bad_reports = if signal.pressure >= QoePressure::Congested {
+            previous
+                .filter(|sample| sample.pressure >= QoePressure::Congested)
+                .map_or(1, |sample| sample.consecutive_bad_reports.saturating_add(1))
+        } else {
+            0
+        };
+        let consecutive_severe_reports = if signal.pressure == QoePressure::Severe {
+            previous
+                .filter(|sample| sample.pressure == QoePressure::Severe)
+                .map_or(1, |sample| {
+                    sample.consecutive_severe_reports.saturating_add(1)
+                })
+        } else {
+            0
+        };
         window.samples.insert(
             subscriber,
             QoeSample {
@@ -2190,6 +2215,8 @@ impl QoeController {
                 source: signal.source,
                 reason: signal.reason,
                 score: signal.score,
+                consecutive_bad_reports,
+                consecutive_severe_reports,
             },
         );
         window
@@ -2207,6 +2234,12 @@ impl QoeController {
         if sample_count == 0 {
             return None;
         }
+        let subscriber_sample_count = window
+            .samples
+            .keys()
+            .filter(|session_id| !session_id.starts_with("relay:"))
+            .count();
+        let is_single_subscriber = subscriber_sample_count == 1;
         let severe_sample_count = window
             .samples
             .values()
@@ -2233,14 +2266,18 @@ impl QoeController {
                 reason: "subscriber_qoe_aggregate",
                 score: 45,
             });
-        let (target_state, source, reason) =
-            if should_trigger_severe(window, sample_count, severe_sample_count) {
-                ("severe", dominant_signal.source, dominant_signal.reason)
-            } else if bad_sample_count >= bad_threshold {
-                ("congested", dominant_signal.source, dominant_signal.reason)
-            } else {
-                return None;
-            };
+        let (target_state, source, reason) = if (is_single_subscriber
+            && consecutive_severe_reports >= 2)
+            || should_trigger_severe(window, sample_count, severe_sample_count)
+        {
+            ("severe", dominant_signal.source, dominant_signal.reason)
+        } else if (is_single_subscriber && consecutive_bad_reports >= 2)
+            || bad_sample_count >= bad_threshold
+        {
+            ("congested", dominant_signal.source, dominant_signal.reason)
+        } else {
+            return None;
+        };
 
         window.last_adaptation_at = Some(now);
         Some(QoeSuggestion {
@@ -2280,6 +2317,8 @@ impl QoeController {
                 source: "relay_pressure",
                 reason: relay_pressure_reason(pressure),
                 score: relay_pressure_score(pressure),
+                consecutive_bad_reports: 0,
+                consecutive_severe_reports: 0,
             },
         );
         window
@@ -2710,6 +2749,86 @@ mod tests {
 
         assert!(controller
             .observe_report(room("live_123"), severe)
+            .is_none());
+    }
+
+    #[test]
+    fn consecutive_latency_severe_reports_from_one_subscriber_trigger_adaptation() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.paint_latency_ms = Some(1_500);
+        let mut second = report("subscriber-1", "camera/main/video");
+        second.paint_latency_ms = Some(1_500);
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), second)
+            .expect("repeated severe latency from one subscriber should trigger adaptation");
+
+        assert_eq!(suggestion.target_state, "severe");
+        assert_eq!(suggestion.reason, "media_latency_severe");
+        assert_eq!(suggestion.sample_count, 1);
+    }
+
+    #[test]
+    fn consecutive_congested_reports_from_one_subscriber_trigger_adaptation() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.paint_fps = 8.0;
+        let mut second = report("subscriber-1", "camera/main/video");
+        second.paint_fps = 8.0;
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), second)
+            .expect("repeated congestion from one subscriber should trigger adaptation");
+
+        assert_eq!(suggestion.target_state, "congested");
+        assert_eq!(suggestion.reason, "paint_fps_low");
+        assert_eq!(suggestion.sample_count, 1);
+    }
+
+    #[test]
+    fn one_bad_subscriber_does_not_override_a_healthy_peer() {
+        let mut controller = QoeController::default();
+        assert!(controller
+            .observe_report(
+                room("live_123"),
+                report("subscriber-2", "camera/main/video")
+            )
+            .is_none());
+
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.paint_fps = 8.0;
+        let mut second = report("subscriber-1", "camera/main/video");
+        second.paint_fps = 8.0;
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        assert!(controller
+            .observe_report(room("live_123"), second)
+            .is_none());
+    }
+
+    #[test]
+    fn healthy_report_resets_single_subscriber_pressure_streak() {
+        let mut controller = QoeController::default();
+        let mut severe = report("subscriber-1", "camera/main/video");
+        severe.paint_latency_ms = Some(1_500);
+
+        assert!(controller
+            .observe_report(room("live_123"), severe)
+            .is_none());
+        assert!(controller
+            .observe_report(
+                room("live_123"),
+                report("subscriber-1", "camera/main/video")
+            )
+            .is_none());
+
+        let mut severe_again = report("subscriber-1", "camera/main/video");
+        severe_again.paint_latency_ms = Some(1_500);
+        assert!(controller
+            .observe_report(room("live_123"), severe_again)
             .is_none());
     }
 

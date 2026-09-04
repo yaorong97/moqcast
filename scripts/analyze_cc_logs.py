@@ -176,6 +176,7 @@ def print_session_stats(session_index, stats):
             f"dropped_delta:{last.get('dropped_video_delta_objects', 'n/a')} "
             f"drop_pending:{last.get('drop_reason_pending_limit', 'n/a')} "
             f"drop_slow:{last.get('drop_reason_writer_slow', 'n/a')} "
+            f"drop_dependency:{last.get('drop_reason_dependency', 'n/a')} "
             f"dgram:{last.get('datagram_preferred_objects', 'n/a')} "
             f"fallback:{last.get('datagram_fallback_objects', 'n/a')} "
             f"stream:{last.get('stream_sent_objects', 'n/a')} "
