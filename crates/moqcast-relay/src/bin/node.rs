@@ -2151,7 +2151,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keyframe_evicts_queued_deltas_from_the_previous_gop() {
+    async fn keyframe_evicts_queued_deltas_without_resetting_healthy_stream() {
         let queue = SubscriberQueue::new();
         let delta: Arc<[u8]> = Arc::from(vec![1_u8]);
         let audio: Arc<[u8]> = Arc::from(vec![2_u8]);
@@ -2176,8 +2176,35 @@ mod tests {
         );
         let queued_keyframe = queue.try_pop().await.unwrap();
         assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
-        assert!(queued_keyframe.discard_previous_stream);
+        assert!(!queued_keyframe.discard_previous_stream);
         assert!(queue.try_pop().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn dependency_break_resets_previous_stream_before_next_keyframe() {
+        let queue = SubscriberQueue::new();
+        for value in 0..=SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS {
+            assert!(
+                queue
+                    .push(
+                        Arc::from(vec![value as u8]),
+                        ObjectPriority::VideoDelta,
+                        false,
+                    )
+                    .await
+                    .queued
+            );
+        }
+        assert!(
+            queue
+                .push(Arc::from(vec![9_u8]), ObjectPriority::VideoKeyframe, false,)
+                .await
+                .queued
+        );
+
+        let queued_keyframe = queue.try_pop().await.unwrap();
+        assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
+        assert!(queued_keyframe.discard_previous_stream);
     }
 
     #[test]
