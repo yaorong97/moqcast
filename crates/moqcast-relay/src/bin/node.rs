@@ -35,7 +35,10 @@ const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 16;
 const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
 const SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS: usize = 6;
 const SUBSCRIBER_VIDEO_DELTA_MAX_AGE: Duration = Duration::from_millis(250);
-const SUBSCRIBER_STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+// A public Internet path can legitimately take well over 250ms from relay
+// fanout to the browser. Keep this bounded for real stalls, but leave enough
+// time for normal QUIC flow-control progress before resetting a live stream.
+const SUBSCRIBER_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SUBSCRIBER_STREAM_RESET_CODE: u32 = 0x4d43;
 const SUBSCRIBER_SLOW_STRIKE_LIMIT: u32 = 12;
 const SUBSCRIBER_SLOW_STRIKE_WINDOW: Duration = Duration::from_secs(10);
@@ -329,10 +332,12 @@ impl SubscriberQueue {
         if priority == ObjectPriority::VideoKeyframe {
             // A new keyframe starts a decodable GOP. Do not let deltas from an
             // older GOP sit in front of it and consume the live latency budget.
+            // Those deltas are intentionally superseded by this keyframe; do
+            // not classify their removal as a broken dependency or reset the
+            // preceding stream on a healthy path.
             let stale = remove_all_video_deltas(&mut inner);
             result.dropped_delta += stale;
             inner.dropped_delta += stale;
-            inner.video_dependency_broken |= stale > 0;
         } else if priority == ObjectPriority::VideoDelta {
             while queued_video_delta_count(&inner) >= SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS {
                 if remove_oldest_delta(&mut inner) {

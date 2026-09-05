@@ -179,6 +179,15 @@ try {
     failed_at: new Date().toISOString(),
     error: error instanceof Error ? error.stack ?? error.message : String(error),
     collected_samples: allSamples.length,
+    page_diagnostics: pageDiagnostics,
+    test_snapshots: {
+      publisher: await safeTestSnapshot(publisher),
+      subscriber: await safeTestSnapshot(subscriber),
+    },
+    pages: {
+      publisher: await inspectPage(publisher),
+      subscriber: await inspectPage(subscriber),
+    },
   });
   throw error;
 } finally {
@@ -195,8 +204,75 @@ try {
 }
 
 async function configurePage(page, config) {
-  await page.goto(baseUrl, { waitUntil: "networkidle" });
+  await navigateToTestPage(page);
+  try {
+    await page.waitForFunction(
+      () => typeof window.MOQCAST_TEST?.setConfig === "function",
+      undefined,
+      { timeout: 15_000 },
+    );
+  } catch (error) {
+    throw new Error(
+      "页面测试接口 MOQCAST_TEST.setConfig 未就绪；" +
+      `页面诊断将写入 failure.json；原始错误：${String(error)}`,
+    );
+  }
   await page.evaluate((patch) => window.MOQCAST_TEST.setConfig(patch), config);
+}
+
+async function navigateToTestPage(page) {
+  const navigationAttempts = 3;
+  let lastError;
+  for (let attempt = 1; attempt <= navigationAttempts; attempt += 1) {
+    try {
+      // `networkidle` is unnecessary for the test hook and can turn Chromium's
+      // initial network-namespace change notification into a failed navigation.
+      await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+      return;
+    } catch (error) {
+      lastError = error;
+      const networkChanged = String(error).includes("ERR_NETWORK_CHANGED");
+      if (!networkChanged || attempt === navigationAttempts) break;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1_000));
+    }
+  }
+  throw lastError;
+}
+
+async function inspectPage(page) {
+  try {
+    return await page.evaluate(() => ({
+      url: window.location.href,
+      title: document.title,
+      ready_state: document.readyState,
+      test_hook_type: typeof window.MOQCAST_TEST,
+      test_hook_keys: window.MOQCAST_TEST ? Object.keys(window.MOQCAST_TEST) : [],
+      scripts: [...document.scripts].map((script) => ({
+        src: script.src || null,
+        type: script.type || "classic",
+      })),
+      resources: performance.getEntriesByType("resource").slice(-50).map((entry) => ({
+        name: entry.name,
+        initiator_type: entry.initiatorType,
+        duration_ms: Math.round(entry.duration),
+        transfer_size: entry.transferSize,
+      })),
+    }));
+  } catch (error) {
+    return {
+      inspection_error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function safeTestSnapshot(page) {
+  try {
+    return await page.evaluate(() => window.MOQCAST_TEST?.snapshot?.() ?? null);
+  } catch (error) {
+    return {
+      inspection_error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 async function collectPhase(phase, count, keep) {
@@ -206,7 +282,20 @@ async function collectPhase(phase, count, keep) {
   const deadline = Date.now() + timeoutMs;
   while (samples.length < count) {
     if (Date.now() >= deadline) {
-      throw new Error(`阶段 ${phase} 超时：仅采集 ${samples.length}/${count} 个 paint 样本`);
+      const diagnosticsName = `${phase}-timeout-diagnostics.json`;
+      await writeJson(diagnosticsName, {
+        phase,
+        target_samples: count,
+        collected_samples: samples.length,
+        publisher: await safeTestSnapshot(publisher),
+        subscriber: await safeTestSnapshot(subscriber),
+        page_diagnostics: pageDiagnostics,
+        samples,
+      });
+      throw new Error(
+        `阶段 ${phase} 超时：仅采集 ${samples.length}/${count} 个 paint 样本；` +
+        `详细信息见 ${diagnosticsName}`,
+      );
     }
     const [batch, publisherSnapshot] = await Promise.all([
       subscriber.evaluate(() => window.MOQCAST_TEST.drainPaintSamples()),
