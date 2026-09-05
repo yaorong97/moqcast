@@ -35,10 +35,10 @@ const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 16;
 const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
 const SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS: usize = 6;
 const SUBSCRIBER_VIDEO_DELTA_MAX_AGE: Duration = Duration::from_millis(250);
-// A public Internet path can legitimately take well over 250ms from relay
+// A public Internet path can legitimately take multiple seconds from relay
 // fanout to the browser. Keep this bounded for real stalls, but leave enough
 // time for normal QUIC flow-control progress before resetting a live stream.
-const SUBSCRIBER_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const SUBSCRIBER_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SUBSCRIBER_STREAM_RESET_CODE: u32 = 0x4d43;
 const SUBSCRIBER_SLOW_STRIKE_LIMIT: u32 = 12;
 const SUBSCRIBER_SLOW_STRIKE_WINDOW: Duration = Duration::from_secs(10);
@@ -1210,14 +1210,10 @@ async fn handle_subscriber(
                             .reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
                     } else {
                         tokio::spawn(async move {
-                            if timeout(SUBSCRIBER_STREAM_WRITE_TIMEOUT, previous_stream.finish())
-                                .await
-                                .is_err()
-                            {
-                                let _ = previous_stream.reset(wtransport::VarInt::from_u32(
-                                    SUBSCRIBER_STREAM_RESET_CODE,
-                                ));
-                            }
+                            // Let superseded GOP streams drain gracefully. A late
+                            // reset is observed by the browser as dependency loss
+                            // and can create a keyframe-request loop.
+                            let _ = previous_stream.finish().await;
                         });
                     }
                 }
