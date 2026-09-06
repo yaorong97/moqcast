@@ -30,3 +30,7 @@ android {
         }
     }
 }
+
+tasks.named("preBuild") {
+    dependsOn(rootProject.tasks.named("buildAndroidNative"))
+}

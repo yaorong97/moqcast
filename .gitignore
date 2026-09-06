@@ -15,6 +15,7 @@
 **/local.properties
 # Contains the developer's proxy and JDK path in apps/android.
 **/gradle.properties
+!apps/android/gradle.properties
 *.apk
 *.aab
 *.iml

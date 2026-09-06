@@ -7,7 +7,18 @@ ndk_version="23.2.8568313"
 ndk_root="$sdk_root/ndk/$ndk_version"
 target="aarch64-linux-android"
 
-if [[ ! -x "$ndk_root/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android${ANDROID_API_LEVEL:-26}-clang" ]]; then
+case "$(uname -s)" in
+  Darwin) host_tag="darwin-x86_64" ;;
+  Linux) host_tag="linux-x86_64" ;;
+  *)
+    echo "Unsupported host OS for Android native build: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+
+toolchain="$ndk_root/toolchains/llvm/prebuilt/$host_tag/bin"
+
+if [[ ! -x "$toolchain/aarch64-linux-android${ANDROID_API_LEVEL:-26}-clang" ]]; then
   echo "NDK $ndk_version not found at $ndk_root" >&2
   exit 1
 fi
@@ -17,7 +28,6 @@ rustup target list --installed | grep -qx "$target" || {
   exit 1
 }
 
-toolchain="$ndk_root/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 clang="$toolchain/aarch64-linux-android${ANDROID_API_LEVEL:-26}-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
 export CC_aarch64_linux_android="$clang"
