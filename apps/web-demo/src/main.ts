@@ -64,6 +64,7 @@ type DropReason =
   | "pending_limit"
   | "object_age"
   | "writer_slow"
+  | "severe_congestion"
   | "dependency"
   | "encoder_queue"
   | "decoder_queue";
@@ -477,6 +478,7 @@ const state: {
     pending_limit: 0,
     object_age: 0,
     writer_slow: 0,
+    severe_congestion: 0,
     dependency: 0,
     encoder_queue: 0,
     decoder_queue: 0,
@@ -1472,6 +1474,7 @@ function maybeSendPublisherTelemetry() {
     drop_reason_pending_limit: state.dropReasons.pending_limit,
     drop_reason_object_age: state.dropReasons.object_age,
     drop_reason_writer_slow: state.dropReasons.writer_slow,
+    drop_reason_severe_congestion: state.dropReasons.severe_congestion,
     drop_reason_dependency: state.dropReasons.dependency,
     drop_reason_encoder_queue: state.dropReasons.encoder_queue,
     drop_reason_decoder_queue: state.dropReasons.decoder_queue,
@@ -2698,6 +2701,14 @@ function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: s
   if (!state.videoEncoder) {
     return;
   }
+  state.remoteCongestionState = targetState;
+  state.remoteCongestionReason = reason;
+  state.remoteCongestionSource = source;
+  state.congestionCandidateState = targetState;
+  state.congestionCandidateSince = performance.now();
+  if (targetState === "severe") {
+    shedSevereCongestion(`remote severe congestion: ${reason}`);
+  }
   const currentIndex = videoProfileIndex(state.videoProfile);
   const desiredIndex = videoProfileIndex(desiredProfileForCongestion(targetState));
   if (currentIndex < 0 || desiredIndex <= currentIndex) {
@@ -2707,11 +2718,6 @@ function applyRemoteCongestionSuggestion(targetState: CongestionState, reason: s
   if (!nextProfile) {
     return;
   }
-  state.remoteCongestionState = targetState;
-  state.remoteCongestionReason = reason;
-  state.remoteCongestionSource = source;
-  state.congestionCandidateState = targetState;
-  state.congestionCandidateSince = performance.now();
   applyVideoProfile(nextProfile, "downgrade");
   log(`根据服务端建议降级：${congestionLabel(targetState)} source=${source} reason=${reason}。`);
 }
@@ -2987,6 +2993,9 @@ function updateCongestionState() {
         `拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)} ` +
           `(dwell=${Math.round(dwellMs)}ms, transitions=${state.congestionTransitionCount})`,
       );
+      if (next === "severe") {
+        shedSevereCongestion("local severe congestion");
+      }
     }
   } else {
     state.congestionCandidateState = undefined;
@@ -3008,6 +3017,9 @@ function promoteCongestionImmediately(target: CongestionState, reason: string) {
   state.lastCongestionTransitionDwellMs = dwellMs;
   state.congestionCandidateState = undefined;
   log(`拥塞快速止损：${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`);
+  if (target === "severe") {
+    shedSevereCongestion(reason);
+  }
   maybeAdaptVideoProfile();
 }
 
@@ -3319,6 +3331,28 @@ function requireFreshVideoKeyframe(track: string, reason: string) {
   state.forceNextKeyframe = true;
   resetReliableTrackWriter(track, reason);
   resetRetiringReliableTrackWriters(reason);
+}
+
+function shedSevereCongestion(reason: string) {
+  if (state.videoDeltaTransportMode !== "stream_first") {
+    return;
+  }
+  const queued = state.mediaSendQueue.splice(0);
+  let droppedBytes = 0;
+  for (const item of queued) {
+    droppedBytes += item.payload.byteLength;
+    recordDrop(item.priority, "severe_congestion");
+  }
+  state.pendingObjects = Math.max(0, state.pendingObjects - queued.length);
+  state.pendingBytes = Math.max(0, state.pendingBytes - droppedBytes);
+  state.dropVideoDeltasUntilKeyframe = true;
+  state.forceNextKeyframe = true;
+  resetReliableTrackWriter("camera/main/video", reason);
+  resetRetiringReliableTrackWriters(reason);
+  log(
+    `严重拥塞止损：丢弃待发送媒体 ${queued.length} 个 / ${formatBytes(droppedBytes)}，下一帧强制关键帧。`,
+  );
+  scheduleMetricsRender();
 }
 
 async function sendObject(
@@ -4561,6 +4595,7 @@ function dropReasonText() {
     ["pending", state.dropReasons.pending_limit],
     ["age", state.dropReasons.object_age],
     ["slow", state.dropReasons.writer_slow],
+    ["severe", state.dropReasons.severe_congestion],
     ["dependency", state.dropReasons.dependency],
     ["encoder", state.dropReasons.encoder_queue],
     ["decoder", state.dropReasons.decoder_queue],

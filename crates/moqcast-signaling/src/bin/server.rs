@@ -389,6 +389,8 @@ struct PublisherTelemetryReport {
     drop_reason_object_age: u64,
     drop_reason_writer_slow: u64,
     #[serde(default)]
+    drop_reason_severe_congestion: u64,
+    #[serde(default)]
     drop_reason_dependency: u64,
     datagram_preferred_objects: u64,
     datagram_fallback_objects: u64,
@@ -1741,6 +1743,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                                 drop_reason_pending_limit = telemetry.drop_reason_pending_limit,
                                 drop_reason_object_age = telemetry.drop_reason_object_age,
                                 drop_reason_writer_slow = telemetry.drop_reason_writer_slow,
+                                drop_reason_severe_congestion = telemetry.drop_reason_severe_congestion,
                                 drop_reason_dependency = telemetry.drop_reason_dependency,
                                 datagram_preferred_objects = telemetry.datagram_preferred_objects,
                                 datagram_fallback_objects = telemetry.datagram_fallback_objects,

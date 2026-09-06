@@ -196,6 +196,7 @@ export type PublisherTelemetryReport = {
   drop_reason_pending_limit: number;
   drop_reason_object_age: number;
   drop_reason_writer_slow: number;
+  drop_reason_severe_congestion: number;
   drop_reason_dependency: number;
   drop_reason_encoder_queue: number;
   drop_reason_decoder_queue: number;
