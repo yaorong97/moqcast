@@ -1125,6 +1125,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "moqcast-android-ffi"
+version = "0.1.24"
+dependencies = [
+ "anyhow",
+ "moqcast-client",
+ "moqcast-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "moqcast-client"
 version = "0.1.31"
 dependencies = [

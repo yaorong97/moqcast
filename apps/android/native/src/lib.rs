@@ -1,0 +1,557 @@
+//! Minimal Android FFI boundary.
+//!
+//! Kotlin owns CameraX/MediaCodec/AudioRecord/AudioTrack and calls this
+//! synchronous C ABI from a coroutine or worker thread. Rust owns session
+//! creation, signaling, MOQT wire encoding and the shared Web/Linux policy.
+
+use moqcast_client::{
+    encode_mca1_audio_payload, media_object, NativeClient, NativeClientConfig,
+    NativePublisherSession, NativePublisherSessionConfig, NativeSenderControllerConfig,
+    NativeSubscriberSession, NativeSubscriberSessionConfig, NativeVideoProfile,
+    ReceivedMediaObject,
+};
+use moqcast_core::{ObjectPriority, PayloadKind};
+use reqwest::Url;
+use serde::Deserialize;
+use std::ffi::{c_char, CStr, CString};
+use std::ptr;
+use tokio::runtime::Runtime;
+
+#[derive(Debug, Deserialize)]
+struct PublisherConfig {
+    signaling_url: String,
+    tenant_id: String,
+    room_id: String,
+    user_id: String,
+    track: String,
+    codec: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    #[serde(default)]
+    insecure: bool,
+    #[serde(default)]
+    audio_track: Option<String>,
+    #[serde(default = "default_audio_sample_rate")]
+    audio_sample_rate: u32,
+    #[serde(default = "default_audio_channels")]
+    audio_channels: u8,
+    #[serde(default = "default_audio_bitrate")]
+    audio_bitrate_bps: u32,
+}
+
+fn default_audio_sample_rate() -> u32 {
+    48_000
+}
+fn default_audio_channels() -> u8 {
+    2
+}
+fn default_audio_bitrate() -> u32 {
+    64_000
+}
+
+pub struct AndroidPublisher {
+    runtime: Runtime,
+    session: NativePublisherSession,
+    track: String,
+    sequence: u64,
+    group_id: u64,
+    object_id: u64,
+    audio_track: Option<String>,
+    audio_sequence: u64,
+    audio_group_id: u64,
+    audio_object_id: u64,
+    audio_sample_rate: u32,
+    audio_channels: u8,
+}
+
+pub struct AndroidSubscriber {
+    runtime: Runtime,
+    session: Option<NativeSubscriberSession>,
+}
+
+#[repr(C)]
+pub struct AndroidMediaObject {
+    pub kind: u32, // 1 = video, 2 = audio
+    pub payload: *mut u8,
+    pub payload_len: usize,
+    pub timestamp_us: u64,
+    pub duration_us: u64,
+    pub keyframe: bool,
+}
+
+fn error_ptr(error: impl std::fmt::Display) -> *mut c_char {
+    CString::new(error.to_string())
+        .unwrap_or_else(|_| CString::new("ffi error").unwrap())
+        .into_raw()
+}
+
+/// Returns a static SDK version string. The returned pointer must not be freed.
+#[no_mangle]
+pub extern "C" fn moqcast_android_sdk_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+/// Frees an error string returned by this crate.
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_free_string(value: *mut c_char) {
+    if !value.is_null() {
+        drop(CString::from_raw(value));
+    }
+}
+
+/// Creates a publisher from a JSON config. Returns null on failure and writes
+/// a human-readable error to `error_out` (owned by the caller after return).
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_publisher_create(
+    config_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut AndroidPublisher {
+    if config_json.is_null() {
+        if !error_out.is_null() {
+            *error_out = error_ptr("config_json is null");
+        }
+        return ptr::null_mut();
+    }
+    let result = (|| -> anyhow::Result<AndroidPublisher> {
+        let config: PublisherConfig = serde_json::from_str(CStr::from_ptr(config_json).to_str()?)?;
+        if config.signaling_url.trim().is_empty()
+            || config.tenant_id.trim().is_empty()
+            || config.room_id.trim().is_empty()
+            || config.user_id.trim().is_empty()
+            || config.track.trim().is_empty()
+        {
+            anyhow::bail!("signaling_url, tenant_id, room_id, user_id and track are required");
+        }
+        if config.width == 0 || config.height == 0 || config.fps == 0 || config.bitrate_bps == 0 {
+            anyhow::bail!("video width, height, fps and bitrate_bps must be greater than zero");
+        }
+        let signaling_url = Url::parse(&config.signaling_url)?;
+        let audio_profile =
+            config
+                .audio_track
+                .as_ref()
+                .map(|track| moqcast_client::NativeAudioProfile {
+                    track: track.clone(),
+                    codec: "opus".to_string(),
+                    sample_rate: config.audio_sample_rate,
+                    channels: config.audio_channels,
+                    bitrate_bps: Some(config.audio_bitrate_bps),
+                });
+        let client = NativeClient::new(NativeClientConfig {
+            signaling_url,
+            allow_insecure_certificate: config.insecure,
+        });
+        let runtime = Runtime::new()?;
+        let session = runtime.block_on(client.start_publisher_session(
+            NativePublisherSessionConfig {
+                tenant_id: config.tenant_id,
+                room_id: config.room_id,
+                user_id: config.user_id,
+                video_profiles: vec![NativeVideoProfile {
+                    track: config.track.clone(),
+                    codec: config.codec,
+                    width: config.width,
+                    height: config.height,
+                    fps: config.fps,
+                    bitrate_bps: config.bitrate_bps,
+                }],
+                audio_profiles: audio_profile.into_iter().collect(),
+                sender_controller: NativeSenderControllerConfig::default(),
+            },
+        ))?;
+        Ok(AndroidPublisher {
+            runtime,
+            session,
+            track: config.track,
+            sequence: 0,
+            group_id: 0,
+            object_id: 0,
+            audio_track: config.audio_track.filter(|track| !track.trim().is_empty()),
+            audio_sequence: 0,
+            audio_group_id: 0,
+            audio_object_id: 0,
+            audio_sample_rate: config.audio_sample_rate,
+            audio_channels: config.audio_channels,
+        })
+    })();
+    match result {
+        Ok(publisher) => Box::into_raw(Box::new(publisher)),
+        Err(error) => {
+            if !error_out.is_null() {
+                *error_out = error_ptr(error);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Sends one encoded Opus packet wrapped in the shared MCA1 audio payload.
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_publisher_send_audio(
+    publisher: *mut AndroidPublisher,
+    payload: *const u8,
+    payload_len: usize,
+    timestamp_us: u64,
+    duration_us: u64,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    if publisher.is_null() || payload.is_null() || payload_len == 0 {
+        if !error_out.is_null() {
+            *error_out = error_ptr("invalid publisher or audio payload");
+        }
+        return 0;
+    }
+    let publisher = &mut *publisher;
+    let Some(track) = publisher.audio_track.clone() else {
+        if !error_out.is_null() {
+            *error_out = error_ptr("audio track is not configured");
+        }
+        return 0;
+    };
+    let result = (|| -> anyhow::Result<()> {
+        let packet = std::slice::from_raw_parts(payload, payload_len);
+        let encoded = encode_mca1_audio_payload(
+            packet,
+            moqcast_client::AudioPayloadConfig {
+                sample_rate: publisher.audio_sample_rate,
+                channels: publisher.audio_channels,
+            },
+        )?;
+        let object = media_object(
+            track,
+            publisher.audio_group_id,
+            publisher.audio_object_id,
+            publisher.audio_sequence,
+            timestamp_us,
+            Some(duration_us),
+            ObjectPriority::Audio,
+            PayloadKind::EncodedAudioBatch,
+            encoded,
+        );
+        publisher
+            .runtime
+            .block_on(publisher.session.send(&object))?;
+        publisher.audio_sequence = publisher.audio_sequence.saturating_add(1);
+        publisher.audio_object_id = publisher.audio_object_id.saturating_add(1);
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if !error_out.is_null() {
+            *error_out = error_ptr(error);
+        }
+        0
+    } else {
+        1
+    }
+}
+
+/// Sends one encoded video frame. `keyframe` starts a new MOQT group.
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_publisher_send_video(
+    publisher: *mut AndroidPublisher,
+    payload: *const u8,
+    payload_len: usize,
+    timestamp_us: u64,
+    duration_us: u64,
+    keyframe: bool,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    if publisher.is_null() || (payload.is_null() && payload_len != 0) {
+        if !error_out.is_null() {
+            *error_out = error_ptr("invalid publisher or payload");
+        }
+        return 0;
+    }
+    let publisher = &mut *publisher;
+    let result = (|| -> anyhow::Result<()> {
+        if keyframe {
+            publisher.group_id = publisher.group_id.saturating_add(1);
+            publisher.object_id = 0;
+        }
+        let object = media_object(
+            publisher.track.clone(),
+            publisher.group_id,
+            publisher.object_id,
+            publisher.sequence,
+            timestamp_us,
+            Some(duration_us),
+            if keyframe {
+                ObjectPriority::VideoKeyframe
+            } else {
+                ObjectPriority::VideoDelta
+            },
+            PayloadKind::EncodedVideoChunk,
+            std::slice::from_raw_parts(payload, payload_len).to_vec(),
+        );
+        publisher
+            .runtime
+            .block_on(publisher.session.send(&object))?;
+        publisher.sequence = publisher.sequence.saturating_add(1);
+        publisher.object_id = publisher.object_id.saturating_add(1);
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if !error_out.is_null() {
+            *error_out = error_ptr(error);
+        }
+        0
+    } else {
+        1
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_publisher_finish(publisher: *mut AndroidPublisher) {
+    if publisher.is_null() {
+        return;
+    }
+    let publisher = Box::from_raw(publisher);
+    let _ = publisher.runtime.block_on(publisher.session.finish());
+}
+
+#[derive(Debug, Deserialize)]
+struct SubscriberConfig {
+    signaling_url: String,
+    tenant_id: String,
+    room_id: String,
+    user_id: String,
+    publisher_id: String,
+    #[serde(default = "default_video_track")]
+    video_track: String,
+    #[serde(default)]
+    audio_track: Option<String>,
+    #[serde(default = "default_video_codec")]
+    video_codec: String,
+    #[serde(default = "default_video_width")]
+    video_width: u32,
+    #[serde(default = "default_video_height")]
+    video_height: u32,
+    #[serde(default = "default_video_fps")]
+    video_fps: u32,
+    #[serde(default = "default_video_bitrate")]
+    video_bitrate_bps: u32,
+    #[serde(default = "default_audio_sample_rate")]
+    audio_sample_rate: u32,
+    #[serde(default = "default_audio_channels")]
+    audio_channels: u8,
+    #[serde(default)]
+    insecure: bool,
+}
+
+fn default_video_track() -> String {
+    "camera/main/video".to_string()
+}
+fn default_video_codec() -> String {
+    "h264".to_string()
+}
+fn default_video_width() -> u32 {
+    1280
+}
+fn default_video_height() -> u32 {
+    720
+}
+fn default_video_fps() -> u32 {
+    30
+}
+fn default_video_bitrate() -> u32 {
+    2_000_000
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_subscriber_create(
+    config_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut AndroidSubscriber {
+    if config_json.is_null() {
+        if !error_out.is_null() {
+            *error_out = error_ptr("config_json is null");
+        }
+        return ptr::null_mut();
+    }
+    let result = (|| -> anyhow::Result<AndroidSubscriber> {
+        let config: SubscriberConfig = serde_json::from_str(CStr::from_ptr(config_json).to_str()?)?;
+        let client = NativeClient::new(NativeClientConfig {
+            signaling_url: Url::parse(&config.signaling_url)?,
+            allow_insecure_certificate: config.insecure,
+        });
+        let runtime = Runtime::new()?;
+        let audio_profiles = config
+            .audio_track
+            .clone()
+            .map(|track| moqcast_client::NativeAudioProfile {
+                track,
+                codec: "opus".to_string(),
+                sample_rate: config.audio_sample_rate,
+                channels: config.audio_channels,
+                bitrate_bps: None,
+            })
+            .into_iter()
+            .collect();
+        let session = runtime.block_on(client.start_subscriber_session(
+            NativeSubscriberSessionConfig {
+                tenant_id: config.tenant_id,
+                room_id: config.room_id,
+                user_id: config.user_id,
+                publisher_id: config.publisher_id,
+                video_profiles: vec![NativeVideoProfile {
+                    track: config.video_track,
+                    codec: config.video_codec,
+                    width: config.video_width,
+                    height: config.video_height,
+                    fps: config.video_fps,
+                    bitrate_bps: config.video_bitrate_bps,
+                }],
+                audio_profiles,
+            },
+        ))?;
+        Ok(AndroidSubscriber {
+            runtime,
+            session: Some(session),
+        })
+    })();
+    match result {
+        Ok(subscriber) => Box::into_raw(Box::new(subscriber)),
+        Err(error) => {
+            if !error_out.is_null() {
+                *error_out = error_ptr(error);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_subscriber_next(
+    subscriber: *mut AndroidSubscriber,
+    output: *mut AndroidMediaObject,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    if subscriber.is_null() || output.is_null() {
+        if !error_out.is_null() {
+            *error_out = error_ptr("invalid subscriber or output");
+        }
+        return 0;
+    }
+    let subscriber = &mut *subscriber;
+    let Some(session) = subscriber.session.as_mut() else {
+        if !error_out.is_null() {
+            *error_out = error_ptr("subscriber is closed");
+        }
+        return 0;
+    };
+    let result = subscriber.runtime.block_on(session.next());
+    match result {
+        Ok(Some(media)) => {
+            let (kind, object) = match media {
+                ReceivedMediaObject::Video(object) => (1, object),
+                ReceivedMediaObject::Audio(object) => (2, object),
+            };
+            let timestamp_us = object.header.timing.capture_timestamp_us;
+            let duration_us = object.header.duration_us.unwrap_or(0);
+            let keyframe = object.header.priority == ObjectPriority::VideoKeyframe;
+            let mut payload = object.payload;
+            let ptr = payload.as_mut_ptr();
+            let len = payload.len();
+            std::mem::forget(payload);
+            *output = AndroidMediaObject {
+                kind,
+                payload: ptr,
+                payload_len: len,
+                timestamp_us,
+                duration_us,
+                keyframe,
+            };
+            1
+        }
+        Ok(None) => 0,
+        Err(error) => {
+            if !error_out.is_null() {
+                *error_out = error_ptr(error);
+            }
+            -1
+        }
+    }
+}
+
+/// Ask the publisher for a fresh keyframe so a newly joined decoder can start promptly.
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_subscriber_request_keyframe(
+    subscriber: *mut AndroidSubscriber,
+    track: *const c_char,
+    reason: *const c_char,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    if subscriber.is_null() || track.is_null() || reason.is_null() {
+        if !error_out.is_null() {
+            *error_out = error_ptr("invalid subscriber, track or reason");
+        }
+        return 0;
+    }
+    let subscriber = &mut *subscriber;
+    let Some(session) = subscriber.session.as_mut() else {
+        if !error_out.is_null() {
+            *error_out = error_ptr("subscriber is closed");
+        }
+        return 0;
+    };
+    let track = match CStr::from_ptr(track).to_str() {
+        Ok(value) => value.to_owned(),
+        Err(error) => {
+            if !error_out.is_null() {
+                *error_out = error_ptr(error);
+            }
+            return 0;
+        }
+    };
+    let reason = match CStr::from_ptr(reason).to_str() {
+        Ok(value) => value.to_owned(),
+        Err(error) => {
+            if !error_out.is_null() {
+                *error_out = error_ptr(error);
+            }
+            return 0;
+        }
+    };
+    match subscriber
+        .runtime
+        .block_on(session.request_keyframe(&track, &reason))
+    {
+        Ok(()) => 1,
+        Err(error) => {
+            if !error_out.is_null() {
+                *error_out = error_ptr(error);
+            }
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_media_object_free(object: *mut AndroidMediaObject) {
+    if object.is_null() {
+        return;
+    }
+    let object = &mut *object;
+    if !object.payload.is_null() {
+        drop(Vec::from_raw_parts(
+            object.payload,
+            object.payload_len,
+            object.payload_len,
+        ));
+    }
+    object.payload = ptr::null_mut();
+    object.payload_len = 0;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_subscriber_finish(subscriber: *mut AndroidSubscriber) {
+    if subscriber.is_null() {
+        return;
+    }
+    let mut subscriber = Box::from_raw(subscriber);
+    if let Some(session) = subscriber.session.take() {
+        let _ = subscriber.runtime.block_on(session.finish());
+    }
+}

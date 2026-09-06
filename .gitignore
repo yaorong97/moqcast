@@ -3,7 +3,22 @@
 **/node_modules/
 /dist/
 **/dist/
-/.DS_Store
+# Android / Gradle build outputs and local IDE state.
+**/.gradle/
+**/.kotlin/
+**/.cxx/
+**/.externalNativeBuild/
+**/build/
+**/captures/
+**/.idea/
+**/src/main/jniLibs/
+**/local.properties
+# Contains the developer's proxy and JDK path in apps/android.
+**/gradle.properties
+*.apk
+*.aab
+*.iml
+.DS_Store
 *.log
 /dev-certs/
 /deploy/certs/
