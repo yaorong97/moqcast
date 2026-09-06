@@ -15,7 +15,7 @@ import {
   type DecodedMoqtObject,
   type EncodedObjectHeader,
 } from "./moqt";
-import { MOQ_FETCH_HEADER, MOQ_PUBLISH, MOQ_PUBLISH_DONE, MOQ_REQUEST_ERROR, MOQ_REQUEST_OK, MOQ_SUBSCRIBE } from "../media-protocol";
+import { MOQ_FETCH_HEADER, MOQ_PUBLISH, MOQ_PUBLISH_DONE, MOQ_REQUEST_ERROR, MOQ_REQUEST_OK, MOQ_SUBSCRIBE } from "./media-protocol";
 
 export type PublishSource = "camera" | "screen";
 

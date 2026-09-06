@@ -1,29 +1,25 @@
 import "./styles.css";
 import {
-  ENCODED_FRAME_OBJECT_FORMAT,
-  MOQ_DRAFT_VERSION,
-  type ObjectPriority,
-  type PayloadKind,
-} from "./media-protocol";
-import {
   BrowserPublisher,
   BrowserSubscriber,
+  ENCODED_FRAME_OBJECT_FORMAT,
   MoqCastBrowserClient,
-  type MoqCastBrowserSession,
+  MOQ_DRAFT_VERSION,
+  decodeMoqtSubgroup,
   firstConfiguredValue,
   isPublishSource,
   signalingWebSocketUrl,
   trimTrailingSlash,
+  type EncodedObjectHeader,
+  type MoqCastBrowserSession,
+  type ObjectPriority,
+  type PayloadKind,
   type PublishSource,
+  type PublisherTelemetryReport,
   type SessionResponse,
   type SignalingEvent,
-  type PublisherTelemetryReport,
   type TrackCatalogEntry,
-} from "./sdk/client";
-import {
-  decodeMoqtSubgroup,
-  type EncodedObjectHeader,
-} from "./sdk/moqt";
+} from "@moqcast/web-sdk";
 
 type ClientState =
   | "idle"

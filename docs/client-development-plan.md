@@ -15,7 +15,7 @@
 
 ### Web Client / SDK：核心收口完成，待真实环境验收
 
-- Web SDK 入口为 `apps/web-demo/src/sdk/index.ts`；`MoqCastBrowserClient.openSession()` 返回带生命周期的 `MoqCastBrowserSession`。
+- Web SDK 入口为 `packages/web-sdk/src/index.ts`；`MoqCastBrowserClient.openSession()` 返回带生命周期的 `MoqCastBrowserSession`。
 - SDK 统一管理 WebSocket 信令、WebTransport、MOQT control stream，以及幂等关闭；`MoqCastClientError` 提供配置、网络、HTTP、协议、关闭五类稳定错误码。
 - `BrowserPublisher` 已封装 track PUBLISH、对象发送、音频 datagram 优先、video delta 可选 datagram-first、超限回退 subgroup stream 与 `PUBLISH_DONE`。
 - `BrowserSubscriber` 已封装 SUBSCRIBE、joining FETCH、datagram、subgroup stream 和 FETCH 对象接收，并通过统一 `onObject` 回调交给平台层。

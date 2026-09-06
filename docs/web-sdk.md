@@ -1,11 +1,11 @@
 # MoqCast Web SDK
 
-Web SDK 位于 `apps/web-demo/src/sdk`，用于把信令、WebTransport、MOQT 发布和订阅能力嵌入到其他 Web 页面或组件中。Demo 页面继续负责摄像头 / 屏幕采集、WebCodecs 编解码、渲染和 QoE UI；嵌入方不需要复制 MOQT wire 编解码。
+Web SDK 位于 `packages/web-sdk/src`，用于把信令、WebTransport、MOQT 发布和订阅能力嵌入到其他 Web 页面或组件中。Demo 页面继续负责摄像头 / 屏幕采集、WebCodecs 编解码、渲染和 QoE UI；嵌入方不需要复制 MOQT wire 编解码。
 
 ## 最小发布端
 
 ```ts
-import { MoqCastBrowserClient } from "./sdk";
+import { MoqCastBrowserClient } from "@moqcast/web-sdk";
 
 const client = new MoqCastBrowserClient({
   signalingBaseUrl: "https://signal.example.com",

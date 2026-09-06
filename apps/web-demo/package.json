@@ -11,6 +11,9 @@
     "test:latency-e2e": "node test/latency-e2e.mjs",
     "analyze:latency": "node test/analyze-latency-samples.mjs"
   },
+  "dependencies": {
+    "@moqcast/web-sdk": "file:../../packages/web-sdk"
+  },
   "devDependencies": {
     "@vitejs/plugin-basic-ssl": "^1.2.0",
     "typescript": "^5.5.0",

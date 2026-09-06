@@ -17,7 +17,7 @@ import {
   wireToPayloadKind,
   type ObjectPriority,
   type PayloadKind,
-} from "../media-protocol";
+} from "./media-protocol";
 import type { Namespace, SessionResponse } from "./client";
 
 export type EncodedObjectHeader = {
