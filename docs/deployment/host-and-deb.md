@@ -15,7 +15,7 @@ Ubuntu 原生客户端仍以 `.deb` 形式发版，包中包含：
 
 Docker Compose 统一管理以下服务：
 
-- `caddy`
+- `nginx`
 - `web`
 - `admin`
 - `signaling`

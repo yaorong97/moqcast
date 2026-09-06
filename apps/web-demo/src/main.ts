@@ -587,7 +587,7 @@ const RELAY_STATS_URL = (() => {
   if (env) {
     return env;
   }
-  // Relay stats are intentionally not exposed by the public Caddy endpoint.
+  // Relay stats are intentionally not exposed by the public HTTP gateway.
   // Keep the direct endpoint only as a local-development default; production
   // observability belongs to the protected admin console.
   return window.location.protocol === "https:"

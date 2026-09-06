@@ -1,9 +1,9 @@
 services:
-  caddy:
-    image: caddy:2.8-alpine
+  nginx:
+    image: nginx:1.27-alpine
     restart: unless-stopped
     volumes:
-      - ./Caddyfile.public:/etc/caddy/Caddyfile:ro
+      - ./nginx.public.conf:/etc/nginx/conf.d/default.conf:ro
       - ./deploy/certs:/certs:ro
     ports:
       - "80:80/tcp"
@@ -12,7 +12,6 @@ services:
       - web
       - admin
       - signaling
-      - relay
 
   web:
     image: ghcr.io/yaorong97/moqcast-web:latest

@@ -15,7 +15,7 @@ MVP 拆成 3 个业务镜像：
 
 本地测试使用 [docker-compose.yml](../../docker-compose.yml)。
 
-公网部署使用 [docker-compose.public.yml](../../docker-compose.public.yml)，并额外使用 Caddy 做 HTTPS 入口：
+公网部署使用 [docker-compose.public.yml](../../docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../nginx.public.conf) 做 HTTPS 入口：
 
 - `443/tcp`：前端页面、管理后台、信令 REST、WebSocket。
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
@@ -247,6 +247,6 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 ## 当前限制
 
 - 公网 compose 假设 `443/tcp` 和 `443/udp` 可以同时绑定在同一台机器上。
-- Caddy 当前使用已有证书文件，没有自动申请证书。
+- Nginx 当前使用已有证书文件，没有自动申请证书。
 - Relay stats 保持内网；管理后台通过受 `MOQCAST_ADMIN_SECRET` 保护的 Signaling 聚合接口读取。生产环境仍建议再以 SSO、VPN 或反向代理 ACL 保护 `/admin/`。
 - 当前媒体仍走可靠 WebTransport stream，弱网下仍可能受队头阻塞影响。
