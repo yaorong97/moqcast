@@ -6,7 +6,9 @@ user_id = "linux_camera"
 insecure = false
 
 [transport]
-# Match Web Demo default. Set to "datagram_first" for controlled experiments.
+# Match Web SDK default. Audio is always datagram-preferred; keyframes stay on
+# reliable streams. Set video delta to "datagram_first" only for controlled
+# experiments; oversized objects automatically fall back to subgroup streams.
 video_delta_mode = "stream_first"
 
 [video]
