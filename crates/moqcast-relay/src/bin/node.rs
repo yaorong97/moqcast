@@ -39,6 +39,7 @@ const SUBSCRIBER_VIDEO_DELTA_MAX_AGE: Duration = Duration::from_millis(250);
 // fanout to the browser. Keep this bounded for real stalls, but leave enough
 // time for normal QUIC flow-control progress before resetting a live stream.
 const SUBSCRIBER_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBSCRIBER_RETIRED_STREAM_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 const SUBSCRIBER_STREAM_RESET_CODE: u32 = 0x4d43;
 const SUBSCRIBER_SLOW_STRIKE_LIMIT: u32 = 12;
 const SUBSCRIBER_SLOW_STRIKE_WINDOW: Duration = Duration::from_secs(10);
@@ -1189,12 +1190,21 @@ async fn handle_subscriber(
             }
             if queued.priority == ObjectPriority::VideoKeyframe {
                 if let Some(mut previous_stream) = stream.take() {
-                    // A keyframe starts a self-contained GOP. For live playback,
-                    // bytes from the previous reliable stream are stale once the
-                    // replacement GOP exists, so reset them instead of letting
-                    // QUIC deliver old media ahead of the new keyframe.
-                    let _ = previous_stream
-                        .reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
+                    // A keyframe starts a self-contained GOP. Let the previous
+                    // GOP drain briefly so deltas can still arrive, but cap its
+                    // tail so old reliable bytes cannot sit ahead of live media.
+                    tokio::spawn(async move {
+                        if timeout(
+                            SUBSCRIBER_RETIRED_STREAM_FINISH_TIMEOUT,
+                            previous_stream.finish(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let _ = previous_stream
+                                .reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
+                        }
+                    });
                 }
                 waiting_for_keyframe = false;
             }
