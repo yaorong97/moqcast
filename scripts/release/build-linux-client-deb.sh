@@ -47,7 +47,7 @@ sed \
   -e "s|__ARCH__|$ARCH|g" \
   -e "s|__VERSION__|$DEBIAN_VERSION|g" \
   -e "s|__STAGING__|$STAGING_ROOT|g" \
-  packaging/nfpm/linux-client.yaml.tpl > "$CONFIG_ROOT/linux-client.yaml"
+  scripts/release/packaging/linux-client.nfpm.yaml.tpl > "$CONFIG_ROOT/linux-client.yaml"
 
 nfpm package --packager deb --config "$CONFIG_ROOT/linux-client.yaml" \
   --target "$OUTPUT_ROOT/moqcast-linux-client_${DEBIAN_VERSION}_${ARCH}.deb"
