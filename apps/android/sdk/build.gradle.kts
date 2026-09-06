@@ -3,6 +3,9 @@ plugins {
     kotlin("android")
 }
 
+group = rootProject.group
+version = rootProject.extra["moqcastVersion"] as String
+
 android {
     namespace = "com.moqcast.sdk"
     compileSdk = 35
