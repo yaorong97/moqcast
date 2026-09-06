@@ -749,6 +749,7 @@ const AV_SYNC_CORRECTION_MIN_INTERVAL_MS = 1_000;
 const AV_SYNC_MAX_SKEW_MS = 120;
 const AV_SYNC_AUDIO_TRIM_MS = 10;
 const QOE_ADAPTATION_MIN_INTERVAL_MS = 5_000;
+const STALE_VIDEO_RECEIVE_LATENCY_MS = 3_000;
 const AUDIO_CODEC = "opus";
 const AUDIO_SAMPLE_RATE = 48000;
 const AUDIO_CHANNELS = 2;
@@ -1901,17 +1902,19 @@ async function readIncomingStreams(transport: WebTransport, generation: number) 
       void readObjectStream(value, generation).catch((error) => {
         if (generation === state.subscriberTransportGeneration) {
           log(`观看 stream 读取失败：${String(error)}`);
-          // A relay may intentionally reset an over-budget media stream to
-          // discard stale reliable bytes. Keep the WebTransport session and
-          // decoder alive: the replacement stream carries a keyframe, and a
-          // late reset from the old stream must not discard that newer frame.
-          requestKeyframe("stream_reset");
+          if (!isStreamResetError(error)) {
+            requestKeyframe("stream_read_error");
+          }
         }
       });
     }
   } finally {
     incoming.releaseLock();
   }
+}
+
+function isStreamResetError(error: unknown) {
+  return String(error).includes("RESET_STREAM");
 }
 
 async function readIncomingDatagrams(transport: WebTransport) {
@@ -2473,6 +2476,18 @@ function decodeVideoObject(
   state.lastVideoDebug = mediaObjectDebugSummary(object);
   if (shouldDebugMedia(object.sequence, VIDEO_DEBUG_LOG_INTERVAL)) {
     debugMedia(`视频 decode input：${state.lastVideoDebug} waiting=${state.waitingForKeyframe}`);
+  }
+  const receiveLatencyMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
+  if (
+    state.videoDeltaTransportMode === "stream_first" &&
+    receiveLatencyMs >= STALE_VIDEO_RECEIVE_LATENCY_MS
+  ) {
+    state.lastVideoSequence = BigInt(object.sequence);
+    state.lastLatencyMs = receiveLatencyMs;
+    state.lastReceiveLatencyMs = receiveLatencyMs;
+    recordDrop(object.priority, "object_age");
+    resetVideoDecoderForKeyframe("stale_media");
+    return;
   }
   if (object.priority === "video_keyframe") {
     state.waitingForKeyframe = false;

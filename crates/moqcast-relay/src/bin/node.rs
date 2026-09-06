@@ -272,7 +272,6 @@ struct SubscriberQueueInner {
     dropped_delta: u64,
     dropped_non_delta: u64,
     slow_events: u64,
-    video_dependency_broken: bool,
 }
 
 #[derive(Clone)]
@@ -281,7 +280,6 @@ struct QueuedFrame {
     priority: ObjectPriority,
     datagram: bool,
     enqueued_at: Instant,
-    discard_previous_stream: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -327,14 +325,11 @@ impl SubscriberQueue {
         let expired = remove_expired_delta(&mut inner, now);
         result.dropped_delta += expired;
         inner.dropped_delta += expired;
-        inner.video_dependency_broken |= expired > 0;
 
         if priority == ObjectPriority::VideoKeyframe {
             // A new keyframe starts a decodable GOP. Do not let deltas from an
             // older GOP sit in front of it and consume the live latency budget.
-            // Those deltas are intentionally superseded by this keyframe; do
-            // not classify their removal as a broken dependency or reset the
-            // preceding stream on a healthy path.
+            // Those deltas are intentionally superseded by this keyframe.
             let stale = remove_all_video_deltas(&mut inner);
             result.dropped_delta += stale;
             inner.dropped_delta += stale;
@@ -343,7 +338,6 @@ impl SubscriberQueue {
                 if remove_oldest_delta(&mut inner) {
                     result.dropped_delta += 1;
                     inner.dropped_delta += 1;
-                    inner.video_dependency_broken = true;
                 } else {
                     break;
                 }
@@ -354,7 +348,6 @@ impl SubscriberQueue {
             if remove_oldest_delta(&mut inner) {
                 result.dropped_delta += 1;
                 inner.dropped_delta += 1;
-                inner.video_dependency_broken = true;
             } else {
                 break;
             }
@@ -367,7 +360,6 @@ impl SubscriberQueue {
             if priority == ObjectPriority::VideoDelta {
                 result.dropped_delta += 1;
                 inner.dropped_delta += 1;
-                inner.video_dependency_broken = true;
             } else {
                 result.dropped_non_delta += 1;
                 inner.dropped_non_delta += 1;
@@ -381,7 +373,6 @@ impl SubscriberQueue {
             priority,
             datagram,
             enqueued_at: now,
-            discard_previous_stream: false,
         });
         inner.queued_objects += 1;
         result.queued = true;
@@ -406,12 +397,7 @@ impl SubscriberQueue {
         let mut inner = self.inner.lock().await;
         let expired = remove_expired_delta(&mut inner, Instant::now());
         inner.dropped_delta += expired;
-        inner.video_dependency_broken |= expired > 0;
-        let mut frame = inner.frames.pop_front()?;
-        if frame.priority == ObjectPriority::VideoKeyframe {
-            frame.discard_previous_stream = inner.video_dependency_broken;
-            inner.video_dependency_broken = false;
-        }
+        let frame = inner.frames.pop_front()?;
         inner.bytes = inner.bytes.saturating_sub(frame.frame.len());
         Some(frame)
     }
@@ -429,7 +415,6 @@ impl SubscriberQueue {
         let mut inner = self.inner.lock().await;
         let dropped = remove_all_video_deltas(&mut inner);
         inner.dropped_delta += dropped;
-        inner.video_dependency_broken |= dropped > 0;
         dropped
     }
 
@@ -437,7 +422,6 @@ impl SubscriberQueue {
         let mut inner = self.inner.lock().await;
         if priority == ObjectPriority::VideoDelta {
             inner.dropped_delta += 1;
-            inner.video_dependency_broken = true;
             (1, 0)
         } else {
             inner.dropped_non_delta += 1;
@@ -1205,17 +1189,12 @@ async fn handle_subscriber(
             }
             if queued.priority == ObjectPriority::VideoKeyframe {
                 if let Some(mut previous_stream) = stream.take() {
-                    if queued.discard_previous_stream {
-                        let _ = previous_stream
-                            .reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
-                    } else {
-                        tokio::spawn(async move {
-                            // Let superseded GOP streams drain gracefully. A late
-                            // reset is observed by the browser as dependency loss
-                            // and can create a keyframe-request loop.
-                            let _ = previous_stream.finish().await;
-                        });
-                    }
+                    // A keyframe starts a self-contained GOP. For live playback,
+                    // bytes from the previous reliable stream are stale once the
+                    // replacement GOP exists, so reset them instead of letting
+                    // QUIC deliver old media ahead of the new keyframe.
+                    let _ = previous_stream
+                        .reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
                 }
                 waiting_for_keyframe = false;
             }
@@ -2147,7 +2126,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keyframe_evicts_queued_deltas_without_resetting_healthy_stream() {
+    async fn keyframe_evicts_queued_deltas_from_previous_gop() {
         let queue = SubscriberQueue::new();
         let delta: Arc<[u8]> = Arc::from(vec![1_u8]);
         let audio: Arc<[u8]> = Arc::from(vec![2_u8]);
@@ -2172,35 +2151,7 @@ mod tests {
         );
         let queued_keyframe = queue.try_pop().await.unwrap();
         assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
-        assert!(!queued_keyframe.discard_previous_stream);
         assert!(queue.try_pop().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn dependency_break_resets_previous_stream_before_next_keyframe() {
-        let queue = SubscriberQueue::new();
-        for value in 0..=SUBSCRIBER_QUEUE_MAX_VIDEO_DELTAS {
-            assert!(
-                queue
-                    .push(
-                        Arc::from(vec![value as u8]),
-                        ObjectPriority::VideoDelta,
-                        false,
-                    )
-                    .await
-                    .queued
-            );
-        }
-        assert!(
-            queue
-                .push(Arc::from(vec![9_u8]), ObjectPriority::VideoKeyframe, false,)
-                .await
-                .queued
-        );
-
-        let queued_keyframe = queue.try_pop().await.unwrap();
-        assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
-        assert!(queued_keyframe.discard_previous_stream);
     }
 
     #[test]
