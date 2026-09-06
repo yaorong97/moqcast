@@ -10,8 +10,8 @@ MVP 拆成 3 个业务镜像：
 |---|---|---|---|
 | `moqcast-web` | [apps/web-demo/Dockerfile](../../apps/web-demo/Dockerfile) | Nginx 托管 Web Demo 静态文件 | `80/tcp` |
 | `moqcast-admin` | [apps/admin-console/Dockerfile](../../apps/admin-console/Dockerfile) | 只读服务端流量管理后台 | `80/tcp` |
-| `moqcast-signaling` | [Dockerfile.signaling](../../Dockerfile.signaling) | Axum 信令 REST + WebSocket | `8080/tcp` |
-| `moqcast-relay` | [Dockerfile.relay](../../Dockerfile.relay) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
+| `moqcast-signaling` | [crates/moqcast-signaling/Dockerfile](../../crates/moqcast-signaling/Dockerfile) | Axum 信令 REST + WebSocket | `8080/tcp` |
+| `moqcast-relay` | [crates/moqcast-relay/Dockerfile](../../crates/moqcast-relay/Dockerfile) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
 
 本地测试使用 [docker-compose.yml](../../docker-compose.yml)。
 
@@ -201,8 +201,8 @@ export MOQCAST_IMAGE_REGISTRY=ghcr.io/your-org
 export MOQCAST_IMAGE_TAG=latest
 
 docker build -f apps/web-demo/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG .
-docker build -f Dockerfile.signaling -t $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG .
-docker build -f Dockerfile.relay -t $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG .
+docker build -f crates/moqcast-signaling/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG .
+docker build -f crates/moqcast-relay/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG .
 
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG

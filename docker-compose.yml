@@ -2,7 +2,7 @@ services:
   signaling:
     build:
       context: .
-      dockerfile: Dockerfile.signaling
+      dockerfile: crates/moqcast-signaling/Dockerfile
     environment:
       MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
       MOQCAST_MEDIA_ENDPOINT: https://127.0.0.1:4443/moq
@@ -24,7 +24,7 @@ services:
   relay:
     build:
       context: .
-      dockerfile: Dockerfile.relay
+      dockerfile: crates/moqcast-relay/Dockerfile
     environment:
       MOQCAST_RELAY_ADDR: 0.0.0.0:4443
       MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
