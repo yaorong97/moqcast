@@ -1,0 +1,213 @@
+import { latencySinceCaptureMs } from "@moqcast/web-sdk";
+import { VIDEO_HEIGHT, VIDEO_WIDTH, type VideoProfileId } from "./app-config";
+import type { PaintLatencySample } from "./test-bridge";
+
+export type RemoteFrameTiming = {
+  captureTimestampUs: number;
+  receivedAtMs: number;
+  encodeTimestampUs: number;
+  sendTimestampUs: number;
+  relayIngestTimestampUs: number;
+  relayFanoutTimestampUs: number;
+  decodedAtMs: number;
+  sequence: number;
+  priority: string;
+  decoderQueueSizeAtInput: number;
+};
+
+export type VideoRendererState = {
+  paintedFrames: number;
+  lastPaintedFrameAt?: number;
+  videoContinuousPlaybackGapThresholdMs: number;
+  videoDecodeGapCount: number;
+  videoDecodeMaxGapMs: number;
+  lastPaintLatencyMs?: number;
+  lastReceiveLatencyMs?: number;
+  lastReceiveToDecodeMs?: number;
+  lastDecodeToPaintMs?: number;
+  dropReasons: {
+    decoder_queue: number;
+  };
+  keyframeRequestsSent: number;
+  congestionState: "normal" | "guarded" | "congested" | "severe";
+  pendingObjects: number;
+  videoProfile: VideoProfileId;
+  waitingForKeyframe: boolean;
+};
+
+export type VideoRendererOptions = {
+  maxPaintSamples: number;
+  state: () => VideoRendererState;
+  phase: () => string;
+  onPaint: () => void;
+};
+
+export class VideoRenderer {
+  private latestFrame?: VideoFrame;
+  private latestTiming?: RemoteFrameTiming;
+  private paintScheduled = false;
+  private paintSampleId = 0;
+  private readonly paintSamples: PaintLatencySample[] = [];
+
+  constructor(private readonly options: VideoRendererOptions) {}
+
+  setFrame(frame: VideoFrame, timing: RemoteFrameTiming | undefined) {
+    this.latestFrame?.close();
+    this.latestFrame = frame;
+    this.latestTiming = timing;
+    this.schedulePaint();
+  }
+
+  schedulePaint() {
+    if (this.paintScheduled) {
+      return;
+    }
+    this.paintScheduled = true;
+    requestAnimationFrame(() => {
+      this.paintScheduled = false;
+      this.paint();
+    });
+  }
+
+  drainPaintSamples() {
+    return this.paintSamples.splice(0, this.paintSamples.length);
+  }
+
+  clearPaintSamples() {
+    this.paintSamples.length = 0;
+  }
+
+  reset() {
+    this.closeLatestFrame();
+    this.clearCanvas();
+  }
+
+  closeLatestFrame() {
+    this.latestFrame?.close();
+    this.latestFrame = undefined;
+    this.latestTiming = undefined;
+  }
+
+  clearCanvas() {
+    const canvas = document.querySelector<HTMLCanvasElement>("#remoteCanvas");
+    const context = canvas?.getContext("2d");
+    if (canvas && context) {
+      context.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }
+
+  private paint() {
+    const frame = this.latestFrame;
+    const canvas = document.querySelector<HTMLCanvasElement>("#remoteCanvas");
+    const context = canvas?.getContext("2d");
+    if (!frame || !canvas || !context) {
+      return;
+    }
+
+    const state = this.options.state();
+    const now = performance.now();
+    let gapMs: number | undefined;
+    if (state.lastPaintedFrameAt !== undefined) {
+      gapMs = now - state.lastPaintedFrameAt;
+      if (gapMs >= state.videoContinuousPlaybackGapThresholdMs) {
+        state.videoDecodeGapCount += 1;
+        state.videoDecodeMaxGapMs = Math.max(state.videoDecodeMaxGapMs, gapMs);
+      }
+    }
+    state.lastPaintedFrameAt = now;
+
+    const displayWidth = frame.displayWidth || VIDEO_WIDTH;
+    const displayHeight = frame.displayHeight || VIDEO_HEIGHT;
+    if (canvas.width !== displayWidth || canvas.height !== displayHeight) {
+      canvas.width = displayWidth;
+      canvas.height = displayHeight;
+    }
+
+    context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+    state.paintedFrames += 1;
+    if (this.latestTiming) {
+      this.recordPaintSample(state, this.latestTiming, gapMs, performance.timeOrigin + now);
+    }
+    this.options.onPaint();
+  }
+
+  private recordPaintSample(
+    state: VideoRendererState,
+    timing: RemoteFrameTiming,
+    gapMs: number | undefined,
+    paintedAtEpochMs: number,
+  ) {
+    const paintLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs, paintedAtEpochMs);
+    state.lastPaintLatencyMs = paintLatencyMs;
+    const receiveLatencyMs = Math.max(
+      0,
+      Math.round(timing.receivedAtMs - timing.captureTimestampUs / 1000),
+    );
+    const receiveToDecodeMs = Math.max(0, Math.round(timing.decodedAtMs - timing.receivedAtMs));
+    const decodeLatencyMs = Math.max(
+      0,
+      Math.round(timing.decodedAtMs - timing.captureTimestampUs / 1000),
+    );
+    const decodeToPaintMs = Math.max(0, Math.round(paintedAtEpochMs - timing.decodedAtMs));
+    state.lastReceiveLatencyMs = receiveLatencyMs;
+    state.lastReceiveToDecodeMs = receiveToDecodeMs;
+    state.lastDecodeToPaintMs = decodeToPaintMs;
+    this.paintSampleId += 1;
+    this.paintSamples.push({
+      sample_id: this.paintSampleId,
+      phase: this.options.phase(),
+      painted_frame: state.paintedFrames,
+      capture_timestamp_us: timing.captureTimestampUs,
+      painted_at_epoch_ms: paintedAtEpochMs,
+      paint_latency_ms: paintLatencyMs,
+      received_at_epoch_ms: timing.receivedAtMs,
+      encoded_at_epoch_ms: timing.encodeTimestampUs / 1000,
+      sent_at_epoch_ms: timing.sendTimestampUs / 1000,
+      relay_ingest_at_epoch_ms: timing.relayIngestTimestampUs
+        ? timing.relayIngestTimestampUs / 1000
+        : undefined,
+      relay_fanout_at_epoch_ms: timing.relayFanoutTimestampUs
+        ? timing.relayFanoutTimestampUs / 1000
+        : undefined,
+      decoded_at_epoch_ms: timing.decodedAtMs,
+      capture_to_encode_ms: Math.max(
+        0,
+        Math.round(timing.encodeTimestampUs / 1000 - timing.captureTimestampUs / 1000),
+      ),
+      encode_to_send_ms: Math.max(
+        0,
+        Math.round(timing.sendTimestampUs / 1000 - timing.encodeTimestampUs / 1000),
+      ),
+      publisher_to_relay_ms: timing.relayIngestTimestampUs
+        ? Math.max(0, Math.round(timing.relayIngestTimestampUs / 1000 - timing.sendTimestampUs / 1000))
+        : undefined,
+      relay_queue_ms: timing.relayIngestTimestampUs && timing.relayFanoutTimestampUs
+        ? Math.max(0, Math.round(timing.relayFanoutTimestampUs / 1000 - timing.relayIngestTimestampUs / 1000))
+        : undefined,
+      relay_to_receive_ms: timing.relayFanoutTimestampUs
+        ? Math.max(0, Math.round(timing.receivedAtMs - timing.relayFanoutTimestampUs / 1000))
+        : undefined,
+      send_to_receive_ms: Math.max(
+        0,
+        Math.round(timing.receivedAtMs - timing.sendTimestampUs / 1000),
+      ),
+      receive_latency_ms: receiveLatencyMs,
+      receive_to_decode_ms: receiveToDecodeMs,
+      decode_latency_ms: decodeLatencyMs,
+      decode_to_paint_ms: decodeToPaintMs,
+      object_sequence: timing.sequence,
+      object_priority: timing.priority,
+      decoder_queue_size_at_input: timing.decoderQueueSizeAtInput,
+      decoder_queue_drop_count: state.dropReasons.decoder_queue,
+      keyframe_requests_sent: state.keyframeRequestsSent,
+      paint_gap_ms: gapMs,
+      congestion_state: state.congestionState,
+      pending_objects: state.pendingObjects,
+      video_profile: state.videoProfile,
+      waiting_for_keyframe: state.waitingForKeyframe,
+    });
+    if (this.paintSamples.length > this.options.maxPaintSamples) {
+      this.paintSamples.splice(0, this.paintSamples.length - this.options.maxPaintSamples);
+    }
+  }
+}

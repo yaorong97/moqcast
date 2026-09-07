@@ -56,7 +56,10 @@ await subscriber.fetchJoining(subscribeRequestId);
 ## API 约定
 
 - `MoqCastClientError.code` 是稳定错误分类：`configuration`、`network`、`http`、`protocol`、`closed`。
+- `DEFAULT_CONGESTION_POLICY` 是旧信令服务没有返回 `congestion_policy` 时的兼容默认值。
 - `BrowserSignalingConnection.onEvent()` 返回取消订阅函数；事件已解析为 `SignalingEvent`，同时保留原始 JSON。
 - `BrowserPublisher.send()` 自动在 datagram 和 subgroup stream 之间选择；音频批次默认优先 datagram，超出大小限制时回退到 stream。
 - `BrowserSubscriber` 将 datagram、subgroup 和 joining FETCH 对象统一交给 `onObject`。
 - `session.close()` 是幂等的；组件卸载时只需调用一次即可释放所有连接。
+- `media-utils` 导出音频 payload 编解码、对象调试摘要、命名空间路径、墙钟时间戳、捕获延迟和浏览器 WebTransport stats 解析等 helper；Demo 或嵌入方不需要重复维护这些协议/平台细节。
+- `relay-stats` 导出 Relay `/stats` 响应类型和 `relayPressureForTrack()`，用于把 track / subscriber 队列压力统一归一成发布端 QoE/自适应输入。
