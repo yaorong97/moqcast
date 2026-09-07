@@ -8,16 +8,11 @@ import {
   MoqCastBrowserClient,
   MOQ_DRAFT_VERSION,
   browserConnectionInfo,
-  decodeAudioPayload,
-  encodeAudioPayload,
-  hexPrefix,
   isPublishSource,
   latencySinceCaptureMs,
-  mediaObjectDebugSummary,
   relayPressureForTrack,
   readWebTransportStats,
   trimTrailingSlash,
-  wallClockTimestampUs,
   type EncodedObjectHeader,
   type BrowserConnectionInfo,
   type CongestionPolicy,
@@ -43,24 +38,22 @@ import {
   defaultVideoProfileId,
   isVideoDeltaTransportMode,
   loadConnectionConfig,
-  videoEncoderConfig,
   videoProfileById,
   videoProfileIndex,
   VIDEO_CODEC,
-  VIDEO_HEIGHT,
   VIDEO_PROFILES,
-  VIDEO_WIDTH,
   type ConnectionConfig,
   type VideoDeltaTransportMode,
   type VideoProfile,
   type VideoProfileId,
 } from "./app-config";
 import {
-  escapeHtml,
   formatBytes,
-  formatMetric,
-  formatOptionalNumber,
 } from "./demo-format";
+import { DemoRenderer } from "./demo-render";
+import type { ClientState } from "./demo-state";
+import { MediaCaptureController } from "./media-capture";
+import { MediaCodecsController, type AudioCodecConfig } from "./media-codecs";
 import {
   calculateDerivedMetrics,
   makeMetricsSample,
@@ -81,16 +74,6 @@ import {
   type PaintLatencySample,
 } from "./test-bridge";
 import { VideoRenderer } from "./video-renderer";
-
-type ClientState =
-  | "idle"
-  | "signaling"
-  | "connecting_media"
-  | "publishing"
-  | "subscribing"
-  | "reconnecting"
-  | "failed"
-  | "closed";
 
 type MoqCastSignalingEvent = SignalingEvent<CongestionState>;
 
@@ -344,14 +327,6 @@ const state: {
   selectedTrack: "camera/main/video",
 };
 
-type AudioCodecConfig = {
-  codec: string;
-  sampleRate: number;
-  numberOfChannels: number;
-};
-
-let hasRenderedShell = false;
-let metricsRenderPending = false;
 const MAX_TEST_PAINT_SAMPLES = 20_000;
 let testPhase = "unlabeled";
 const KEYFRAME_INTERVAL_MS = 1000;
@@ -414,6 +389,61 @@ const publisherSendController = new PublisherSendController({
   currentVideoProfile,
   log,
   scheduleMetricsRender,
+});
+
+const mediaCapture = new MediaCaptureController({
+  state: () => state,
+  config: () => connectionConfig,
+  currentVideoProfile,
+  render,
+  log,
+  stopMediaPipeline,
+});
+
+const mediaCodecs = new MediaCodecsController({
+  state: () => state,
+  currentVideoProfile,
+  configuredVideoProfileId: () => connectionConfig.videoProfile,
+  sendObject,
+  recordDrop,
+  requestKeyframe,
+  promoteCongestionImmediately,
+  setDecodedVideoFrame: (frame, timing) => videoRenderer.setFrame(frame, timing),
+  playDecodedAudio: (audioData) => audioPlayback.playDecodedAudio(audioData),
+  scheduleMetricsRender,
+  log,
+  debugMedia,
+  shouldDebugMedia,
+  keyframeIntervalMs: KEYFRAME_INTERVAL_MS,
+  staleVideoReceiveLatencyMs: STALE_VIDEO_RECEIVE_LATENCY_MS,
+  videoDebugLogInterval: VIDEO_DEBUG_LOG_INTERVAL,
+  audioDebugLogInterval: AUDIO_DEBUG_LOG_INTERVAL,
+  videoDecoderQueueDropThresholds: VIDEO_DECODER_QUEUE_DROP_THRESHOLDS,
+});
+
+const demoRenderer = new DemoRenderer({
+  state: () => state,
+  config: () => connectionConfig,
+  currentVideoProfile,
+  congestionLabel,
+  transportModeLabel,
+  saveConnectionConfig: () => saveConnectionConfig(),
+  updateDerivedMetrics,
+  startPreview,
+  publish,
+  subscribe,
+  stopMediaPipeline,
+  releaseLocalStream,
+  updatePublishSource: (source) => {
+    connectionConfig = { ...connectionConfig, publishSource: source };
+    localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
+  },
+  clearLogs: () => {
+    state.logs = [];
+  },
+  log,
+  isIdleForDeviceRelease: () =>
+    state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed",
 });
 
 async function probeSignalingHealth() {
@@ -627,97 +657,11 @@ function currentUserId() {
 }
 
 async function startPreview() {
-  state.clientState = "signaling";
-  render();
-
-  if (state.localStream && state.localStreamSource !== connectionConfig.publishSource) {
-    releaseLocalStream();
-  }
-  if (state.localStream) {
-    state.clientState = "idle";
-    render();
-    return;
-  }
-
-  state.localStream =
-    connectionConfig.publishSource === "screen"
-      ? await captureScreenStream()
-      : await captureCameraStream();
-  state.localStreamSource = connectionConfig.publishSource;
-
-  state.clientState = "idle";
-  log(
-    connectionConfig.publishSource === "screen"
-      ? "已获取屏幕画面和麦克风。"
-      : "已获取本地摄像头和麦克风。",
-  );
-}
-
-async function captureCameraStream() {
-  return navigator.mediaDevices.getUserMedia({
-    video: {
-      width: { ideal: currentVideoProfile().width },
-      height: { ideal: currentVideoProfile().height },
-      frameRate: { ideal: currentVideoProfile().fps, max: currentVideoProfile().fps },
-    },
-    audio: {
-      channelCount: { ideal: 2 },
-      sampleRate: { ideal: 48000 },
-      echoCancellation: true,
-      noiseSuppression: true,
-    },
-  });
-}
-
-async function captureScreenStream() {
-  if (!navigator.mediaDevices.getDisplayMedia) {
-    throw new Error("当前浏览器不支持屏幕共享");
-  }
-  const videoProfile = currentVideoProfile();
-  const displayStream = await navigator.mediaDevices.getDisplayMedia({
-    video: {
-      width: { ideal: videoProfile.width },
-      height: { ideal: videoProfile.height },
-      frameRate: { ideal: videoProfile.fps, max: videoProfile.fps },
-    },
-    audio: false,
-  });
-  const stream = new MediaStream(displayStream.getVideoTracks());
-  const screenTrack = stream.getVideoTracks()[0];
-  screenTrack?.addEventListener("ended", () => {
-    log("屏幕共享已停止。");
-    if (state.clientState === "publishing") {
-      void stopMediaPipeline(true).catch((error) => log(`停止失败：${String(error)}`));
-    } else {
-      releaseLocalStream();
-      render();
-    }
-  });
-  try {
-    const micStream = await navigator.mediaDevices.getUserMedia({
-      video: false,
-      audio: {
-        channelCount: { ideal: 2 },
-        sampleRate: { ideal: 48000 },
-        echoCancellation: true,
-        noiseSuppression: true,
-      },
-    });
-    micStream.getAudioTracks().forEach((track) => stream.addTrack(track));
-  } catch (error) {
-    log(`麦克风获取失败，继续仅发布屏幕画面：${String(error)}`);
-  }
-  return stream;
+  await mediaCapture.startPreview();
 }
 
 function releaseLocalStream() {
-  state.localStream?.getTracks().forEach((track) => track.stop());
-  state.localStream = undefined;
-  state.localStreamSource = undefined;
-  const preview = document.querySelector<HTMLVideoElement>("#localPreview");
-  if (preview) {
-    preview.srcObject = null;
-  }
+  mediaCapture.releaseLocalStream();
 }
 
 async function createSession(role: "publisher" | "subscriber") {
@@ -1244,234 +1188,11 @@ function handleTransportClosed(transport: WebTransport, message: string) {
 }
 
 function decodeMediaObject(object: DecodedMoqtObject, receivedAtMs: number) {
-  if (object.payloadKind === "encoded_video_chunk") {
-    decodeVideoObject(object, receivedAtMs);
-    return;
-  }
-  if (object.payloadKind === "encoded_audio_batch") {
-    state.receivedAudioObjects += 1;
-    state.receivedAudioBytes += object.payloadLen;
-    decodeAudioObject(object);
-  }
-}
-
-function ensureVideoDecoder() {
-  if (state.videoDecoder) {
-    return state.videoDecoder;
-  }
-  if (!("VideoDecoder" in window)) {
-    throw new Error("当前浏览器缺少 VideoDecoder");
-  }
-
-  const decoder = new VideoDecoder({
-    output: (frame) => {
-      const timing = state.videoTimingsByPresentationTimestamp.get(frame.timestamp);
-      state.videoTimingsByPresentationTimestamp.delete(frame.timestamp);
-      const decodedAtMs = performance.now() + performance.timeOrigin;
-      const remoteFrameTiming = timing
-        ? { ...timing, decodedAtMs }
-        : undefined;
-      if (timing) {
-        state.lastDecodeLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs, decodedAtMs);
-      }
-      state.decodedFrames += 1;
-      if (state.firstFrameMs === undefined && state.subscribeStartedAt !== undefined) {
-        state.firstFrameMs = Math.round(performance.now() - state.subscribeStartedAt);
-      }
-      videoRenderer.setFrame(frame, remoteFrameTiming);
-      scheduleMetricsRender();
-    },
-    error: (error) => {
-      state.decodeErrors += 1;
-      state.waitingForKeyframe = true;
-      requestKeyframe("decoder_error");
-      try {
-        state.videoDecoder?.close();
-      } catch {
-        // Decoder may already be closed by the browser after an error.
-      }
-      state.videoDecoder = undefined;
-      log(`VideoDecoder 错误：${error.message}；last=${state.lastVideoDebug ?? "none"}`);
-    },
-  });
-
-  decoder.configure({
-    codec: VIDEO_CODEC,
-    codedWidth: VIDEO_WIDTH,
-    codedHeight: VIDEO_HEIGHT,
-    optimizeForLatency: true,
-  });
-  state.videoDecoder = decoder;
-  debugMedia(`VideoDecoder configured codec=${VIDEO_CODEC} ${VIDEO_WIDTH}x${VIDEO_HEIGHT}`);
-  return decoder;
-}
-
-function ensureAudioDecoder(config: AudioCodecConfig) {
-  if (
-    state.audioDecoder &&
-    state.audioDecoderConfig?.sampleRate === config.sampleRate &&
-    state.audioDecoderConfig?.numberOfChannels === config.numberOfChannels
-  ) {
-    return state.audioDecoder;
-  }
-  if (!("AudioDecoder" in window)) {
-    throw new Error("当前浏览器缺少 AudioDecoder");
-  }
-  try {
-    state.audioDecoder?.close();
-  } catch {
-    // Decoder may already be closed.
-  }
-
-  const decoder = new AudioDecoder({
-    output: (audioData) => {
-      state.decodedAudioFrames += 1;
-      audioPlayback.playDecodedAudio(audioData);
-      scheduleMetricsRender();
-    },
-    error: (error) => {
-      state.audioDecodeErrors += 1;
-      try {
-        state.audioDecoder?.close();
-      } catch {
-        // Decoder may already be closed by the browser after an error.
-      }
-      state.audioDecoder = undefined;
-      log(`AudioDecoder 错误：${error.message}；last=${state.lastAudioDebug ?? "none"}`);
-    },
-  });
-
-  decoder.configure({
-    codec: config.codec,
-    sampleRate: config.sampleRate,
-    numberOfChannels: config.numberOfChannels,
-  });
-  state.audioDecoder = decoder;
-  state.audioDecoderConfig = config;
-  debugMedia(`AudioDecoder configured codec=${config.codec} rate=${config.sampleRate} channels=${config.numberOfChannels}`);
-  return decoder;
-}
-
-function decodeAudioObject(object: DecodedMoqtObject) {
-  try {
-    const { config, chunk } = decodeAudioPayload(object.payload, AUDIO_CODEC);
-    state.lastAudioConfig = `${config.sampleRate} Hz / ${config.numberOfChannels} ch`;
-    state.lastAudioDebug = `${mediaObjectDebugSummary(object)} audio_config=${config.sampleRate}/${config.numberOfChannels} chunk_bytes=${chunk.byteLength} chunk_prefix=${hexPrefix(chunk)}`;
-    if (shouldDebugMedia(object.sequence, AUDIO_DEBUG_LOG_INTERVAL)) {
-      debugMedia(`音频 decode input：${state.lastAudioDebug}`);
-    }
-    const decoder = ensureAudioDecoder(config);
-    // Keep the source capture time as the WebCodecs timestamp.  Sequence based
-    // timestamps cannot be compared with the video object lifecycle timing,
-    // which made A/V skew invisible to the player.
-    decoder.decode(
-      new EncodedAudioChunk({
-        type: "key",
-        timestamp: Number(object.captureTimestampUs),
-        duration: object.durationUs,
-        data: chunk,
-      }),
-    );
-  } catch (error) {
-    state.audioDecodeErrors += 1;
-    log(`音频 object 解码失败：${String(error)}；last=${state.lastAudioDebug ?? mediaObjectDebugSummary(object)}`);
-  }
-}
-
-function decodeVideoObject(
-  object: DecodedMoqtObject,
-  receivedAtMs: number,
-) {
-  if (object.payloadKind !== "encoded_video_chunk") {
-    return;
-  }
-  if (object.sequence <= state.lastVideoSequence) {
-    return;
-  }
-  state.lastVideoDebug = mediaObjectDebugSummary(object);
-  if (shouldDebugMedia(object.sequence, VIDEO_DEBUG_LOG_INTERVAL)) {
-    debugMedia(`视频 decode input：${state.lastVideoDebug} waiting=${state.waitingForKeyframe}`);
-  }
-  const receiveLatencyMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
-  if (
-    state.videoDeltaTransportMode === "stream_first" &&
-    receiveLatencyMs >= STALE_VIDEO_RECEIVE_LATENCY_MS
-  ) {
-    state.lastVideoSequence = BigInt(object.sequence);
-    state.lastLatencyMs = receiveLatencyMs;
-    state.lastReceiveLatencyMs = receiveLatencyMs;
-    recordDrop(object.priority, "object_age");
-    resetVideoDecoderForKeyframe("stale_media");
-    return;
-  }
-  if (object.priority === "video_keyframe") {
-    state.waitingForKeyframe = false;
-    debugMedia(`收到视频关键帧：${state.lastVideoDebug}`);
-  }
-  if (state.waitingForKeyframe) {
-    requestKeyframe("waiting_for_keyframe");
-    return;
-  }
-
-  try {
-    const decoder = ensureVideoDecoder();
-    const decoderQueueSizeAtInput = decoder.decodeQueueSize;
-    const decoderQueueDropThreshold =
-      VIDEO_DECODER_QUEUE_DROP_THRESHOLDS[state.videoDeltaTransportMode];
-    if (object.priority === "video_delta" && decoderQueueSizeAtInput >= decoderQueueDropThreshold) {
-      state.lastVideoSequence = BigInt(object.sequence);
-      recordDrop("video_delta", "decoder_queue");
-      // VP8 delta frames may depend on the dropped frame. Reset immediately
-      // instead of feeding later deltas into a broken reference chain.
-      resetVideoDecoderForKeyframe("decoder_queue");
-      return;
-    }
-    const frameDurationUs =
-      object.durationUs !== undefined && object.durationUs > 0 ? object.durationUs : 33333;
-    const presentationTimestamp = Number(object.captureTimestampUs);
-    if (state.videoTimingsByPresentationTimestamp.size >= 256) {
-      // A decoder error or permanent keyframe wait can prevent output callbacks
-      // from draining this association table. It is only a QoE aid, so bound it.
-      state.videoTimingsByPresentationTimestamp.clear();
-    }
-    state.videoTimingsByPresentationTimestamp.set(presentationTimestamp, {
-      captureTimestampUs: object.captureTimestampUs,
-      receivedAtMs,
-      encodeTimestampUs: object.encodeTimestampUs,
-      sendTimestampUs: object.sendTimestampUs,
-      relayIngestTimestampUs: object.relayIngestTimestampUs,
-      relayFanoutTimestampUs: object.relayFanoutTimestampUs,
-      sequence: Number(object.sequence),
-      priority: object.priority,
-      decoderQueueSizeAtInput,
-    });
-    decoder.decode(
-      new EncodedVideoChunk({
-        type: object.priority === "video_keyframe" ? "key" : "delta",
-        timestamp: presentationTimestamp,
-        duration: frameDurationUs,
-        data: object.payload,
-      }),
-    );
-    state.lastVideoSequence = BigInt(object.sequence);
-  } catch (error) {
-    state.decodeErrors += 1;
-    state.waitingForKeyframe = true;
-    requestKeyframe("decode_exception");
-    log(`视频 object 解码失败：${String(error)}；last=${state.lastVideoDebug ?? "none"}`);
-  }
+  mediaCodecs.decodeMediaObject(object, receivedAtMs);
 }
 
 function resetVideoDecoderForKeyframe(reason: string) {
-  state.waitingForKeyframe = true;
-  state.videoTimingsByPresentationTimestamp.clear();
-  try {
-    state.videoDecoder?.close();
-  } catch {
-    // Decoder may already be closed.
-  }
-  state.videoDecoder = undefined;
-  requestKeyframe(reason);
+  mediaCodecs.resetVideoDecoderForKeyframe(reason);
 }
 
 function requestKeyframe(reason: string) {
@@ -1862,218 +1583,11 @@ async function sendObject(
 }
 
 async function startVideoEncoder() {
-  const videoTrack = state.localStream?.getVideoTracks()[0];
-  if (!videoTrack) {
-    throw new Error("missing local video track");
-  }
-  if (!("VideoEncoder" in window) || !("MediaStreamTrackProcessor" in window)) {
-    throw new Error("当前浏览器缺少 WebCodecs 或 MediaStreamTrackProcessor");
-  }
-
-  state.videoEncoder?.close();
-  const processor = new MediaStreamTrackProcessor<VideoFrame>({ track: videoTrack });
-  state.videoTrackProcessor = processor;
-  state.videoProfile = connectionConfig.videoProfile;
-  state.useConfiguredVideoSettings = true;
-  state.videoProfileSince = performance.now();
-  state.forceNextKeyframe = true;
-  state.dropVideoDeltasUntilKeyframe = false;
-
-  let groupId = 0n;
-  let objectId = 0n;
-  let sequence = 0n;
-  let lastKeyframeAt = 0;
-  const captureTimestampsUs = new Map<number, bigint>();
-
-  const encoder = new VideoEncoder({
-    output: (chunk) => {
-      const createdAt = performance.now();
-      const encodeTimestampUs = BigInt(wallClockTimestampUs());
-      const captureTimestampUs = captureTimestampsUs.get(chunk.timestamp) ?? encodeTimestampUs;
-      captureTimestampsUs.delete(chunk.timestamp);
-      const payload = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(payload);
-
-      if (chunk.type === "key") {
-        groupId += 1n;
-        objectId = 0n;
-      }
-      const priority: ObjectPriority = chunk.type === "key" ? "video_keyframe" : "video_delta";
-
-      const header = {
-        track: "camera/main/video",
-        groupId,
-        objectId,
-        sequence,
-        captureTimestampUs,
-        encodeTimestampUs,
-        sendTimestampUs: 0n,
-        durationUs: chunk.duration === null ? undefined : BigInt(chunk.duration),
-        priority,
-        payloadKind: "encoded_video_chunk" as const,
-      };
-
-      objectId += 1n;
-      sequence += 1n;
-      state.encodedVideoObjects += 1;
-      state.encodedVideoBytes += payload.byteLength;
-      state.lastEncodedObjectBytes = payload.byteLength;
-      void sendObject(header, payload, priority, createdAt);
-      scheduleMetricsRender();
-    },
-    error: (error) => {
-      log(`VideoEncoder 错误：${error.message}`);
-    },
-  });
-
-  encoder.configure(videoEncoderConfig(currentVideoProfile()));
-  state.videoEncoder = encoder;
-
-  const reader = processor.readable.getReader();
-  state.videoFrameReader = reader;
-  const pump = async () => {
-    while (state.clientState === "publishing") {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const now = performance.now();
-      const shouldKeyframe = state.forceNextKeyframe || now - lastKeyframeAt >= KEYFRAME_INTERVAL_MS;
-      if (!shouldKeyframe && encoder.encodeQueueSize >= 3) {
-        recordDrop("video_delta", "encoder_queue");
-        if (encoder.encodeQueueSize >= 5) {
-          state.forceNextKeyframe = true;
-          promoteCongestionImmediately("severe", `encoder_queue=${encoder.encodeQueueSize}`);
-        }
-        value.close();
-        continue;
-      }
-      if (captureTimestampsUs.size >= 64) {
-        captureTimestampsUs.clear();
-      }
-      captureTimestampsUs.set(value.timestamp, BigInt(wallClockTimestampUs()));
-      encoder.encode(value, { keyFrame: shouldKeyframe });
-      if (shouldKeyframe) {
-        lastKeyframeAt = now;
-        state.forceNextKeyframe = false;
-      }
-      value.close();
-    }
-    if (state.videoFrameReader === reader) {
-      state.videoFrameReader = undefined;
-    }
-    reader.releaseLock();
-  };
-  void pump().catch((error) => log(`视频编码循环退出：${String(error)}`));
-  log("WebCodecs 视频编码已启动，当前先编码并打包为 MoqCast object。");
+  await mediaCodecs.startVideoEncoder();
 }
 
 async function startAudioEncoder() {
-  const audioTrack = state.localStream?.getAudioTracks()[0];
-  if (!audioTrack) {
-    log("没有可用麦克风 track，跳过音频发布。");
-    return;
-  }
-  if (!("AudioEncoder" in window) || !("MediaStreamTrackProcessor" in window)) {
-    log("当前浏览器缺少 AudioEncoder 或 MediaStreamTrackProcessor，跳过音频发布。");
-    return;
-  }
-
-  state.audioEncoder?.close();
-  const processor = new MediaStreamTrackProcessor<AudioData>({ track: audioTrack });
-  state.audioTrackProcessor = processor;
-  const reader = processor.readable.getReader();
-  state.audioDataReader = reader;
-  const firstRead = await reader.read();
-  if (firstRead.done) {
-    reader.releaseLock();
-    state.audioDataReader = undefined;
-    log("麦克风没有输出音频帧，跳过音频发布。");
-    return;
-  }
-  const firstAudioData = firstRead.value;
-  const audioConfig = {
-    codec: AUDIO_CODEC,
-    sampleRate: firstAudioData.sampleRate,
-    numberOfChannels: firstAudioData.numberOfChannels,
-  };
-  let encoderClosed = false;
-
-  let objectId = 0n;
-  let sequence = 0n;
-  const groupId = 0n;
-  const captureTimestampsUs: bigint[] = [];
-
-  const encoder = new AudioEncoder({
-    output: (chunk) => {
-      if (encoderClosed) {
-        return;
-      }
-      const createdAt = performance.now();
-      const encodeTimestampUs = BigInt(wallClockTimestampUs());
-      const captureTimestampUs = captureTimestampsUs.shift() ?? encodeTimestampUs;
-      const payload = encodeAudioPayload(chunk, audioConfig);
-      const header = {
-        track: "microphone/main/audio",
-        groupId,
-        objectId,
-        sequence,
-        captureTimestampUs,
-        encodeTimestampUs,
-        sendTimestampUs: 0n,
-        durationUs: chunk.duration === null ? undefined : BigInt(chunk.duration),
-        priority: "audio" as const,
-        payloadKind: "encoded_audio_batch" as const,
-      };
-
-      objectId += 1n;
-      sequence += 1n;
-      state.encodedAudioObjects += 1;
-      state.encodedAudioBytes += payload.byteLength;
-      void sendObject(header, payload, "audio", createdAt);
-      scheduleMetricsRender();
-    },
-    error: (error) => {
-      encoderClosed = true;
-      if (state.audioEncoder === encoder) {
-        state.audioEncoder = undefined;
-      }
-      log(`AudioEncoder 错误：${error.message}`);
-    },
-  });
-
-  encoder.configure({
-    codec: audioConfig.codec,
-    sampleRate: audioConfig.sampleRate,
-    numberOfChannels: audioConfig.numberOfChannels,
-    bitrate: 64_000,
-  });
-  state.audioEncoder = encoder;
-
-  captureTimestampsUs.push(BigInt(wallClockTimestampUs()));
-  encoder.encode(firstAudioData);
-  firstAudioData.close();
-  const pump = async () => {
-    while (state.clientState === "publishing" && !encoderClosed) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      try {
-        captureTimestampsUs.push(BigInt(wallClockTimestampUs()));
-        encoder.encode(value);
-      } catch (error) {
-        encoderClosed = true;
-        log(`音频编码停止：${String(error)}`);
-      } finally {
-        value.close();
-      }
-    }
-    if (state.audioDataReader === reader) {
-      state.audioDataReader = undefined;
-    }
-    reader.releaseLock();
-  };
-  void pump().catch((error) => log(`音频编码循环退出：${String(error)}`));
-  log(
-    `WebCodecs Opus 音频编码已启动：${audioConfig.sampleRate} Hz / ${audioConfig.numberOfChannels} ch。`,
-  );
+  await mediaCodecs.startAudioEncoder();
 }
 
 async function publish() {
@@ -2132,344 +1646,19 @@ async function subscribe() {
 }
 
 function render() {
-  const app = document.querySelector<HTMLDivElement>("#app");
-  if (!app) return;
-
-  if (!hasRenderedShell) {
-    app.innerHTML = `
-    <section class="shell">
-      <header>
-        <div>
-          <p class="eyebrow">MoqCast Web MVP</p>
-          <h1>Media over QUIC 发布与观看 Demo</h1>
-        </div>
-        <span id="clientStatus" class="status"></span>
-      </header>
-
-      <section class="stage">
-        <div class="remote-pane video-pane">
-          <div class="pane-heading"><span>远端观看</span><span id="watchTrackLabel">${escapeHtml(state.selectedTrack)}</span></div>
-          <canvas id="remoteCanvas" width="${VIDEO_WIDTH}" height="${VIDEO_HEIGHT}" aria-label="远端视频画面"></canvas>
-          <div class="local-preview video-pane">
-            <span>本地预览</span>
-            <video id="localPreview" autoplay playsinline muted></video>
-          </div>
-        </div>
-        <aside class="control-panel">
-          <label class="field">
-            <span>发布源</span>
-            <select id="publishSource">
-              <option value="camera">摄像头</option>
-              <option value="screen">共享屏幕</option>
-            </select>
-          </label>
-          <div class="controls">
-            <button id="preview">预览设备</button>
-            <button id="publish">开始发布</button>
-            <button id="subscribe">开始观看</button>
-            <button id="stop">停止媒体</button>
-            <button id="release">释放设备</button>
-          </div>
-          <label class="field">
-            <span>观看 Track</span>
-            <select id="trackSelect"></select>
-          </label>
-          <dl>
-            <div><dt>目标</dt><dd id="videoProfileSummary">${transportModeLabel(state.videoDeltaTransportMode)}, ${currentVideoProfile().label}</dd></div>
-            <div><dt>媒体</dt><dd>WebTransport + WebCodecs + MOQT</dd></div>
-            <div><dt>对象</dt><dd>encoded frame per object</dd></div>
-            <div><dt>信令</dt><dd id="sessionId">未连接</dd></div>
-            <div><dt>Track Catalog</dt><dd id="trackCatalog">等待发布</dd></div>
-          </dl>
-        </aside>
-      </section>
-
-      <section class="config-panel">
-        <div class="panel-heading">
-          <div><h2>推流 / 拉流配置</h2><p>修改后保存；正在进行的会话需停止后重新发起。</p></div>
-          <button id="saveConfig" type="button">保存配置</button>
-        </div>
-        <div class="config-grid">
-          <label class="field"><span>信令 HTTP 地址</span><input id="signalingBaseUrl" type="url" required></label>
-          <label class="field"><span>信令 WebSocket 地址</span><input id="signalingWsUrl" type="url" required></label>
-          <label class="field"><span>Relay Stats 地址（本地可选）</span><input id="relayStatsUrl" type="url"></label>
-          <label class="field"><span>租户 ID</span><input id="tenantId" type="text" required></label>
-          <label class="field"><span>房间 ID</span><input id="roomId" type="text" required></label>
-          <label class="field"><span>发布者 ID</span><input id="userId" type="text" required></label>
-          <label class="field"><span>拉流目标发布者 ID</span><input id="targetPublisherId" type="text" required></label>
-          <label class="field">
-            <span>视频 Delta 传输</span>
-            <select id="videoDeltaTransportMode">
-              <option value="stream_first">Stream-first</option>
-              <option value="datagram_first">Datagram-first 实验</option>
-            </select>
-          </label>
-          <label class="field"><span>视频分辨率宽度</span><input id="videoWidth" type="number" min="160" max="3840" step="2" required></label>
-          <label class="field"><span>视频分辨率高度</span><input id="videoHeight" type="number" min="120" max="2160" step="2" required></label>
-          <label class="field"><span>视频帧率</span><input id="videoFps" type="number" min="1" max="60" step="1" required></label>
-          <label class="field"><span>视频码率 (kbps)</span><input id="videoBitrateKbps" type="number" min="100" max="20000" step="50" required></label>
-        </div>
-      </section>
-
-      <details class="advanced-options">
-        <summary>高级选项 <span>统计信息、Relay 状态与运行日志</span></summary>
-        <div class="advanced-content">
-      <section class="metrics">
-        <div><span>信令 RTT</span><strong id="signalHealthMs">-- ms</strong></div>
-        <div><span>浏览器网络</span><strong id="browserNetworkType">--</strong></div>
-        <div><span>浏览器 RTT</span><strong id="browserNetworkRtt">-- ms</strong></div>
-        <div><span>浏览器下行</span><strong id="browserNetworkDownlink">-- Mbps</strong></div>
-        <div><span>Save-Data</span><strong id="browserNetworkSaveData">--</strong></div>
-        <div><span>WT RTT</span><strong id="mediaTransportRtt">-- ms</strong></div>
-        <div><span>WT 平滑 RTT</span><strong id="mediaTransportSmoothedRtt">-- ms</strong></div>
-        <div><span>WT 最小 RTT</span><strong id="mediaTransportMinRtt">-- ms</strong></div>
-        <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
-        <div><span>WT Datagram</span><strong id="mediaTransportDatagrams">-- / --</strong></div>
-        <div><span>WT 丢包</span><strong id="mediaTransportLoss">--</strong></div>
-      </section>
-      <section class="metrics">
-        <div><span>首帧</span><strong id="firstFrameMs">-- ms</strong></div>
-        <div><span>接收延迟</span><strong id="latencyMs">-- ms</strong></div>
-        <div><span>解码延迟</span><strong id="decodeLatencyMs">-- ms</strong></div>
-        <div><span>绘制延迟</span><strong id="paintLatencyMs">-- ms</strong></div>
-        <div><span>A/V 偏差</span><strong id="avSyncSkewMs">-- ms</strong></div>
-        <div><span>A/V 恢复提示</span><strong id="avSyncCorrections">0</strong></div>
-        <div><span>视频 Profile</span><strong id="videoProfile">p720_mid</strong></div>
-        <div><span>Profile 持续</span><strong id="videoProfileAge">0s</strong></div>
-        <div><span>Delta 传输</span><strong id="videoDeltaTransportModeMetric">Stream-first</strong></div>
-        <div><span>Datagram 首选</span><strong id="datagramPreferredObjects">0</strong></div>
-        <div><span>Datagram 回退</span><strong id="datagramFallbackObjects">0</strong></div>
-        <div><span>Stream 发送</span><strong id="streamSentObjects">0</strong></div>
-        <div><span>编码 FPS</span><strong id="encodeFps">0.0</strong></div>
-        <div><span>绘制 FPS</span><strong id="paintFps">0.0</strong></div>
-        <div><span>发送码率</span><strong id="sendKbps">0 kbps</strong></div>
-        <div><span>接收码率</span><strong id="receiveKbps">0 kbps</strong></div>
-        <div><span>视频对象</span><strong id="encodedVideoObjects">0</strong></div>
-        <div><span>音频对象</span><strong id="encodedAudioObjects">0</strong></div>
-        <div><span>发送对象</span><strong id="sentObjects">0</strong></div>
-        <div><span>发送字节</span><strong id="sentBytes">0 KB</strong></div>
-        <div><span>接收对象</span><strong id="receivedObjects">0</strong></div>
-        <div><span>接收字节</span><strong id="receivedBytes">0 KB</strong></div>
-        <div><span>接收缓冲</span><strong id="receiveBufferedBytes">0 B</strong></div>
-        <div><span>最近 Track</span><strong id="lastReceivedTrack">--</strong></div>
-        <div><span>解码帧</span><strong id="decodedFrames">0</strong></div>
-        <div><span>解码 FPS</span><strong id="decodeFps">0.0</strong></div>
-        <div><span>绘制帧</span><strong id="paintedFrames">0</strong></div>
-        <div><span>解码错误</span><strong id="decodeErrors">0</strong></div>
-        <div><span>收到音频</span><strong id="receivedAudioObjects">0</strong></div>
-        <div><span>音频字节</span><strong id="receivedAudioBytes">0 KB</strong></div>
-        <div><span>音频解码</span><strong id="decodedAudioFrames">0</strong></div>
-        <div><span>音频播放</span><strong id="playedAudioFrames">0</strong></div>
-        <div><span>音频输出</span><strong id="audioContextState">none</strong></div>
-        <div><span>音频配置</span><strong id="lastAudioConfig">--</strong></div>
-        <div><span>播放队列</span><strong id="activeAudioSources">0</strong></div>
-        <div><span>Jitter Buffer</span><strong id="audioJitterState">unsupported</strong></div>
-        <div><span>Jitter 队列</span><strong id="audioJitterQueue">0 ms</strong></div>
-        <div><span>Jitter 欠载</span><strong id="audioJitterUnderflows">0</strong></div>
-        <div><span>Jitter 丢帧</span><strong id="audioJitterDropped">0</strong></div>
-        <div><span>音频错误</span><strong id="audioDecodeErrors">0</strong></div>
-        <div><span>待发送</span><strong id="pendingObjects">0</strong></div>
-        <div><span>待发送字节</span><strong id="pendingBytes">0 KB</strong></div>
-        <div><span>最高待发送</span><strong id="maxPendingObjects">0</strong></div>
-        <div><span>写入耗时</span><strong id="lastWriteMs">-- ms</strong></div>
-        <div><span>写入 P50</span><strong id="writeP50Ms">0 ms</strong></div>
-        <div><span>写入 P95</span><strong id="writeP95Ms">0 ms</strong></div>
-        <div><span>最高写入</span><strong id="maxWriteMs">0 ms</strong></div>
-        <div><span>Object Age</span><strong id="lastObjectAgeMs">-- ms</strong></div>
-        <div><span>最高 Age</span><strong id="maxObjectAgeMs">0 ms</strong></div>
-        <div><span>拥塞状态</span><strong id="congestionState">Normal</strong></div>
-        <div><span>候选状态</span><strong id="congestionCandidateState">--</strong></div>
-        <div><span>状态持续</span><strong id="congestionStateAge">0s</strong></div>
-        <div><span>丢弃对象</span><strong id="droppedObjects">0</strong></div>
-        <div><span>丢弃 Delta</span><strong id="droppedVideoDeltaObjects">0</strong></div>
-        <div><span>丢弃原因</span><strong id="dropReasons">--</strong></div>
-        <div><span>关键帧请求</span><strong id="keyframeRequestsSent">0</strong></div>
-        <div><span>收到请求</span><strong id="keyframeRequestsReceived">0</strong></div>
-        <div><span>QoE 上报</span><strong id="qoeReportsSent">0</strong></div>
-        <div><span>QoE 接收</span><strong id="qoeReportsReceived">0</strong></div>
-        <div><span>QoE 建议</span><strong id="qoeAdaptationRequestsReceived">0</strong></div>
-        <div><span>远端压力</span><strong id="remoteCongestion">--</strong></div>
-      </section>
-
-      <section class="relay-panel">
-        <div class="relay-heading">
-          <h2>Relay Stats</h2>
-          <span id="relayStatsStatus">等待统计</span>
-        </div>
-        <div class="relay-grid">
-          <div><span>活跃发布者</span><strong id="relayActivePublishers">0</strong></div>
-          <div><span>活跃观看者</span><strong id="relayActiveSubscribers">0</strong></div>
-          <div><span>Ingest 对象</span><strong id="relayIngestedObjects">0</strong></div>
-          <div><span>Ingest 字节</span><strong id="relayIngestedBytes">0 KB</strong></div>
-          <div><span>Fanout 对象</span><strong id="relayFanoutObjects">0</strong></div>
-          <div><span>Fanout 字节</span><strong id="relayFanoutBytes">0 KB</strong></div>
-          <div><span>Replay 对象</span><strong id="relayReplayObjects">0</strong></div>
-          <div><span>Replay 缓存</span><strong id="relayReplayGroups">0 groups</strong></div>
-          <div><span>断开的观看者</span><strong id="relayDroppedSubscribers">0</strong></div>
-          <div><span>Fanout 入队</span><strong id="relayQueuedFanoutObjects">0</strong></div>
-          <div><span>队列丢 Delta</span><strong id="relayQueueDroppedDelta">0</strong></div>
-          <div><span>队列丢关键</span><strong id="relayQueueDroppedNonDelta">0</strong></div>
-          <div><span>慢观看者</span><strong id="relaySlowSubscribers">0</strong></div>
-          <div><span>慢观看断开</span><strong id="relaySlowSubscriberDisconnects">0</strong></div>
-          <div><span>Datagram 上行</span><strong id="relayDatagramIngest">0</strong></div>
-          <div><span>Datagram 下发</span><strong id="relayDatagramFanout">0</strong></div>
-          <div><span>Datagram 失败</span><strong id="relayDatagramFailures">0</strong></div>
-          <div><span>Stream 下发</span><strong id="relayStreamFanout">0</strong></div>
-        </div>
-        <div class="relay-details">
-          <div>
-            <h3>Track 明细</h3>
-            <div id="relayTrackStats" class="detail-list">等待 track</div>
-          </div>
-          <div>
-            <h3>Subscriber 明细</h3>
-            <div id="relaySubscriberStats" class="detail-list">等待 subscriber</div>
-          </div>
-        </div>
-      </section>
-
-      <section class="logs-panel">
-        <div class="logs-heading"><h2>运行日志</h2><button id="clearLogs" type="button">清空</button></div>
-        <div id="logs" class="logs" role="log" aria-live="polite"></div>
-      </section>
-        </div>
-      </details>
-    </section>
-  `;
-    hasRenderedShell = true;
-
-    document.querySelector("#preview")?.addEventListener("click", () => {
-      startPreview().catch((error) => log(`设备预览失败：${String(error)}`));
-    });
-    document.querySelector("#publish")?.addEventListener("click", () => {
-      publish().catch((error) => log(`发布失败：${String(error)}`));
-    });
-    document.querySelector("#subscribe")?.addEventListener("click", () => {
-      subscribe().catch((error) => log(`观看失败：${String(error)}`));
-    });
-    document.querySelector("#stop")?.addEventListener("click", () => {
-      stopMediaPipeline(false).catch((error) => log(`停止失败：${String(error)}`));
-    });
-    document.querySelector("#release")?.addEventListener("click", () => {
-      stopMediaPipeline(true).catch((error) => log(`释放设备失败：${String(error)}`));
-    });
-    document.querySelector("#trackSelect")?.addEventListener("change", (event) => {
-      const select = event.currentTarget as HTMLSelectElement;
-      state.selectedTrack = select.value;
-      log(`已选择观看 Track：${state.selectedTrack}`);
-      render();
-    });
-    document.querySelector("#publishSource")?.addEventListener("change", (event) => {
-      const select = event.currentTarget as HTMLSelectElement;
-      if (!isPublishSource(select.value) || connectionConfig.publishSource === select.value) {
-        return;
-      }
-      connectionConfig = { ...connectionConfig, publishSource: select.value };
-      localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
-      if (
-        state.localStream &&
-        (state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed")
-      ) {
-        releaseLocalStream();
-      }
-      log(`发布源已切换为：${select.value === "screen" ? "共享屏幕" : "摄像头"}。`);
-      render();
-    });
-    document.querySelector("#videoDeltaTransportMode")?.addEventListener("change", () => {
-      if (state.clientState === "publishing") {
-        log("视频 Delta 传输配置已修改；当前发布会话不会热切换，停止后重新发布生效。");
-      }
-    });
-    document.querySelector("#saveConfig")?.addEventListener("click", () => saveConnectionConfig());
-    document.querySelector("#clearLogs")?.addEventListener("click", () => {
-      state.logs = [];
-      render();
-    });
-  }
-
-  const preview = document.querySelector<HTMLVideoElement>("#localPreview");
-  if (preview && state.localStream && preview.srcObject !== state.localStream) {
-    preview.srcObject = state.localStream;
-  }
-
-  updateText("#clientStatus", state.clientState);
-  updateText("#sessionId", state.session?.session_id ?? "未连接");
-  updateText("#videoProfileSummary", `${transportModeLabel(state.videoDeltaTransportMode)}, ${currentVideoProfile().label}`);
-  updateText("#trackCatalog", trackCatalogText());
-  updateText("#watchTrackLabel", state.selectedTrack);
-  updateTrackSelect();
-  updateConnectionConfigForm();
-  updateButtonState();
-  updateMetrics();
-  updateRelayStats();
-  const logs = document.querySelector<HTMLElement>("#logs");
-  if (logs) {
-    logs.innerHTML =
-      state.logs.map((item) => `<p>${escapeHtml(item)}</p>`).join("") || "<p>等待操作...</p>";
-  }
+  demoRenderer.render();
 }
 
-function updateButtonState() {
-  const busy = state.clientState === "signaling" || state.clientState === "connecting_media";
-  const active = state.clientState === "publishing" || state.clientState === "subscribing";
-  setButtonDisabled("#preview", busy || active);
-  setButtonDisabled("#publish", busy || state.clientState === "publishing");
-  setButtonDisabled("#subscribe", busy || state.clientState === "subscribing");
-  setButtonDisabled("#stop", !active);
-  setButtonDisabled("#release", busy);
+function scheduleMetricsRender() {
+  demoRenderer.scheduleMetricsRender();
 }
 
-function updateTrackSelect() {
-  const select = document.querySelector<HTMLSelectElement>("#trackSelect");
-  if (!select) {
-    return;
-  }
-  const tracks = state.availableTracks.length
-    ? state.availableTracks
-    : [
-        {
-          namespace: { ...connectionNamespace(connectionConfig), publisher_id: connectionConfig.targetPublisherId },
-          track: state.selectedTrack,
-          kind: "video" as const,
-          codec: VIDEO_CODEC,
-        },
-      ];
-  const nextHtml = tracks
-    .map(
-      (track) =>
-        `<option value="${escapeHtml(track.track)}">${escapeHtml(track.track)} (${escapeHtml(track.codec)})</option>`,
-    )
-    .join("");
-  if (select.innerHTML !== nextHtml) {
-    select.innerHTML = nextHtml;
-  }
-  if (select.value !== state.selectedTrack) {
-    select.value = state.selectedTrack;
-  }
+function updateMetrics() {
+  demoRenderer.updateMetrics();
 }
 
-function updateConnectionConfigForm() {
-  const values: Array<[string, string]> = [
-    ["#signalingBaseUrl", connectionConfig.signalingBaseUrl],
-    ["#signalingWsUrl", connectionConfig.signalingWsUrl],
-    ["#relayStatsUrl", connectionConfig.relayStatsUrl],
-    ["#tenantId", connectionConfig.tenantId],
-    ["#roomId", connectionConfig.roomId],
-    ["#userId", connectionConfig.userId],
-    ["#targetPublisherId", connectionConfig.targetPublisherId],
-    ["#publishSource", connectionConfig.publishSource],
-    ["#videoDeltaTransportMode", connectionConfig.videoDeltaTransportMode],
-    ["#videoWidth", String(connectionConfig.videoWidth)],
-    ["#videoHeight", String(connectionConfig.videoHeight)],
-    ["#videoFps", String(connectionConfig.videoFps)],
-    ["#videoBitrateKbps", String(connectionConfig.videoBitrateKbps)],
-  ];
-  for (const [selector, value] of values) {
-    const input = document.querySelector<HTMLInputElement | HTMLSelectElement>(selector);
-    if (input && document.activeElement !== input && input.value !== value) {
-      input.value = value;
-    }
-  }
+function updateRelayStats() {
+  demoRenderer.updateRelayStats();
 }
 
 function requiredConfigValue(selector: string, label: string) {
@@ -2551,264 +1740,6 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
       throw error;
     }
   }
-}
-
-function trackCatalogText() {
-  if (!state.availableTracks.length) {
-    return "等待发布";
-  }
-  return `${state.availableTracks.length} 个可观看 track`;
-}
-
-function setButtonDisabled(selector: string, disabled: boolean) {
-  const button = document.querySelector<HTMLButtonElement>(selector);
-  if (button) {
-    button.disabled = disabled;
-  }
-}
-
-function scheduleMetricsRender() {
-  if (metricsRenderPending) {
-    return;
-  }
-  metricsRenderPending = true;
-  window.setTimeout(() => {
-    metricsRenderPending = false;
-    updateMetrics();
-  }, 250);
-}
-
-function updateMetrics() {
-  updateDerivedMetrics();
-  updateText("#signalHealthMs", formatOptionalNumber(state.networkProbe?.signalingHealthMs, " ms"));
-  updateText("#browserNetworkType", state.networkProbe?.browser?.effectiveType ?? "--");
-  updateText("#browserNetworkRtt", formatOptionalNumber(state.networkProbe?.browser?.rttMs, " ms"));
-  updateText(
-    "#browserNetworkDownlink",
-    state.networkProbe?.browser?.downlinkMbps === undefined ? "-- Mbps" : `${state.networkProbe.browser.downlinkMbps.toFixed(1)} Mbps`,
-  );
-  updateText("#browserNetworkSaveData", state.networkProbe?.browser?.saveData === undefined ? "--" : String(state.networkProbe.browser.saveData));
-  updateText("#mediaTransportRtt", formatOptionalNumber(state.mediaTransportStats?.rttMs, " ms"));
-  updateText("#mediaTransportSmoothedRtt", formatOptionalNumber(state.mediaTransportStats?.smoothedRttMs, " ms"));
-  updateText("#mediaTransportMinRtt", formatOptionalNumber(state.mediaTransportStats?.minRttMs, " ms"));
-  updateText(
-    "#mediaTransportSendRate",
-    state.mediaTransportStats?.estimatedSendRateKbps === undefined
-      ? "-- kbps"
-      : `${state.mediaTransportStats.estimatedSendRateKbps.toFixed(1)} kbps`,
-  );
-  updateText(
-    "#mediaTransportDatagrams",
-    `${state.mediaTransportStats?.datagramsSent ?? "--"} / ${state.mediaTransportStats?.datagramsReceived ?? "--"}`,
-  );
-  updateText(
-    "#mediaTransportLoss",
-    state.mediaTransportStats?.packetsLost === undefined
-      ? "--"
-      : `${state.mediaTransportStats.packetsLost} packets`,
-  );
-  updateText("#encodedVideoObjects", String(state.encodedVideoObjects));
-  updateText("#encodedAudioObjects", String(state.encodedAudioObjects));
-  updateText("#sentObjects", String(state.sentObjects));
-  updateText("#sentBytes", `${Math.round(state.sentBytes / 1024)} KB`);
-  updateText("#receivedObjects", String(state.receivedObjects));
-  updateText("#receivedBytes", `${Math.round(state.receivedBytes / 1024)} KB`);
-  updateText("#receiveBufferedBytes", `${state.receiveBufferedBytes} B`);
-  updateText("#lastReceivedTrack", state.lastReceivedTrack ?? "--");
-  updateText("#decodedFrames", String(state.decodedFrames));
-  updateText("#paintedFrames", String(state.paintedFrames));
-  updateText("#decodeErrors", String(state.decodeErrors));
-  updateText("#receivedAudioObjects", String(state.receivedAudioObjects));
-  updateText("#receivedAudioBytes", formatBytes(state.receivedAudioBytes));
-  updateText("#decodedAudioFrames", String(state.decodedAudioFrames));
-  updateText("#playedAudioFrames", String(state.playedAudioFrames));
-  updateText("#audioContextState", state.audioContextState);
-  updateText("#lastAudioConfig", state.lastAudioConfig ?? "--");
-  const audioQueueMs = state.audioContext
-    ? Math.round((state.audioJitterStats.queuedFrames / state.audioContext.sampleRate) * 1000)
-    : 0;
-  updateText(
-    "#activeAudioSources",
-    state.audioJitterState === "active" ? `${audioQueueMs} ms` : String(state.activeAudioSources.size),
-  );
-  updateText("#audioJitterState", state.audioJitterState);
-  updateText("#audioJitterQueue", `${audioQueueMs} ms`);
-  updateText("#audioJitterUnderflows", String(state.audioJitterStats.underflowFrames));
-  updateText("#audioJitterDropped", String(state.audioJitterStats.droppedFrames));
-  updateText("#audioDecodeErrors", String(state.audioDecodeErrors));
-  updateText("#firstFrameMs", state.firstFrameMs === undefined ? "-- ms" : `${state.firstFrameMs} ms`);
-  updateText("#latencyMs", state.lastLatencyMs === undefined ? "-- ms" : `${state.lastLatencyMs} ms`);
-  updateText(
-    "#decodeLatencyMs",
-    state.lastDecodeLatencyMs === undefined ? "-- ms" : `${state.lastDecodeLatencyMs} ms`,
-  );
-  updateText(
-    "#paintLatencyMs",
-    state.lastPaintLatencyMs === undefined ? "-- ms" : `${state.lastPaintLatencyMs} ms`,
-  );
-  updateText(
-    "#avSyncSkewMs",
-    state.avSyncSkewMs === undefined ? "-- ms" : `${Math.round(state.avSyncSkewMs)} ms`,
-  );
-  updateText("#avSyncCorrections", String(state.avSyncCorrections));
-  updateText("#videoProfile", currentVideoProfile().label);
-  updateText("#videoProfileAge", `${((performance.now() - state.videoProfileSince) / 1000).toFixed(1)}s`);
-  updateText("#videoDeltaTransportModeMetric", transportModeLabel(state.videoDeltaTransportMode));
-  updateText("#datagramPreferredObjects", String(state.datagramPreferredObjects));
-  updateText("#datagramFallbackObjects", String(state.datagramFallbackObjects));
-  updateText("#streamSentObjects", String(state.streamSentObjects));
-  updateText("#encodeFps", state.derived.encodeFps.toFixed(1));
-  updateText("#decodeFps", state.derived.decodeFps.toFixed(1));
-  updateText("#paintFps", state.derived.paintFps.toFixed(1));
-  updateText("#sendKbps", `${formatMetric(state.derived.sendKbps)} kbps`);
-  updateText("#receiveKbps", `${formatMetric(state.derived.receiveKbps)} kbps`);
-  updateText("#pendingObjects", String(state.pendingObjects));
-  updateText("#pendingBytes", formatBytes(state.pendingBytes));
-  updateText("#maxPendingObjects", String(state.maxPendingObjects));
-  updateText("#lastWriteMs", state.lastWriteMs === undefined ? "-- ms" : `${state.lastWriteMs.toFixed(1)} ms`);
-  updateText("#writeP50Ms", `${state.writeP50Ms.toFixed(1)} ms`);
-  updateText("#writeP95Ms", `${state.writeP95Ms.toFixed(1)} ms`);
-  updateText("#maxWriteMs", `${state.maxWriteMs.toFixed(1)} ms`);
-  updateText("#lastObjectAgeMs", state.lastObjectAgeMs === undefined ? "-- ms" : `${state.lastObjectAgeMs.toFixed(1)} ms`);
-  updateText("#maxObjectAgeMs", `${state.maxObjectAgeMs.toFixed(1)} ms`);
-  updateText("#congestionState", congestionLabel(state.congestionState));
-  updateText(
-    "#congestionCandidateState",
-    state.congestionCandidateState ? congestionLabel(state.congestionCandidateState) : "--",
-  );
-  updateText("#congestionStateAge", `${((performance.now() - state.congestionStateSince) / 1000).toFixed(1)}s`);
-  updateText("#droppedObjects", String(state.droppedObjects));
-  updateText("#droppedVideoDeltaObjects", String(state.droppedVideoDeltaObjects));
-  updateText("#dropReasons", dropReasonText());
-  updateText("#keyframeRequestsSent", String(state.keyframeRequestsSent));
-  updateText("#keyframeRequestsReceived", String(state.keyframeRequestsReceived));
-  updateText("#qoeReportsSent", String(state.qoeReportsSent));
-  updateText("#qoeReportsReceived", String(state.qoeReportsReceived));
-  updateText("#qoeAdaptationRequestsReceived", String(state.qoeAdaptationRequestsReceived));
-  updateText(
-    "#remoteCongestion",
-    state.remoteCongestionState
-      ? `${congestionLabel(state.remoteCongestionState)} / ${state.remoteCongestionSource ?? "--"} / ${state.remoteCongestionReason ?? "--"}`
-      : "--",
-  );
-}
-
-function updateRelayStats() {
-  const stats = state.relayStats;
-  if (!stats) {
-    updateText(
-      "#relayStatsStatus",
-      connectionConfig.relayStatsUrl ? (state.relayStatsError ? "统计不可用" : "等待统计") : "未配置",
-    );
-    return;
-  }
-
-  updateText("#relayStatsStatus", "已连接");
-  updateText("#relayActivePublishers", String(stats.active_publishers));
-  updateText("#relayActiveSubscribers", String(stats.active_subscribers));
-  updateText("#relayIngestedObjects", String(stats.ingested_objects));
-  updateText("#relayIngestedBytes", formatBytes(stats.ingested_bytes));
-  updateText("#relayFanoutObjects", String(stats.fanout_objects));
-  updateText("#relayFanoutBytes", formatBytes(stats.fanout_bytes));
-  updateText("#relayReplayObjects", String(stats.replay_objects));
-  updateText("#relayReplayGroups", replayGroupText(stats));
-  updateText("#relayDroppedSubscribers", String(stats.dropped_subscribers));
-  updateText("#relayQueuedFanoutObjects", String(stats.queued_fanout_objects ?? 0));
-  updateText("#relayQueueDroppedDelta", String(stats.subscriber_queue_dropped_delta ?? 0));
-  updateText("#relayQueueDroppedNonDelta", String(stats.subscriber_queue_dropped_non_delta ?? 0));
-  updateText("#relaySlowSubscribers", String(stats.slow_subscribers ?? 0));
-  updateText("#relaySlowSubscriberDisconnects", String(stats.slow_subscriber_disconnects ?? 0));
-  updateText(
-    "#relayDatagramIngest",
-    `${stats.ingested_datagram_objects ?? 0} / ${formatBytes(stats.ingested_datagram_bytes ?? 0)}`,
-  );
-  updateText("#relayDatagramFanout", String(stats.fanout_datagram_objects ?? 0));
-  updateText("#relayDatagramFailures", String(stats.fanout_datagram_send_failures ?? 0));
-  updateText("#relayStreamFanout", String(stats.fanout_stream_objects ?? 0));
-  updateHtml("#relayTrackStats", relayTrackStatsHtml(stats));
-  updateHtml("#relaySubscriberStats", relaySubscriberStatsHtml(stats));
-}
-
-function relayTrackStatsHtml(stats: RelayStatsResponse) {
-  const tracks = stats.track_stats ?? [];
-  if (!tracks.length) {
-    return `<p>等待 track</p>`;
-  }
-  return tracks
-    .map(
-      (track) => `
-        <p>
-          <strong>${escapeHtml(track.namespace)} / ${escapeHtml(track.track)}</strong>
-          ingest ${track.ingested_objects} / ${formatBytes(track.ingested_bytes)}，
-          fanout ${track.fanout_objects} / ${formatBytes(track.fanout_bytes)}，
-          datagram ${track.ingested_datagram_objects ?? 0} -> ${track.fanout_datagram_objects ?? 0}，
-          stream ${track.fanout_stream_objects ?? 0}，
-          drop delta ${track.subscriber_queue_dropped_delta}，
-          dgram fail ${track.fanout_datagram_send_failures ?? 0}，
-          slow ${track.slow_subscribers}
-        </p>
-      `,
-    )
-    .join("");
-}
-
-function relaySubscriberStatsHtml(stats: RelayStatsResponse) {
-  const subscribers = stats.subscriber_stats ?? [];
-  if (!subscribers.length) {
-    return `<p>等待 subscriber</p>`;
-  }
-  return subscribers
-    .map(
-      (subscriber) => `
-        <p>
-          <strong>#${subscriber.subscriber_id}</strong>
-          ${escapeHtml(subscriber.namespace)} / ${escapeHtml(subscriber.track)}，
-          queue ${subscriber.queued_objects} / ${formatBytes(subscriber.queued_bytes)}，
-          slow strikes ${subscriber.slow_strikes}，
-          drop delta ${subscriber.dropped_delta}，
-          ${subscriber.connected_seconds}s
-        </p>
-      `,
-    )
-    .join("");
-}
-
-function updateText(selector: string, value: string) {
-  const element = document.querySelector<HTMLElement>(selector);
-  if (element && element.textContent !== value) {
-    element.textContent = value;
-  }
-}
-
-function updateHtml(selector: string, value: string) {
-  const element = document.querySelector<HTMLElement>(selector);
-  if (element && element.innerHTML !== value) {
-    element.innerHTML = value;
-  }
-}
-
-function dropReasonText() {
-  const entries = [
-    ["writer", state.dropReasons.writer_missing],
-    ["pending", state.dropReasons.pending_limit],
-    ["age", state.dropReasons.object_age],
-    ["slow", state.dropReasons.writer_slow],
-    ["severe", state.dropReasons.severe_congestion],
-    ["dependency", state.dropReasons.dependency],
-    ["encoder", state.dropReasons.encoder_queue],
-    ["decoder", state.dropReasons.decoder_queue],
-  ] satisfies Array<[string, number]>;
-  const activeEntries = entries.filter(([, count]) => count > 0);
-  if (!activeEntries.length) {
-    return "--";
-  }
-  return activeEntries.map(([reason, count]) => `${reason}:${count}`).join(" / ");
-}
-
-function replayGroupText(stats: RelayStatsResponse) {
-  const objects = stats.replay_groups.reduce((sum, group) => sum + group.objects, 0);
-  const bytes = stats.replay_groups.reduce((sum, group) => sum + group.payload_bytes, 0);
-  return `${stats.replay_groups.length} groups / ${objects} objects / ${formatBytes(bytes)}`;
 }
 
 function testSnapshot(): MoqCastTestSnapshot {
