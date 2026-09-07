@@ -54,6 +54,7 @@ type MediaCodecsState = {
   encodedAudioBytes: number;
   receivedAudioObjects: number;
   receivedAudioBytes: number;
+  decodedFrames: number;
   decodedAudioFrames: number;
   lastAudioConfig?: string;
   lastVideoDebug?: string;
@@ -62,6 +63,7 @@ type MediaCodecsState = {
   audioDecodeErrors: number;
   lastLatencyMs?: number;
   lastReceiveLatencyMs?: number;
+  lastDecodeLatencyMs?: number;
   videoProfile: VideoProfileId;
   useConfiguredVideoSettings: boolean;
   videoProfileSince: number;
