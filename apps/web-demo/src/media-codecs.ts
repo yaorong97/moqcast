@@ -128,6 +128,64 @@ export class MediaCodecsController {
     this.options.requestKeyframe(reason);
   }
 
+  async stop() {
+    const state = this.options.state();
+    try {
+      await state.videoFrameReader?.cancel();
+    } catch {
+      // Reader may already be closed by the track processor.
+    }
+    state.videoFrameReader = undefined;
+    state.videoTrackProcessor = undefined;
+
+    try {
+      await state.audioDataReader?.cancel();
+    } catch {
+      // Reader may already be closed by the track processor.
+    }
+    state.audioDataReader = undefined;
+    state.audioTrackProcessor = undefined;
+
+    try {
+      await state.videoEncoder?.flush();
+    } catch {
+      // Realtime encoders often reject flush while being closed.
+    }
+    try {
+      state.videoEncoder?.close();
+    } catch {
+      // Encoder may already be closed.
+    }
+    state.videoEncoder = undefined;
+
+    try {
+      await state.audioEncoder?.flush();
+    } catch {
+      // Realtime encoders often reject flush while being closed.
+    }
+    try {
+      state.audioEncoder?.close();
+    } catch {
+      // Encoder may already be closed.
+    }
+    state.audioEncoder = undefined;
+
+    try {
+      state.videoDecoder?.close();
+    } catch {
+      // Decoder may already be closed.
+    }
+    state.videoDecoder = undefined;
+
+    try {
+      state.audioDecoder?.close();
+    } catch {
+      // Decoder may already be closed.
+    }
+    state.audioDecoder = undefined;
+    state.audioDecoderConfig = undefined;
+  }
+
   async startVideoEncoder() {
     const state = this.options.state();
     const videoTrack = state.localStream?.getVideoTracks()[0];

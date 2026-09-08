@@ -4,7 +4,6 @@ import {
   MoqCastBrowserClient,
   browserConnectionInfo,
   isPublishSource,
-  readWebTransportStats,
   trimTrailingSlash,
   type EncodedObjectHeader,
   type CongestionPolicy,
@@ -176,7 +175,6 @@ const mediaTransport = new MediaTransportController({
   state: () => state,
   writeTimeoutMs: () => congestionPolicy().severe_write_p95_ms,
   decodeMediaObject: (object, receivedAtMs) => mediaCodecs.decodeMediaObject(object, receivedAtMs),
-  updateMediaTransportStats,
   render,
   scheduleMetricsRender,
   log,
@@ -230,40 +228,6 @@ async function probeSignalingHealth() {
     };
   }
   scheduleMetricsRender();
-}
-
-function updateMediaTransportStats(transport?: WebTransport) {
-  if (!transport) {
-    state.mediaTransportStats = undefined;
-    return;
-  }
-  void readWebTransportStats(transport)?.then((snapshot) => {
-    if (state.mediaTransport === transport) {
-      const previousPacketsSent = state.mediaTransportStats?.packetsSent;
-      const previousPacketsLost = state.mediaTransportStats?.packetsLost;
-      if (snapshot && snapshot.packetsSent !== undefined && previousPacketsSent !== undefined) {
-        const sentDelta = Math.max(0, snapshot.packetsSent - previousPacketsSent);
-        const lostDelta = previousPacketsLost === undefined || snapshot.packetsLost === undefined
-          ? undefined
-          : Math.max(0, snapshot.packetsLost - previousPacketsLost);
-        snapshot.packetsSentDelta = sentDelta;
-        snapshot.packetsLostDelta = lostDelta;
-      } else if (snapshot) {
-        // Packet counters are cumulative; establish a baseline before using loss.
-        snapshot.packetsSentDelta = 0;
-        snapshot.packetsLostDelta = 0;
-      }
-      const previousPtoCount = state.mediaTransportStats?.ptoCount;
-      if (snapshot && snapshot.ptoCount !== undefined && previousPtoCount !== undefined) {
-        snapshot.ptoCountDelta = Math.max(0, snapshot.ptoCount - previousPtoCount);
-      } else if (snapshot && snapshot.ptoCount !== undefined) {
-        // PTO is cumulative in browser stats; do not treat the baseline as a new event.
-        snapshot.ptoCountDelta = 0;
-      }
-      state.mediaTransportStats = snapshot;
-      scheduleMetricsRender();
-    }
-  });
 }
 
 function currentVideoProfile() {
@@ -426,60 +390,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
     await new Promise((resolve) => window.setTimeout(resolve, 10));
   }
 
-  try {
-    await state.videoFrameReader?.cancel();
-  } catch {
-    // Reader may already be closed by the track processor.
-  }
-  state.videoFrameReader = undefined;
-  state.videoTrackProcessor = undefined;
-
-  try {
-    await state.audioDataReader?.cancel();
-  } catch {
-    // Reader may already be closed by the track processor.
-  }
-  state.audioDataReader = undefined;
-  state.audioTrackProcessor = undefined;
-
-  try {
-    await state.videoEncoder?.flush();
-  } catch {
-    // Realtime encoders often reject flush while being closed.
-  }
-  try {
-    state.videoEncoder?.close();
-  } catch {
-    // Encoder may already be closed.
-  }
-  state.videoEncoder = undefined;
-
-  try {
-    await state.audioEncoder?.flush();
-  } catch {
-    // Realtime encoders often reject flush while being closed.
-  }
-  try {
-    state.audioEncoder?.close();
-  } catch {
-    // Encoder may already be closed.
-  }
-  state.audioEncoder = undefined;
-
-  try {
-    state.videoDecoder?.close();
-  } catch {
-    // Decoder may already be closed.
-  }
-  state.videoDecoder = undefined;
-
-  try {
-    state.audioDecoder?.close();
-  } catch {
-    // Decoder may already be closed.
-  }
-  state.audioDecoder = undefined;
-  state.audioDecoderConfig = undefined;
+  await mediaCodecs.stop();
   await audioPlayback.stop(stopTracks);
 
   await state.publisher?.close();
@@ -837,7 +748,7 @@ void fetchRelayStats();
 window.setInterval(() => {
   void probeSignalingHealth();
   void fetchRelayStats();
-  updateMediaTransportStats(state.mediaTransport);
+  mediaTransport.updateStats();
   qoeTelemetry.maybeSendQoeReport();
   qoeTelemetry.maybeSendPublisherTelemetry();
   qoeTelemetry.maybeLogCongestionSummary();

@@ -1,10 +1,12 @@
 import {
   latencySinceCaptureMs,
+  readWebTransportStats,
   type BrowserPublisher,
   type BrowserSubscriber,
   type DecodedMoqtObject,
   type MoqCastBrowserSession,
   type SessionResponse,
+  type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
 import type { VideoDeltaTransportMode } from "./app-config";
 import type { ClientState } from "./demo-state";
@@ -17,7 +19,7 @@ type MediaTransportState = {
   publisher?: BrowserPublisher;
   subscriber?: BrowserSubscriber;
   mediaTransport?: WebTransport;
-  mediaTransportStats?: unknown;
+  mediaTransportStats?: WebTransportStatsSnapshot;
   subscriberReconnectTimer?: number;
   subscriberTransportGeneration: number;
   selectedTrack: string;
@@ -35,7 +37,6 @@ type MediaTransportControllerOptions = {
   state: () => MediaTransportState;
   writeTimeoutMs: () => number;
   decodeMediaObject: (object: DecodedMoqtObject, receivedAtMs: number) => void;
-  updateMediaTransportStats: (transport?: WebTransport) => void;
   render: () => void;
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
@@ -44,6 +45,42 @@ type MediaTransportControllerOptions = {
 
 export class MediaTransportController {
   constructor(private readonly options: MediaTransportControllerOptions) {}
+
+  updateStats() {
+    const state = this.options.state();
+    const transport = state.mediaTransport;
+    if (!transport) {
+      state.mediaTransportStats = undefined;
+      return;
+    }
+    void readWebTransportStats(transport)?.then((snapshot) => {
+      if (this.options.state().mediaTransport !== transport) {
+        return;
+      }
+      const currentState = this.options.state();
+      const previousPacketsSent = currentState.mediaTransportStats?.packetsSent;
+      const previousPacketsLost = currentState.mediaTransportStats?.packetsLost;
+      if (snapshot && snapshot.packetsSent !== undefined && previousPacketsSent !== undefined) {
+        snapshot.packetsSentDelta = Math.max(0, snapshot.packetsSent - previousPacketsSent);
+        snapshot.packetsLostDelta = previousPacketsLost === undefined || snapshot.packetsLost === undefined
+          ? undefined
+          : Math.max(0, snapshot.packetsLost - previousPacketsLost);
+      } else if (snapshot) {
+        // Packet counters are cumulative; establish a baseline before using loss.
+        snapshot.packetsSentDelta = 0;
+        snapshot.packetsLostDelta = 0;
+      }
+      const previousPtoCount = currentState.mediaTransportStats?.ptoCount;
+      if (snapshot && snapshot.ptoCount !== undefined && previousPtoCount !== undefined) {
+        snapshot.ptoCountDelta = Math.max(0, snapshot.ptoCount - previousPtoCount);
+      } else if (snapshot && snapshot.ptoCount !== undefined) {
+        // PTO is cumulative in browser stats; do not treat the baseline as a new event.
+        snapshot.ptoCountDelta = 0;
+      }
+      currentState.mediaTransportStats = snapshot;
+      this.options.scheduleMetricsRender();
+    });
+  }
 
   async connectPublisherTransport() {
     const state = this.options.state();
@@ -73,7 +110,7 @@ export class MediaTransportController {
         }
       },
     });
-    this.options.updateMediaTransportStats(transport);
+    this.updateStats();
     this.options.log("WebTransport 已连接，等待每条 track 的 MOQT PUBLISH。");
 
     transport.closed
@@ -126,7 +163,7 @@ export class MediaTransportController {
       return;
     }
     this.options.log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${subscribedAlias}）。`);
-    this.options.updateMediaTransportStats(transport);
+    this.updateStats();
 
     void state.subscriber.fetchJoining(subscribeRequestId).catch((error) => {
       if (generation === state.subscriberTransportGeneration) {
