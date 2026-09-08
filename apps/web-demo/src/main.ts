@@ -3,13 +3,9 @@ import {
   BrowserPublisher,
   BrowserSubscriber,
   DEFAULT_CONGESTION_POLICY,
-  type DecodedMoqtObject,
-  ENCODED_FRAME_OBJECT_FORMAT,
   MoqCastBrowserClient,
-  MOQ_DRAFT_VERSION,
   browserConnectionInfo,
   isPublishSource,
-  latencySinceCaptureMs,
   readWebTransportStats,
   trimTrailingSlash,
   type EncodedObjectHeader,
@@ -20,18 +16,12 @@ import {
   type PublishSource,
   type RelayStatsResponse,
   type SessionResponse,
-  type SignalingEvent,
   type TrackCatalogEntry,
   type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
 import { AudioPlayback, type AudioJitterStats } from "./audio-playback";
 import {
-  AUDIO_CHANNELS,
-  AUDIO_CODEC,
-  AUDIO_SAMPLE_RATE,
   CLIENT_CONFIG_STORAGE_KEY,
-  advertisedVideoProfiles,
-  connectionNamespace,
   configuredVideoProfile,
   defaultVideoProfileId,
   isVideoDeltaTransportMode,
@@ -48,6 +38,7 @@ import { DemoRenderer } from "./demo-render";
 import type { ClientState } from "./demo-state";
 import { MediaCaptureController } from "./media-capture";
 import { MediaCodecsController, type AudioCodecConfig } from "./media-codecs";
+import { MediaTransportController } from "./media-transport-controller";
 import {
   calculateDerivedMetrics,
   makeMetricsSample,
@@ -62,15 +53,14 @@ import {
   type PendingMediaSend,
 } from "./publisher-send-controller";
 import { QoeTelemetryController } from "./qoe-telemetry";
-import { SignalingChannel } from "./signaling-channel";
+import { SessionSignalingController } from "./session-signaling-controller";
+import type { SignalingChannel } from "./signaling-channel";
 import {
   installTestBridge,
   type MoqCastTestSnapshot,
   type PaintLatencySample,
 } from "./test-bridge";
 import { VideoRenderer } from "./video-renderer";
-
-type MoqCastSignalingEvent = SignalingEvent<CongestionState>;
 
 type NetworkProbeSnapshot = {
   at: number;
@@ -395,13 +385,16 @@ const mediaCapture = new MediaCaptureController({
   stopMediaPipeline,
 });
 
+let sessionSignaling: SessionSignalingController;
+let qoeTelemetry: QoeTelemetryController;
+
 const mediaCodecs = new MediaCodecsController({
   state: () => state,
   currentVideoProfile,
   configuredVideoProfileId: () => connectionConfig.videoProfile,
   sendObject,
   recordDrop,
-  requestKeyframe,
+  requestKeyframe: (reason) => sessionSignaling.requestKeyframe(reason),
   promoteCongestionImmediately,
   setDecodedVideoFrame: (frame, timing) => videoRenderer.setFrame(frame, timing),
   playDecodedAudio: (audioData) => audioPlayback.playDecodedAudio(audioData),
@@ -416,9 +409,24 @@ const mediaCodecs = new MediaCodecsController({
   videoDecoderQueueDropThresholds: VIDEO_DECODER_QUEUE_DROP_THRESHOLDS,
 });
 
-const qoeTelemetry = new QoeTelemetryController({
+sessionSignaling = new SessionSignalingController({
   state: () => state,
-  sendSignalingEvent,
+  browserClient: () => browserClient,
+  config: () => connectionConfig,
+  currentVideoProfile,
+  applyServerVideoProfilePolicy,
+  onQoeReport: (event) => qoeTelemetry.handleQoeReport(event),
+  onAdaptationRequest: (event) => qoeTelemetry.handleAdaptationRequest(event),
+  render,
+  scheduleMetricsRender,
+  log,
+  keyframeRequestHoldMs: KEYFRAME_REQUEST_HOLD_MS,
+  keyframeRequestMinIntervalMs: KEYFRAME_REQUEST_MIN_INTERVAL_MS,
+});
+
+qoeTelemetry = new QoeTelemetryController({
+  state: () => state,
+  sendSignalingEvent: (event) => sessionSignaling.sendSignalingEvent(event),
   updateDerivedMetrics,
   scheduleMetricsRender,
   desiredProfileForCongestion,
@@ -429,6 +437,17 @@ const qoeTelemetry = new QoeTelemetryController({
   qoeReportIntervalMs: QOE_REPORT_INTERVAL_MS,
   adaptationMinIntervalMs: QOE_ADAPTATION_MIN_INTERVAL_MS,
   publisherTelemetryIntervalMs: 10_000,
+});
+
+const mediaTransport = new MediaTransportController({
+  state: () => state,
+  writeTimeoutMs: () => congestionPolicy().severe_write_p95_ms,
+  decodeMediaObject: (object, receivedAtMs) => mediaCodecs.decodeMediaObject(object, receivedAtMs),
+  updateMediaTransportStats,
+  render,
+  scheduleMetricsRender,
+  log,
+  subscriberReconnectDelayMs: 1_000,
 });
 
 const demoRenderer = new DemoRenderer({
@@ -560,10 +579,6 @@ function applyServerVideoProfilePolicy() {
   log(`服务端 profile 策略限制为 ${fallback.label} 或更低，已应用该上限。`);
 }
 
-function selectedTrackEntry() {
-  return state.availableTracks.find((track) => track.track === state.selectedTrack);
-}
-
 function log(message: string) {
   state.logs.unshift(`[${new Date().toLocaleTimeString()}] ${message}`);
   state.logs = state.logs.slice(0, 80);
@@ -662,10 +677,6 @@ async function fetchRelayStats() {
   updateRelayStats();
 }
 
-function currentUserId() {
-  return connectionConfig.userId;
-}
-
 async function startPreview() {
   await mediaCapture.startPreview();
 }
@@ -674,469 +685,10 @@ function releaseLocalStream() {
   mediaCapture.releaseLocalStream();
 }
 
-async function createSession(role: "publisher" | "subscriber") {
-  state.clientState = "signaling";
-  render();
-  const videoProfile = currentVideoProfile();
-  const selectedTrack = role === "subscriber" ? selectedTrackEntry() : undefined;
-
-  const browserSession = await browserClient.openSession({
-    role,
-    ...connectionNamespace(connectionConfig),
-    user_id: currentUserId(),
-    // A subscriber may create its session before the signaling room snapshot
-    // arrives. Keep the explicitly configured publisher as the fallback so
-    // automated clients and fast joins do not accidentally target themselves.
-    target_publisher_id:
-      role === "subscriber"
-        ? selectedTrack?.namespace.publisher_id ?? connectionConfig.targetPublisherId
-        : undefined,
-    capabilities: {
-      transports: ["webtransport"],
-      moq_draft: MOQ_DRAFT_VERSION,
-      object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
-      media_protocols: ["moqt"],
-      video_codecs: advertisedVideoProfiles(connectionConfig, state.videoProfile).map((profile) => ({
-        codec: VIDEO_CODEC,
-        width: profile.width,
-        height: profile.height,
-        fps: profile.fps,
-        bitrate_bps: profile.bitrateBps,
-      })),
-      audio_codecs: [
-        {
-          codec: AUDIO_CODEC,
-          sample_rate: AUDIO_SAMPLE_RATE,
-          channels: AUDIO_CHANNELS,
-        },
-      ],
-      tracks:
-        role === "publisher"
-          ? ["camera/main/video", "microphone/main/audio"]
-          : [],
-    },
-  });
-  state.browserSession = browserSession;
-  state.session = browserSession.session;
-  const negotiatedMediaProtocol =
-    state.session.selected.media_protocol ??
-    (state.session.selected as { mediaProtocol?: string }).mediaProtocol ??
-    "moqt";
-  if (negotiatedMediaProtocol !== "moqt") {
-    throw new Error(
-      `服务端协商了 ${negotiatedMediaProtocol}，但当前 Web 播放器只实现 MOQT。`,
-    );
-  }
-  if (state.session.selected.media_protocol === undefined) {
-    state.session.selected.media_protocol = "moqt";
-  }
-  state.sessionRole = role;
-  if (role === "publisher") {
-    applyServerVideoProfilePolicy();
-  }
-  log(
-    `信令 session 创建成功：${state.session.session_id}，媒体端点 ${state.session.endpoint}`,
-  );
-
-  connectSignalingSocket();
-  return state.session;
-}
-
-function connectSignalingSocket() {
-  state.signaling?.close();
-  if (!state.session) {
-    return;
-  }
-  const signaling = new SignalingChannel<CongestionState>();
-  state.signaling = signaling;
-  signaling.connect(state.session, (session) => browserClient.connectSignalingSocket(session), {
-    onOpen: () => {
-      log("WebSocket 信令已连接。");
-      if (state.sessionRole === "publisher") {
-        announcePublishedTracks();
-      } else if (state.sessionRole === "subscriber") {
-        requestKeyframe("subscriber_join");
-      }
-    },
-    onEvent: (event, raw) => {
-      log(`信令事件：${raw}`);
-      handleSignalingEvent(event);
-    },
-    onClose: () => log("WebSocket 信令已关闭。"),
-    onError: () => log("WebSocket 信令出错。"),
-  });
-}
-
-async function closeSignalingSession() {
-  const session = state.session;
-  if (!session) {
-    return;
-  }
-  try {
-    const response = state.browserSession
-      ? await state.browserSession.close()
-      : await browserClient.closeSession(session);
-    if (response && !response.ok && response.status !== 404) {
-      log(`信令 session 关闭失败：${response.status}`);
-    }
-  } catch (error) {
-    log(`信令 session 关闭请求失败：${String(error)}`);
-  } finally {
-    state.session = undefined;
-    state.browserSession = undefined;
-    state.sessionRole = undefined;
-  }
-}
-
-function sendSignalingEvent(event: unknown) {
-  return state.signaling?.send(event) ?? false;
-}
-
-function maybeSendPublisherTelemetry() {
-  qoeTelemetry.maybeSendPublisherTelemetry();
-}
-
-function announcePublishedTracks() {
-  const videoProfile = currentVideoProfile();
-  const tracks: TrackCatalogEntry[] = [
-    {
-      namespace: state.session?.namespace ?? {
-        ...connectionNamespace(connectionConfig),
-        publisher_id: currentUserId(),
-      },
-      track: "camera/main/video",
-      kind: "video",
-      codec: VIDEO_CODEC,
-      width: videoProfile.width,
-      height: videoProfile.height,
-      fps: videoProfile.fps,
-      bitrate_bps: videoProfile.bitrateBps,
-    },
-    {
-      namespace: state.session?.namespace ?? {
-        ...connectionNamespace(connectionConfig),
-        publisher_id: currentUserId(),
-      },
-      track: "microphone/main/audio",
-      kind: "audio",
-      codec: AUDIO_CODEC,
-    },
-  ];
-  for (const track of tracks) {
-    sendSignalingEvent({
-      type: "track.published",
-      track,
-    });
-  }
-  log("已广播发布 track catalog。");
-}
-
-function announceUnpublishedTracks() {
-  if (state.sessionRole !== "publisher" || !state.session) {
-    return;
-  }
-  const namespace = state.session.namespace;
-  const tracks: TrackCatalogEntry[] = [
-    {
-      namespace,
-      track: "camera/main/video",
-      kind: "video",
-      codec: VIDEO_CODEC,
-    },
-    {
-      namespace,
-      track: "microphone/main/audio",
-      kind: "audio",
-      codec: AUDIO_CODEC,
-    },
-  ];
-  for (const track of tracks) {
-    sendSignalingEvent({
-      type: "track.unpublished",
-      track,
-    });
-  }
-  log("已广播取消发布 track catalog。");
-}
-
-function closeSignalingSocket() {
-  const signaling = state.signaling;
-  if (!signaling) {
-    return;
-  }
-  if (state.sessionRole === "publisher" && signaling.isOpen) {
-    announceUnpublishedTracks();
-  }
-  signaling.close();
-  state.signaling = undefined;
-}
-
-function handleSignalingEvent(event: MoqCastSignalingEvent) {
-  if (event.type === "room.snapshot") {
-    state.availableTracks = event.tracks.filter((track) => track.kind === "video");
-    if (state.availableTracks[0]) {
-      state.selectedTrack = state.availableTracks[0].track;
-    }
-    render();
-    return;
-  }
-  if (event.type === "track.published" && event.track.kind === "video") {
-    const exists = state.availableTracks.some((track) => track.track === event.track.track);
-    if (!exists) {
-      state.availableTracks = [...state.availableTracks, event.track];
-    }
-    state.selectedTrack = event.track.track;
-    render();
-    return;
-  }
-  if (event.type === "track.unpublished" && event.track.kind === "video") {
-    state.availableTracks = state.availableTracks.filter(
-      (track) => track.track !== event.track.track,
-    );
-    if (state.selectedTrack === event.track.track) {
-      state.selectedTrack = state.availableTracks[0]?.track ?? "camera/main/video";
-    }
-    render();
-    return;
-  }
-  if (event.type === "session.closed") {
-    log(`信令 session 已关闭：${event.session_id} (${event.role})`);
-    return;
-  }
-  if (event.type === "video.keyframe.request") {
-    if (state.clientState === "publishing") {
-      const now = performance.now();
-      if (state.lastKeyframeRequestAt === undefined || now - state.lastKeyframeRequestAt >= KEYFRAME_REQUEST_HOLD_MS) {
-        state.forceNextKeyframe = true;
-        state.lastKeyframeRequestAt = now;
-      }
-      state.keyframeRequestsReceived += 1;
-      log(`收到关键帧请求：${event.track} (${event.reason})，下一帧将强制关键帧。`);
-      scheduleMetricsRender();
-    }
-    return;
-  }
-  if (event.type === "subscriber.qoe.report") {
-    handleQoeReport(event);
-    return;
-  }
-  if (event.type === "publisher.adaptation.request") {
-    handleAdaptationRequest(event);
-  }
-}
-
-function consumeDecodedMediaObject(
-  header: DecodedMoqtObject,
-  consumed: number,
-  receivedAtMs: number,
-) {
-  state.receivedObjects += 1;
-  state.receivedBytes += consumed;
-  state.lastReceivedTrack = state.selectedTrack;
-  state.lastLatencyMs = latencySinceCaptureMs(header.captureTimestampUs, receivedAtMs);
-  decodeMediaObject(header, receivedAtMs);
-}
-
-async function connectPublisherTransport() {
-  const session = state.session;
-  if (!session) {
-    throw new Error("missing session");
-  }
-  const endpoint = session.endpoint;
-  if (!endpoint) {
-    throw new Error("missing media endpoint");
-  }
-  state.mediaTransport?.close();
-  const browserSession = state.browserSession;
-  if (!browserSession) throw new Error("missing browser session");
-  const media = await browserSession.connectMedia("publisher");
-  const transport = media.transport;
-  state.mediaTransport = transport;
-  state.publisher = await browserSession.openPublisher({
-    videoDeltaTransportMode: state.videoDeltaTransportMode,
-    writeTimeoutMs: congestionPolicy().severe_write_p95_ms,
-    onSend: (result) => {
-      if (result.transport === "datagram") {
-        state.datagramPreferredObjects += 1;
-      } else if (result.fallbackToStream) {
-        state.datagramFallbackObjects += 1;
-      } else {
-        state.streamSentObjects += 1;
-      }
-    },
-  });
-  updateMediaTransportStats(transport);
-  log("WebTransport 已连接，等待每条 track 的 MOQT PUBLISH。");
-
-  transport.closed
-    .then(() => handleTransportClosed(transport, "WebTransport 已关闭。"))
-    .catch((error) => handleTransportClosed(transport, `WebTransport 异常关闭：${String(error)}`));
-}
-
-async function connectSubscriberTransport() {
-  const session = state.session;
-  if (!session) {
-    throw new Error("missing session");
-  }
-  const endpoint = session.endpoint;
-  if (!endpoint) {
-    throw new Error("missing media endpoint");
-  }
-  const generation = ++state.subscriberTransportGeneration;
-  state.mediaTransport?.close();
-  const browserSession = state.browserSession;
-  if (!browserSession) throw new Error("missing browser session");
-  const media = await browserSession.connectMedia("subscriber");
-  const transport = media.transport;
-  state.mediaTransport = transport;
-  if (generation !== state.subscriberTransportGeneration) {
-    transport.close();
-    return;
-  }
-  state.subscriber = await browserSession.openSubscriber({
-    onObject: (object) => {
-      if (generation !== state.subscriberTransportGeneration) return;
-      const receivedAtMs = performance.now() + performance.timeOrigin;
-      consumeDecodedMediaObject(object, object.payloadLen, receivedAtMs);
-      scheduleMetricsRender();
-    },
-    onError: (error) => {
-      if (generation === state.subscriberTransportGeneration) {
-        log(`观看接收循环退出：${String(error)}`);
-        scheduleSubscriberReconnect();
-      }
-    },
-  });
-  const subscribedAlias = await state.subscriber.subscribeTrack(state.selectedTrack);
-  const subscribeRequestId = state.subscriber.subscribeRequestId;
-  if (generation !== state.subscriberTransportGeneration) {
-    transport.close();
-    return;
-  }
-  log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${subscribedAlias}）。`);
-  updateMediaTransportStats(transport);
-
-  void state.subscriber.fetchJoining(subscribeRequestId).catch((error) => {
-    if (generation === state.subscriberTransportGeneration) {
-      // A just-created live track can legitimately have no cached group yet.
-      // Its SUBSCRIBE remains valid and will receive the first new keyframe.
-      log(`首帧 joining FETCH 未命中：${String(error)}`);
-    }
-  });
-  transport.closed
-    .then(() => handleTransportClosed(transport, "观看 WebTransport 已关闭。"))
-    .catch((error) =>
-      handleTransportClosed(transport, `观看 WebTransport 异常关闭：${String(error)}`),
-    );
-}
-
-function scheduleSubscriberReconnect() {
-  if (state.sessionRole !== "subscriber") {
-    return;
-  }
-  if (state.clientState !== "subscribing" && state.clientState !== "connecting_media") {
-    return;
-  }
-  if (state.subscriberReconnectTimer !== undefined) {
-    return;
-  }
-  state.clientState = "reconnecting";
-  render();
-  state.subscriberReconnectTimer = window.setTimeout(() => {
-    state.subscriberReconnectTimer = undefined;
-    if (state.sessionRole !== "subscriber") {
-      return;
-    }
-    if (state.clientState !== "reconnecting") {
-      return;
-    }
-    state.clientState = "connecting_media";
-    render();
-    void connectSubscriberTransport().then(() => {
-      if (state.clientState === "connecting_media") {
-        state.clientState = "subscribing";
-        render();
-      }
-    }).catch((error) => {
-      log(`观看重连失败：${String(error)}`);
-      scheduleSubscriberReconnect();
-    });
-  }, 1000);
-}
-
-function handleTransportClosed(transport: WebTransport, message: string) {
-  log(message);
-  if (state.mediaTransport !== transport) {
-    return;
-  }
-  state.mediaTransport = undefined;
-  state.mediaTransportStats = undefined;
-  if (state.clientState === "reconnecting") {
-    return;
-  }
-  if (state.clientState === "publishing" || state.clientState === "subscribing") {
-    state.clientState = "closed";
-    render();
-  }
-}
-
-function decodeMediaObject(object: DecodedMoqtObject, receivedAtMs: number) {
-  mediaCodecs.decodeMediaObject(object, receivedAtMs);
-}
-
-function resetVideoDecoderForKeyframe(reason: string) {
-  mediaCodecs.resetVideoDecoderForKeyframe(reason);
-}
-
-function requestKeyframe(reason: string) {
-  if (state.sessionRole !== "subscriber") {
-    return;
-  }
-  if (!state.signaling?.isOpen) {
-    return;
-  }
-  const now = performance.now();
-  if (state.lastKeyframeRequestAt && now - state.lastKeyframeRequestAt < KEYFRAME_REQUEST_MIN_INTERVAL_MS) {
-    return;
-  }
-  state.lastKeyframeRequestAt = now;
-  state.keyframeRequestsSent += 1;
-  const track = selectedTrackEntry();
-  if (
-    !sendSignalingEvent({
-      type: "video.keyframe.request",
-      track: state.selectedTrack,
-      publisher_id: track?.namespace.publisher_id,
-      reason,
-      requested_by: state.session?.session_id,
-    })
-  ) {
-    return;
-  }
-  log(`已请求发布端发送关键帧：${state.selectedTrack} (${reason})`);
-  scheduleMetricsRender();
-}
-
-function maybeSendQoeReport() {
-  qoeTelemetry.maybeSendQoeReport();
-}
-
-function handleQoeReport(event: Extract<MoqCastSignalingEvent, { type: "subscriber.qoe.report" }>) {
-  qoeTelemetry.handleQoeReport(event);
-}
-
-function handleAdaptationRequest(event: Extract<MoqCastSignalingEvent, { type: "publisher.adaptation.request" }>) {
-  qoeTelemetry.handleAdaptationRequest(event);
-}
-
-function maybeLogCongestionSummary() {
-  qoeTelemetry.maybeLogCongestionSummary();
-}
-
 async function stopMediaPipeline(stopTracks: boolean) {
   state.clientState = "closed";
-  closeSignalingSocket();
-  await closeSignalingSession();
+  sessionSignaling.closeSignalingSocket();
+  await sessionSignaling.closeSignalingSession();
   while (state.mediaSendDrainActive) {
     await new Promise((resolve) => window.setTimeout(resolve, 10));
   }
@@ -1204,7 +756,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
   state.mediaTransport?.close({ closeCode: 0, reason: "client stop" });
   state.mediaTransport = undefined;
 
-  closeSignalingSocket();
+  sessionSignaling.closeSignalingSocket();
 
   if (stopTracks) {
     releaseLocalStream();
@@ -1269,7 +821,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
 function closeMediaPipelineOnPageExit() {
   try {
     state.clientState = "closed";
-    closeSignalingSocket();
+    sessionSignaling.closeSignalingSocket();
     state.mediaSendQueue = [];
     state.dropVideoDeltasUntilKeyframe = false;
     state.publisher?.close().catch(() => undefined);
@@ -1360,9 +912,9 @@ async function publish() {
       await startPreview();
     }
 
-    await createSession("publisher");
+    await sessionSignaling.createSession("publisher");
     state.clientState = "connecting_media";
-    await connectPublisherTransport();
+    await mediaTransport.connectPublisherTransport();
     state.clientState = "publishing";
     state.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
     state.datagramPreferredObjects = 0;
@@ -1388,12 +940,12 @@ async function subscribe() {
     }
     resetReceiveMetrics();
     await audioPlayback.unlockAudioOutput();
-    await createSession("subscriber");
+    await sessionSignaling.createSession("subscriber");
     state.clientState = "connecting_media";
     state.subscribeStartedAt = performance.now();
     state.firstFrameMs = undefined;
     state.waitingForKeyframe = true;
-    await connectSubscriberTransport();
+    await mediaTransport.connectSubscriberTransport();
     state.clientState = "subscribing";
     log("开始通过 WebTransport 接收 Relay 下发的 MoqCast object。");
     render();
@@ -1553,9 +1105,9 @@ window.setInterval(() => {
   void probeSignalingHealth();
   void fetchRelayStats();
   updateMediaTransportStats(state.mediaTransport);
-  maybeSendQoeReport();
-  maybeSendPublisherTelemetry();
-  maybeLogCongestionSummary();
+  qoeTelemetry.maybeSendQoeReport();
+  qoeTelemetry.maybeSendPublisherTelemetry();
+  qoeTelemetry.maybeLogCongestionSummary();
   updateMetrics();
 }, 1000);
 window.addEventListener("pagehide", closeMediaPipelineOnPageExit);
