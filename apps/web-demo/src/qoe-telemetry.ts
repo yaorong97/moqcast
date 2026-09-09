@@ -8,11 +8,11 @@ import {
   type TrackCatalogEntry,
   type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
-import { formatBytes } from "./demo-format";
-import type { ClientState } from "./demo-state";
+import { formatBytes } from "./display-format";
+import type { ClientState } from "./client-state";
 import type { DerivedMetrics } from "./metrics";
 import type { CongestionState, DropReason } from "./publisher-send-controller";
-import { videoProfileIndex, VIDEO_PROFILES, type VideoDeltaTransportMode, type VideoProfile, type VideoProfileId } from "./app-config";
+import { videoProfileIndex, VIDEO_PROFILES, type VideoDeltaTransportMode, type VideoProfile, type VideoProfileId } from "./video-profiles";
 
 type QoeTelemetryState = {
   clientState: ClientState;

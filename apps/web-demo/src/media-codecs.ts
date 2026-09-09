@@ -18,8 +18,8 @@ import {
   type VideoDeltaTransportMode,
   type VideoProfile,
   type VideoProfileId,
-} from "./app-config";
-import type { ClientState } from "./demo-state";
+} from "./video-profiles";
+import type { ClientState } from "./client-state";
 import type { DropReason } from "./publisher-send-controller";
 import type { RemoteFrameTiming } from "./video-renderer";
 

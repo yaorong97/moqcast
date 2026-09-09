@@ -1,4 +1,5 @@
-import type { ConnectionConfig, VideoProfileId } from "./app-config";
+import type { ConnectionConfig } from "./client-config";
+import type { VideoProfileId } from "./video-profiles";
 
 export type MoqCastTestClientState =
   | "idle"

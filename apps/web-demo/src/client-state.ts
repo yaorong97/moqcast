@@ -10,7 +10,8 @@ import type {
   WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
 import type { AudioJitterStats } from "./audio-playback";
-import type { ConnectionConfig, VideoDeltaTransportMode, VideoProfileId } from "./app-config";
+import type { ConnectionConfig } from "./client-config";
+import type { VideoDeltaTransportMode, VideoProfileId } from "./video-profiles";
 import type { AudioCodecConfig } from "./media-codecs";
 import { makeMetricsSample, type DerivedMetrics, type MetricsSample } from "./metrics";
 import type { CongestionState, DropReason, PendingMediaSend } from "./publisher-send-controller";
@@ -44,7 +45,7 @@ export type VideoPresentationTiming = {
   decoderQueueSizeAtInput: number;
 };
 
-export type DemoAppState = {
+export type ClientAppState = {
   clientState: ClientState;
   sessionRole?: "publisher" | "subscriber";
   localStream?: MediaStream;
@@ -187,9 +188,9 @@ export type DemoAppState = {
   relayStatsError?: string;
 };
 
-export function createDemoAppState(
+export function createClientAppState(
   config: Pick<ConnectionConfig, "videoProfile" | "videoDeltaTransportMode">,
-): DemoAppState {
+): ClientAppState {
   const now = performance.now();
   return {
     clientState: "idle",

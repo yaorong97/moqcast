@@ -1,5 +1,6 @@
-import type { ConnectionConfig, VideoProfile } from "./app-config";
-import type { ClientState } from "./demo-state";
+import type { ConnectionConfig } from "./client-config";
+import type { VideoProfile } from "./video-profiles";
+import type { ClientState } from "./client-state";
 
 type MediaCaptureState = {
   clientState: ClientState;

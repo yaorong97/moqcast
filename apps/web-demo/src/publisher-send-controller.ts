@@ -14,8 +14,8 @@ import {
   type VideoDeltaTransportMode,
   type VideoProfile,
   type VideoProfileId,
-} from "./app-config";
-import { formatBytes } from "./demo-format";
+} from "./video-profiles";
+import { formatBytes } from "./display-format";
 
 export type CongestionState = "normal" | "guarded" | "congested" | "severe";
 export type CongestionRank = 0 | 1 | 2 | 3;

@@ -13,20 +13,22 @@ import {
 import { AudioPlayback } from "./audio-playback";
 import {
   CLIENT_CONFIG_STORAGE_KEY,
+  loadConnectionConfig,
+  type ConnectionConfig,
+} from "./client-config";
+import {
   configuredVideoProfile,
   defaultVideoProfileId,
   isVideoDeltaTransportMode,
-  loadConnectionConfig,
   videoProfileById,
   VIDEO_CODEC,
   VIDEO_PROFILES,
-  type ConnectionConfig,
   type VideoDeltaTransportMode,
   type VideoProfile,
   type VideoProfileId,
-} from "./app-config";
-import { DemoRenderer } from "./demo-render";
-import { createDemoAppState, type DemoAppState } from "./demo-state";
+} from "./video-profiles";
+import { UiRenderer } from "./ui-renderer";
+import { createClientAppState, type ClientAppState } from "./client-state";
 import { MediaCaptureController } from "./media-capture";
 import { MediaCodecsController } from "./media-codecs";
 import { MediaTransportController } from "./media-transport-controller";
@@ -76,7 +78,7 @@ let browserClient = new MoqCastBrowserClient({
   signalingBaseUrl: connectionConfig.signalingBaseUrl,
   signalingWsUrl: connectionConfig.signalingWsUrl,
 });
-const state: DemoAppState = createDemoAppState(connectionConfig);
+const state: ClientAppState = createClientAppState(connectionConfig);
 
 const audioPlayback = new AudioPlayback({
   state: () => state,
@@ -181,7 +183,7 @@ const mediaTransport = new MediaTransportController({
   subscriberReconnectDelayMs: 1_000,
 });
 
-const demoRenderer = new DemoRenderer({
+const uiRenderer = new UiRenderer({
   state: () => state,
   config: () => connectionConfig,
   currentVideoProfile,
@@ -602,19 +604,19 @@ async function subscribe() {
 }
 
 function render() {
-  demoRenderer.render();
+  uiRenderer.render();
 }
 
 function scheduleMetricsRender() {
-  demoRenderer.scheduleMetricsRender();
+  uiRenderer.scheduleMetricsRender();
 }
 
 function updateMetrics() {
-  demoRenderer.updateMetrics();
+  uiRenderer.updateMetrics();
 }
 
 function updateRelayStats() {
-  demoRenderer.updateRelayStats();
+  uiRenderer.updateRelayStats();
 }
 
 function requiredConfigValue(selector: string, label: string) {

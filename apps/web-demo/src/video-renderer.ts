@@ -1,5 +1,5 @@
 import { latencySinceCaptureMs } from "@moqcast/web-sdk";
-import { VIDEO_HEIGHT, VIDEO_WIDTH, type VideoProfileId } from "./app-config";
+import { VIDEO_HEIGHT, VIDEO_WIDTH, type VideoProfileId } from "./video-profiles";
 import type { PaintLatencySample } from "./test-bridge";
 
 export type RemoteFrameTiming = {

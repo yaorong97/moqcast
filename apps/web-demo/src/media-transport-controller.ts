@@ -8,8 +8,8 @@ import {
   type SessionResponse,
   type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
-import type { VideoDeltaTransportMode } from "./app-config";
-import type { ClientState } from "./demo-state";
+import type { VideoDeltaTransportMode } from "./video-profiles";
+import type { ClientState } from "./client-state";
 
 type MediaTransportState = {
   clientState: ClientState;

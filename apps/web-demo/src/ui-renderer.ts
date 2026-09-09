@@ -6,15 +6,17 @@ import type {
 } from "@moqcast/web-sdk";
 import {
   connectionNamespace,
+  type ConnectionConfig,
+} from "./client-config";
+import {
   VIDEO_CODEC,
   VIDEO_HEIGHT,
   VIDEO_WIDTH,
-  type ConnectionConfig,
   type VideoDeltaTransportMode,
   type VideoProfile,
-} from "./app-config";
-import { escapeHtml, formatBytes, formatMetric, formatOptionalNumber } from "./demo-format";
-import type { ClientState } from "./demo-state";
+} from "./video-profiles";
+import { escapeHtml, formatBytes, formatMetric, formatOptionalNumber } from "./display-format";
+import type { ClientState } from "./client-state";
 import type { DerivedMetrics, MetricsSample } from "./metrics";
 import type { CongestionState, DropReason } from "./publisher-send-controller";
 
@@ -24,7 +26,7 @@ type NetworkProbeSnapshot = {
   browser?: BrowserConnectionInfo;
 };
 
-export type DemoRenderState = {
+export type UiRenderState = {
   clientState: ClientState;
   sessionRole?: "publisher" | "subscriber";
   localStream?: MediaStream;
@@ -103,8 +105,8 @@ export type DemoRenderState = {
   lastReceivedTrack?: string;
 };
 
-type DemoRendererOptions = {
-  state: () => DemoRenderState;
+type UiRendererOptions = {
+  state: () => UiRenderState;
   config: () => ConnectionConfig;
   currentVideoProfile: () => VideoProfile;
   congestionLabel: (value: CongestionState) => string;
@@ -122,11 +124,11 @@ type DemoRendererOptions = {
   isIdleForDeviceRelease: () => boolean;
 };
 
-export class DemoRenderer {
+export class UiRenderer {
   private hasRenderedShell = false;
   private metricsRenderPending = false;
 
-  constructor(private readonly options: DemoRendererOptions) {}
+  constructor(private readonly options: UiRendererOptions) {}
 
   render() {
     const app = document.querySelector<HTMLDivElement>("#app");

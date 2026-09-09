@@ -8,16 +8,18 @@ import {
   type TrackCatalogEntry,
 } from "@moqcast/web-sdk";
 import {
-  advertisedVideoProfiles,
   connectionNamespace,
+  type ConnectionConfig,
+} from "./client-config";
+import {
+  advertisedVideoProfiles,
   AUDIO_CHANNELS,
   AUDIO_CODEC,
   AUDIO_SAMPLE_RATE,
   VIDEO_CODEC,
-  type ConnectionConfig,
   type VideoProfile,
-} from "./app-config";
-import type { ClientState } from "./demo-state";
+} from "./video-profiles";
+import type { ClientState } from "./client-state";
 import type { CongestionState } from "./publisher-send-controller";
 import { SignalingChannel } from "./signaling-channel";
 

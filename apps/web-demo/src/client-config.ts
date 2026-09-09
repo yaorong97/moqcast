@@ -5,18 +5,16 @@ import {
   trimTrailingSlash,
   type PublishSource,
 } from "@moqcast/web-sdk";
-
-export type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
-export type VideoDeltaTransportMode = "stream_first" | "datagram_first";
-
-export type VideoProfile = {
-  id: VideoProfileId;
-  label: string;
-  width: number;
-  height: number;
-  fps: number;
-  bitrateBps: number;
-};
+import {
+  defaultVideoProfileId,
+  isPublicDeployment,
+  isVideoDeltaTransportMode,
+  VIDEO_HEIGHT,
+  VIDEO_PROFILES,
+  VIDEO_WIDTH,
+  type VideoDeltaTransportMode,
+  type VideoProfileId,
+} from "./video-profiles";
 
 export type ConnectionConfig = {
   signalingBaseUrl: string;
@@ -35,84 +33,10 @@ export type ConnectionConfig = {
   videoBitrateKbps: number;
 };
 
-export const VIDEO_CODEC = "vp8";
-export const VIDEO_WIDTH = 1280;
-export const VIDEO_HEIGHT = 720;
-export const AUDIO_CODEC = "opus";
-export const AUDIO_SAMPLE_RATE = 48000;
-export const AUDIO_CHANNELS = 2;
 export const CLIENT_CONFIG_STORAGE_KEY = "moqcast.web.client-config";
-
-const LOCAL_DEFAULT_VIDEO_PROFILE: VideoProfileId = "p720_mid";
-const PUBLIC_DEFAULT_VIDEO_PROFILE: VideoProfileId = "p720_low";
-
-export const VIDEO_PROFILES: VideoProfile[] = [
-  { id: "p720_high", label: "720p30 1.2Mbps", width: VIDEO_WIDTH, height: VIDEO_HEIGHT, fps: 30, bitrateBps: 1_200_000 },
-  { id: "p720_mid", label: "720p30 1.0Mbps", width: VIDEO_WIDTH, height: VIDEO_HEIGHT, fps: 30, bitrateBps: 1_000_000 },
-  { id: "p720_low", label: "720p24 700kbps", width: VIDEO_WIDTH, height: VIDEO_HEIGHT, fps: 24, bitrateBps: 700_000 },
-  { id: "p720_floor", label: "720p15 400kbps", width: VIDEO_WIDTH, height: VIDEO_HEIGHT, fps: 15, bitrateBps: 400_000 },
-];
-
-export function isPublicDeployment() {
-  const host = window.location.hostname.toLowerCase();
-  return window.location.protocol === "https:" && host !== "localhost" && host !== "127.0.0.1" && host !== "";
-}
-
-export function defaultVideoProfileId() {
-  return isPublicDeployment() ? PUBLIC_DEFAULT_VIDEO_PROFILE : LOCAL_DEFAULT_VIDEO_PROFILE;
-}
-
-export function isVideoDeltaTransportMode(value: unknown): value is VideoDeltaTransportMode {
-  return value === "stream_first" || value === "datagram_first";
-}
 
 export function connectionNamespace(config: ConnectionConfig) {
   return { tenant_id: config.tenantId, room_id: config.roomId };
-}
-
-export function configuredVideoProfile(config: ConnectionConfig, id: VideoProfileId = config.videoProfile): VideoProfile {
-  const { videoWidth: width, videoHeight: height, videoFps: fps, videoBitrateKbps } = config;
-  return {
-    id,
-    label: `${width}×${height} ${fps}fps ${(videoBitrateKbps / 1000).toFixed(videoBitrateKbps % 1000 === 0 ? 0 : 1)}Mbps`,
-    width,
-    height,
-    fps,
-    bitrateBps: videoBitrateKbps * 1_000,
-  };
-}
-
-export function advertisedVideoProfiles(config: ConnectionConfig, id: VideoProfileId = config.videoProfile) {
-  const profiles = [...VIDEO_PROFILES, configuredVideoProfile(config, id)];
-  return profiles.filter(
-    (profile, index) =>
-      profiles.findIndex(
-        (candidate) =>
-          candidate.width === profile.width &&
-          candidate.height === profile.height &&
-          candidate.fps === profile.fps &&
-          candidate.bitrateBps === profile.bitrateBps,
-      ) === index,
-  );
-}
-
-export function videoProfileById(id: VideoProfileId) {
-  return VIDEO_PROFILES.find((profile) => profile.id === id) ?? VIDEO_PROFILES[1];
-}
-
-export function videoProfileIndex(id: VideoProfileId) {
-  return VIDEO_PROFILES.findIndex((profile) => profile.id === id);
-}
-
-export function videoEncoderConfig(profile: VideoProfile): VideoEncoderConfig {
-  return {
-    codec: VIDEO_CODEC,
-    width: profile.width,
-    height: profile.height,
-    bitrate: profile.bitrateBps,
-    framerate: profile.fps,
-    latencyMode: "realtime",
-  };
 }
 
 function saneNumber(value: unknown, fallback: number) {
