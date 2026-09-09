@@ -40,6 +40,7 @@ type MediaTransportControllerOptions = {
   render: () => void;
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
+  markPublisherTracksReady: () => void;
   subscriberReconnectDelayMs: number;
 };
 
@@ -110,8 +111,13 @@ export class MediaTransportController {
         }
       },
     });
+    // Do not advertise a track until Relay has accepted its MOQT PUBLISH.
+    // Otherwise subscribers can discover a stream that has no media path.
+    await state.publisher.publishTrack("camera/main/video");
+    await state.publisher.publishTrack("microphone/main/audio");
+    this.options.markPublisherTracksReady();
     this.updateStats();
-    this.options.log("WebTransport 已连接，等待每条 track 的 MOQT PUBLISH。");
+    this.options.log("WebTransport 已连接，Relay 已确认每条 track 的 MOQT PUBLISH。");
 
     transport.closed
       .then(() => this.handleTransportClosed(transport, "WebTransport 已关闭。"))

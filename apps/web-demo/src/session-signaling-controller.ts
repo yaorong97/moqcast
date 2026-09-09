@@ -56,11 +56,16 @@ type SessionSignalingControllerOptions = {
 };
 
 export class SessionSignalingController {
+  private publisherTracksReady = false;
+  private publishedTracksAnnounced = false;
+
   constructor(private readonly options: SessionSignalingControllerOptions) {}
 
   async createSession(role: SessionRole) {
     const state = this.options.state();
     const config = this.options.config();
+    this.publisherTracksReady = false;
+    this.publishedTracksAnnounced = false;
     state.clientState = "signaling";
     this.options.render();
     const selectedTrack = role === "subscriber" ? this.selectedTrackEntry() : undefined;
@@ -217,7 +222,19 @@ export class SessionSignalingController {
     this.options.scheduleMetricsRender();
   }
 
+  markPublisherTracksReady() {
+    this.publisherTracksReady = true;
+    this.announcePublishedTracks();
+  }
+
   private announcePublishedTracks() {
+    if (
+      !this.publisherTracksReady ||
+      this.publishedTracksAnnounced ||
+      !this.options.state().signaling?.isOpen
+    ) {
+      return;
+    }
     const state = this.options.state();
     const config = this.options.config();
     const videoProfile = this.options.currentVideoProfile();
@@ -244,8 +261,11 @@ export class SessionSignalingController {
       },
     ];
     for (const track of tracks) {
-      this.sendSignalingEvent({ type: "track.published", track });
+      if (!this.sendSignalingEvent({ type: "track.published", track })) {
+        return;
+      }
     }
+    this.publishedTracksAnnounced = true;
     this.options.log("已广播发布 track catalog。");
   }
 

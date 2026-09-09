@@ -180,6 +180,7 @@ const mediaTransport = new MediaTransportController({
   render,
   scheduleMetricsRender,
   log,
+  markPublisherTracksReady: () => sessionSignaling.markPublisherTracksReady(),
   subscriberReconnectDelayMs: 1_000,
 });
 

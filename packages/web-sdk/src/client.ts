@@ -801,6 +801,8 @@ export class BrowserSubscriber {
 export class BrowserMediaConnection {
   readonly transport: WebTransport;
   readonly ready: Promise<BrowserMediaControl>;
+  /** Sanitized endpoint suitable for diagnostics; it deliberately excludes the session token. */
+  readonly endpoint: string;
   private control?: BrowserMediaControl;
   private closed = false;
 
@@ -811,6 +813,7 @@ export class BrowserMediaConnection {
     const endpoint = new URL(session.endpoint);
     endpoint.searchParams.set("token", session.token);
     if (role === "subscriber") endpoint.searchParams.set("role", "subscriber");
+    this.endpoint = `${endpoint.origin}${endpoint.pathname}`;
     this.transport = new WebTransport(endpoint.toString(), makeMediaTransportOptions(session));
     this.ready = this.connect();
     void this.transport.closed.finally(() => {
@@ -826,7 +829,8 @@ export class BrowserMediaConnection {
     } catch (error) {
       this.transport.close();
       if (error instanceof MoqCastClientError) throw error;
-      throw new MoqCastClientError("network", "建立媒体 WebTransport/MOQT 连接失败", {
+      const detail = error instanceof Error && error.message ? `：${error.message}` : "";
+      throw new MoqCastClientError("network", `建立媒体 WebTransport/MOQT 连接失败（${this.endpoint}）${detail}`, {
         cause: error,
       });
     }
