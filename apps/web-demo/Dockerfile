@@ -1,9 +1,13 @@
 FROM node:22-alpine AS builder
 
 WORKDIR /app
-COPY apps/web-demo/package*.json ./
+COPY apps/web-demo/package.json apps/web-demo/package-lock.json apps/web-demo/
+COPY packages/web-sdk/package.json packages/web-sdk/
+
+WORKDIR /app/apps/web-demo
 RUN npm ci
-COPY apps/web-demo ./
+COPY apps/web-demo /app/apps/web-demo
+COPY packages/web-sdk /app/packages/web-sdk
 RUN npm run build
 
 FROM nginx:1.27-alpine AS runtime
