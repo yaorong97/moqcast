@@ -118,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut transport_config = QuicTransportConfig::default();
+    transport_config.enable_segmentation_offload(false);
     transport_config.max_concurrent_uni_streams(1024u32.into());
     transport_config.max_concurrent_bidi_streams(256u32.into());
     let config = ServerConfig::builder()
