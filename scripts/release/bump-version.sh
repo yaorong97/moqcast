@@ -16,6 +16,7 @@ NEW_VERSION=$NEW_VERSION LC_ALL=C perl -0pi -e '
 ' "$ROOT_DIR/Cargo.toml"
 
 for package in \
+  moqcast-android-ffi \
   moqcast-client \
   moqcast-core \
   moqcast-linux \
