@@ -34,6 +34,7 @@ type SessionSignalingState = {
   browserSession?: MoqCastBrowserSession;
   signaling?: SignalingChannel<CongestionState>;
   availableTracks: TrackCatalogEntry[];
+  availableAudioTracks: TrackCatalogEntry[];
   selectedTrack: string;
   selectedTrackPublisherId?: string;
   videoProfile: ConnectionConfig["videoProfile"];
@@ -54,6 +55,7 @@ type SessionSignalingControllerOptions = {
   render: () => void;
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
+  onAudioTracksChanged: () => void;
   keyframeRequestHoldMs: number;
   keyframeRequestMinIntervalMs: number;
 };
@@ -61,6 +63,8 @@ type SessionSignalingControllerOptions = {
 export class SessionSignalingController {
   private publisherTracksReady = false;
   private publishedTracksAnnounced = false;
+  private audioTrackReady = false;
+  private audioTrackAnnounced = false;
   private resolveSubscriberTrackCatalog?: () => void;
   private subscriberTrackCatalogReady?: Promise<void>;
 
@@ -71,10 +75,13 @@ export class SessionSignalingController {
     const config = this.options.config();
     this.publisherTracksReady = false;
     this.publishedTracksAnnounced = false;
+    this.audioTrackReady = false;
+    this.audioTrackAnnounced = false;
     if (role === "subscriber" && targetPublisherId === undefined) {
       // A token binds a subscriber to one publisher. Discard an old room
       // catalog so the first session can discover the current publisher.
       state.availableTracks = [];
+      state.availableAudioTracks = [];
       state.selectedTrackPublisherId = undefined;
       this.subscriberTrackCatalogReady = new Promise((resolve) => {
         this.resolveSubscriberTrackCatalog = resolve;
@@ -281,10 +288,14 @@ export class SessionSignalingController {
     this.announcePublishedTracks();
   }
 
+  markAudioTrackReady() {
+    this.audioTrackReady = true;
+    this.announcePublishedTracks();
+  }
+
   private announcePublishedTracks() {
     if (
       !this.publisherTracksReady ||
-      this.publishedTracksAnnounced ||
       !this.options.state().signaling?.isOpen
     ) {
       return;
@@ -315,11 +326,13 @@ export class SessionSignalingController {
       },
     ];
     for (const track of tracks) {
+      if (track.kind === "audio" ? !this.audioTrackReady || this.audioTrackAnnounced : this.publishedTracksAnnounced) continue;
       if (!this.sendSignalingEvent({ type: "track.published", track })) {
         return;
       }
+      if (track.kind === "audio") this.audioTrackAnnounced = true;
+      else this.publishedTracksAnnounced = true;
     }
-    this.publishedTracksAnnounced = true;
     this.options.log("已广播发布 track catalog。");
   }
 
@@ -341,11 +354,19 @@ export class SessionSignalingController {
   private handleSignalingEvent(event: SignalingEvent<CongestionState>) {
     const state = this.options.state();
     if (event.type === "room.snapshot") {
+      state.availableAudioTracks = event.tracks.filter((track) => track.kind === "audio");
+      this.options.onAudioTracksChanged();
       state.availableTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
       this.selectPreferredSubscriberTrack();
       this.resolveSubscriberTrackCatalog?.();
       this.resolveSubscriberTrackCatalog = undefined;
       this.options.render();
+      return;
+    }
+    if ((event.type === "track.published" || event.type === "track.unpublished") && event.track.kind === "audio") {
+      state.availableAudioTracks = state.availableAudioTracks.filter((track) => !this.sameTrack(track, event.track));
+      if (event.type === "track.published") state.availableAudioTracks.push(event.track);
+      this.options.onAudioTracksChanged();
       return;
     }
     if (event.type === "track.published" && event.track.kind === "video") {

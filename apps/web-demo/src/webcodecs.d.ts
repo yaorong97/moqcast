@@ -84,6 +84,7 @@ interface AudioEncoderInit {
 }
 
 declare class AudioEncoder {
+  readonly encodeQueueSize: number;
   constructor(init: AudioEncoderInit);
   configure(config: AudioEncoderConfig): void;
   encode(data: AudioData): void;
@@ -103,6 +104,7 @@ interface AudioDecoderInit {
 }
 
 declare class AudioDecoder {
+  readonly decodeQueueSize: number;
   constructor(init: AudioDecoderInit);
   configure(config: AudioDecoderConfig): void;
   decode(chunk: EncodedAudioChunk): void;

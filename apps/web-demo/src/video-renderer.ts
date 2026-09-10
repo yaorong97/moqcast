@@ -39,7 +39,7 @@ export type VideoRendererOptions = {
   maxPaintSamples: number;
   state: () => VideoRendererState;
   phase: () => string;
-  onPaint: () => void;
+  onPaint: (captureTimestampUs?: number) => void;
 };
 
 export class VideoRenderer {
@@ -128,7 +128,7 @@ export class VideoRenderer {
     if (this.latestTiming) {
       this.recordPaintSample(state, this.latestTiming, gapMs, performance.timeOrigin + now);
     }
-    this.options.onPaint();
+    this.options.onPaint(this.latestTiming?.captureTimestampUs);
   }
 
   private recordPaintSample(

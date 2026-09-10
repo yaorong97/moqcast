@@ -530,6 +530,18 @@ export type BrowserSubscriberOptions = {
 
 export type BrowserSubscriberState = "idle" | "subscribed" | "closed";
 
+async function mediaDeadline<T>(operation: Promise<T>, cancel: () => void, timeoutMs = 5000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([operation, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new MoqCastClientError("network", "media request timed out"));
+        try { cancel(); } catch { /* Cleanup must not prevent timeout rejection. */ }
+      }, timeoutMs);
+    })]);
+  } finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
 function nextRequestId(value: number) {
   if (!Number.isSafeInteger(value) || value > Number.MAX_SAFE_INTEGER - 2) {
     throw new MoqCastClientError("protocol", "MOQT request ID exhausted");
@@ -544,6 +556,8 @@ export class BrowserPublisher {
   private readonly subgroupWriters = new Map<string, WritableStreamDefaultWriter<Uint8Array>>();
   private readonly retiringSubgroupWriters = new Set<WritableStreamDefaultWriter<Uint8Array>>();
   private readonly subgroupTracks = new Set<string>();
+  private datagramWriter?: WritableStreamDefaultWriter<Uint8Array>;
+  private pendingDatagrams = 0;
   private requestId = 0;
   private closed = false;
 
@@ -579,13 +593,11 @@ export class BrowserPublisher {
     const datagramFirst = this.options.videoDeltaTransportMode === "datagram_first";
     const useDatagram = sendHeader.payloadKind === "encoded_audio_batch" || (datagramFirst && sendHeader.priority === "video_delta");
     if (useDatagram && encodeMoqtObjectDatagram(sendHeader, alias, object.payload).byteLength <= this.connection.transport.datagrams.maxDatagramSize) {
-      const writer = this.connection.transport.datagrams.writable.getWriter();
+      const writer = this.datagramWriter ??= this.connection.transport.datagrams.writable.getWriter();
       const frame = encodeMoqtObjectDatagram(sendHeader, alias, object.payload);
-      try {
-        await writer.write(frame);
-      } finally {
-        writer.releaseLock();
-      }
+      // A single writer serializes concurrent audio/video datagrams. Each lane
+      // remains bounded by the sender; a video stream write cannot hold this lock.
+      await this.writeDatagram(writer, frame);
       const result = { transport: "datagram" as const, fallbackToStream: false, wireBytes: frame.byteLength };
       this.options.onSend?.(result);
       return result;
@@ -605,6 +617,24 @@ export class BrowserPublisher {
     };
     this.options.onSend?.(result);
     return result;
+  }
+
+  private async writeDatagram(writer: WritableStreamDefaultWriter<Uint8Array>, frame: Uint8Array) {
+    if (this.pendingDatagrams >= 2) throw new MoqCastClientError("network", "datagram queue is full");
+    this.pendingDatagrams++;
+    const write = writer.write(frame);
+    void write.then(() => { this.pendingDatagrams--; }, () => { this.pendingDatagrams--; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        write,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new MoqCastClientError("network", "datagram writer stalled")), this.options.writeTimeoutMs ?? 250);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   resetReliableTrackWriter(track: string, reason: string) {
@@ -667,6 +697,7 @@ export class BrowserPublisher {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    void this.datagramWriter?.abort("publisher closed").catch(() => undefined);
     await Promise.allSettled([
       ...this.subgroupWriters.values(),
       ...this.retiringSubgroupWriters.values(),
@@ -701,7 +732,11 @@ export class BrowserSubscriber {
     this.onError = options.onError;
   }
 
-  async subscribeTrack(track: string) {
+  subscribeTrack(track: string) {
+    return mediaDeadline(this.subscribeTrackRequest(track), () => this.connection.close());
+  }
+
+  private async subscribeTrackRequest(track: string) {
     if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
     const subscribeRequestId = nextRequestId(this.requestId);
     const request = await this.connection.transport.createBidirectionalStream();
@@ -827,9 +862,7 @@ export class BrowserMediaConnection {
     this.endpoint = `${endpoint.origin}${endpoint.pathname}`;
     this.transport = new WebTransport(endpoint.toString(), makeMediaTransportOptions(session));
     this.ready = this.connect();
-    void this.transport.closed.finally(() => {
-      this.closed = true;
-    });
+    void this.transport.closed.then(() => { this.closed = true; }, () => { this.closed = true; });
   }
 
   private async connect() {
@@ -868,6 +901,7 @@ export class BrowserMediaConnection {
 export class MoqCastBrowserSession {
   private signaling?: BrowserSignalingConnection;
   private media?: BrowserMediaConnection;
+  private readonly independentMedia = new Set<BrowserMediaConnection>();
   private closed = false;
 
   constructor(
@@ -916,6 +950,26 @@ export class MoqCastBrowserSession {
     return new BrowserSubscriber(connection, options);
   }
 
+  /** One-track relay sessions need a separate media connection for paired audio. */
+  async openIndependentSubscriber(options: BrowserSubscriberOptions = {}) {
+    if (this.closed) throw new MoqCastClientError("closed", "session 已关闭");
+    const connection = new BrowserMediaConnection(this.session, "subscriber");
+    this.independentMedia.add(connection);
+    void connection.transport.closed.then(
+      () => this.independentMedia.delete(connection),
+      () => this.independentMedia.delete(connection),
+    );
+    try {
+      await mediaDeadline(connection.ready, () => connection.close());
+      if (this.closed) throw new MoqCastClientError("closed", "session 已关闭");
+      return new BrowserSubscriber(connection, options);
+    } catch (error) {
+      connection.close();
+      this.independentMedia.delete(connection);
+      throw error;
+    }
+  }
+
   get mediaConnection() {
     return this.media;
   }
@@ -924,6 +978,8 @@ export class MoqCastBrowserSession {
     if (this.closed) return;
     this.closed = true;
     this.media?.close();
+    this.independentMedia.forEach((connection) => connection.close());
+    this.independentMedia.clear();
     this.signaling?.close(1000, "client closed");
     return this.client.closeSession(this.session);
   }

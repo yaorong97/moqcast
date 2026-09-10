@@ -183,7 +183,9 @@ export type ClientAppState = {
   derived: DerivedMetrics;
   logs: string[];
   availableTracks: TrackCatalogEntry[];
+  availableAudioTracks: TrackCatalogEntry[];
   selectedTrack: string;
+  pairedAudioTrack?: string;
   selectedTrackPublisherId?: string;
   relayStats?: RelayStatsResponse;
   relayStatsError?: string;
@@ -283,6 +285,7 @@ export function createClientAppState(
     },
     logs: [],
     availableTracks: [],
+    availableAudioTracks: [],
     selectedTrack: "camera/main/video",
   };
 }

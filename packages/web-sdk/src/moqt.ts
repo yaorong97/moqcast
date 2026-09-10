@@ -405,7 +405,9 @@ export async function readMoqtControlMessage(stream: ReadableStream<Uint8Array>)
     }
     const result = bytes.slice(0, expectedLength);
     handedOff = true;
-    void drainSubscriptionResponse(reader, bytes.slice(expectedLength));
+    // The owning connection reports transport failures. Retiring it also rejects
+    // this background read; consume that rejection after the reader is released.
+    void drainSubscriptionResponse(reader, bytes.slice(expectedLength)).catch(() => undefined);
     return result;
   } finally {
     if (!handedOff) reader.releaseLock();

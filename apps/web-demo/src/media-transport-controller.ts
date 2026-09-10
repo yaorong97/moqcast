@@ -6,10 +6,12 @@ import {
   type DecodedMoqtObject,
   type MoqCastBrowserSession,
   type SessionResponse,
+  type TrackCatalogEntry,
   type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
 import type { VideoDeltaTransportMode } from "./video-profiles";
 import type { ClientState } from "./client-state";
+import { MediaWatchdog } from "./media-watchdog";
 
 type MediaTransportState = {
   clientState: ClientState;
@@ -23,6 +25,9 @@ type MediaTransportState = {
   subscriberReconnectTimer?: number;
   subscriberTransportGeneration: number;
   selectedTrack: string;
+  availableAudioTracks: TrackCatalogEntry[];
+  pairedAudioTrack?: string;
+  lastPaintedFrameAt?: number;
   videoDeltaTransportMode: VideoDeltaTransportMode;
   datagramPreferredObjects: number;
   datagramFallbackObjects: number;
@@ -38,6 +43,8 @@ type MediaTransportControllerOptions = {
   writeTimeoutMs: () => number;
   decodeMediaObject: (object: DecodedMoqtObject, receivedAtMs: number) => void;
   resetVideoReception: () => void;
+  resetAudioReception: () => void;
+  requestKeyframe: (reason: string) => void;
   render: () => void;
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
@@ -46,6 +53,16 @@ type MediaTransportControllerOptions = {
 };
 
 export class MediaTransportController {
+  private audioSubscriber?: BrowserSubscriber;
+  private audioGeneration = 0;
+  private audioConnecting = false;
+  private audioSubscriptionKey?: string;
+  private audioRetryAt = 0;
+  private audioReceivedAt = 0;
+  private healthTimer?: ReturnType<typeof setInterval>;
+  private readonly videoWatchdog = new MediaWatchdog();
+  private observedPaintAt?: number;
+
   constructor(private readonly options: MediaTransportControllerOptions) {}
 
   updateStats() {
@@ -137,7 +154,13 @@ export class MediaTransportController {
     const generation = ++state.subscriberTransportGeneration;
     this.options.resetVideoReception();
     state.mediaTransportStats = undefined;
-    state.mediaTransport?.close();
+    // Detach before closing: the old connection's asynchronous close callback
+    // must not schedule another reconnect while its replacement is opening.
+    const previousTransport = state.mediaTransport;
+    state.mediaTransport = undefined;
+    state.subscriber?.close();
+    state.subscriber = undefined;
+    previousTransport?.close();
     const browserSession = state.browserSession;
     if (!browserSession) throw new Error("missing browser session");
     const media = await browserSession.connectMedia("subscriber");
@@ -172,6 +195,10 @@ export class MediaTransportController {
       transport.close();
       return;
     }
+    this.videoWatchdog.progress(performance.now());
+    this.observedPaintAt = state.lastPaintedFrameAt;
+    if (this.healthTimer === undefined) this.healthTimer = setInterval(() => this.checkSubscriberHealth(), 500);
+    void this.updateAudioSubscription();
     this.options.log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${subscribedAlias}）。`);
     this.updateStats();
 
@@ -187,6 +214,102 @@ export class MediaTransportController {
       .catch((error) =>
         this.handleTransportClosed(transport, `观看 WebTransport 异常关闭：${String(error)}`),
       );
+  }
+
+  stopSubscriberTracks() {
+    const state = this.options.state();
+    state.subscriberTransportGeneration += 1;
+    if (state.subscriberReconnectTimer !== undefined) clearTimeout(state.subscriberReconnectTimer);
+    state.subscriberReconnectTimer = undefined;
+    if (this.healthTimer !== undefined) clearInterval(this.healthTimer);
+    this.healthTimer = undefined;
+    this.stopAudioSubscription();
+    state.subscriber?.close();
+    state.subscriber = undefined;
+  }
+
+  private stopAudioSubscription() {
+    this.audioGeneration += 1;
+    this.audioConnecting = false;
+    this.audioSubscriber?.close();
+    this.audioSubscriber = undefined;
+    this.audioSubscriptionKey = undefined;
+    this.options.state().pairedAudioTrack = undefined;
+    this.options.resetAudioReception();
+  }
+
+  async updateAudioSubscription() {
+    const state = this.options.state();
+    if (state.sessionRole !== "subscriber" || !["subscribing", "connecting_media"].includes(state.clientState)) return;
+    const namespace = state.session?.namespace;
+    const track = state.availableAudioTracks.find((entry) => entry.namespace.publisher_id === namespace?.publisher_id &&
+      entry.namespace.room_id === namespace?.room_id && entry.namespace.tenant_id === namespace?.tenant_id);
+    if (!track) { if (this.audioSubscriber || this.audioConnecting) this.stopAudioSubscription(); return; }
+    const key = JSON.stringify([track.namespace.tenant_id, track.namespace.room_id, track.namespace.publisher_id, track.track]);
+    if ((this.audioConnecting || this.audioSubscriber) && this.audioSubscriptionKey === key) return;
+    if (!state.browserSession || performance.now() < this.audioRetryAt) return;
+    this.stopAudioSubscription();
+    const generation = this.audioGeneration;
+    this.audioConnecting = true;
+    this.audioSubscriptionKey = key;
+    let subscriber: BrowserSubscriber | undefined;
+    const failed = (error: unknown) => {
+      if (generation !== this.audioGeneration) return;
+      this.options.log(`音频观看暂不可用，将独立重试：${String(error)}`);
+      this.audioRetryAt = performance.now() + 2000;
+      this.stopAudioSubscription();
+    };
+    try {
+      subscriber = await state.browserSession.openIndependentSubscriber({
+        onObject: (object) => {
+          if (generation !== this.audioGeneration) return;
+          this.audioReceivedAt = performance.now();
+          state.receivedObjects += 1;
+          state.receivedBytes += object.payloadLen;
+          this.options.decodeMediaObject(object, performance.timeOrigin + performance.now());
+          this.options.scheduleMetricsRender();
+        },
+        onError: failed,
+      });
+      if (generation !== this.audioGeneration) { subscriber.close(); return; }
+      this.audioSubscriber = subscriber;
+      await subscriber.subscribeTrack(track.track);
+      if (generation !== this.audioGeneration) { subscriber.close(); return; }
+      state.pairedAudioTrack = track.track;
+      this.audioSubscriptionKey = key;
+      this.audioReceivedAt = performance.now();
+      void subscriber.connection.transport.closed.then(() => failed("连接已关闭"), failed);
+      this.options.log(`已配对播放音频：${track.track}`);
+    } catch (error) {
+      subscriber?.close();
+      failed(error);
+    } finally {
+      if (generation === this.audioGeneration) this.audioConnecting = false;
+    }
+  }
+
+  private checkSubscriberHealth() {
+    const state = this.options.state();
+    if (state.clientState !== "subscribing") return;
+    const now = performance.now();
+    if (state.lastPaintedFrameAt !== this.observedPaintAt && state.lastPaintedFrameAt !== undefined) {
+      this.observedPaintAt = state.lastPaintedFrameAt;
+      this.videoWatchdog.progress(now);
+    }
+    // RAF may be intentionally paused in background tabs; audio should keep playing.
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") this.videoWatchdog.progress(now);
+    const action = this.videoWatchdog.check(now);
+    if (action === "request_keyframe") this.options.requestKeyframe("no_video_progress");
+    if (action === "reconnect") {
+      this.options.log("视频持续无画面，重新建立媒体订阅。");
+      this.scheduleSubscriberReconnect();
+    }
+    if (this.audioSubscriber && now - this.audioReceivedAt >= 4000) {
+      this.options.log("音频持续无数据，独立恢复音频订阅。");
+      this.stopAudioSubscription();
+      this.audioRetryAt = now + 1000;
+    }
+    void this.updateAudioSubscription();
   }
 
   private scheduleSubscriberReconnect() {
@@ -232,7 +355,11 @@ export class MediaTransportController {
     if (state.clientState === "reconnecting") {
       return;
     }
-    if (state.clientState === "publishing" || state.clientState === "subscribing") {
+    if (state.sessionRole === "subscriber" && ["subscribing", "connecting_media"].includes(state.clientState)) {
+      this.scheduleSubscriberReconnect();
+      return;
+    }
+    if (state.clientState === "publishing") {
       state.clientState = "closed";
       this.options.render();
     }

@@ -118,6 +118,7 @@ export type PublisherSendControllerOptions = {
 };
 
 export class PublisherSendController {
+  private readonly activeLanes = new Set<"audio" | "video">();
   constructor(private readonly options: PublisherSendControllerOptions) {}
 
   recordDrop(priority: ObjectPriority, reason: DropReason) {
@@ -273,7 +274,8 @@ export class PublisherSendController {
     if (state.videoDeltaTransportMode !== "stream_first") {
       return;
     }
-    const queued = state.mediaSendQueue.splice(0);
+    const queued = state.mediaSendQueue.filter((item) => item.priority !== "audio");
+    state.mediaSendQueue = state.mediaSendQueue.filter((item) => item.priority === "audio");
     let droppedBytes = 0;
     for (const item of queued) {
       droppedBytes += item.payload.byteLength;
@@ -308,6 +310,21 @@ export class PublisherSendController {
     }
     const now = performance.now();
     this.pruneMediaSendQueue(now);
+    if (priority === "audio") {
+      while (state.mediaSendQueue.filter((item) => item.priority === "audio").length >= 3) {
+        this.removeQueuedMediaAt(state.mediaSendQueue.findIndex((item) => item.priority === "audio"), "pending_limit", false);
+      }
+    }
+    // Bound memory as well as object count, including objects already in flight.
+    while (state.pendingBytes + payload.byteLength > 2 * 1024 * 1024) {
+      const index = state.mediaSendQueue.findIndex((item) => item.priority === "video_delta");
+      if (index < 0) {
+        this.recordDrop(priority, "pending_limit");
+        if (priority !== "audio") this.requireFreshVideoKeyframe(header.track, "media byte limit");
+        return;
+      }
+      this.removeQueuedMediaAt(index, "pending_limit");
+    }
     if (priority === "video_keyframe") {
       // Give every GOP its own reliable stream so a new keyframe is not ordered
       // behind the previous GOP. Under congestion/recovery, reset that preceding
@@ -502,10 +519,10 @@ export class PublisherSendController {
       const maxAge = this.congestionAction(state.congestionState).videoDeltaMaxAgeMs;
       if (maxAge !== undefined && input.objectAgeMs >= maxAge) {
         dropReason = "object_age";
-      } else if (state.pendingObjects >= this.pendingLimitForState(state.congestionState)) {
+      } else if (state.pendingObjects >= Math.min(this.pendingLimitForState(state.congestionState), this.options.congestionPolicy().max_pending_objects - 1)) {
         dropReason = "pending_limit";
       }
-    } else if (state.pendingObjects >= this.options.congestionPolicy().max_pending_objects) {
+    } else if (state.pendingObjects >= this.options.congestionPolicy().max_pending_objects - (input.priority === "audio" ? 0 : 1)) {
       dropReason = "pending_limit";
     }
     const preferDatagram =
@@ -600,7 +617,8 @@ export class PublisherSendController {
       ?? this.options.congestionPolicy().normal_delta_max_age_ms;
     for (let index = state.mediaSendQueue.length - 1; index >= 0; index -= 1) {
       const item = state.mediaSendQueue[index];
-      if (item.priority === "video_delta" && now - item.createdAt >= maxAgeMs) {
+      if ((item.priority === "video_delta" || item.priority === "audio") &&
+          now - item.createdAt >= (item.priority === "audio" ? 120 : maxAgeMs)) {
         this.removeQueuedMediaAt(index, "object_age");
       }
     }
@@ -626,25 +644,31 @@ export class PublisherSendController {
     }
   }
 
-  private nextMediaSendIndex() {
+  private nextMediaSendIndex(lane: "audio" | "video") {
     const state = this.options.state();
-    for (const priority of ["audio", "video_keyframe", "metadata", "video_delta"] as const) {
+    for (const priority of lane === "audio" ? ["audio"] : ["video_keyframe", "metadata", "video_delta"]) {
       const index = state.mediaSendQueue.findIndex((item) => item.priority === priority);
       if (index >= 0) return index;
     }
-    return 0;
+    return -1;
   }
 
-  private async drainMediaSendQueue() {
+  private drainMediaSendQueue() {
+    void this.drainLane("audio");
+    void this.drainLane("video");
+  }
+
+  private async drainLane(lane: "audio" | "video") {
     const state = this.options.state();
-    if (state.mediaSendDrainActive) {
-      return;
-    }
+    if (this.activeLanes.has(lane)) return;
+    this.activeLanes.add(lane);
     state.mediaSendDrainActive = true;
     try {
       while (state.mediaSendQueue.length > 0) {
         this.pruneMediaSendQueue(performance.now());
-        const [item] = state.mediaSendQueue.splice(this.nextMediaSendIndex(), 1);
+        const index = this.nextMediaSendIndex(lane);
+        if (index < 0) break;
+        const [item] = state.mediaSendQueue.splice(index, 1);
         if (!item) continue;
         const { header, payload, priority, createdAt } = item;
         if (priority === "video_delta" && state.dropVideoDeltasUntilKeyframe) {
@@ -699,7 +723,8 @@ export class PublisherSendController {
         }
       }
     } finally {
-      state.mediaSendDrainActive = false;
+      this.activeLanes.delete(lane);
+      state.mediaSendDrainActive = this.activeLanes.size > 0;
     }
   }
 

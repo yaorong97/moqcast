@@ -96,8 +96,8 @@ const videoRenderer = new VideoRenderer({
   maxPaintSamples: MAX_TEST_PAINT_SAMPLES,
   state: () => state,
   phase: () => testPhase,
-  onPaint: () => {
-    audioPlayback.updateAvSyncSkew();
+  onPaint: (captureTimestampUs) => {
+    if (captureTimestampUs !== undefined) audioPlayback.observeVideoFrame(captureTimestampUs);
     scheduleMetricsRender();
   },
 });
@@ -132,6 +132,7 @@ const mediaCodecs = new MediaCodecsController({
   promoteCongestionImmediately,
   setDecodedVideoFrame: (frame, timing) => videoRenderer.setFrame(frame, timing),
   playDecodedAudio: (audioData) => audioPlayback.playDecodedAudio(audioData),
+  onAudioReady: () => sessionSignaling.markAudioTrackReady(),
   scheduleMetricsRender,
   log,
   debugMedia,
@@ -154,6 +155,7 @@ sessionSignaling = new SessionSignalingController({
   render,
   scheduleMetricsRender,
   log,
+  onAudioTracksChanged: () => { void mediaTransport.updateAudioSubscription(); },
   keyframeRequestHoldMs: KEYFRAME_REQUEST_HOLD_MS,
   keyframeRequestMinIntervalMs: KEYFRAME_REQUEST_MIN_INTERVAL_MS,
 });
@@ -178,6 +180,8 @@ const mediaTransport = new MediaTransportController({
   writeTimeoutMs: () => congestionPolicy().severe_write_p95_ms,
   decodeMediaObject: (object, receivedAtMs) => mediaCodecs.decodeMediaObject(object, receivedAtMs),
   resetVideoReception: () => mediaCodecs.resetVideoReception(),
+  resetAudioReception: () => { mediaCodecs.resetAudioReception(); audioPlayback.resetJitterBuffer(); },
+  requestKeyframe: (reason) => sessionSignaling.requestKeyframe(reason),
   render,
   scheduleMetricsRender,
   log,
@@ -380,6 +384,7 @@ function releaseLocalStream() {
 
 async function stopMediaPipeline(stopTracks: boolean) {
   state.clientState = "closed";
+  mediaTransport.stopSubscriberTracks();
   sessionSignaling.closeSignalingSocket();
   await sessionSignaling.closeSignalingSession();
   while (state.mediaSendDrainActive) {
@@ -461,6 +466,7 @@ async function stopMediaPipeline(stopTracks: boolean) {
 function closeMediaPipelineOnPageExit() {
   try {
     state.clientState = "closed";
+    mediaTransport.stopSubscriberTracks();
     sessionSignaling.closeSignalingSocket();
     state.mediaSendQueue = [];
     state.dropVideoDeltasUntilKeyframe = false;
@@ -562,7 +568,12 @@ async function publish() {
     state.streamSentObjects = 0;
     state.lastCongestionSummaryAt = undefined;
     await startVideoEncoder();
-    await startAudioEncoder();
+    try {
+      await startAudioEncoder();
+    } catch (error) {
+      await mediaCodecs.stopAudioEncoder();
+      log(`音频发布不可用，视频继续发布：${String(error)}`);
+    }
     log(`开始编码音视频并通过 WebTransport 发送 MoqCast object，视频 delta=${transportModeLabel(state.videoDeltaTransportMode)}。`);
     render();
   } catch (error) {
@@ -588,6 +599,7 @@ async function subscribe() {
     state.waitingForKeyframe = true;
     await mediaTransport.connectSubscriberTransport();
     state.clientState = "subscribing";
+    void mediaTransport.updateAudioSubscription();
     log("开始通过 WebTransport 接收 Relay 下发的 MoqCast object。");
     render();
   } catch (error) {
@@ -703,6 +715,16 @@ function testSnapshot(): MoqCastTestSnapshot {
     painted_frames: state.paintedFrames,
     decoded_frames: state.decodedFrames,
     decode_errors: state.decodeErrors,
+    received_audio_objects: state.receivedAudioObjects,
+    decoded_audio_frames: state.decodedAudioFrames,
+    played_audio_frames: state.playedAudioFrames,
+    audio_decode_errors: state.audioDecodeErrors,
+    paired_audio_track: state.pairedAudioTrack,
+    audio_jitter_state: state.audioJitterState,
+    audio_rendered_frames: state.audioJitterStats.renderedFrames,
+    audio_underflow_frames: state.audioJitterStats.underflowFrames,
+    audio_queue_frames: state.audioJitterStats.queuedFrames,
+    av_sync_skew_ms: state.avSyncSkewMs,
     first_frame_ms: state.firstFrameMs,
     paint_latency_ms: state.lastPaintLatencyMs,
     pending_objects: state.pendingObjects,
@@ -717,7 +739,7 @@ function testSnapshot(): MoqCastTestSnapshot {
     received_objects: state.receivedObjects,
     last_received_track: state.lastReceivedTrack,
     available_tracks: state.availableTracks.map((track) => track.track),
-    logs: state.logs.slice(-30),
+    logs: state.logs.slice(0, 30),
   };
 }
 

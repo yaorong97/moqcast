@@ -53,6 +53,16 @@ export type MoqCastTestSnapshot = {
   painted_frames: number;
   decoded_frames: number;
   decode_errors: number;
+  received_audio_objects: number;
+  decoded_audio_frames: number;
+  played_audio_frames: number;
+  audio_decode_errors: number;
+  paired_audio_track?: string;
+  audio_jitter_state: string;
+  audio_rendered_frames: number;
+  audio_underflow_frames: number;
+  audio_queue_frames: number;
+  av_sync_skew_ms?: number;
   first_frame_ms?: number;
   paint_latency_ms?: number;
   pending_objects: number;

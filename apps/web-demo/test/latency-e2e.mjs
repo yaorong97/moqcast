@@ -36,6 +36,7 @@ const roomId = process.env.MOQCAST_E2E_ROOM_ID ?? `latency-${Date.now()}`;
 
 await fs.mkdir(outputDir, { recursive: true });
 const browser = await chromium.launch({
+  executablePath: process.env.MOQCAST_CHROMIUM_EXECUTABLE_PATH || undefined,
   headless: process.env.MOQCAST_E2E_HEADLESS !== "0",
   args: [
     "--use-fake-device-for-media-stream",
@@ -49,6 +50,7 @@ const publisher = await publisherContext.newPage();
 const subscriber = await subscriberContext.newPage();
 const allSamples = [];
 let weakApplied = false;
+let initialAudioFrames = 0;
 const pageDiagnostics = {
   publisher_console: [],
   publisher_errors: [],
@@ -109,6 +111,13 @@ try {
     );
   }
 
+  if (process.env.MOQCAST_E2E_REQUIRE_AUDIO === "1") {
+    await subscriber.waitForFunction(() => {
+      const snapshot = window.MOQCAST_TEST.snapshot();
+      return snapshot.paired_audio_track && snapshot.audio_rendered_frames > 0 && snapshot.audio_decode_errors === 0;
+    }, undefined, { timeout: timeoutMs });
+    initialAudioFrames = await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot().audio_rendered_frames);
+  }
   await collectPhase("warmup", warmupSamples, false);
   await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());
   const healthy = await collectPhase("healthy", targetSamples, true);
@@ -131,6 +140,11 @@ try {
 
   const publisherSnapshot = await publisher.evaluate(() => window.MOQCAST_TEST.snapshot());
   const subscriberSnapshot = await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot());
+  if (process.env.MOQCAST_E2E_REQUIRE_AUDIO === "1" &&
+      (subscriberSnapshot.audio_rendered_frames <= initialAudioFrames || subscriberSnapshot.audio_decode_errors !== 0 || !subscriberSnapshot.paired_audio_track)) {
+    throw new Error("配对音频未持续播放或出现解码错误");
+  }
+  if (subscriberSnapshot.client_state !== "subscribing") throw new Error(`观看状态异常：${subscriberSnapshot.client_state}`);
   const report = {
     version: 2,
     protocol: "encoded-frame-v3",

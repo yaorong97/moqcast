@@ -23,6 +23,9 @@ import type { ClientState } from "./client-state";
 import type { DropReason } from "./publisher-send-controller";
 import type { RemoteFrameTiming } from "./video-renderer";
 import { VideoReceiveBuffer } from "./video-receive-buffer";
+import { AudioReceiveBuffer } from "./audio-receive-buffer";
+import { openAudioCapture } from "./audio-capture";
+import { AudioTimestampClock } from "./audio-timestamp-clock";
 import { VideoFramePacer } from "./video-frame-pacer";
 
 export type AudioCodecConfig = {
@@ -90,6 +93,7 @@ type MediaCodecsOptions = {
   promoteCongestionImmediately: (target: "severe", reason: string) => void;
   setDecodedVideoFrame: (frame: VideoFrame, timing: RemoteFrameTiming | undefined) => void;
   playDecodedAudio: (audioData: AudioData) => void;
+  onAudioReady?: () => void;
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
   debugMedia: (message: string) => void;
@@ -102,7 +106,9 @@ type MediaCodecsOptions = {
 };
 
 export class MediaCodecsController {
+  private closeAudioCapture?: () => void;
   private readonly videoReceiveBuffer: VideoReceiveBuffer;
+  private readonly audioReceiveBuffer = new AudioReceiveBuffer((object) => this.decodeAudioObject(object));
 
   constructor(private readonly options: MediaCodecsOptions) {
     this.videoReceiveBuffer = new VideoReceiveBuffer(
@@ -133,7 +139,7 @@ export class MediaCodecsController {
       const state = this.options.state();
       state.receivedAudioObjects += 1;
       state.receivedAudioBytes += object.payloadLen;
-      this.decodeAudioObject(object);
+      this.audioReceiveBuffer.push(object);
     }
   }
 
@@ -150,7 +156,29 @@ export class MediaCodecsController {
     this.options.requestKeyframe(reason);
   }
 
+  resetAudioReception() {
+    this.audioReceiveBuffer.reset();
+    const state = this.options.state();
+    try { state.audioDecoder?.close(); } catch { /* Already closed. */ }
+    state.audioDecoder = undefined;
+    state.audioDecoderConfig = undefined;
+  }
+
+  async stopAudioEncoder() {
+    const state = this.options.state();
+    this.closeAudioCapture?.();
+    this.closeAudioCapture = undefined;
+    try { await state.audioDataReader?.cancel(); } catch { /* Already stopped. */ }
+    state.audioDataReader = undefined;
+    state.audioTrackProcessor = undefined;
+    try { state.audioEncoder?.close(); } catch { /* Already closed. */ }
+    state.audioEncoder = undefined;
+  }
+
   async stop() {
+    this.closeAudioCapture?.();
+    this.closeAudioCapture = undefined;
+    this.resetAudioReception();
     this.resetVideoReception();
     const state = this.options.state();
     try {
@@ -328,45 +356,46 @@ export class MediaCodecsController {
       this.options.log("没有可用麦克风 track，跳过音频发布。");
       return;
     }
-    if (!("AudioEncoder" in window) || !("MediaStreamTrackProcessor" in window)) {
-      this.options.log("当前浏览器缺少 AudioEncoder 或 MediaStreamTrackProcessor，跳过音频发布。");
+    if (!("AudioEncoder" in window)) {
+      this.options.log("当前浏览器缺少 AudioEncoder，跳过音频发布。");
       return;
     }
 
     state.audioEncoder?.close();
-    const processor = new MediaStreamTrackProcessor<AudioData>({ track: audioTrack });
-    state.audioTrackProcessor = processor;
-    const reader = processor.readable.getReader();
-    state.audioDataReader = reader;
-    const firstRead = await reader.read();
-    if (firstRead.done) {
+    const capture = await openAudioCapture(audioTrack);
+    this.closeAudioCapture = capture.close;
+    const reader = capture.reader;
+    const firstAudioData = capture.first;
+    if (state.clientState !== "publishing") {
+      firstAudioData.close();
+      capture.close();
+      await reader.cancel();
       reader.releaseLock();
-      state.audioDataReader = undefined;
-      this.options.log("麦克风没有输出音频帧，跳过音频发布。");
       return;
     }
-    const firstAudioData = firstRead.value;
+    state.audioTrackProcessor = capture.processor;
+    state.audioDataReader = reader;
+    if (capture.fallback) this.options.log("已使用 AudioWorklet 采集音频。");
     const audioConfig = {
       codec: AUDIO_CODEC,
       sampleRate: firstAudioData.sampleRate,
       numberOfChannels: firstAudioData.numberOfChannels,
     };
     let encoderClosed = false;
+    let audioReady = false;
 
     let objectId = 0n;
     let sequence = 0n;
     const groupId = 0n;
-    const captureTimestampsUs: bigint[] = [];
+    const audioClock = new AudioTimestampClock();
 
     const encoder = new AudioEncoder({
       output: (chunk) => {
-        if (encoderClosed) {
-          return;
-        }
         const currentState = this.options.state();
+        if (encoderClosed || currentState.audioEncoder !== encoder || currentState.clientState !== "publishing") return;
         const createdAt = performance.now();
         const encodeTimestampUs = BigInt(wallClockTimestampUs());
-        const captureTimestampUs = captureTimestampsUs.shift() ?? encodeTimestampUs;
+        const captureTimestampUs = BigInt(audioClock.captureTimestamp(chunk.timestamp));
         const payload = encodeAudioPayload(chunk, audioConfig);
         const header = {
           track: "microphone/main/audio",
@@ -383,6 +412,7 @@ export class MediaCodecsController {
 
         objectId += 1n;
         sequence += 1n;
+        if (!audioReady) { audioReady = true; this.options.onAudioReady?.(); }
         currentState.encodedAudioObjects += 1;
         currentState.encodedAudioBytes += payload.byteLength;
         void this.options.sendObject(header, payload, "audio", createdAt);
@@ -405,7 +435,7 @@ export class MediaCodecsController {
     });
     state.audioEncoder = encoder;
 
-    captureTimestampsUs.push(BigInt(wallClockTimestampUs()));
+    audioClock.observeInput(firstAudioData.timestamp, wallClockTimestampUs());
     encoder.encode(firstAudioData);
     firstAudioData.close();
     const pump = async () => {
@@ -413,7 +443,10 @@ export class MediaCodecsController {
         const { done, value } = await reader.read();
         if (done) break;
         try {
-          captureTimestampsUs.push(BigInt(wallClockTimestampUs()));
+          if (encoder.encodeQueueSize >= 8) {
+            this.options.recordDrop("audio", "encoder_queue");
+            continue;
+          }
           encoder.encode(value);
         } catch (error) {
           encoderClosed = true;
@@ -504,12 +537,14 @@ export class MediaCodecsController {
     const decoder = new AudioDecoder({
       output: (audioData) => {
         const currentState = this.options.state();
+        if (currentState.audioDecoder !== decoder) { audioData.close(); return; }
         currentState.decodedAudioFrames += 1;
         this.options.playDecodedAudio(audioData);
         this.options.scheduleMetricsRender();
       },
       error: (error) => {
         const currentState = this.options.state();
+        if (currentState.audioDecoder !== decoder) return;
         currentState.audioDecodeErrors += 1;
         try {
           currentState.audioDecoder?.close();
@@ -543,7 +578,14 @@ export class MediaCodecsController {
       if (this.options.shouldDebugMedia(object.sequence, this.options.audioDebugLogInterval)) {
         this.options.debugMedia(`音频 decode input：${state.lastAudioDebug}`);
       }
-      const decoder = this.ensureAudioDecoder(config);
+      let decoder = this.ensureAudioDecoder(config);
+      if (decoder.decodeQueueSize >= 8) {
+        this.options.recordDrop("audio", "decoder_queue");
+        decoder.close();
+        state.audioDecoder = undefined;
+        state.audioDecoderConfig = undefined;
+        decoder = this.ensureAudioDecoder(config);
+      }
       // Keep the source capture time as the WebCodecs timestamp. Sequence based
       // timestamps cannot be compared with the video object lifecycle timing.
       decoder.decode(

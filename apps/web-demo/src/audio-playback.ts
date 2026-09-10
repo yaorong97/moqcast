@@ -5,6 +5,8 @@ export type AudioJitterStats = {
   renderedFrames: number;
   underflowFrames: number;
   droppedFrames: number;
+  rebufferCount?: number;
+  targetMs?: number;
 };
 
 export type AudioPlaybackState = {
@@ -38,6 +40,11 @@ export type AudioPlaybackOptions = {
 };
 
 export class AudioPlayback {
+  private playoutClock?: { timestampUs: number; contextTime: number };
+  private latestVideoClock?: { timestampUs: number; receivedAt: number };
+  private fallbackNextTimestampUs?: number;
+  private initialization?: Promise<void>;
+
   constructor(private readonly options: AudioPlaybackOptions) {}
 
   ensureAudioContext() {
@@ -54,7 +61,7 @@ export class AudioPlayback {
       state.audioGain.gain.value = 0.85;
       state.audioGain.connect(state.audioContext.destination);
       state.audioPlayheadTime = state.audioContext.currentTime + 0.04;
-      void this.initializeAudioJitterBuffer(state.audioContext);
+      this.initialization = this.initializeAudioJitterBuffer(state.audioContext);
     }
     state.audioContextState = state.audioContext.state;
     return state.audioContext;
@@ -68,6 +75,7 @@ export class AudioPlayback {
     }
     state.audioContextState = audioContext.state;
     state.audioPlayheadTime = audioContext.currentTime + 0.04;
+    await this.initialization;
     this.options.scheduleMetricsRender();
   }
 
@@ -95,7 +103,7 @@ export class AudioPlayback {
           return samples.buffer;
         });
         state.audioJitterNode.port.postMessage(
-          { type: "audio", sampleRate: audioData.sampleRate, channels },
+          { type: "audio", sampleRate: audioData.sampleRate, timestampUs: captureTimestampUs, channels },
           channels,
         );
         state.playedAudioFrames += 1;
@@ -114,6 +122,11 @@ export class AudioPlayback {
         });
       }
 
+      if (this.fallbackNextTimestampUs !== undefined && captureTimestampUs < this.fallbackNextTimestampUs - 1000) return;
+      const gapSeconds = this.fallbackNextTimestampUs === undefined ? 0 : Math.max(0, (captureTimestampUs - this.fallbackNextTimestampUs) / 1_000_000);
+      if ((state.audioPlayheadTime ?? 0) - audioContext.currentTime > 0.16 || gapSeconds > 0.06) {
+        this.resetJitterBuffer();
+      }
       const source = audioContext.createBufferSource();
       source.buffer = buffer;
       source.connect(state.audioGain ?? audioContext.destination);
@@ -125,10 +138,12 @@ export class AudioPlayback {
 
       const startAt = Math.max(
         audioContext.currentTime + 0.03,
-        state.audioPlayheadTime ?? audioContext.currentTime,
+        (state.audioPlayheadTime ?? audioContext.currentTime) + Math.min(gapSeconds, 0.06),
       );
       source.start(startAt);
       state.audioPlayheadTime = startAt + buffer.duration;
+      this.fallbackNextTimestampUs = captureTimestampUs + buffer.duration * 1_000_000;
+      this.playoutClock = { timestampUs: captureTimestampUs, contextTime: startAt };
       state.lastAudioPlayoutLatencyMs =
         latencySinceCaptureMs(captureTimestampUs) + Math.round((startAt - audioContext.currentTime) * 1000);
       state.playedAudioFrames += 1;
@@ -143,44 +158,51 @@ export class AudioPlayback {
     }
   }
 
+  observeVideoFrame(timestampUs: number) {
+    this.latestVideoClock = { timestampUs, receivedAt: performance.now() };
+    this.updateAvSyncSkew();
+  }
+
   updateAvSyncSkew() {
     const state = this.options.state();
-    if (state.lastPaintLatencyMs === undefined || state.lastAudioPlayoutLatencyMs === undefined) {
-      return;
-    }
-    // Positive means video is displayed later than audio. Never rewrite video
-    // timestamps: keyframe recovery remains safer than discontinuous seeking.
-    const skew = state.lastPaintLatencyMs - state.lastAudioPlayoutLatencyMs;
+    const context = state.audioContext;
+    const clock = this.playoutClock;
+    const video = this.latestVideoClock;
+    if (!context || !clock || !video || context.state !== "running") return;
+    const sinceClock = context.currentTime - clock.contextTime;
+    if (Math.abs(sinceClock) > 0.2 || performance.now() - video.receivedAt > 250) return;
+    const outputDelay = context.outputLatency ?? context.baseLatency ?? 0;
+    const audioTimestampUs = clock.timestampUs + (sinceClock - outputDelay) * 1_000_000;
+    // Positive means the displayed video position trails the audible audio position.
+    const skew = (audioTimestampUs - video.timestampUs) / 1000;
     state.avSyncSkewMs = skew;
-    if (Math.abs(skew) < this.options.maxSkewMs) {
-      return;
-    }
+    state.lastAudioPlayoutLatencyMs = latencySinceCaptureMs(audioTimestampUs);
     const now = performance.now();
-    if (
-      skew < 0 &&
-      state.audioJitterNode &&
-      (!state.lastAvSyncCorrectionAt || now - state.lastAvSyncCorrectionAt >= this.options.correctionMinIntervalMs)
-    ) {
-      // Audio is behind video. Trim at most 10 ms of the oldest queued PCM per
-      // second, which catches up under sustained pressure without a timestamp
-      // reset or a large audible discontinuity.
-      state.audioJitterNode.port.postMessage({
-        type: "trim_oldest",
-        frames: Math.round(state.audioContext!.sampleRate * (this.options.trimMs / 1000)),
-      });
-      state.lastAvSyncCorrectionAt = now;
-      state.avSyncCorrections += 1;
-      this.options.debugMedia(`A/V 音频追赶：${Math.round(skew)} ms（video - audio），裁剪 ${this.options.trimMs} ms 旧 PCM。`);
-    } else if (state.avSyncCorrections === 0 || state.avSyncCorrections % 20 === 0) {
-      this.options.debugMedia(`A/V 偏差告警：${Math.round(skew)} ms（video - audio）；视频侧保持时钟连续，等待 jitter/keyframe 恢复。`);
-    }
+    if (!state.audioJitterNode || (state.lastAvSyncCorrectionAt !== undefined && now - state.lastAvSyncCorrectionAt < this.options.correctionMinIntervalMs)) return;
+    const rate = Math.abs(skew) < 40 ? 1 : skew < 0 ? 1.01 : 0.99;
+    state.audioJitterNode.port.postMessage({ type: "playback_rate", rate });
+    state.lastAvSyncCorrectionAt = now;
+    if (rate !== 1) state.avSyncCorrections++;
   }
 
   resetJitterBuffer() {
-    this.options.state().audioJitterNode?.port.postMessage({ type: "reset" });
+    const state = this.options.state();
+    state.audioJitterNode?.port.postMessage({ type: "reset" });
+    for (const source of state.activeAudioSources) {
+      try { source.stop(); } catch { /* Already ended. */ }
+    }
+    state.activeAudioSources.clear();
+    state.audioPlayheadTime = state.audioContext ? state.audioContext.currentTime + 0.04 : undefined;
+    state.audioJitterStats = { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 };
+    state.lastAudioPlayoutLatencyMs = undefined;
+    state.avSyncSkewMs = undefined;
+    this.playoutClock = undefined;
+    this.latestVideoClock = undefined;
+    this.fallbackNextTimestampUs = undefined;
   }
 
   async stop(stopTracks: boolean) {
+    this.resetJitterBuffer();
     const state = this.options.state();
     state.activeAudioSources.forEach((source) => {
       try {
@@ -221,19 +243,24 @@ export class AudioPlayback {
         outputChannelCount: [2],
       });
       node.port.onmessage = ({ data }) => {
-        if (data.type !== "stats") return;
+        if (data.type !== "stats" || state.audioJitterNode !== node) return;
+        this.playoutClock = Number.isFinite(data.playout_timestamp_us)
+          ? { timestampUs: data.playout_timestamp_us, contextTime: data.context_time }
+          : undefined;
         state.audioJitterStats = {
           queuedFrames: data.queued_frames ?? 0,
           renderedFrames: data.rendered_frames ?? 0,
           underflowFrames: data.underflow_frames ?? 0,
           droppedFrames: data.dropped_frames ?? 0,
+          rebufferCount: data.rebuffer_count ?? 0,
+          targetMs: data.target_ms ?? 40,
         };
         this.options.scheduleMetricsRender();
       };
       node.connect(state.audioGain ?? audioContext.destination);
       state.audioJitterNode = node;
       state.audioJitterState = "active";
-      this.options.log("AudioWorklet jitter buffer 已启用（40ms 起播 / 160ms 上限）。");
+      this.options.log("AudioWorklet jitter buffer 已启用（40–100ms 自适应 / 160ms 上限）。");
     } catch (error) {
       state.audioJitterState = "fallback";
       this.options.log(`AudioWorklet 不可用，回退 AudioBufferSourceNode：${String(error)}`);

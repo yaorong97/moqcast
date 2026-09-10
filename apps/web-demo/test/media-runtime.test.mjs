@@ -274,3 +274,5 @@ test("fragmented objects reassemble and callback failures are not swallowed as i
   await assert.rejects(subscriber.readStream(stream), (error) => error === failure);
   assert.equal(stream.locked, false);
 });
+
+import "./media-v2.test.mjs";

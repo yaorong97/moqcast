@@ -18,7 +18,7 @@ try {
     alias: { "@moqcast/web-sdk": fileURLToPath(new URL("../../../packages/web-sdk/src/index.ts", import.meta.url)) },
   });
   process.exitCode = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--test", outfile], { stdio: "inherit" });
+    const child = spawn(process.execPath, ["--test", outfile], { stdio: "inherit", env: { ...process.env, MOQCAST_TEST_WEB_ROOT: fileURLToPath(new URL("../", import.meta.url)) } });
     child.on("error", reject);
     child.on("exit", (code) => resolve(code ?? 1));
   });
