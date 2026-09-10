@@ -22,6 +22,8 @@ import {
 import type { ClientState } from "./client-state";
 import type { DropReason } from "./publisher-send-controller";
 import type { RemoteFrameTiming } from "./video-renderer";
+import { VideoReceiveBuffer } from "./video-receive-buffer";
+import { VideoFramePacer } from "./video-frame-pacer";
 
 export type AudioCodecConfig = {
   codec: string;
@@ -100,11 +102,31 @@ type MediaCodecsOptions = {
 };
 
 export class MediaCodecsController {
-  constructor(private readonly options: MediaCodecsOptions) {}
+  private readonly videoReceiveBuffer: VideoReceiveBuffer;
+
+  constructor(private readonly options: MediaCodecsOptions) {
+    this.videoReceiveBuffer = new VideoReceiveBuffer(
+      (object, receivedAtMs) => this.decodeVideoObject(object, receivedAtMs),
+      () => {
+        this.options.recordDrop("video_delta", "dependency");
+        this.resetVideoDecoderForKeyframe("sequence_gap");
+      },
+    );
+  }
+
+  resetVideoReception() {
+    this.videoReceiveBuffer.reset();
+    const state = this.options.state();
+    state.lastVideoSequence = -1n;
+    state.waitingForKeyframe = true;
+    state.videoTimingsByPresentationTimestamp.clear();
+    try { state.videoDecoder?.close(); } catch { /* Already closed. */ }
+    state.videoDecoder = undefined;
+  }
 
   decodeMediaObject(object: DecodedMoqtObject, receivedAtMs: number) {
     if (object.payloadKind === "encoded_video_chunk") {
-      this.decodeVideoObject(object, receivedAtMs);
+      this.videoReceiveBuffer.push(object, receivedAtMs);
       return;
     }
     if (object.payloadKind === "encoded_audio_batch") {
@@ -129,6 +151,7 @@ export class MediaCodecsController {
   }
 
   async stop() {
+    this.resetVideoReception();
     const state = this.options.state();
     try {
       await state.videoFrameReader?.cancel();
@@ -209,6 +232,7 @@ export class MediaCodecsController {
     let objectId = 0n;
     let sequence = 0n;
     let lastKeyframeAt = 0;
+    const framePacer = new VideoFramePacer();
     const captureTimestampsUs = new Map<number, bigint>();
 
     const encoder = new VideoEncoder({
@@ -264,6 +288,10 @@ export class MediaCodecsController {
         const currentState = this.options.state();
         const now = performance.now();
         const shouldKeyframe = currentState.forceNextKeyframe || now - lastKeyframeAt >= this.options.keyframeIntervalMs;
+        if (!framePacer.shouldEncode(value.timestamp, this.options.currentVideoProfile().fps, shouldKeyframe)) {
+          value.close();
+          continue;
+        }
         if (!shouldKeyframe && encoder.encodeQueueSize >= 3) {
           this.options.recordDrop("video_delta", "encoder_queue");
           if (encoder.encodeQueueSize >= 5) {
@@ -417,6 +445,10 @@ export class MediaCodecsController {
     const decoder = new VideoDecoder({
       output: (frame) => {
         const currentState = this.options.state();
+        if (currentState.videoDecoder !== decoder) {
+          frame.close();
+          return;
+        }
         const timing = currentState.videoTimingsByPresentationTimestamp.get(frame.timestamp);
         currentState.videoTimingsByPresentationTimestamp.delete(frame.timestamp);
         const decodedAtMs = performance.now() + performance.timeOrigin;
@@ -433,15 +465,9 @@ export class MediaCodecsController {
       },
       error: (error) => {
         const currentState = this.options.state();
+        if (currentState.videoDecoder !== decoder) return;
         currentState.decodeErrors += 1;
-        currentState.waitingForKeyframe = true;
-        this.options.requestKeyframe("decoder_error");
-        try {
-          currentState.videoDecoder?.close();
-        } catch {
-          // Decoder may already be closed by the browser after an error.
-        }
-        currentState.videoDecoder = undefined;
+        this.resetVideoDecoderForKeyframe("decoder_error");
         this.options.log(`VideoDecoder 错误：${error.message}；last=${currentState.lastVideoDebug ?? "none"}`);
       },
     });
@@ -609,8 +635,7 @@ export class MediaCodecsController {
       state.lastVideoSequence = BigInt(object.sequence);
     } catch (error) {
       state.decodeErrors += 1;
-      state.waitingForKeyframe = true;
-      this.options.requestKeyframe("decode_exception");
+      this.resetVideoDecoderForKeyframe("decode_exception");
       this.options.log(`视频 object 解码失败：${String(error)}；last=${state.lastVideoDebug ?? "none"}`);
     }
   }

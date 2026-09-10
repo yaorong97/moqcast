@@ -30,6 +30,11 @@ export type WebTransportStatsSnapshot = {
   packetsSentDelta?: number;
   packetsLostDelta?: number;
   estimatedSendRateKbps?: number;
+  atSendCapacity?: boolean;
+  datagramsDroppedIncoming?: number;
+  datagramsExpiredIncoming?: number;
+  datagramsExpiredOutgoing?: number;
+  datagramsLostOutgoing?: number;
   ptoCount?: number;
   ptoCountDelta?: number;
 };
@@ -126,52 +131,37 @@ export function browserConnectionInfo(): BrowserConnectionInfo | undefined {
 export function readWebTransportStats(
   transport: WebTransport,
 ): Promise<WebTransportStatsSnapshot | undefined> | undefined {
-  const statsGetter = (transport as WebTransport & { getStats?: () => Promise<RTCStatsReport> }).getStats;
+  const statsGetter = (transport as WebTransport & { getStats?: () => Promise<unknown> }).getStats;
   if (typeof statsGetter !== "function") {
     return undefined;
   }
   return statsGetter.call(transport).then((report) => extractWebTransportStatsReport(report)).catch(() => undefined);
 }
 
-export function extractWebTransportStatsReport(report: RTCStatsReport): WebTransportStatsSnapshot | undefined {
+export function extractWebTransportStatsReport(report: unknown): WebTransportStatsSnapshot | undefined {
+  if (!report || typeof report !== "object") return undefined;
+  // WebTransport returns a connection statistics dictionary, not an RTCStatsReport.
+  // RTT values are already milliseconds and estimatedSendRate is bits/second.
+  const stat = report as Record<string, unknown>;
+  const number = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
   const snapshot: WebTransportStatsSnapshot = { timestamp: performance.now() };
-  for (const entry of report.values()) {
-    if (!entry || typeof entry !== "object") continue;
-    const stat = entry as RTCStats & Record<string, unknown>;
-    if (stat.type === "transport") {
-      const rtt = stat.roundTripTime;
-      const smoothedRtt = stat.smoothedRoundTripTime;
-      const minRtt = stat.minRoundTripTime;
-      const bytesSent = stat.bytesSent;
-      const bytesReceived = stat.bytesReceived;
-      const bytesLost = stat.bytesLost;
-      const packetsSent = stat.packetsSent;
-      const packetsReceived = stat.packetsReceived;
-      const packetsLost = stat.packetsLost;
-      const estimatedSendRate = stat.estimatedSendRate;
-      const ptoCount = stat.ptoCount;
-      if (typeof rtt === "number") snapshot.rttMs = rtt * 1000;
-      if (typeof smoothedRtt === "number") snapshot.smoothedRttMs = smoothedRtt * 1000;
-      if (typeof minRtt === "number") snapshot.minRttMs = minRtt * 1000;
-      if (typeof bytesSent === "number") snapshot.bytesSent = bytesSent;
-      if (typeof bytesReceived === "number") snapshot.bytesReceived = bytesReceived;
-      if (typeof bytesLost === "number") snapshot.bytesLost = bytesLost;
-      if (typeof packetsSent === "number") snapshot.packetsSent = packetsSent;
-      if (typeof packetsReceived === "number") snapshot.packetsReceived = packetsReceived;
-      if (typeof packetsLost === "number") snapshot.packetsLost = packetsLost;
-      if (typeof estimatedSendRate === "number") snapshot.estimatedSendRateKbps = (estimatedSendRate * 8) / 1000;
-      if (typeof ptoCount === "number") snapshot.ptoCount = ptoCount;
-    }
-    if (stat.type === "outbound-rtp" && typeof stat.kind === "string" && stat.kind === "video") {
-      const bytesSent = stat.bytesSent;
-      if (typeof bytesSent === "number") snapshot.bytesSent = bytesSent;
-    }
-    if (stat.type === "inbound-rtp" && typeof stat.kind === "string" && stat.kind === "video") {
-      const bytesReceived = stat.bytesReceived;
-      const packetsLost = stat.packetsLost;
-      if (typeof bytesReceived === "number") snapshot.bytesReceived = bytesReceived;
-      if (typeof packetsLost === "number") snapshot.packetsLost = packetsLost;
-    }
+  snapshot.smoothedRttMs = number(stat.smoothedRtt);
+  snapshot.rttMs = snapshot.smoothedRttMs;
+  snapshot.minRttMs = number(stat.minRtt);
+  for (const key of ["bytesSent", "bytesReceived", "bytesLost", "packetsSent", "packetsReceived", "packetsLost", "ptoCount"] as const) {
+    snapshot[key] = number(stat[key]);
   }
+  const sendRate = number(stat.estimatedSendRate);
+  if (sendRate !== undefined) snapshot.estimatedSendRateKbps = sendRate / 1000;
+  if (typeof stat.atSendCapacity === "boolean") snapshot.atSendCapacity = stat.atSendCapacity;
+  if (stat.datagrams && typeof stat.datagrams === "object") {
+    const datagrams = stat.datagrams as Record<string, unknown>;
+    snapshot.datagramsDroppedIncoming = number(datagrams.droppedIncoming);
+    snapshot.datagramsExpiredIncoming = number(datagrams.expiredIncoming);
+    snapshot.datagramsExpiredOutgoing = number(datagrams.expiredOutgoing);
+    snapshot.datagramsLostOutgoing = number(datagrams.lostOutgoing);
+  }
+  if (!Object.entries(snapshot).some(([key, value]) => key !== "timestamp" && value !== undefined)) return undefined;
   return snapshot;
 }

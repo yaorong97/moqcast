@@ -210,7 +210,10 @@ export class PublisherSendController {
       VIDEO_PROFILES.length - 1,
       nominalIndex + this.congestionAction(congestionState).profileDownshiftSteps,
     );
-    const sendRateKbps = state.mediaTransportStats?.estimatedSendRateKbps;
+    // An application-limited send rate is not a measurement of link capacity.
+    const sendRateKbps = state.mediaTransportStats?.atSendCapacity === false
+      ? undefined
+      : state.mediaTransportStats?.estimatedSendRateKbps;
     if (sendRateKbps !== undefined && sendRateKbps > 0) {
       const capacityKbps = sendRateKbps * (this.options.congestionPolicy().send_rate_safety_margin_per_mille / 1000);
       const capacityIndex = VIDEO_PROFILES.findIndex((profile) => profile.bitrateBps / 1000 <= capacityKbps);

@@ -755,7 +755,14 @@ export class BrowserSubscriber {
         while (!this.stopped) {
           const { done, value } = await streams.read();
           if (done) break;
-          void this.readStream(value).catch((error) => this.onError?.(error));
+          void this.readStream(value).catch((error: unknown) => {
+            // Relay cancels obsolete GOPs with 0x4d43. Some browser/relay
+            // combinations expose that reset as code 0 instead. Both terminate
+            // only this stream; sequence-gap recovery protects the decoder.
+            const reset = error as { source?: string; streamErrorCode?: number } | null;
+            if (reset?.source === "stream" && (reset.streamErrorCode === 0x4d43 || reset.streamErrorCode === 0)) return;
+            if (!this.stopped) this.onError?.(error);
+          });
         }
       } catch (error) { this.onError?.(error); }
       finally { streams.releaseLock(); }
@@ -766,32 +773,36 @@ export class BrowserSubscriber {
     const reader = stream.getReader();
     let buffer = new Uint8Array(0);
     let fetchHeaderConsumed = false;
-    while (!this.stopped) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const next = new Uint8Array(buffer.byteLength + value.byteLength);
-      next.set(buffer); next.set(value, buffer.byteLength); buffer = next;
-      if (!fetchHeaderConsumed && buffer.byteLength && buffer[0] === MOQ_FETCH_HEADER) {
-        try {
-          const header = readVarint(buffer, 0);
-          const request = readVarint(buffer, header.offset);
-          buffer = buffer.slice(request.offset);
-          fetchHeaderConsumed = true;
-        } catch { continue; }
-      }
-      while (buffer.byteLength) {
-        try {
-          const decoded = fetchHeaderConsumed
-            ? decodeMoqtFetchObjectPrefix(buffer)
-            : decodeMoqtSubgroupPrefix(buffer);
-          buffer = buffer.slice(decoded.consumed);
+    try {
+      while (!this.stopped) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const next = new Uint8Array(buffer.byteLength + value.byteLength);
+        next.set(buffer); next.set(value, buffer.byteLength); buffer = next;
+        if (!fetchHeaderConsumed && buffer.byteLength && buffer[0] === MOQ_FETCH_HEADER) {
+          try {
+            const header = readVarint(buffer, 0);
+            const request = readVarint(buffer, header.offset);
+            buffer = buffer.slice(request.offset);
+            fetchHeaderConsumed = true;
+          } catch { continue; }
+        }
+        while (buffer.byteLength) {
+          let decoded;
+          try {
+            decoded = fetchHeaderConsumed
+              ? decodeMoqtFetchObjectPrefix(buffer)
+              : decodeMoqtSubgroupPrefix(buffer);
+            buffer = buffer.slice(decoded.consumed);
+          } catch { break; }
           if (decoded.object.trackAlias === undefined || decoded.object.trackAlias === this.alias) {
             this.onObject?.(decoded.object);
           }
-        } catch { break; }
+        }
       }
+    } finally {
+      reader.releaseLock();
     }
-    reader.releaseLock();
   }
 
   close() { this.stopped = true; this.connection.close(); }

@@ -177,6 +177,7 @@ const mediaTransport = new MediaTransportController({
   state: () => state,
   writeTimeoutMs: () => congestionPolicy().severe_write_p95_ms,
   decodeMediaObject: (object, receivedAtMs) => mediaCodecs.decodeMediaObject(object, receivedAtMs),
+  resetVideoReception: () => mediaCodecs.resetVideoReception(),
   render,
   scheduleMetricsRender,
   log,
@@ -295,6 +296,7 @@ function shouldDebugMedia(sequence: number, interval: number) {
 }
 
 function resetReceiveMetrics() {
+  mediaCodecs.resetVideoReception();
   state.receivedObjects = 0;
   state.receivedBytes = 0;
   state.receiveBufferedBytes = 0;
@@ -311,7 +313,6 @@ function resetReceiveMetrics() {
   state.lastReportedAudioJitterDroppedFrames = 0;
   state.lastAudioConfig = undefined;
   audioPlayback.resetJitterBuffer();
-  state.waitingForKeyframe = true;
   state.firstFrameMs = undefined;
   state.lastLatencyMs = undefined;
   state.lastReceiveLatencyMs = undefined;
@@ -324,13 +325,6 @@ function resetReceiveMetrics() {
   state.avSyncSkewMs = undefined;
   state.avSyncCorrections = 0;
   state.lastAvSyncCorrectionAt = undefined;
-  state.videoTimingsByPresentationTimestamp.clear();
-  try {
-    state.videoDecoder?.close();
-  } catch {
-    // Decoder may already be closed.
-  }
-  state.videoDecoder = undefined;
   try {
     state.audioDecoder?.close();
   } catch {
@@ -338,7 +332,6 @@ function resetReceiveMetrics() {
   }
   state.audioDecoder = undefined;
   state.audioDecoderConfig = undefined;
-  state.lastVideoSequence = -1n;
   state.lastReceivedTrack = undefined;
   videoRenderer.reset();
 }

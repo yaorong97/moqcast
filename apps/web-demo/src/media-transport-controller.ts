@@ -37,6 +37,7 @@ type MediaTransportControllerOptions = {
   state: () => MediaTransportState;
   writeTimeoutMs: () => number;
   decodeMediaObject: (object: DecodedMoqtObject, receivedAtMs: number) => void;
+  resetVideoReception: () => void;
   render: () => void;
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
@@ -134,6 +135,8 @@ export class MediaTransportController {
       throw new Error("missing media endpoint");
     }
     const generation = ++state.subscriberTransportGeneration;
+    this.options.resetVideoReception();
+    state.mediaTransportStats = undefined;
     state.mediaTransport?.close();
     const browserSession = state.browserSession;
     if (!browserSession) throw new Error("missing browser session");
@@ -157,7 +160,8 @@ export class MediaTransportController {
       },
       onError: (error) => {
         if (generation === state.subscriberTransportGeneration) {
-          this.options.log(`观看接收循环退出：${String(error)}`);
+          const detail = error as { source?: string; streamErrorCode?: number } | null;
+          this.options.log(`观看接收循环退出：${String(error)} source=${detail?.source ?? "unknown"} code=${detail?.streamErrorCode ?? "unknown"}`);
           this.scheduleSubscriberReconnect();
         }
       },
