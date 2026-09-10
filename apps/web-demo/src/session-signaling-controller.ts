@@ -25,6 +25,8 @@ import { SignalingChannel } from "./signaling-channel";
 
 type SessionRole = "publisher" | "subscriber";
 
+const TRACK_CATALOG_WAIT_TIMEOUT_MS = 5_000;
+
 type SessionSignalingState = {
   clientState: ClientState;
   sessionRole?: SessionRole;
@@ -33,6 +35,7 @@ type SessionSignalingState = {
   signaling?: SignalingChannel<CongestionState>;
   availableTracks: TrackCatalogEntry[];
   selectedTrack: string;
+  selectedTrackPublisherId?: string;
   videoProfile: ConnectionConfig["videoProfile"];
   forceNextKeyframe: boolean;
   keyframeRequestsReceived: number;
@@ -58,14 +61,25 @@ type SessionSignalingControllerOptions = {
 export class SessionSignalingController {
   private publisherTracksReady = false;
   private publishedTracksAnnounced = false;
+  private resolveSubscriberTrackCatalog?: () => void;
+  private subscriberTrackCatalogReady?: Promise<void>;
 
   constructor(private readonly options: SessionSignalingControllerOptions) {}
 
-  async createSession(role: SessionRole) {
+  async createSession(role: SessionRole, targetPublisherId?: string) {
     const state = this.options.state();
     const config = this.options.config();
     this.publisherTracksReady = false;
     this.publishedTracksAnnounced = false;
+    if (role === "subscriber" && targetPublisherId === undefined) {
+      // A token binds a subscriber to one publisher. Discard an old room
+      // catalog so the first session can discover the current publisher.
+      state.availableTracks = [];
+      state.selectedTrackPublisherId = undefined;
+      this.subscriberTrackCatalogReady = new Promise((resolve) => {
+        this.resolveSubscriberTrackCatalog = resolve;
+      });
+    }
     state.clientState = "signaling";
     this.options.render();
     const selectedTrack = role === "subscriber" ? this.selectedTrackEntry() : undefined;
@@ -79,7 +93,7 @@ export class SessionSignalingController {
       // automated clients and fast joins do not accidentally target themselves.
       target_publisher_id:
         role === "subscriber"
-          ? selectedTrack?.namespace.publisher_id ?? config.targetPublisherId
+          ? targetPublisherId ?? selectedTrack?.namespace.publisher_id ?? config.targetPublisherId
           : undefined,
       capabilities: {
         transports: ["webtransport"],
@@ -132,6 +146,40 @@ export class SessionSignalingController {
     return state.session;
   }
 
+  async bindSubscriberSessionToDiscoveredTrack() {
+    const state = this.options.state();
+    if (state.sessionRole !== "subscriber" || !state.session) {
+      return;
+    }
+    const sessionId = state.session.session_id;
+    const catalogReady = await this.waitForSubscriberTrackCatalog();
+    if (!this.isActiveSubscriberSession(sessionId)) {
+      return;
+    }
+    if (!catalogReady) {
+      this.closeSignalingSocket();
+      await this.closeSignalingSession();
+      throw new Error(`等待房间 track catalog 超时（${TRACK_CATALOG_WAIT_TIMEOUT_MS}ms）`);
+    }
+    const selectedTrack = this.selectedTrackEntry();
+    const targetPublisherId = selectedTrack?.namespace.publisher_id;
+    if (!targetPublisherId || state.session?.namespace.publisher_id === targetPublisherId) {
+      return;
+    }
+
+    const staleSession = state.browserSession;
+    this.closeSignalingSocket();
+    state.session = undefined;
+    state.browserSession = undefined;
+    try {
+      await staleSession?.close();
+    } catch (error) {
+      this.options.log(`发现轨道后关闭临时订阅 session 失败：${String(error)}`);
+    }
+    this.options.log(`已按房间轨道重新绑定观看发布者：${targetPublisherId}。`);
+    await this.createSession("subscriber", targetPublisherId);
+  }
+
   connectSignalingSocket() {
     const state = this.options.state();
     state.signaling?.close();
@@ -142,6 +190,7 @@ export class SessionSignalingController {
     state.signaling = signaling;
     signaling.connect(state.session, (session) => this.options.browserClient().connectSignalingSocket(session), {
       onOpen: () => {
+        if (state.signaling !== signaling) return;
         this.options.log("WebSocket 信令已连接。");
         if (state.sessionRole === "publisher") {
           this.announcePublishedTracks();
@@ -150,11 +199,16 @@ export class SessionSignalingController {
         }
       },
       onEvent: (event, raw) => {
+        if (state.signaling !== signaling) return;
         this.options.log(`信令事件：${raw}`);
         this.handleSignalingEvent(event);
       },
-      onClose: () => this.options.log("WebSocket 信令已关闭。"),
-      onError: () => this.options.log("WebSocket 信令出错。"),
+      onClose: () => {
+        if (state.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
+      },
+      onError: () => {
+        if (state.signaling === signaling) this.options.log("WebSocket 信令出错。");
+      },
     });
   }
 
@@ -287,26 +341,31 @@ export class SessionSignalingController {
   private handleSignalingEvent(event: SignalingEvent<CongestionState>) {
     const state = this.options.state();
     if (event.type === "room.snapshot") {
-      state.availableTracks = event.tracks.filter((track) => track.kind === "video");
-      if (state.availableTracks[0]) {
-        state.selectedTrack = state.availableTracks[0].track;
-      }
+      state.availableTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
+      this.selectPreferredSubscriberTrack();
+      this.resolveSubscriberTrackCatalog?.();
+      this.resolveSubscriberTrackCatalog = undefined;
       this.options.render();
       return;
     }
     if (event.type === "track.published" && event.track.kind === "video") {
-      const exists = state.availableTracks.some((track) => track.track === event.track.track);
+      const exists = state.availableTracks.some((track) => this.sameTrack(track, event.track));
       if (!exists) {
-        state.availableTracks = [...state.availableTracks, event.track];
+        state.availableTracks = this.sortTracks([...state.availableTracks, event.track]);
       }
-      state.selectedTrack = event.track.track;
+      if (!this.selectedTrackEntry()) {
+        this.selectPreferredSubscriberTrack();
+      }
       this.options.render();
       return;
     }
     if (event.type === "track.unpublished" && event.track.kind === "video") {
-      state.availableTracks = state.availableTracks.filter((track) => track.track !== event.track.track);
-      if (state.selectedTrack === event.track.track) {
-        state.selectedTrack = state.availableTracks[0]?.track ?? "camera/main/video";
+      state.availableTracks = state.availableTracks.filter((track) => !this.sameTrack(track, event.track));
+      if (
+        state.selectedTrack === event.track.track &&
+        state.selectedTrackPublisherId === event.track.namespace.publisher_id
+      ) {
+        this.selectPreferredSubscriberTrack();
       }
       this.options.render();
       return;
@@ -339,6 +398,60 @@ export class SessionSignalingController {
 
   private selectedTrackEntry() {
     const state = this.options.state();
-    return state.availableTracks.find((track) => track.track === state.selectedTrack);
+    return state.availableTracks.find(
+      (track) =>
+        track.track === state.selectedTrack &&
+        (state.selectedTrackPublisherId === undefined || track.namespace.publisher_id === state.selectedTrackPublisherId),
+    );
+  }
+
+  private async waitForSubscriberTrackCatalog() {
+    const catalogReady = this.subscriberTrackCatalogReady;
+    if (!catalogReady) return false;
+    let timeoutId: number | undefined;
+    try {
+      return await Promise.race([
+        catalogReady.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timeoutId = window.setTimeout(() => resolve(false), TRACK_CATALOG_WAIT_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    }
+  }
+
+  private isActiveSubscriberSession(sessionId: string) {
+    const state = this.options.state();
+    return state.sessionRole === "subscriber" && state.session?.session_id === sessionId;
+  }
+
+  private selectPreferredSubscriberTrack() {
+    const state = this.options.state();
+    const targetPublisherId = this.options.config().targetPublisherId;
+    const track = state.availableTracks.find(
+      (entry) => entry.namespace.publisher_id === targetPublisherId && entry.track === state.selectedTrack,
+    ) ?? state.availableTracks.find(
+      (entry) => entry.namespace.publisher_id === targetPublisherId,
+    ) ?? state.availableTracks[0];
+    this.setSelectedTrack(track);
+  }
+
+  private setSelectedTrack(track?: TrackCatalogEntry) {
+    const state = this.options.state();
+    state.selectedTrack = track?.track ?? "camera/main/video";
+    state.selectedTrackPublisherId = track?.namespace.publisher_id;
+  }
+
+  private sortTracks(tracks: TrackCatalogEntry[]) {
+    return tracks.sort(
+      (left, right) =>
+        left.namespace.publisher_id.localeCompare(right.namespace.publisher_id) ||
+        left.track.localeCompare(right.track),
+    );
+  }
+
+  private sameTrack(left: TrackCatalogEntry, right: TrackCatalogEntry) {
+    return left.namespace.publisher_id === right.namespace.publisher_id && left.track === right.track;
   }
 }

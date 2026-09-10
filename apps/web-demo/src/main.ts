@@ -588,6 +588,7 @@ async function subscribe() {
     resetReceiveMetrics();
     await audioPlayback.unlockAudioOutput();
     await sessionSignaling.createSession("subscriber");
+    await sessionSignaling.bindSubscriberSessionToDiscoveredTrack();
     state.clientState = "connecting_media";
     state.subscribeStartedAt = performance.now();
     state.firstFrameMs = undefined;

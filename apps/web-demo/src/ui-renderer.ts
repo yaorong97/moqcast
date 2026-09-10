@@ -100,6 +100,7 @@ export type UiRenderState = {
   logs: string[];
   availableTracks: TrackCatalogEntry[];
   selectedTrack: string;
+  selectedTrackPublisherId?: string;
   relayStats?: RelayStatsResponse;
   relayStatsError?: string;
   lastReceivedTrack?: string;
@@ -543,8 +544,10 @@ export class UiRenderer {
     document.querySelector("#trackSelect")?.addEventListener("change", (event) => {
       const select = event.currentTarget as HTMLSelectElement;
       const state = this.options.state();
-      state.selectedTrack = select.value;
-      this.options.log(`已选择观看 Track：${state.selectedTrack}`);
+      const option = select.selectedOptions[0];
+      state.selectedTrack = option?.dataset.track ?? select.value;
+      state.selectedTrackPublisherId = option?.dataset.publisherId;
+      this.options.log(`已选择观看 Track：${state.selectedTrack} (${state.selectedTrackPublisherId ?? "未知发布者"})`);
       this.render();
     });
     document.querySelector("#publishSource")?.addEventListener("change", (event) => {
@@ -604,14 +607,19 @@ export class UiRenderer {
     const nextHtml = tracks
       .map(
         (track) =>
-          `<option value="${escapeHtml(track.track)}">${escapeHtml(track.track)} (${escapeHtml(track.codec)})</option>`,
+          `<option value="${escapeHtml(JSON.stringify([track.namespace.publisher_id, track.track]))}" data-track="${escapeHtml(track.track)}" data-publisher-id="${escapeHtml(track.namespace.publisher_id)}">${escapeHtml(track.track)} (${escapeHtml(track.namespace.publisher_id)} / ${escapeHtml(track.codec)})</option>`,
       )
       .join("");
     if (select.innerHTML !== nextHtml) {
       select.innerHTML = nextHtml;
     }
-    if (select.value !== state.selectedTrack) {
-      select.value = state.selectedTrack;
+    const selectedOption = Array.from(select.options).find(
+      (option) =>
+        option.dataset.track === state.selectedTrack &&
+        option.dataset.publisherId === (state.selectedTrackPublisherId ?? config.targetPublisherId),
+    );
+    if (selectedOption && select.value !== selectedOption.value) {
+      select.value = selectedOption.value;
     }
   }
 

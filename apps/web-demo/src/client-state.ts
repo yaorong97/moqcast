@@ -184,6 +184,7 @@ export type ClientAppState = {
   logs: string[];
   availableTracks: TrackCatalogEntry[];
   selectedTrack: string;
+  selectedTrackPublisherId?: string;
   relayStats?: RelayStatsResponse;
   relayStatsError?: string;
 };
