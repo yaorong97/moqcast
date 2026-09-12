@@ -403,81 +403,66 @@ export class UiRenderer {
       <details class="advanced-options">
         <summary>高级选项 <span>统计信息、Relay 状态与运行日志</span></summary>
         <div class="advanced-content">
-      <section class="metrics">
-        <div><span>信令 RTT</span><strong id="signalHealthMs">-- ms</strong></div>
-        <div><span>浏览器网络</span><strong id="browserNetworkType">--</strong></div>
-        <div><span>浏览器 RTT</span><strong id="browserNetworkRtt">-- ms</strong></div>
-        <div><span>浏览器下行</span><strong id="browserNetworkDownlink">-- Mbps</strong></div>
-        <div><span>Save-Data</span><strong id="browserNetworkSaveData">--</strong></div>
-        <div><span>WT RTT</span><strong id="mediaTransportRtt">-- ms</strong></div>
-        <div><span>WT 平滑 RTT</span><strong id="mediaTransportSmoothedRtt">-- ms</strong></div>
-        <div><span>WT 最小 RTT</span><strong id="mediaTransportMinRtt">-- ms</strong></div>
-        <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
-        <div><span>WT Datagram</span><strong id="mediaTransportDatagrams">-- / --</strong></div>
-        <div><span>WT 丢包</span><strong id="mediaTransportLoss">--</strong></div>
+      <section class="metrics-panel">
+        <h3>网络</h3>
+        <div class="metrics">
+          <div><span>信令 RTT</span><strong id="signalHealthMs">-- ms</strong></div>
+          <div><span>浏览器网络</span><strong id="browserNetworkType">--</strong></div>
+          <div><span>浏览器下行</span><strong id="browserNetworkDownlink">-- Mbps</strong></div>
+          <div><span>WT RTT</span><strong id="mediaTransportRtt">-- ms</strong></div>
+          <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
+          <div><span>WT Datagram</span><strong id="mediaTransportDatagrams">-- / --</strong></div>
+          <div><span>WT 丢包</span><strong id="mediaTransportLoss">--</strong></div>
+        </div>
       </section>
-      <section class="metrics">
-        <div><span>首帧</span><strong id="firstFrameMs">-- ms</strong></div>
-        <div><span>接收延迟</span><strong id="latencyMs">-- ms</strong></div>
-        <div><span>解码延迟</span><strong id="decodeLatencyMs">-- ms</strong></div>
-        <div><span>绘制延迟</span><strong id="paintLatencyMs">-- ms</strong></div>
-        <div><span>A/V 偏差</span><strong id="avSyncSkewMs">-- ms</strong></div>
-        <div><span>A/V 恢复提示</span><strong id="avSyncCorrections">0</strong></div>
-        <div><span>视频 Profile</span><strong id="videoProfile">p720_mid</strong></div>
-        <div><span>Profile 持续</span><strong id="videoProfileAge">0s</strong></div>
-        <div><span>Delta 传输</span><strong id="videoDeltaTransportModeMetric">Stream-first</strong></div>
-        <div><span>Datagram 首选</span><strong id="datagramPreferredObjects">0</strong></div>
-        <div><span>Datagram 回退</span><strong id="datagramFallbackObjects">0</strong></div>
-        <div><span>Stream 发送</span><strong id="streamSentObjects">0</strong></div>
-        <div><span>编码 FPS</span><strong id="encodeFps">0.0</strong></div>
-        <div><span>绘制 FPS</span><strong id="paintFps">0.0</strong></div>
-        <div><span>发送码率</span><strong id="sendKbps">0 kbps</strong></div>
-        <div><span>接收码率</span><strong id="receiveKbps">0 kbps</strong></div>
-        <div><span>视频对象</span><strong id="encodedVideoObjects">0</strong></div>
-        <div><span>音频对象</span><strong id="encodedAudioObjects">0</strong></div>
-        <div><span>发送对象</span><strong id="sentObjects">0</strong></div>
-        <div><span>发送字节</span><strong id="sentBytes">0 KB</strong></div>
-        <div><span>接收对象</span><strong id="receivedObjects">0</strong></div>
-        <div><span>接收字节</span><strong id="receivedBytes">0 KB</strong></div>
-        <div><span>接收缓冲</span><strong id="receiveBufferedBytes">0 B</strong></div>
-        <div><span>最近 Track</span><strong id="lastReceivedTrack">--</strong></div>
-        <div><span>解码帧</span><strong id="decodedFrames">0</strong></div>
-        <div><span>解码 FPS</span><strong id="decodeFps">0.0</strong></div>
-        <div><span>绘制帧</span><strong id="paintedFrames">0</strong></div>
-        <div><span>解码错误</span><strong id="decodeErrors">0</strong></div>
-        <div><span>收到音频</span><strong id="receivedAudioObjects">0</strong></div>
-        <div><span>音频字节</span><strong id="receivedAudioBytes">0 KB</strong></div>
-        <div><span>音频解码</span><strong id="decodedAudioFrames">0</strong></div>
-        <div><span>音频播放</span><strong id="playedAudioFrames">0</strong></div>
-        <div><span>音频输出</span><strong id="audioContextState">none</strong></div>
-        <div><span>音频配置</span><strong id="lastAudioConfig">--</strong></div>
-        <div><span>播放队列</span><strong id="activeAudioSources">0</strong></div>
-        <div><span>Jitter Buffer</span><strong id="audioJitterState">unsupported</strong></div>
-        <div><span>Jitter 队列</span><strong id="audioJitterQueue">0 ms</strong></div>
-        <div><span>Jitter 欠载</span><strong id="audioJitterUnderflows">0</strong></div>
-        <div><span>Jitter 丢帧</span><strong id="audioJitterDropped">0</strong></div>
-        <div><span>音频错误</span><strong id="audioDecodeErrors">0</strong></div>
-        <div><span>待发送</span><strong id="pendingObjects">0</strong></div>
-        <div><span>待发送字节</span><strong id="pendingBytes">0 KB</strong></div>
-        <div><span>最高待发送</span><strong id="maxPendingObjects">0</strong></div>
-        <div><span>写入耗时</span><strong id="lastWriteMs">-- ms</strong></div>
-        <div><span>写入 P50</span><strong id="writeP50Ms">0 ms</strong></div>
-        <div><span>写入 P95</span><strong id="writeP95Ms">0 ms</strong></div>
-        <div><span>最高写入</span><strong id="maxWriteMs">0 ms</strong></div>
-        <div><span>Object Age</span><strong id="lastObjectAgeMs">-- ms</strong></div>
-        <div><span>最高 Age</span><strong id="maxObjectAgeMs">0 ms</strong></div>
-        <div><span>拥塞状态</span><strong id="congestionState">Normal</strong></div>
-        <div><span>候选状态</span><strong id="congestionCandidateState">--</strong></div>
-        <div><span>状态持续</span><strong id="congestionStateAge">0s</strong></div>
-        <div><span>丢弃对象</span><strong id="droppedObjects">0</strong></div>
-        <div><span>丢弃 Delta</span><strong id="droppedVideoDeltaObjects">0</strong></div>
-        <div><span>丢弃原因</span><strong id="dropReasons">--</strong></div>
-        <div><span>关键帧请求</span><strong id="keyframeRequestsSent">0</strong></div>
-        <div><span>收到请求</span><strong id="keyframeRequestsReceived">0</strong></div>
-        <div><span>QoE 上报</span><strong id="qoeReportsSent">0</strong></div>
-        <div><span>QoE 接收</span><strong id="qoeReportsReceived">0</strong></div>
-        <div><span>QoE 建议</span><strong id="qoeAdaptationRequestsReceived">0</strong></div>
-        <div><span>远端压力</span><strong id="remoteCongestion">--</strong></div>
+
+      <section class="metrics-panel">
+        <h3>视频体验</h3>
+        <div class="metrics">
+          <div><span>首帧</span><strong id="firstFrameMs">-- ms</strong></div>
+          <div><span>接收延迟</span><strong id="latencyMs">-- ms</strong></div>
+          <div><span>绘制延迟</span><strong id="paintLatencyMs">-- ms</strong></div>
+          <div><span>视频 Profile</span><strong id="videoProfile">p720_mid</strong></div>
+          <div><span>编码 FPS</span><strong id="encodeFps">0.0</strong></div>
+          <div><span>绘制 FPS</span><strong id="paintFps">0.0</strong></div>
+          <div><span>发送码率</span><strong id="sendKbps">0 kbps</strong></div>
+          <div><span>接收码率</span><strong id="receiveKbps">0 kbps</strong></div>
+          <div><span>发送对象</span><strong id="sentObjects">0</strong></div>
+          <div><span>接收对象</span><strong id="receivedObjects">0</strong></div>
+          <div><span>解码错误</span><strong id="decodeErrors">0</strong></div>
+        </div>
+      </section>
+
+      <section class="metrics-panel">
+        <h3>音频</h3>
+        <div class="metrics">
+          <div><span>音频输出</span><strong id="audioContextState">none</strong></div>
+          <div><span>Jitter Buffer</span><strong id="audioJitterState">unsupported</strong></div>
+          <div><span>Jitter 队列</span><strong id="audioJitterQueue">0 ms</strong></div>
+          <div><span>Jitter 欠载</span><strong id="audioJitterUnderflows">0</strong></div>
+          <div><span>Jitter 丢帧</span><strong id="audioJitterDropped">0</strong></div>
+          <div><span>音频错误</span><strong id="audioDecodeErrors">0</strong></div>
+          <div><span>收到音频</span><strong id="receivedAudioObjects">0</strong></div>
+          <div><span>音频播放</span><strong id="playedAudioFrames">0</strong></div>
+          <div><span>A/V 偏差</span><strong id="avSyncSkewMs">-- ms</strong></div>
+        </div>
+      </section>
+
+      <section class="metrics-panel">
+        <h3>发送与拥塞</h3>
+        <div class="metrics">
+          <div><span>拥塞状态</span><strong id="congestionState">Normal</strong></div>
+          <div><span>状态持续</span><strong id="congestionStateAge">0s</strong></div>
+          <div><span>待发送</span><strong id="pendingObjects">0</strong></div>
+          <div><span>待发送字节</span><strong id="pendingBytes">0 KB</strong></div>
+          <div><span>写入 P95</span><strong id="writeP95Ms">0 ms</strong></div>
+          <div><span>Object Age</span><strong id="lastObjectAgeMs">-- ms</strong></div>
+          <div><span>丢弃对象</span><strong id="droppedObjects">0</strong></div>
+          <div><span>丢弃 Delta</span><strong id="droppedVideoDeltaObjects">0</strong></div>
+          <div><span>关键帧请求</span><strong id="keyframeRequestsSent">0</strong></div>
+          <div><span>QoE 建议</span><strong id="qoeAdaptationRequestsReceived">0</strong></div>
+          <div><span>远端压力</span><strong id="remoteCongestion">--</strong></div>
+        </div>
       </section>
 
       <section class="relay-panel">

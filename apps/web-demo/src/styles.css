@@ -55,10 +55,12 @@ dd { margin: 2px 0 0; font-size: 14px; overflow-wrap: anywhere; }
 .panel-heading p, .relay-heading span { margin: 4px 0 0; color: #53676f; font-size: 13px; }
 .config-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
 
-.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.metrics-panel { margin-top: 16px; }
+.metrics-panel h3 { color: #172026; font-size: 15px; }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
 .metrics div { padding: 14px; border: 1px solid #d4dee2; border-radius: 8px; background: #fff; }
 .metrics span { display: block; color: #53676f; font-size: 12px; }
-.metrics strong { display: block; margin-top: 4px; font-size: 20px; overflow-wrap: anywhere; }
+.metrics strong { display: block; margin-top: 4px; font-size: 18px; overflow-wrap: anywhere; }
 
 .relay-heading span, .relay-grid span, .detail-list { color: #53676f; font-size: 12px; }
 .relay-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
