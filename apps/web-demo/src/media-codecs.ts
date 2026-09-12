@@ -19,7 +19,7 @@ import {
   type VideoProfile,
   type VideoProfileId,
 } from "./video-profiles";
-import type { ClientState } from "./client-state";
+import type { ClientAppState } from "./client-state";
 import type { DropReason } from "./publisher-send-controller";
 import type { RemoteFrameTiming } from "./video-renderer";
 import { VideoReceiveBuffer } from "./video-receive-buffer";
@@ -34,49 +34,58 @@ export type AudioCodecConfig = {
   numberOfChannels: number;
 };
 
-type VideoTiming = Omit<RemoteFrameTiming, "decodedAtMs">;
+export type VideoPresentationTiming = {
+  captureTimestampUs: number;
+  receivedAtMs: number;
+  encodeTimestampUs: number;
+  sendTimestampUs: number;
+  relayIngestTimestampUs: number;
+  relayFanoutTimestampUs: number;
+  sequence: number;
+  priority: string;
+  decoderQueueSizeAtInput: number;
+};
 
-type MediaCodecsState = {
-  clientState: ClientState;
-  localStream?: MediaStream;
+export type ClientCodecState = {
   videoEncoder?: VideoEncoder;
   videoDecoder?: VideoDecoder;
   audioEncoder?: AudioEncoder;
   audioDecoder?: AudioDecoder;
   audioDecoderConfig?: AudioCodecConfig;
-  videoTrackProcessor?: MediaStreamTrackProcessor<VideoFrame>;
-  videoFrameReader?: ReadableStreamDefaultReader<VideoFrame>;
-  audioTrackProcessor?: MediaStreamTrackProcessor<AudioData>;
-  audioDataReader?: ReadableStreamDefaultReader<AudioData>;
-  videoTimingsByPresentationTimestamp: Map<number, VideoTiming>;
+  videoTimingsByPresentationTimestamp: Map<number, VideoPresentationTiming>;
   lastVideoSequence: bigint;
   waitingForKeyframe: boolean;
   subscribeStartedAt?: number;
   firstFrameMs?: number;
-  encodedVideoObjects: number;
-  encodedVideoBytes: number;
-  encodedAudioObjects: number;
-  encodedAudioBytes: number;
-  receivedAudioObjects: number;
-  receivedAudioBytes: number;
   decodedFrames: number;
   decodedAudioFrames: number;
+  decodeErrors: number;
+  audioDecodeErrors: number;
   lastAudioConfig?: string;
   lastVideoDebug?: string;
   lastAudioDebug?: string;
-  decodeErrors: number;
-  audioDecodeErrors: number;
   lastLatencyMs?: number;
   lastReceiveLatencyMs?: number;
+  lastReceiveToDecodeMs?: number;
   lastDecodeLatencyMs?: number;
-  videoProfile: VideoProfileId;
-  useConfiguredVideoSettings: boolean;
-  videoProfileSince: number;
-  forceNextKeyframe: boolean;
-  dropVideoDeltasUntilKeyframe: boolean;
-  videoDeltaTransportMode: VideoDeltaTransportMode;
+  lastPaintLatencyMs?: number;
+  lastDecodeToPaintMs?: number;
   lastEncodedObjectBytes?: number;
 };
+
+type MediaCodecsState = Pick<ClientAppState, "session" | "capture" | "codec" | "counters" | "adaptation">;
+
+export function createMediaCodecState(): ClientCodecState {
+  return {
+    videoTimingsByPresentationTimestamp: new Map(),
+    lastVideoSequence: -1n,
+    waitingForKeyframe: true,
+    decodedFrames: 0,
+    decodedAudioFrames: 0,
+    decodeErrors: 0,
+    audioDecodeErrors: 0,
+  };
+}
 
 type MediaCodecsOptions = {
   state: () => MediaCodecsState;
@@ -123,11 +132,11 @@ export class MediaCodecsController {
   resetVideoReception() {
     this.videoReceiveBuffer.reset();
     const state = this.options.state();
-    state.lastVideoSequence = -1n;
-    state.waitingForKeyframe = true;
-    state.videoTimingsByPresentationTimestamp.clear();
-    try { state.videoDecoder?.close(); } catch { /* Already closed. */ }
-    state.videoDecoder = undefined;
+    state.codec.lastVideoSequence = -1n;
+    state.codec.waitingForKeyframe = true;
+    state.codec.videoTimingsByPresentationTimestamp.clear();
+    try { state.codec.videoDecoder?.close(); } catch { /* Already closed. */ }
+    state.codec.videoDecoder = undefined;
   }
 
   decodeMediaObject(object: DecodedMoqtObject, receivedAtMs: number) {
@@ -137,42 +146,42 @@ export class MediaCodecsController {
     }
     if (object.payloadKind === "encoded_audio_batch") {
       const state = this.options.state();
-      state.receivedAudioObjects += 1;
-      state.receivedAudioBytes += object.payloadLen;
+      state.counters.receivedAudioObjects += 1;
+      state.counters.receivedAudioBytes += object.payloadLen;
       this.audioReceiveBuffer.push(object);
     }
   }
 
   resetVideoDecoderForKeyframe(reason: string) {
     const state = this.options.state();
-    state.waitingForKeyframe = true;
-    state.videoTimingsByPresentationTimestamp.clear();
+    state.codec.waitingForKeyframe = true;
+    state.codec.videoTimingsByPresentationTimestamp.clear();
     try {
-      state.videoDecoder?.close();
+      state.codec.videoDecoder?.close();
     } catch {
       // Decoder may already be closed.
     }
-    state.videoDecoder = undefined;
+    state.codec.videoDecoder = undefined;
     this.options.requestKeyframe(reason);
   }
 
   resetAudioReception() {
     this.audioReceiveBuffer.reset();
     const state = this.options.state();
-    try { state.audioDecoder?.close(); } catch { /* Already closed. */ }
-    state.audioDecoder = undefined;
-    state.audioDecoderConfig = undefined;
+    try { state.codec.audioDecoder?.close(); } catch { /* Already closed. */ }
+    state.codec.audioDecoder = undefined;
+    state.codec.audioDecoderConfig = undefined;
   }
 
   async stopAudioEncoder() {
     const state = this.options.state();
     this.closeAudioCapture?.();
     this.closeAudioCapture = undefined;
-    try { await state.audioDataReader?.cancel(); } catch { /* Already stopped. */ }
-    state.audioDataReader = undefined;
-    state.audioTrackProcessor = undefined;
-    try { state.audioEncoder?.close(); } catch { /* Already closed. */ }
-    state.audioEncoder = undefined;
+    try { await state.capture.audioDataReader?.cancel(); } catch { /* Already stopped. */ }
+    state.capture.audioDataReader = undefined;
+    state.capture.audioTrackProcessor = undefined;
+    try { state.codec.audioEncoder?.close(); } catch { /* Already closed. */ }
+    state.codec.audioEncoder = undefined;
   }
 
   async stop() {
@@ -182,64 +191,64 @@ export class MediaCodecsController {
     this.resetVideoReception();
     const state = this.options.state();
     try {
-      await state.videoFrameReader?.cancel();
+      await state.capture.videoFrameReader?.cancel();
     } catch {
       // Reader may already be closed by the track processor.
     }
-    state.videoFrameReader = undefined;
-    state.videoTrackProcessor = undefined;
+    state.capture.videoFrameReader = undefined;
+    state.capture.videoTrackProcessor = undefined;
 
     try {
-      await state.audioDataReader?.cancel();
+      await state.capture.audioDataReader?.cancel();
     } catch {
       // Reader may already be closed by the track processor.
     }
-    state.audioDataReader = undefined;
-    state.audioTrackProcessor = undefined;
+    state.capture.audioDataReader = undefined;
+    state.capture.audioTrackProcessor = undefined;
 
     try {
-      await state.videoEncoder?.flush();
+      await state.codec.videoEncoder?.flush();
     } catch {
       // Realtime encoders often reject flush while being closed.
     }
     try {
-      state.videoEncoder?.close();
+      state.codec.videoEncoder?.close();
     } catch {
       // Encoder may already be closed.
     }
-    state.videoEncoder = undefined;
+    state.codec.videoEncoder = undefined;
 
     try {
-      await state.audioEncoder?.flush();
+      await state.codec.audioEncoder?.flush();
     } catch {
       // Realtime encoders often reject flush while being closed.
     }
     try {
-      state.audioEncoder?.close();
+      state.codec.audioEncoder?.close();
     } catch {
       // Encoder may already be closed.
     }
-    state.audioEncoder = undefined;
+    state.codec.audioEncoder = undefined;
 
     try {
-      state.videoDecoder?.close();
+      state.codec.videoDecoder?.close();
     } catch {
       // Decoder may already be closed.
     }
-    state.videoDecoder = undefined;
+    state.codec.videoDecoder = undefined;
 
     try {
-      state.audioDecoder?.close();
+      state.codec.audioDecoder?.close();
     } catch {
       // Decoder may already be closed.
     }
-    state.audioDecoder = undefined;
-    state.audioDecoderConfig = undefined;
+    state.codec.audioDecoder = undefined;
+    state.codec.audioDecoderConfig = undefined;
   }
 
   async startVideoEncoder() {
     const state = this.options.state();
-    const videoTrack = state.localStream?.getVideoTracks()[0];
+    const videoTrack = state.capture.localStream?.getVideoTracks()[0];
     if (!videoTrack) {
       throw new Error("missing local video track");
     }
@@ -247,14 +256,14 @@ export class MediaCodecsController {
       throw new Error("当前浏览器缺少 WebCodecs 或 MediaStreamTrackProcessor");
     }
 
-    state.videoEncoder?.close();
+    state.codec.videoEncoder?.close();
     const processor = new MediaStreamTrackProcessor<VideoFrame>({ track: videoTrack });
-    state.videoTrackProcessor = processor;
-    state.videoProfile = this.options.configuredVideoProfileId();
-    state.useConfiguredVideoSettings = true;
-    state.videoProfileSince = performance.now();
-    state.forceNextKeyframe = true;
-    state.dropVideoDeltasUntilKeyframe = false;
+    state.capture.videoTrackProcessor = processor;
+    state.adaptation.videoProfile = this.options.configuredVideoProfileId();
+    state.adaptation.useConfiguredVideoSettings = true;
+    state.adaptation.videoProfileSince = performance.now();
+    state.adaptation.forceNextKeyframe = true;
+    state.adaptation.dropVideoDeltasUntilKeyframe = false;
 
     let groupId = 0n;
     let objectId = 0n;
@@ -293,9 +302,9 @@ export class MediaCodecsController {
 
         objectId += 1n;
         sequence += 1n;
-        currentState.encodedVideoObjects += 1;
-        currentState.encodedVideoBytes += payload.byteLength;
-        currentState.lastEncodedObjectBytes = payload.byteLength;
+        currentState.counters.encodedVideoObjects += 1;
+        currentState.counters.encodedVideoBytes += payload.byteLength;
+        currentState.codec.lastEncodedObjectBytes = payload.byteLength;
         void this.options.sendObject(header, payload, priority, createdAt);
         this.options.scheduleMetricsRender();
       },
@@ -305,17 +314,17 @@ export class MediaCodecsController {
     });
 
     encoder.configure(videoEncoderConfig(this.options.currentVideoProfile()));
-    state.videoEncoder = encoder;
+    state.codec.videoEncoder = encoder;
 
     const reader = processor.readable.getReader();
-    state.videoFrameReader = reader;
+    state.capture.videoFrameReader = reader;
     const pump = async () => {
-      while (this.options.state().clientState === "publishing") {
+      while (this.options.state().session.clientState === "publishing") {
         const { done, value } = await reader.read();
         if (done) break;
         const currentState = this.options.state();
         const now = performance.now();
-        const shouldKeyframe = currentState.forceNextKeyframe || now - lastKeyframeAt >= this.options.keyframeIntervalMs;
+        const shouldKeyframe = currentState.adaptation.forceNextKeyframe || now - lastKeyframeAt >= this.options.keyframeIntervalMs;
         if (!framePacer.shouldEncode(value.timestamp, this.options.currentVideoProfile().fps, shouldKeyframe)) {
           value.close();
           continue;
@@ -323,7 +332,7 @@ export class MediaCodecsController {
         if (!shouldKeyframe && encoder.encodeQueueSize >= 3) {
           this.options.recordDrop("video_delta", "encoder_queue");
           if (encoder.encodeQueueSize >= 5) {
-            currentState.forceNextKeyframe = true;
+            currentState.adaptation.forceNextKeyframe = true;
             this.options.promoteCongestionImmediately("severe", `encoder_queue=${encoder.encodeQueueSize}`);
           }
           value.close();
@@ -336,12 +345,12 @@ export class MediaCodecsController {
         encoder.encode(value, { keyFrame: shouldKeyframe });
         if (shouldKeyframe) {
           lastKeyframeAt = now;
-          currentState.forceNextKeyframe = false;
+          currentState.adaptation.forceNextKeyframe = false;
         }
         value.close();
       }
-      if (this.options.state().videoFrameReader === reader) {
-        this.options.state().videoFrameReader = undefined;
+      if (this.options.state().capture.videoFrameReader === reader) {
+        this.options.state().capture.videoFrameReader = undefined;
       }
       reader.releaseLock();
     };
@@ -351,7 +360,7 @@ export class MediaCodecsController {
 
   async startAudioEncoder() {
     const state = this.options.state();
-    const audioTrack = state.localStream?.getAudioTracks()[0];
+    const audioTrack = state.capture.localStream?.getAudioTracks()[0];
     if (!audioTrack) {
       this.options.log("没有可用麦克风 track，跳过音频发布。");
       return;
@@ -361,20 +370,20 @@ export class MediaCodecsController {
       return;
     }
 
-    state.audioEncoder?.close();
+    state.codec.audioEncoder?.close();
     const capture = await openAudioCapture(audioTrack);
     this.closeAudioCapture = capture.close;
     const reader = capture.reader;
     const firstAudioData = capture.first;
-    if (state.clientState !== "publishing") {
+    if (state.session.clientState !== "publishing") {
       firstAudioData.close();
       capture.close();
       await reader.cancel();
       reader.releaseLock();
       return;
     }
-    state.audioTrackProcessor = capture.processor;
-    state.audioDataReader = reader;
+    state.capture.audioTrackProcessor = capture.processor;
+    state.capture.audioDataReader = reader;
     if (capture.fallback) this.options.log("已使用 AudioWorklet 采集音频。");
     const audioConfig = {
       codec: AUDIO_CODEC,
@@ -392,7 +401,7 @@ export class MediaCodecsController {
     const encoder = new AudioEncoder({
       output: (chunk) => {
         const currentState = this.options.state();
-        if (encoderClosed || currentState.audioEncoder !== encoder || currentState.clientState !== "publishing") return;
+        if (encoderClosed || currentState.codec.audioEncoder !== encoder || currentState.session.clientState !== "publishing") return;
         const createdAt = performance.now();
         const encodeTimestampUs = BigInt(wallClockTimestampUs());
         const captureTimestampUs = BigInt(audioClock.captureTimestamp(chunk.timestamp));
@@ -413,15 +422,15 @@ export class MediaCodecsController {
         objectId += 1n;
         sequence += 1n;
         if (!audioReady) { audioReady = true; this.options.onAudioReady?.(); }
-        currentState.encodedAudioObjects += 1;
-        currentState.encodedAudioBytes += payload.byteLength;
+        currentState.counters.encodedAudioObjects += 1;
+        currentState.counters.encodedAudioBytes += payload.byteLength;
         void this.options.sendObject(header, payload, "audio", createdAt);
         this.options.scheduleMetricsRender();
       },
       error: (error) => {
         encoderClosed = true;
-        if (this.options.state().audioEncoder === encoder) {
-          this.options.state().audioEncoder = undefined;
+        if (this.options.state().codec.audioEncoder === encoder) {
+          this.options.state().codec.audioEncoder = undefined;
         }
         this.options.log(`AudioEncoder 错误：${error.message}`);
       },
@@ -433,13 +442,13 @@ export class MediaCodecsController {
       numberOfChannels: audioConfig.numberOfChannels,
       bitrate: 64_000,
     });
-    state.audioEncoder = encoder;
+    state.codec.audioEncoder = encoder;
 
     audioClock.observeInput(firstAudioData.timestamp, wallClockTimestampUs());
     encoder.encode(firstAudioData);
     firstAudioData.close();
     const pump = async () => {
-      while (this.options.state().clientState === "publishing" && !encoderClosed) {
+      while (this.options.state().session.clientState === "publishing" && !encoderClosed) {
         const { done, value } = await reader.read();
         if (done) break;
         try {
@@ -455,8 +464,8 @@ export class MediaCodecsController {
           value.close();
         }
       }
-      if (this.options.state().audioDataReader === reader) {
-        this.options.state().audioDataReader = undefined;
+      if (this.options.state().capture.audioDataReader === reader) {
+        this.options.state().capture.audioDataReader = undefined;
       }
       reader.releaseLock();
     };
@@ -468,8 +477,8 @@ export class MediaCodecsController {
 
   private ensureVideoDecoder() {
     const state = this.options.state();
-    if (state.videoDecoder) {
-      return state.videoDecoder;
+    if (state.codec.videoDecoder) {
+      return state.codec.videoDecoder;
     }
     if (!("VideoDecoder" in window)) {
       throw new Error("当前浏览器缺少 VideoDecoder");
@@ -478,30 +487,30 @@ export class MediaCodecsController {
     const decoder = new VideoDecoder({
       output: (frame) => {
         const currentState = this.options.state();
-        if (currentState.videoDecoder !== decoder) {
+        if (currentState.codec.videoDecoder !== decoder) {
           frame.close();
           return;
         }
-        const timing = currentState.videoTimingsByPresentationTimestamp.get(frame.timestamp);
-        currentState.videoTimingsByPresentationTimestamp.delete(frame.timestamp);
+        const timing = currentState.codec.videoTimingsByPresentationTimestamp.get(frame.timestamp);
+        currentState.codec.videoTimingsByPresentationTimestamp.delete(frame.timestamp);
         const decodedAtMs = performance.now() + performance.timeOrigin;
         const remoteFrameTiming = timing ? { ...timing, decodedAtMs } : undefined;
         if (timing) {
-          currentState.lastDecodeLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs, decodedAtMs);
+          currentState.codec.lastDecodeLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs, decodedAtMs);
         }
-        currentState.decodedFrames += 1;
-        if (currentState.firstFrameMs === undefined && currentState.subscribeStartedAt !== undefined) {
-          currentState.firstFrameMs = Math.round(performance.now() - currentState.subscribeStartedAt);
+        currentState.codec.decodedFrames += 1;
+        if (currentState.codec.firstFrameMs === undefined && currentState.codec.subscribeStartedAt !== undefined) {
+          currentState.codec.firstFrameMs = Math.round(performance.now() - currentState.codec.subscribeStartedAt);
         }
         this.options.setDecodedVideoFrame(frame, remoteFrameTiming);
         this.options.scheduleMetricsRender();
       },
       error: (error) => {
         const currentState = this.options.state();
-        if (currentState.videoDecoder !== decoder) return;
-        currentState.decodeErrors += 1;
+        if (currentState.codec.videoDecoder !== decoder) return;
+        currentState.codec.decodeErrors += 1;
         this.resetVideoDecoderForKeyframe("decoder_error");
-        this.options.log(`VideoDecoder 错误：${error.message}；last=${currentState.lastVideoDebug ?? "none"}`);
+        this.options.log(`VideoDecoder 错误：${error.message}；last=${currentState.codec.lastVideoDebug ?? "none"}`);
       },
     });
 
@@ -511,7 +520,7 @@ export class MediaCodecsController {
       codedHeight: VIDEO_HEIGHT,
       optimizeForLatency: true,
     });
-    state.videoDecoder = decoder;
+    state.codec.videoDecoder = decoder;
     this.options.debugMedia(`VideoDecoder configured codec=${VIDEO_CODEC} ${VIDEO_WIDTH}x${VIDEO_HEIGHT}`);
     return decoder;
   }
@@ -519,17 +528,17 @@ export class MediaCodecsController {
   private ensureAudioDecoder(config: AudioCodecConfig) {
     const state = this.options.state();
     if (
-      state.audioDecoder &&
-      state.audioDecoderConfig?.sampleRate === config.sampleRate &&
-      state.audioDecoderConfig?.numberOfChannels === config.numberOfChannels
+      state.codec.audioDecoder &&
+      state.codec.audioDecoderConfig?.sampleRate === config.sampleRate &&
+      state.codec.audioDecoderConfig?.numberOfChannels === config.numberOfChannels
     ) {
-      return state.audioDecoder;
+      return state.codec.audioDecoder;
     }
     if (!("AudioDecoder" in window)) {
       throw new Error("当前浏览器缺少 AudioDecoder");
     }
     try {
-      state.audioDecoder?.close();
+      state.codec.audioDecoder?.close();
     } catch {
       // Decoder may already be closed.
     }
@@ -537,22 +546,22 @@ export class MediaCodecsController {
     const decoder = new AudioDecoder({
       output: (audioData) => {
         const currentState = this.options.state();
-        if (currentState.audioDecoder !== decoder) { audioData.close(); return; }
-        currentState.decodedAudioFrames += 1;
+        if (currentState.codec.audioDecoder !== decoder) { audioData.close(); return; }
+        currentState.codec.decodedAudioFrames += 1;
         this.options.playDecodedAudio(audioData);
         this.options.scheduleMetricsRender();
       },
       error: (error) => {
         const currentState = this.options.state();
-        if (currentState.audioDecoder !== decoder) return;
-        currentState.audioDecodeErrors += 1;
+        if (currentState.codec.audioDecoder !== decoder) return;
+        currentState.codec.audioDecodeErrors += 1;
         try {
-          currentState.audioDecoder?.close();
+          currentState.codec.audioDecoder?.close();
         } catch {
           // Decoder may already be closed by the browser after an error.
         }
-        currentState.audioDecoder = undefined;
-        this.options.log(`AudioDecoder 错误：${error.message}；last=${currentState.lastAudioDebug ?? "none"}`);
+        currentState.codec.audioDecoder = undefined;
+        this.options.log(`AudioDecoder 错误：${error.message}；last=${currentState.codec.lastAudioDebug ?? "none"}`);
       },
     });
 
@@ -561,8 +570,8 @@ export class MediaCodecsController {
       sampleRate: config.sampleRate,
       numberOfChannels: config.numberOfChannels,
     });
-    state.audioDecoder = decoder;
-    state.audioDecoderConfig = config;
+    state.codec.audioDecoder = decoder;
+    state.codec.audioDecoderConfig = config;
     this.options.debugMedia(
       `AudioDecoder configured codec=${config.codec} rate=${config.sampleRate} channels=${config.numberOfChannels}`,
     );
@@ -573,17 +582,17 @@ export class MediaCodecsController {
     const state = this.options.state();
     try {
       const { config, chunk } = decodeAudioPayload(object.payload, AUDIO_CODEC);
-      state.lastAudioConfig = `${config.sampleRate} Hz / ${config.numberOfChannels} ch`;
-      state.lastAudioDebug = `${mediaObjectDebugSummary(object)} audio_config=${config.sampleRate}/${config.numberOfChannels} chunk_bytes=${chunk.byteLength} chunk_prefix=${hexPrefix(chunk)}`;
+      state.codec.lastAudioConfig = `${config.sampleRate} Hz / ${config.numberOfChannels} ch`;
+      state.codec.lastAudioDebug = `${mediaObjectDebugSummary(object)} audio_config=${config.sampleRate}/${config.numberOfChannels} chunk_bytes=${chunk.byteLength} chunk_prefix=${hexPrefix(chunk)}`;
       if (this.options.shouldDebugMedia(object.sequence, this.options.audioDebugLogInterval)) {
-        this.options.debugMedia(`音频 decode input：${state.lastAudioDebug}`);
+        this.options.debugMedia(`音频 decode input：${state.codec.lastAudioDebug}`);
       }
       let decoder = this.ensureAudioDecoder(config);
       if (decoder.decodeQueueSize >= 8) {
         this.options.recordDrop("audio", "decoder_queue");
         decoder.close();
-        state.audioDecoder = undefined;
-        state.audioDecoderConfig = undefined;
+        state.codec.audioDecoder = undefined;
+        state.codec.audioDecoderConfig = undefined;
         decoder = this.ensureAudioDecoder(config);
       }
       // Keep the source capture time as the WebCodecs timestamp. Sequence based
@@ -597,8 +606,8 @@ export class MediaCodecsController {
         }),
       );
     } catch (error) {
-      state.audioDecodeErrors += 1;
-      this.options.log(`音频 object 解码失败：${String(error)}；last=${state.lastAudioDebug ?? mediaObjectDebugSummary(object)}`);
+      state.codec.audioDecodeErrors += 1;
+      this.options.log(`音频 object 解码失败：${String(error)}；last=${state.codec.lastAudioDebug ?? mediaObjectDebugSummary(object)}`);
     }
   }
 
@@ -607,30 +616,30 @@ export class MediaCodecsController {
     if (object.payloadKind !== "encoded_video_chunk") {
       return;
     }
-    if (object.sequence <= state.lastVideoSequence) {
+    if (object.sequence <= state.codec.lastVideoSequence) {
       return;
     }
-    state.lastVideoDebug = mediaObjectDebugSummary(object);
+    state.codec.lastVideoDebug = mediaObjectDebugSummary(object);
     if (this.options.shouldDebugMedia(object.sequence, this.options.videoDebugLogInterval)) {
-      this.options.debugMedia(`视频 decode input：${state.lastVideoDebug} waiting=${state.waitingForKeyframe}`);
+      this.options.debugMedia(`视频 decode input：${state.codec.lastVideoDebug} waiting=${state.codec.waitingForKeyframe}`);
     }
     const receiveLatencyMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
     if (
-      state.videoDeltaTransportMode === "stream_first" &&
+      state.adaptation.videoDeltaTransportMode === "stream_first" &&
       receiveLatencyMs >= this.options.staleVideoReceiveLatencyMs
     ) {
-      state.lastVideoSequence = BigInt(object.sequence);
-      state.lastLatencyMs = receiveLatencyMs;
-      state.lastReceiveLatencyMs = receiveLatencyMs;
+      state.codec.lastVideoSequence = BigInt(object.sequence);
+      state.codec.lastLatencyMs = receiveLatencyMs;
+      state.codec.lastReceiveLatencyMs = receiveLatencyMs;
       this.options.recordDrop(object.priority, "object_age");
       this.resetVideoDecoderForKeyframe("stale_media");
       return;
     }
     if (object.priority === "video_keyframe") {
-      state.waitingForKeyframe = false;
-      this.options.debugMedia(`收到视频关键帧：${state.lastVideoDebug}`);
+      state.codec.waitingForKeyframe = false;
+      this.options.debugMedia(`收到视频关键帧：${state.codec.lastVideoDebug}`);
     }
-    if (state.waitingForKeyframe) {
+    if (state.codec.waitingForKeyframe) {
       this.options.requestKeyframe("waiting_for_keyframe");
       return;
     }
@@ -638,9 +647,9 @@ export class MediaCodecsController {
     try {
       const decoder = this.ensureVideoDecoder();
       const decoderQueueSizeAtInput = decoder.decodeQueueSize;
-      const decoderQueueDropThreshold = this.options.videoDecoderQueueDropThresholds[state.videoDeltaTransportMode];
+      const decoderQueueDropThreshold = this.options.videoDecoderQueueDropThresholds[state.adaptation.videoDeltaTransportMode];
       if (object.priority === "video_delta" && decoderQueueSizeAtInput >= decoderQueueDropThreshold) {
-        state.lastVideoSequence = BigInt(object.sequence);
+        state.codec.lastVideoSequence = BigInt(object.sequence);
         this.options.recordDrop("video_delta", "decoder_queue");
         // VP8 delta frames may depend on the dropped frame. Reset immediately
         // instead of feeding later deltas into a broken reference chain.
@@ -650,12 +659,12 @@ export class MediaCodecsController {
       const frameDurationUs =
         object.durationUs !== undefined && object.durationUs > 0 ? object.durationUs : 33333;
       const presentationTimestamp = Number(object.captureTimestampUs);
-      if (state.videoTimingsByPresentationTimestamp.size >= 256) {
+      if (state.codec.videoTimingsByPresentationTimestamp.size >= 256) {
         // A decoder error or permanent keyframe wait can prevent output callbacks
         // from draining this association table. It is only a QoE aid, so bound it.
-        state.videoTimingsByPresentationTimestamp.clear();
+        state.codec.videoTimingsByPresentationTimestamp.clear();
       }
-      state.videoTimingsByPresentationTimestamp.set(presentationTimestamp, {
+      state.codec.videoTimingsByPresentationTimestamp.set(presentationTimestamp, {
         captureTimestampUs: object.captureTimestampUs,
         receivedAtMs,
         encodeTimestampUs: object.encodeTimestampUs,
@@ -674,11 +683,11 @@ export class MediaCodecsController {
           data: object.payload,
         }),
       );
-      state.lastVideoSequence = BigInt(object.sequence);
+      state.codec.lastVideoSequence = BigInt(object.sequence);
     } catch (error) {
-      state.decodeErrors += 1;
+      state.codec.decodeErrors += 1;
       this.resetVideoDecoderForKeyframe("decode_exception");
-      this.options.log(`视频 object 解码失败：${String(error)}；last=${state.lastVideoDebug ?? "none"}`);
+      this.options.log(`视频 object 解码失败：${String(error)}；last=${state.codec.lastVideoDebug ?? "none"}`);
     }
   }
 }

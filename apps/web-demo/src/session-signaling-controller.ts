@@ -3,6 +3,7 @@ import {
   MOQ_DRAFT_VERSION,
   type MoqCastBrowserClient,
   type MoqCastBrowserSession,
+  type RelayStatsResponse,
   type SessionResponse,
   type SignalingEvent,
   type TrackCatalogEntry,
@@ -19,7 +20,7 @@ import {
   VIDEO_CODEC,
   type VideoProfile,
 } from "./video-profiles";
-import type { ClientState } from "./client-state";
+import type { ClientAppState, ClientState } from "./client-state";
 import type { CongestionState } from "./publisher-send-controller";
 import { SignalingChannel } from "./signaling-channel";
 
@@ -27,22 +28,41 @@ type SessionRole = "publisher" | "subscriber";
 
 const TRACK_CATALOG_WAIT_TIMEOUT_MS = 5_000;
 
-type SessionSignalingState = {
+export type ClientSessionState = {
   clientState: ClientState;
-  sessionRole?: SessionRole;
-  session?: SessionResponse;
-  browserSession?: MoqCastBrowserSession;
+  role?: SessionRole;
+  response?: SessionResponse;
+  browser?: MoqCastBrowserSession;
   signaling?: SignalingChannel<CongestionState>;
-  availableTracks: TrackCatalogEntry[];
-  availableAudioTracks: TrackCatalogEntry[];
-  selectedTrack: string;
-  selectedTrackPublisherId?: string;
-  videoProfile: ConnectionConfig["videoProfile"];
-  forceNextKeyframe: boolean;
-  keyframeRequestsReceived: number;
-  keyframeRequestsSent: number;
-  lastKeyframeRequestAt?: number;
 };
+
+export type ClientTrackCatalogState = {
+  lastReceivedVideoTrack?: string;
+  videoTracks: TrackCatalogEntry[];
+  audioTracks: TrackCatalogEntry[];
+  selectedTrack: string;
+  pairedAudio?: string;
+  selectedTrackPublisherId?: string;
+  relayStats?: RelayStatsResponse;
+  relayStatsError?: string;
+};
+
+type SessionSignalingState =
+  Pick<ClientAppState, "session" | "catalog" | "adaptation" | "telemetry">;
+
+export function createSessionState(): ClientSessionState {
+  return {
+    clientState: "idle",
+  };
+}
+
+export function createTrackCatalogState(): ClientTrackCatalogState {
+  return {
+    videoTracks: [],
+    audioTracks: [],
+    selectedTrack: "camera/main/video",
+  };
+}
 
 type SessionSignalingControllerOptions = {
   state: () => SessionSignalingState;
@@ -80,14 +100,14 @@ export class SessionSignalingController {
     if (role === "subscriber" && targetPublisherId === undefined) {
       // A token binds a subscriber to one publisher. Discard an old room
       // catalog so the first session can discover the current publisher.
-      state.availableTracks = [];
-      state.availableAudioTracks = [];
-      state.selectedTrackPublisherId = undefined;
+      state.catalog.videoTracks = [];
+      state.catalog.audioTracks = [];
+      state.catalog.selectedTrackPublisherId = undefined;
       this.subscriberTrackCatalogReady = new Promise((resolve) => {
         this.resolveSubscriberTrackCatalog = resolve;
       });
     }
-    state.clientState = "signaling";
+    state.session.clientState = "signaling";
     this.options.render();
     const selectedTrack = role === "subscriber" ? this.selectedTrackEntry() : undefined;
 
@@ -107,7 +127,7 @@ export class SessionSignalingController {
         moq_draft: MOQ_DRAFT_VERSION,
         object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
         media_protocols: ["moqt"],
-        video_codecs: advertisedVideoProfiles(config, state.videoProfile).map((profile) => ({
+        video_codecs: advertisedVideoProfiles(config, state.adaptation.videoProfile).map((profile) => ({
           codec: VIDEO_CODEC,
           width: profile.width,
           height: profile.height,
@@ -127,38 +147,38 @@ export class SessionSignalingController {
             : [],
       },
     });
-    state.browserSession = browserSession;
-    state.session = browserSession.session;
+    state.session.browser = browserSession;
+    state.session.response = browserSession.session;
     const negotiatedMediaProtocol =
-      state.session.selected.media_protocol ??
-      (state.session.selected as { mediaProtocol?: string }).mediaProtocol ??
+      state.session.response.selected.media_protocol ??
+      (state.session.response.selected as { mediaProtocol?: string }).mediaProtocol ??
       "moqt";
     if (negotiatedMediaProtocol !== "moqt") {
       throw new Error(
         `服务端协商了 ${negotiatedMediaProtocol}，但当前 Web 播放器只实现 MOQT。`,
       );
     }
-    if (state.session.selected.media_protocol === undefined) {
-      state.session.selected.media_protocol = "moqt";
+    if (state.session.response.selected.media_protocol === undefined) {
+      state.session.response.selected.media_protocol = "moqt";
     }
-    state.sessionRole = role;
+    state.session.role = role;
     if (role === "publisher") {
       this.options.applyServerVideoProfilePolicy();
     }
     this.options.log(
-      `信令 session 创建成功：${state.session.session_id}，媒体端点 ${state.session.endpoint}`,
+      `信令 session 创建成功：${state.session.response.session_id}，媒体端点 ${state.session.response.endpoint}`,
     );
 
     this.connectSignalingSocket();
-    return state.session;
+    return state.session.response;
   }
 
   async bindSubscriberSessionToDiscoveredTrack() {
     const state = this.options.state();
-    if (state.sessionRole !== "subscriber" || !state.session) {
+    if (state.session.role !== "subscriber" || !state.session.response) {
       return;
     }
-    const sessionId = state.session.session_id;
+    const sessionId = state.session.response.session_id;
     const catalogReady = await this.waitForSubscriberTrackCatalog();
     if (!this.isActiveSubscriberSession(sessionId)) {
       return;
@@ -170,14 +190,14 @@ export class SessionSignalingController {
     }
     const selectedTrack = this.selectedTrackEntry();
     const targetPublisherId = selectedTrack?.namespace.publisher_id;
-    if (!targetPublisherId || state.session?.namespace.publisher_id === targetPublisherId) {
+    if (!targetPublisherId || state.session.response?.namespace.publisher_id === targetPublisherId) {
       return;
     }
 
-    const staleSession = state.browserSession;
+    const staleSession = state.session.browser;
     this.closeSignalingSocket();
-    state.session = undefined;
-    state.browserSession = undefined;
+    state.session.response = undefined;
+    state.session.browser = undefined;
     try {
       await staleSession?.close();
     } catch (error) {
@@ -189,45 +209,45 @@ export class SessionSignalingController {
 
   connectSignalingSocket() {
     const state = this.options.state();
-    state.signaling?.close();
-    if (!state.session) {
+    state.session.signaling?.close();
+    if (!state.session.response) {
       return;
     }
     const signaling = new SignalingChannel<CongestionState>();
-    state.signaling = signaling;
-    signaling.connect(state.session, (session) => this.options.browserClient().connectSignalingSocket(session), {
+    state.session.signaling = signaling;
+    signaling.connect(state.session.response, (session) => this.options.browserClient().connectSignalingSocket(session), {
       onOpen: () => {
-        if (state.signaling !== signaling) return;
+        if (state.session.signaling !== signaling) return;
         this.options.log("WebSocket 信令已连接。");
-        if (state.sessionRole === "publisher") {
+        if (state.session.role === "publisher") {
           this.announcePublishedTracks();
-        } else if (state.sessionRole === "subscriber") {
+        } else if (state.session.role === "subscriber") {
           this.requestKeyframe("subscriber_join");
         }
       },
       onEvent: (event, raw) => {
-        if (state.signaling !== signaling) return;
+        if (state.session.signaling !== signaling) return;
         this.options.log(`信令事件：${raw}`);
         this.handleSignalingEvent(event);
       },
       onClose: () => {
-        if (state.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
+        if (state.session.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
       },
       onError: () => {
-        if (state.signaling === signaling) this.options.log("WebSocket 信令出错。");
+        if (state.session.signaling === signaling) this.options.log("WebSocket 信令出错。");
       },
     });
   }
 
   async closeSignalingSession() {
     const state = this.options.state();
-    const session = state.session;
+    const session = state.session.response;
     if (!session) {
       return;
     }
     try {
-      const response = state.browserSession
-        ? await state.browserSession.close()
+      const response = state.session.browser
+        ? await state.session.browser.close()
         : await this.options.browserClient().closeSession(session);
       if (response && !response.ok && response.status !== 404) {
         this.options.log(`信令 session 关闭失败：${response.status}`);
@@ -235,51 +255,51 @@ export class SessionSignalingController {
     } catch (error) {
       this.options.log(`信令 session 关闭请求失败：${String(error)}`);
     } finally {
-      state.session = undefined;
-      state.browserSession = undefined;
-      state.sessionRole = undefined;
+      state.session.response = undefined;
+      state.session.browser = undefined;
+      state.session.role = undefined;
     }
   }
 
   sendSignalingEvent(event: unknown) {
-    return this.options.state().signaling?.send(event) ?? false;
+    return this.options.state().session.signaling?.send(event) ?? false;
   }
 
   closeSignalingSocket() {
     const state = this.options.state();
-    const signaling = state.signaling;
+    const signaling = state.session.signaling;
     if (!signaling) {
       return;
     }
-    if (state.sessionRole === "publisher" && signaling.isOpen) {
+    if (state.session.role === "publisher" && signaling.isOpen) {
       this.announceUnpublishedTracks();
     }
     signaling.close();
-    state.signaling = undefined;
+    state.session.signaling = undefined;
   }
 
   requestKeyframe(reason: string) {
     const state = this.options.state();
-    if (state.sessionRole !== "subscriber" || !state.signaling?.isOpen) {
+    if (state.session.role !== "subscriber" || !state.session.signaling?.isOpen) {
       return;
     }
     const now = performance.now();
-    if (state.lastKeyframeRequestAt && now - state.lastKeyframeRequestAt < this.options.keyframeRequestMinIntervalMs) {
+    if (state.telemetry.lastKeyframeRequestAt && now - state.telemetry.lastKeyframeRequestAt < this.options.keyframeRequestMinIntervalMs) {
       return;
     }
-    state.lastKeyframeRequestAt = now;
-    state.keyframeRequestsSent += 1;
+    state.telemetry.lastKeyframeRequestAt = now;
+    state.telemetry.keyframeRequestsSent += 1;
     const track = this.selectedTrackEntry();
     if (!this.sendSignalingEvent({
       type: "video.keyframe.request",
-      track: state.selectedTrack,
+      track: state.catalog.selectedTrack,
       publisher_id: track?.namespace.publisher_id,
       reason,
-      requested_by: state.session?.session_id,
+      requested_by: state.session.response?.session_id,
     })) {
       return;
     }
-    this.options.log(`已请求发布端发送关键帧：${state.selectedTrack} (${reason})`);
+    this.options.log(`已请求发布端发送关键帧：${state.catalog.selectedTrack} (${reason})`);
     this.options.scheduleMetricsRender();
   }
 
@@ -296,14 +316,14 @@ export class SessionSignalingController {
   private announcePublishedTracks() {
     if (
       !this.publisherTracksReady ||
-      !this.options.state().signaling?.isOpen
+      !this.options.state().session.signaling?.isOpen
     ) {
       return;
     }
     const state = this.options.state();
     const config = this.options.config();
     const videoProfile = this.options.currentVideoProfile();
-    const namespace = state.session?.namespace ?? {
+    const namespace = state.session.response?.namespace ?? {
       ...connectionNamespace(config),
       publisher_id: config.userId,
     };
@@ -338,12 +358,12 @@ export class SessionSignalingController {
 
   private announceUnpublishedTracks() {
     const state = this.options.state();
-    if (state.sessionRole !== "publisher" || !state.session) {
+    if (state.session.role !== "publisher" || !state.session.response) {
       return;
     }
     const tracks: TrackCatalogEntry[] = [
-      { namespace: state.session.namespace, track: "camera/main/video", kind: "video", codec: VIDEO_CODEC },
-      { namespace: state.session.namespace, track: "microphone/main/audio", kind: "audio", codec: AUDIO_CODEC },
+      { namespace: state.session.response.namespace, track: "camera/main/video", kind: "video", codec: VIDEO_CODEC },
+      { namespace: state.session.response.namespace, track: "microphone/main/audio", kind: "audio", codec: AUDIO_CODEC },
     ];
     for (const track of tracks) {
       this.sendSignalingEvent({ type: "track.unpublished", track });
@@ -354,9 +374,9 @@ export class SessionSignalingController {
   private handleSignalingEvent(event: SignalingEvent<CongestionState>) {
     const state = this.options.state();
     if (event.type === "room.snapshot") {
-      state.availableAudioTracks = event.tracks.filter((track) => track.kind === "audio");
+      state.catalog.audioTracks = event.tracks.filter((track) => track.kind === "audio");
       this.options.onAudioTracksChanged();
-      state.availableTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
+      state.catalog.videoTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
       this.selectPreferredSubscriberTrack();
       this.resolveSubscriberTrackCatalog?.();
       this.resolveSubscriberTrackCatalog = undefined;
@@ -364,15 +384,15 @@ export class SessionSignalingController {
       return;
     }
     if ((event.type === "track.published" || event.type === "track.unpublished") && event.track.kind === "audio") {
-      state.availableAudioTracks = state.availableAudioTracks.filter((track) => !this.sameTrack(track, event.track));
-      if (event.type === "track.published") state.availableAudioTracks.push(event.track);
+      state.catalog.audioTracks = state.catalog.audioTracks.filter((track) => !this.sameTrack(track, event.track));
+      if (event.type === "track.published") state.catalog.audioTracks.push(event.track);
       this.options.onAudioTracksChanged();
       return;
     }
     if (event.type === "track.published" && event.track.kind === "video") {
-      const exists = state.availableTracks.some((track) => this.sameTrack(track, event.track));
+      const exists = state.catalog.videoTracks.some((track) => this.sameTrack(track, event.track));
       if (!exists) {
-        state.availableTracks = this.sortTracks([...state.availableTracks, event.track]);
+        state.catalog.videoTracks = this.sortTracks([...state.catalog.videoTracks, event.track]);
       }
       if (!this.selectedTrackEntry()) {
         this.selectPreferredSubscriberTrack();
@@ -381,10 +401,10 @@ export class SessionSignalingController {
       return;
     }
     if (event.type === "track.unpublished" && event.track.kind === "video") {
-      state.availableTracks = state.availableTracks.filter((track) => !this.sameTrack(track, event.track));
+      state.catalog.videoTracks = state.catalog.videoTracks.filter((track) => !this.sameTrack(track, event.track));
       if (
-        state.selectedTrack === event.track.track &&
-        state.selectedTrackPublisherId === event.track.namespace.publisher_id
+        state.catalog.selectedTrack === event.track.track &&
+        state.catalog.selectedTrackPublisherId === event.track.namespace.publisher_id
       ) {
         this.selectPreferredSubscriberTrack();
       }
@@ -396,13 +416,13 @@ export class SessionSignalingController {
       return;
     }
     if (event.type === "video.keyframe.request") {
-      if (state.clientState === "publishing") {
+      if (state.session.clientState === "publishing") {
         const now = performance.now();
-        if (state.lastKeyframeRequestAt === undefined || now - state.lastKeyframeRequestAt >= this.options.keyframeRequestHoldMs) {
-          state.forceNextKeyframe = true;
-          state.lastKeyframeRequestAt = now;
+        if (state.telemetry.lastKeyframeRequestAt === undefined || now - state.telemetry.lastKeyframeRequestAt >= this.options.keyframeRequestHoldMs) {
+          state.adaptation.forceNextKeyframe = true;
+          state.telemetry.lastKeyframeRequestAt = now;
         }
-        state.keyframeRequestsReceived += 1;
+        state.telemetry.keyframeRequestsReceived += 1;
         this.options.log(`收到关键帧请求：${event.track} (${event.reason})，下一帧将强制关键帧。`);
         this.options.scheduleMetricsRender();
       }
@@ -419,10 +439,10 @@ export class SessionSignalingController {
 
   private selectedTrackEntry() {
     const state = this.options.state();
-    return state.availableTracks.find(
+    return state.catalog.videoTracks.find(
       (track) =>
-        track.track === state.selectedTrack &&
-        (state.selectedTrackPublisherId === undefined || track.namespace.publisher_id === state.selectedTrackPublisherId),
+        track.track === state.catalog.selectedTrack &&
+        (state.catalog.selectedTrackPublisherId === undefined || track.namespace.publisher_id === state.catalog.selectedTrackPublisherId),
     );
   }
 
@@ -444,24 +464,24 @@ export class SessionSignalingController {
 
   private isActiveSubscriberSession(sessionId: string) {
     const state = this.options.state();
-    return state.sessionRole === "subscriber" && state.session?.session_id === sessionId;
+    return state.session.role === "subscriber" && state.session.response?.session_id === sessionId;
   }
 
   private selectPreferredSubscriberTrack() {
     const state = this.options.state();
     const targetPublisherId = this.options.config().targetPublisherId;
-    const track = state.availableTracks.find(
-      (entry) => entry.namespace.publisher_id === targetPublisherId && entry.track === state.selectedTrack,
-    ) ?? state.availableTracks.find(
+    const track = state.catalog.videoTracks.find(
+      (entry) => entry.namespace.publisher_id === targetPublisherId && entry.track === state.catalog.selectedTrack,
+    ) ?? state.catalog.videoTracks.find(
       (entry) => entry.namespace.publisher_id === targetPublisherId,
-    ) ?? state.availableTracks[0];
+    ) ?? state.catalog.videoTracks[0];
     this.setSelectedTrack(track);
   }
 
   private setSelectedTrack(track?: TrackCatalogEntry) {
     const state = this.options.state();
-    state.selectedTrack = track?.track ?? "camera/main/video";
-    state.selectedTrackPublisherId = track?.namespace.publisher_id;
+    state.catalog.selectedTrack = track?.track ?? "camera/main/video";
+    state.catalog.selectedTrackPublisherId = track?.namespace.publisher_id;
   }
 
   private sortTracks(tracks: TrackCatalogEntry[]) {

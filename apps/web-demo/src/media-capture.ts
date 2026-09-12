@@ -1,12 +1,21 @@
 import type { ConnectionConfig } from "./client-config";
 import type { VideoProfile } from "./video-profiles";
-import type { ClientState } from "./client-state";
+import type { ClientAppState } from "./client-state";
 
-type MediaCaptureState = {
-  clientState: ClientState;
+export type ClientCaptureState = {
   localStream?: MediaStream;
   localStreamSource?: ConnectionConfig["publishSource"];
+  videoTrackProcessor?: MediaStreamTrackProcessor<VideoFrame>;
+  videoFrameReader?: ReadableStreamDefaultReader<VideoFrame>;
+  audioTrackProcessor?: MediaStreamTrackProcessor<AudioData>;
+  audioDataReader?: ReadableStreamDefaultReader<AudioData>;
 };
+
+type MediaCaptureState = Pick<ClientAppState, "session" | "capture">;
+
+export function createMediaCaptureState(): ClientCaptureState {
+  return {};
+}
 
 type MediaCaptureControllerOptions = {
   state: () => MediaCaptureState;
@@ -23,25 +32,25 @@ export class MediaCaptureController {
   async startPreview() {
     const state = this.options.state();
     const config = this.options.config();
-    state.clientState = "signaling";
+    state.session.clientState = "signaling";
     this.options.render();
 
-    if (state.localStream && state.localStreamSource !== config.publishSource) {
+    if (state.capture.localStream && state.capture.localStreamSource !== config.publishSource) {
       this.releaseLocalStream();
     }
-    if (state.localStream) {
-      state.clientState = "idle";
+    if (state.capture.localStream) {
+      state.session.clientState = "idle";
       this.options.render();
       return;
     }
 
-    state.localStream =
+    state.capture.localStream =
       config.publishSource === "screen"
         ? await this.captureScreenStream()
         : await this.captureCameraStream();
-    state.localStreamSource = config.publishSource;
+    state.capture.localStreamSource = config.publishSource;
 
-    state.clientState = "idle";
+    state.session.clientState = "idle";
     this.options.log(
       config.publishSource === "screen"
         ? "已获取屏幕画面和麦克风。"
@@ -51,9 +60,9 @@ export class MediaCaptureController {
 
   releaseLocalStream() {
     const state = this.options.state();
-    state.localStream?.getTracks().forEach((track) => track.stop());
-    state.localStream = undefined;
-    state.localStreamSource = undefined;
+    state.capture.localStream?.getTracks().forEach((track) => track.stop());
+    state.capture.localStream = undefined;
+    state.capture.localStreamSource = undefined;
     const preview = document.querySelector<HTMLVideoElement>("#localPreview");
     if (preview) {
       preview.srcObject = null;
@@ -90,7 +99,7 @@ export class MediaCaptureController {
     screenTrack?.addEventListener("ended", () => {
       const state = this.options.state();
       this.options.log("屏幕共享已停止。");
-      if (state.clientState === "publishing") {
+      if (state.session.clientState === "publishing") {
         void this.options.stopMediaPipeline(true).catch((error) =>
           this.options.log(`停止失败：${String(error)}`),
         );

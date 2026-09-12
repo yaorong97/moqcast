@@ -9,6 +9,19 @@ export type MetricsSample = {
 
 export type MediaMetricCounters = Omit<MetricsSample, "at">;
 
+export type ClientMediaCountersState = {
+  encodedVideoObjects: number;
+  encodedVideoBytes: number;
+  encodedAudioObjects: number;
+  encodedAudioBytes: number;
+  receivedObjects: number;
+  receivedBytes: number;
+  receiveBufferedBytes: number;
+  receivedAudioObjects: number;
+  receivedAudioBytes: number;
+  paintedFrames: number;
+};
+
 export type DerivedMetrics = {
   encodeFps: number;
   sendKbps: number;
@@ -30,6 +43,21 @@ export function makeMetricsSample(
   return {
     at,
     ...counters,
+  };
+}
+
+export function createMediaCountersState(): ClientMediaCountersState {
+  return {
+    encodedVideoObjects: 0,
+    encodedVideoBytes: 0,
+    encodedAudioObjects: 0,
+    encodedAudioBytes: 0,
+    receivedObjects: 0,
+    receivedBytes: 0,
+    receiveBufferedBytes: 0,
+    receivedAudioObjects: 0,
+    receivedAudioBytes: 0,
+    paintedFrames: 0,
   };
 }
 
