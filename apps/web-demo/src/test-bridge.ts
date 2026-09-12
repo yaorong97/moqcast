@@ -1,4 +1,6 @@
 import type { ConnectionConfig } from "./client-config";
+import { formatLogEntry } from "./client-logs";
+import type { ClientAppState } from "./client-state";
 import type { VideoProfileId } from "./video-profiles";
 
 export type MoqCastTestClientState =
@@ -79,6 +81,42 @@ export type MoqCastTestSnapshot = {
   available_tracks: string[];
   logs: string[];
 };
+
+export function makeMoqCastTestSnapshot(state: ClientAppState): MoqCastTestSnapshot {
+  return {
+    client_state: state.clientState,
+    session_role: state.sessionRole,
+    session_id: state.session?.session_id,
+    painted_frames: state.paintedFrames,
+    decoded_frames: state.decodedFrames,
+    decode_errors: state.decodeErrors,
+    received_audio_objects: state.receivedAudioObjects,
+    decoded_audio_frames: state.decodedAudioFrames,
+    played_audio_frames: state.playedAudioFrames,
+    audio_decode_errors: state.audioDecodeErrors,
+    paired_audio_track: state.pairedAudioTrack,
+    audio_jitter_state: state.audioJitterState,
+    audio_rendered_frames: state.audioJitterStats.renderedFrames,
+    audio_underflow_frames: state.audioJitterStats.underflowFrames,
+    audio_queue_frames: state.audioJitterStats.queuedFrames,
+    av_sync_skew_ms: state.avSyncSkewMs,
+    first_frame_ms: state.firstFrameMs,
+    paint_latency_ms: state.lastPaintLatencyMs,
+    pending_objects: state.pendingObjects,
+    congestion_state: state.congestionState,
+    video_profile: state.videoProfile,
+    waiting_for_keyframe: state.waitingForKeyframe,
+    dropped_objects: state.droppedObjects,
+    dropped_video_delta_objects: state.droppedVideoDeltaObjects,
+    decoder_queue_drops: state.dropReasons.decoder_queue,
+    keyframe_requests_sent: state.keyframeRequestsSent,
+    sent_objects: state.sentObjects,
+    received_objects: state.receivedObjects,
+    last_received_track: state.lastReceivedTrack,
+    available_tracks: state.availableTracks.map((track) => track.track),
+    logs: state.logs.slice(0, 30).map(formatLogEntry),
+  };
+}
 
 export type TestBridgeHandlers<Snapshot, Sample, Config> = {
   snapshot: () => Snapshot;

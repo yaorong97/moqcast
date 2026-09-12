@@ -35,7 +35,6 @@ import {
 import {
   createClientLogEntry,
   downloadLogs,
-  formatLogEntry,
   writeConsoleLog,
   type ClientLogLevel,
   type ClientLogSource,
@@ -54,8 +53,9 @@ import { QoeTelemetryController } from "./qoe-telemetry";
 import { SessionSignalingController } from "./session-signaling-controller";
 import {
   installTestBridge,
-  type MoqCastTestSnapshot,
+  makeMoqCastTestSnapshot,
   type PaintLatencySample,
+  type MoqCastTestSnapshot,
 } from "./test-bridge";
 import { VideoRenderer } from "./video-renderer";
 
@@ -730,39 +730,7 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
 }
 
 function testSnapshot(): MoqCastTestSnapshot {
-  return {
-    client_state: state.clientState,
-    session_role: state.sessionRole,
-    session_id: state.session?.session_id,
-    painted_frames: state.paintedFrames,
-    decoded_frames: state.decodedFrames,
-    decode_errors: state.decodeErrors,
-    received_audio_objects: state.receivedAudioObjects,
-    decoded_audio_frames: state.decodedAudioFrames,
-    played_audio_frames: state.playedAudioFrames,
-    audio_decode_errors: state.audioDecodeErrors,
-    paired_audio_track: state.pairedAudioTrack,
-    audio_jitter_state: state.audioJitterState,
-    audio_rendered_frames: state.audioJitterStats.renderedFrames,
-    audio_underflow_frames: state.audioJitterStats.underflowFrames,
-    audio_queue_frames: state.audioJitterStats.queuedFrames,
-    av_sync_skew_ms: state.avSyncSkewMs,
-    first_frame_ms: state.firstFrameMs,
-    paint_latency_ms: state.lastPaintLatencyMs,
-    pending_objects: state.pendingObjects,
-    congestion_state: state.congestionState,
-    video_profile: state.videoProfile,
-    waiting_for_keyframe: state.waitingForKeyframe,
-    dropped_objects: state.droppedObjects,
-    dropped_video_delta_objects: state.droppedVideoDeltaObjects,
-    decoder_queue_drops: state.dropReasons.decoder_queue,
-    keyframe_requests_sent: state.keyframeRequestsSent,
-    sent_objects: state.sentObjects,
-    received_objects: state.receivedObjects,
-    last_received_track: state.lastReceivedTrack,
-    available_tracks: state.availableTracks.map((track) => track.track),
-    logs: state.logs.slice(0, 30).map(formatLogEntry),
-  };
+  return makeMoqCastTestSnapshot(state);
 }
 
 window.MOQCAST_TEST = installTestBridge<MoqCastTestSnapshot, PaintLatencySample, ConnectionConfig>({
