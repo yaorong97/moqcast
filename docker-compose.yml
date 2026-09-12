@@ -15,9 +15,11 @@ services:
       MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
       MOQCAST_WEB_ORIGIN: http://127.0.0.1:5173
       MOQCAST_ADMIN_ORIGIN: http://127.0.0.1:5174
+      MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
       - signaling-data:/var/lib/moqcast
       - ./dev-certs:/certs
+      - ./logs:/var/log/moqcast
     ports:
       - "8080:8080/tcp"
 
@@ -32,8 +34,10 @@ services:
       MOQCAST_RELAY_KEY_PEM: /certs/moqcast-relay.key.pem
       MOQCAST_MEDIA_TOKEN_SECRET: ""
       MOQCAST_WEB_ORIGIN: http://127.0.0.1:5173
+      MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
       - ./dev-certs:/certs
+      - ./logs:/var/log/moqcast
     ports:
       - "4443:4443/udp"
       - "4444:4444/tcp"

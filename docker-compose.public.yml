@@ -40,8 +40,10 @@ services:
       MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
       MOQCAST_WEB_ORIGIN: https://www.moqcast.tech
       MOQCAST_ADMIN_ORIGIN: https://www.moqcast.tech
+      MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
       - signaling-data:/var/lib/moqcast
+      - ./logs:/var/log/moqcast
 
   relay:
     image: ghcr.io/yaorong97/moqcast-relay:latest
@@ -53,8 +55,10 @@ services:
       MOQCAST_RELAY_KEY_PEM: /certs/privkey.pem
       MOQCAST_MEDIA_TOKEN_SECRET: change-me-media-token-secret
       MOQCAST_WEB_ORIGIN: https://www.moqcast.tech
+      MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
       - ./deploy/certs:/certs:ro
+      - ./logs:/var/log/moqcast
     ports:
       - "443:4443/udp"
 

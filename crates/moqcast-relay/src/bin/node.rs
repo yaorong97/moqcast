@@ -13,6 +13,8 @@ use moqcast_transport::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    env, fs,
+    io::{self, Write},
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
@@ -25,6 +27,8 @@ use tokio::{
 };
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
+use tracing_subscriber::fmt::writer::MakeWriter;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use wtransport::{
     config::QuicTransportConfig,
     tls::{Identity, Sha256DigestFmt},
@@ -90,14 +94,99 @@ struct Args {
     media_token_secret: Option<String>,
 }
 
+#[derive(Clone)]
+struct DailyLogMakeWriter {
+    dir: PathBuf,
+    service: String,
+}
+
+struct DailyLogWriter {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl DailyLogMakeWriter {
+    fn new(dir: PathBuf, service: &str) -> Self {
+        Self {
+            dir,
+            service: service.to_owned(),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for DailyLogMakeWriter {
+    type Writer = DailyLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let date = time::OffsetDateTime::now_utc().date();
+        let file_name = format!(
+            "{}.log.{:04}-{:02}-{:02}",
+            self.service,
+            date.year(),
+            u8::from(date.month()),
+            date.day()
+        );
+        DailyLogWriter {
+            path: self.dir.join(file_name),
+            file: None,
+        }
+    }
+}
+
+impl DailyLogWriter {
+    fn file(&mut self) -> io::Result<&mut fs::File> {
+        if self.file.is_none() {
+            self.file = Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        Ok(self.file.as_mut().expect("daily log file is initialized"))
+    }
+}
+
+impl Write for DailyLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file()?.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file()?.flush()
+    }
+}
+
+fn init_logging(service: &str, default_filter: &str) -> anyhow::Result<()> {
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let stdout_layer = tracing_subscriber::fmt::layer();
+
+    if let Some(log_dir) = env::var_os("MOQCAST_LOG_DIR") {
+        fs::create_dir_all(&log_dir)?;
+        let file_writer = DailyLogMakeWriter::new(PathBuf::from(log_dir), service);
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(file_writer);
+
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(stdout_layer)
+            .with(file_layer)
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(stdout_layer)
+            .init();
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "moqcast_relay=info".into()),
-        )
-        .init();
+    init_logging("relay", "moqcast_relay=info")?;
 
     let args = Args::parse();
     let identity = load_or_generate_identity(&args.cert_pem, &args.key_pem).await?;
@@ -108,13 +197,10 @@ async fn main() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("relay identity has no certificate"))?;
     let digest = certificate.hash();
 
-    println!(
-        "MoqCast relay certificate SHA-256 bytes: {:?}",
-        digest.as_ref()
-    );
-    println!(
-        "MoqCast relay certificate SHA-256 dotted hex: {}",
-        digest.fmt(Sha256DigestFmt::DottedHex)
+    info!(
+        sha256_bytes = ?digest.as_ref(),
+        sha256_dotted_hex = %digest.fmt(Sha256DigestFmt::DottedHex),
+        "MoqCast relay certificate"
     );
 
     let mut transport_config = QuicTransportConfig::default();
@@ -137,11 +223,7 @@ async fn main() -> anyhow::Result<()> {
         "MoqCast relay WebTransport server listening on https://{}",
         args.addr
     );
-    println!(
-        "MoqCast relay WebTransport server listening on https://{}",
-        args.addr
-    );
-    println!(
+    info!(
         "MoqCast relay stats server listening on http://{}",
         args.stats_addr
     );
@@ -1094,9 +1176,10 @@ async fn handle_subscriber(
             connected_at: Instant::now(),
         },
     );
-    println!(
-        "Relay subscriber {subscriber_id} connected, track={}",
-        track.0
+    info!(
+        subscriber_id,
+        track = %track.0,
+        "Relay subscriber connected"
     );
     {
         let mut stats = state.stats.lock().await;
@@ -1294,7 +1377,7 @@ async fn handle_subscriber(
         let mut stats = state.stats.lock().await;
         stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
     }
-    println!("Relay subscriber {subscriber_id} disconnected");
+    info!(subscriber_id, "Relay subscriber disconnected");
     Ok(())
 }
 
@@ -1662,11 +1745,11 @@ async fn handle_publisher_data_streams(
                 interval_objects += 1;
                 if last_log_at.elapsed().as_secs_f32() >= 1.0 {
                     info!(
-                        ingested = interval_objects,
-                        total_objects, total_bytes, "ingested MOQT subgroup objects"
-                    );
-                    println!(
-                        "Relay ingested {interval_objects} objects/s, {interval_bytes} bytes/s; total_objects={total_objects}, total_bytes={total_bytes}"
+                        interval_objects,
+                        interval_bytes,
+                        total_objects,
+                        total_bytes,
+                        "ingested MOQT subgroup objects"
                     );
                     interval_objects = 0;
                     interval_bytes = 0;
@@ -1684,9 +1767,6 @@ async fn handle_publisher_data_streams(
     }
 
     info!(total_objects, total_bytes, "MOQT PUBLISH connection closed");
-    println!(
-        "Relay MOQT publish connection closed; total_objects={total_objects}, total_bytes={total_bytes}"
-    );
     Ok(())
 }
 

@@ -83,18 +83,24 @@ MoqCast relay certificate SHA-256 bytes: [...]
 
 ### 公网日志回收
 
-默认日志走 stdout/stderr，Docker 里可直接用：
+服务端容器会保留 stdout/stderr，因此 Docker 里仍可直接用：
 
 ```bash
 docker compose logs -f signaling relay
 ```
 
-如果你想把日志落到宿主机目录，最稳的是给 `signaling` 和 `relay` 挂一个 `./logs` 目录，再让容器输出被采集到文件。公网压测后可以直接跑：
+同时，`signaling` 和 `relay` 设置了 `MOQCAST_LOG_DIR=/var/log/moqcast`，并把容器目录映射到宿主机 `./logs`。Rust 服务会按 UTC 日期把 `tracing` 日志按天轮转写入：
+
+```text
+logs/signaling.log.YYYY-MM-DD
+logs/relay.log.YYYY-MM-DD
+```
+
+公网压测后可以直接分析对应日期的文件：
 
 ```bash
 mkdir -p logs
-docker compose logs signaling > logs/signaling.log 2>&1
-python3 scripts/analyze_cc_logs.py logs/signaling.log
+python3 scripts/analyze_cc_logs.py logs/signaling.log.$(date -u +%F)
 ```
 
 脚本会从结构化日志里汇总：

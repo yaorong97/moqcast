@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs,
-    io::{Cursor, Write},
+    env, fs,
+    io::{self, Cursor, Write},
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
@@ -32,6 +32,8 @@ use std::{
 use tokio::{net::TcpListener, sync::broadcast};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{info, warn};
+use tracing_subscriber::fmt::writer::MakeWriter;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use uuid::Uuid;
 
 const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
@@ -813,14 +815,99 @@ fn track_key(track: &TrackCatalogEntry) -> String {
     )
 }
 
+#[derive(Clone)]
+struct DailyLogMakeWriter {
+    dir: PathBuf,
+    service: String,
+}
+
+struct DailyLogWriter {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl DailyLogMakeWriter {
+    fn new(dir: PathBuf, service: &str) -> Self {
+        Self {
+            dir,
+            service: service.to_owned(),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for DailyLogMakeWriter {
+    type Writer = DailyLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let date = time::OffsetDateTime::now_utc().date();
+        let file_name = format!(
+            "{}.log.{:04}-{:02}-{:02}",
+            self.service,
+            date.year(),
+            u8::from(date.month()),
+            date.day()
+        );
+        DailyLogWriter {
+            path: self.dir.join(file_name),
+            file: None,
+        }
+    }
+}
+
+impl DailyLogWriter {
+    fn file(&mut self) -> io::Result<&mut fs::File> {
+        if self.file.is_none() {
+            self.file = Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        Ok(self.file.as_mut().expect("daily log file is initialized"))
+    }
+}
+
+impl Write for DailyLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file()?.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file()?.flush()
+    }
+}
+
+fn init_logging(service: &str, default_filter: &str) -> anyhow::Result<()> {
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let stdout_layer = tracing_subscriber::fmt::layer();
+
+    if let Some(log_dir) = env::var_os("MOQCAST_LOG_DIR") {
+        fs::create_dir_all(&log_dir)?;
+        let file_writer = DailyLogMakeWriter::new(PathBuf::from(log_dir), service);
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(file_writer);
+
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(stdout_layer)
+            .with(file_layer)
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(stdout_layer)
+            .init();
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "moqcast_signaling=info,tower_http=info".into()),
-        )
-        .init();
+    init_logging("signaling", "moqcast_signaling=info,tower_http=info")?;
 
     let args = Args::parse();
     let media_certificate_hash =
