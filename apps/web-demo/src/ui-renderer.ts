@@ -19,7 +19,7 @@ import {
 import { escapeHtml, formatBytes, formatMetric, formatOptionalNumber } from "./display-format";
 import type { ClientState } from "./client-state";
 import type { DerivedMetrics, MetricsSample } from "./metrics";
-import type { CongestionState, DropReason } from "./publisher-send-controller";
+import type { CongestionState } from "./publisher-send-controller";
 
 type NetworkProbeSnapshot = {
   at: number;
@@ -41,57 +41,28 @@ export type UiRenderState = {
     droppedFrames: number;
   };
   audioContextState: AudioContextState | "none";
-  activeAudioSources: { size: number };
   mediaTransportStats?: WebTransportStatsSnapshot;
   networkProbe?: NetworkProbeSnapshot;
   receivedObjects: number;
-  receivedBytes: number;
-  receiveBufferedBytes: number;
-  decodedFrames: number;
-  paintedFrames: number;
   decodeErrors: number;
   audioDecodeErrors: number;
   firstFrameMs?: number;
   lastLatencyMs?: number;
-  lastDecodeLatencyMs?: number;
   lastPaintLatencyMs?: number;
   avSyncSkewMs?: number;
-  avSyncCorrections: number;
-  encodedVideoObjects: number;
-  encodedAudioObjects: number;
-  encodedAudioBytes: number;
   receivedAudioObjects: number;
-  receivedAudioBytes: number;
-  decodedAudioFrames: number;
   playedAudioFrames: number;
-  lastAudioConfig?: string;
   sentObjects: number;
-  sentBytes: number;
   droppedObjects: number;
   droppedVideoDeltaObjects: number;
-  dropReasons: Record<DropReason, number>;
   pendingObjects: number;
   pendingBytes: number;
-  maxPendingObjects: number;
-  lastWriteMs?: number;
-  writeP50Ms: number;
   writeP95Ms: number;
-  maxWriteMs: number;
   congestionState: CongestionState;
   congestionStateSince: number;
-  congestionCandidateState?: CongestionState;
-  videoProfile: string;
-  videoProfileSince: number;
   videoDeltaTransportMode: VideoDeltaTransportMode;
-  datagramPreferredObjects: number;
-  datagramFallbackObjects: number;
-  streamSentObjects: number;
   lastObjectAgeMs?: number;
-  maxObjectAgeMs: number;
   keyframeRequestsSent: number;
-  keyframeRequestsReceived: number;
-  qoeReportsSent: number;
-  qoeReportsReceived: number;
   qoeAdaptationRequestsReceived: number;
   remoteCongestionState?: CongestionState;
   remoteCongestionReason?: string;
@@ -104,7 +75,6 @@ export type UiRenderState = {
   selectedTrackPublisherId?: string;
   relayStats?: RelayStatsResponse;
   relayStatsError?: string;
-  lastReceivedTrack?: string;
 };
 
 type UiRendererOptions = {
@@ -181,20 +151,13 @@ export class UiRenderer {
     const state = this.options.state();
     this.updateText("#signalHealthMs", formatOptionalNumber(state.networkProbe?.signalingHealthMs, " ms"));
     this.updateText("#browserNetworkType", state.networkProbe?.browser?.effectiveType ?? "--");
-    this.updateText("#browserNetworkRtt", formatOptionalNumber(state.networkProbe?.browser?.rttMs, " ms"));
     this.updateText(
       "#browserNetworkDownlink",
       state.networkProbe?.browser?.downlinkMbps === undefined
         ? "-- Mbps"
         : `${state.networkProbe.browser.downlinkMbps.toFixed(1)} Mbps`,
     );
-    this.updateText(
-      "#browserNetworkSaveData",
-      state.networkProbe?.browser?.saveData === undefined ? "--" : String(state.networkProbe.browser.saveData),
-    );
     this.updateText("#mediaTransportRtt", formatOptionalNumber(state.mediaTransportStats?.rttMs, " ms"));
-    this.updateText("#mediaTransportSmoothedRtt", formatOptionalNumber(state.mediaTransportStats?.smoothedRttMs, " ms"));
-    this.updateText("#mediaTransportMinRtt", formatOptionalNumber(state.mediaTransportStats?.minRttMs, " ms"));
     this.updateText(
       "#mediaTransportSendRate",
       state.mediaTransportStats?.estimatedSendRateKbps === undefined
@@ -209,30 +172,15 @@ export class UiRenderer {
       "#mediaTransportLoss",
       state.mediaTransportStats?.packetsLost === undefined ? "--" : `${state.mediaTransportStats.packetsLost} packets`,
     );
-    this.updateText("#encodedVideoObjects", String(state.encodedVideoObjects));
-    this.updateText("#encodedAudioObjects", String(state.encodedAudioObjects));
     this.updateText("#sentObjects", String(state.sentObjects));
-    this.updateText("#sentBytes", `${Math.round(state.sentBytes / 1024)} KB`);
     this.updateText("#receivedObjects", String(state.receivedObjects));
-    this.updateText("#receivedBytes", `${Math.round(state.receivedBytes / 1024)} KB`);
-    this.updateText("#receiveBufferedBytes", `${state.receiveBufferedBytes} B`);
-    this.updateText("#lastReceivedTrack", state.lastReceivedTrack ?? "--");
-    this.updateText("#decodedFrames", String(state.decodedFrames));
-    this.updateText("#paintedFrames", String(state.paintedFrames));
     this.updateText("#decodeErrors", String(state.decodeErrors));
     this.updateText("#receivedAudioObjects", String(state.receivedAudioObjects));
-    this.updateText("#receivedAudioBytes", formatBytes(state.receivedAudioBytes));
-    this.updateText("#decodedAudioFrames", String(state.decodedAudioFrames));
     this.updateText("#playedAudioFrames", String(state.playedAudioFrames));
     this.updateText("#audioContextState", state.audioContextState);
-    this.updateText("#lastAudioConfig", state.lastAudioConfig ?? "--");
     const audioQueueMs = state.audioContext
       ? Math.round((state.audioJitterStats.queuedFrames / state.audioContext.sampleRate) * 1000)
       : 0;
-    this.updateText(
-      "#activeAudioSources",
-      state.audioJitterState === "active" ? `${audioQueueMs} ms` : String(state.activeAudioSources.size),
-    );
     this.updateText("#audioJitterState", state.audioJitterState);
     this.updateText("#audioJitterQueue", `${audioQueueMs} ms`);
     this.updateText("#audioJitterUnderflows", String(state.audioJitterStats.underflowFrames));
@@ -240,43 +188,22 @@ export class UiRenderer {
     this.updateText("#audioDecodeErrors", String(state.audioDecodeErrors));
     this.updateText("#firstFrameMs", state.firstFrameMs === undefined ? "-- ms" : `${state.firstFrameMs} ms`);
     this.updateText("#latencyMs", state.lastLatencyMs === undefined ? "-- ms" : `${state.lastLatencyMs} ms`);
-    this.updateText("#decodeLatencyMs", state.lastDecodeLatencyMs === undefined ? "-- ms" : `${state.lastDecodeLatencyMs} ms`);
     this.updateText("#paintLatencyMs", state.lastPaintLatencyMs === undefined ? "-- ms" : `${state.lastPaintLatencyMs} ms`);
     this.updateText("#avSyncSkewMs", state.avSyncSkewMs === undefined ? "-- ms" : `${Math.round(state.avSyncSkewMs)} ms`);
-    this.updateText("#avSyncCorrections", String(state.avSyncCorrections));
     this.updateText("#videoProfile", this.options.currentVideoProfile().label);
-    this.updateText("#videoProfileAge", `${((performance.now() - state.videoProfileSince) / 1000).toFixed(1)}s`);
-    this.updateText("#videoDeltaTransportModeMetric", this.options.transportModeLabel(state.videoDeltaTransportMode));
-    this.updateText("#datagramPreferredObjects", String(state.datagramPreferredObjects));
-    this.updateText("#datagramFallbackObjects", String(state.datagramFallbackObjects));
-    this.updateText("#streamSentObjects", String(state.streamSentObjects));
     this.updateText("#encodeFps", state.derived.encodeFps.toFixed(1));
-    this.updateText("#decodeFps", state.derived.decodeFps.toFixed(1));
     this.updateText("#paintFps", state.derived.paintFps.toFixed(1));
     this.updateText("#sendKbps", `${formatMetric(state.derived.sendKbps)} kbps`);
     this.updateText("#receiveKbps", `${formatMetric(state.derived.receiveKbps)} kbps`);
     this.updateText("#pendingObjects", String(state.pendingObjects));
     this.updateText("#pendingBytes", formatBytes(state.pendingBytes));
-    this.updateText("#maxPendingObjects", String(state.maxPendingObjects));
-    this.updateText("#lastWriteMs", state.lastWriteMs === undefined ? "-- ms" : `${state.lastWriteMs.toFixed(1)} ms`);
-    this.updateText("#writeP50Ms", `${state.writeP50Ms.toFixed(1)} ms`);
     this.updateText("#writeP95Ms", `${state.writeP95Ms.toFixed(1)} ms`);
-    this.updateText("#maxWriteMs", `${state.maxWriteMs.toFixed(1)} ms`);
     this.updateText("#lastObjectAgeMs", state.lastObjectAgeMs === undefined ? "-- ms" : `${state.lastObjectAgeMs.toFixed(1)} ms`);
-    this.updateText("#maxObjectAgeMs", `${state.maxObjectAgeMs.toFixed(1)} ms`);
     this.updateText("#congestionState", this.options.congestionLabel(state.congestionState));
-    this.updateText(
-      "#congestionCandidateState",
-      state.congestionCandidateState ? this.options.congestionLabel(state.congestionCandidateState) : "--",
-    );
     this.updateText("#congestionStateAge", `${((performance.now() - state.congestionStateSince) / 1000).toFixed(1)}s`);
     this.updateText("#droppedObjects", String(state.droppedObjects));
     this.updateText("#droppedVideoDeltaObjects", String(state.droppedVideoDeltaObjects));
-    this.updateText("#dropReasons", this.dropReasonText());
     this.updateText("#keyframeRequestsSent", String(state.keyframeRequestsSent));
-    this.updateText("#keyframeRequestsReceived", String(state.keyframeRequestsReceived));
-    this.updateText("#qoeReportsSent", String(state.qoeReportsSent));
-    this.updateText("#qoeReportsReceived", String(state.qoeReportsReceived));
     this.updateText("#qoeAdaptationRequestsReceived", String(state.qoeAdaptationRequestsReceived));
     this.updateText(
       "#remoteCongestion",
@@ -658,25 +585,6 @@ export class UiRenderer {
       return "等待发布";
     }
     return `${state.availableTracks.length} 个可观看 track`;
-  }
-
-  private dropReasonText() {
-    const dropReasons = this.options.state().dropReasons;
-    const entries = [
-      ["writer", dropReasons.writer_missing],
-      ["pending", dropReasons.pending_limit],
-      ["age", dropReasons.object_age],
-      ["slow", dropReasons.writer_slow],
-      ["severe", dropReasons.severe_congestion],
-      ["dependency", dropReasons.dependency],
-      ["encoder", dropReasons.encoder_queue],
-      ["decoder", dropReasons.decoder_queue],
-    ] satisfies Array<[string, number]>;
-    const activeEntries = entries.filter(([, count]) => count > 0);
-    if (!activeEntries.length) {
-      return "--";
-    }
-    return activeEntries.map(([reason, count]) => `${reason}:${count}`).join(" / ");
   }
 
   private replayGroupText(stats: RelayStatsResponse) {
