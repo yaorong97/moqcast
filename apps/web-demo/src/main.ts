@@ -28,7 +28,18 @@ import {
   type VideoProfileId,
 } from "./video-profiles";
 import { UiRenderer } from "./ui-renderer";
-import { createClientAppState, type ClientAppState } from "./client-state";
+import {
+  createClientAppState,
+  type ClientAppState,
+} from "./client-state";
+import {
+  createClientLogEntry,
+  downloadLogs,
+  formatLogEntry,
+  writeConsoleLog,
+  type ClientLogLevel,
+  type ClientLogSource,
+} from "./client-logs";
 import { MediaCaptureController } from "./media-capture";
 import { MediaCodecsController } from "./media-codecs";
 import { MediaTransportController } from "./media-transport-controller";
@@ -208,7 +219,9 @@ const uiRenderer = new UiRenderer({
   },
   clearLogs: () => {
     state.logs = [];
+    render();
   },
+  exportLogs,
   log,
   isIdleForDeviceRelease: () =>
     state.clientState === "idle" || state.clientState === "closed" || state.clientState === "failed",
@@ -284,15 +297,24 @@ function applyServerVideoProfilePolicy() {
   log(`服务端 profile 策略限制为 ${fallback.label} 或更低，已应用该上限。`);
 }
 
-function log(message: string) {
-  state.logs.unshift(`[${new Date().toLocaleTimeString()}] ${message}`);
-  state.logs = state.logs.slice(0, 80);
+function log(message: string, level: ClientLogLevel = "info", source: ClientLogSource = "web-demo") {
+  const entry = createClientLogEntry(message, level, source);
+  state.logs.unshift(entry);
+  state.logs = state.logs.slice(0, 300);
+  writeConsoleLog(entry);
   render();
 }
 
 function debugMedia(message: string) {
-  log(message);
-  console.debug(`[MoqCast media] ${message}`);
+  log(message, "debug", "media");
+}
+
+function exportLogs() {
+  if (!state.logs.length) {
+    log("当前没有可导出的日志。", "warn");
+    return;
+  }
+  downloadLogs(state.logs);
 }
 
 function shouldDebugMedia(sequence: number, interval: number) {
@@ -739,7 +761,7 @@ function testSnapshot(): MoqCastTestSnapshot {
     received_objects: state.receivedObjects,
     last_received_track: state.lastReceivedTrack,
     available_tracks: state.availableTracks.map((track) => track.track),
-    logs: state.logs.slice(0, 30),
+    logs: state.logs.slice(0, 30).map(formatLogEntry),
   };
 }
 

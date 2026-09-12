@@ -71,9 +71,11 @@ dd { margin: 2px 0 0; font-size: 14px; overflow-wrap: anywhere; }
 
 .logs-heading { margin-bottom: 10px; }
 .logs-heading h2 { font-size: 18px; }
-.logs { height: 220px; overflow: auto; padding: 0 12px; border: 1px solid #d4dee2; border-radius: 6px; background: #fbfcfc; color: #314149; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
-.logs p { margin: 0; padding: 8px 0; line-height: 1.45; border-bottom: 1px solid #e9eff1; overflow-wrap: anywhere; }
-.logs p:last-child { border-bottom: 0; }
+.logs-actions { display: flex; align-items: center; gap: 8px; }
+.logs-summary { display: flex; align-items: baseline; gap: 6px; color: #53666f; }
+.logs-summary strong { color: #172026; font-size: 20px; }
+.recent-events { display: grid; gap: 8px; margin-top: 10px; color: #314149; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+.recent-events p { margin: 0; padding: 8px 10px; border: 1px solid #e0e7ea; border-radius: 6px; background: #fbfcfc; line-height: 1.45; overflow-wrap: anywhere; }
 
 @media (max-width: 900px) {
   .stage, .config-grid, .metrics, .relay-grid, .relay-details { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -88,6 +90,6 @@ dd { margin: 2px 0 0; font-size: 14px; overflow-wrap: anywhere; }
   h1 { font-size: 25px; }
   .config-grid, .metrics, .relay-grid, .relay-details, .control-panel { grid-template-columns: 1fr; }
   .local-preview { top: 38px; right: 8px; width: 38%; min-width: 120px; }
-  .logs { height: 180px; }
+  .recent-events { font-size: 12px; }
   .advanced-options > summary { align-items: start; flex-direction: column; }
 }

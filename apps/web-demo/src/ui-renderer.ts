@@ -8,6 +8,7 @@ import {
   connectionNamespace,
   type ConnectionConfig,
 } from "./client-config";
+import { formatLogEntry, type ClientLogEntry } from "./client-logs";
 import {
   VIDEO_CODEC,
   VIDEO_HEIGHT,
@@ -97,7 +98,7 @@ export type UiRenderState = {
   remoteCongestionSource?: string;
   metricsSample: MetricsSample;
   derived: DerivedMetrics;
-  logs: string[];
+  logs: ClientLogEntry[];
   availableTracks: TrackCatalogEntry[];
   selectedTrack: string;
   selectedTrackPublisherId?: string;
@@ -121,6 +122,7 @@ type UiRendererOptions = {
   releaseLocalStream: () => void;
   updatePublishSource: (source: ConnectionConfig["publishSource"]) => void;
   clearLogs: () => void;
+  exportLogs: () => void;
   log: (message: string) => void;
   isIdleForDeviceRelease: () => boolean;
 };
@@ -516,8 +518,15 @@ export class UiRenderer {
       </section>
 
       <section class="logs-panel">
-        <div class="logs-heading"><h2>运行日志</h2><button id="clearLogs" type="button">清空</button></div>
-        <div id="logs" class="logs" role="log" aria-live="polite"></div>
+        <div class="logs-heading">
+          <h2>运行日志</h2>
+          <div class="logs-actions">
+            <button id="exportLogs" type="button">下载</button>
+            <button id="clearLogs" type="button">清空</button>
+          </div>
+        </div>
+        <div class="logs-summary"><strong id="logCount">0</strong><span>条日志已保存在浏览器</span></div>
+        <div id="recentEvents" class="recent-events" role="log" aria-live="polite"></div>
       </section>
         </div>
       </details>
@@ -572,8 +581,8 @@ export class UiRenderer {
     document.querySelector("#saveConfig")?.addEventListener("click", () => this.options.saveConnectionConfig());
     document.querySelector("#clearLogs")?.addEventListener("click", () => {
       this.options.clearLogs();
-      this.render();
     });
+    document.querySelector("#exportLogs")?.addEventListener("click", () => this.options.exportLogs());
   }
 
   private updateButtonState() {
@@ -649,10 +658,12 @@ export class UiRenderer {
   }
 
   private updateLogs() {
-    const logs = document.querySelector<HTMLElement>("#logs");
-    if (logs) {
-      const state = this.options.state();
-      logs.innerHTML = state.logs.map((item) => `<p>${escapeHtml(item)}</p>`).join("") || "<p>等待操作...</p>";
+    const state = this.options.state();
+    this.updateText("#logCount", String(state.logs.length));
+    const recentEvents = document.querySelector<HTMLElement>("#recentEvents");
+    if (recentEvents) {
+      const entries = state.logs.filter((entry) => entry.level !== "debug").slice(0, 5);
+      recentEvents.innerHTML = entries.map((item) => `<p>${escapeHtml(formatLogEntry(item))}</p>`).join("") || "<p>等待事件...</p>";
     }
   }
 

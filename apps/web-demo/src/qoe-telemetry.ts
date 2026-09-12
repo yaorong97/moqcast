@@ -8,6 +8,7 @@ import {
   type TrackCatalogEntry,
   type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
+import type { ClientLogLevel, ClientLogSource } from "./client-logs";
 import { formatBytes } from "./display-format";
 import type { ClientState } from "./client-state";
 import type { DerivedMetrics } from "./metrics";
@@ -107,7 +108,7 @@ type QoeTelemetryOptions = {
   applyVideoProfile: (profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") => void;
   shedSevereCongestion: (reason: string) => void;
   congestionLabel: (state: CongestionState) => string;
-  log: (message: string) => void;
+  log: (message: string, level?: ClientLogLevel, source?: ClientLogSource) => void;
   qoeReportIntervalMs: number;
   adaptationMinIntervalMs: number;
   publisherTelemetryIntervalMs: number;
@@ -352,8 +353,7 @@ export class QoeTelemetryController {
       ` dgram=${state.datagramPreferredObjects}` +
       ` fallback=${state.datagramFallbackObjects}` +
       ` stream=${state.streamSentObjects}`;
-    this.options.log(summary);
-    console.debug(`[MoqCast cc] ${summary}`);
+    this.options.log(summary, "debug", "cc");
   }
 
   private relayPressureForSelectedTrack() {

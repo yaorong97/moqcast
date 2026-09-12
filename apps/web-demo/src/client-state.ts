@@ -16,6 +16,7 @@ import type { AudioCodecConfig } from "./media-codecs";
 import { makeMetricsSample, type DerivedMetrics, type MetricsSample } from "./metrics";
 import type { CongestionState, DropReason, PendingMediaSend } from "./publisher-send-controller";
 import type { SignalingChannel } from "./signaling-channel";
+import type { ClientLogEntry } from "./client-logs";
 
 export type ClientState =
   | "idle"
@@ -181,7 +182,7 @@ export type ClientAppState = {
   lastEncodedObjectBytes?: number;
   metricsSample: MetricsSample;
   derived: DerivedMetrics;
-  logs: string[];
+  logs: ClientLogEntry[];
   availableTracks: TrackCatalogEntry[];
   availableAudioTracks: TrackCatalogEntry[];
   selectedTrack: string;
