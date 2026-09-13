@@ -19,16 +19,24 @@ export type NetworkProbeSnapshot = {
 };
 
 export type ClientTransportState = {
-  publisher?: BrowserPublisher;
-  subscriber?: BrowserSubscriber;
-  media?: WebTransport;
-  subscriberReconnectTimer?: number;
-  subscriberTransportGeneration: number;
-  stats?: WebTransportStatsSnapshot;
-  networkProbe?: NetworkProbeSnapshot;
-  datagramPreferredObjects: number;
-  datagramFallbackObjects: number;
-  streamSentObjects: number;
+  publisher: {
+    handle?: BrowserPublisher;
+  };
+  subscriber: {
+    handle?: BrowserSubscriber;
+    reconnectTimer?: number;
+    generation: number;
+  };
+  media: {
+    connection?: WebTransport;
+    stats?: WebTransportStatsSnapshot;
+    networkProbe?: NetworkProbeSnapshot;
+  };
+  sendPath: {
+    datagramPreferredObjects: number;
+    datagramFallbackObjects: number;
+    streamSentObjects: number;
+  };
 };
 
 type MediaTransportState =
@@ -36,11 +44,16 @@ type MediaTransportState =
 
 export function createMediaTransportState(): ClientTransportState {
   return {
-    subscriberTransportGeneration: 0,
-    stats: undefined,
-    datagramPreferredObjects: 0,
-    datagramFallbackObjects: 0,
-    streamSentObjects: 0,
+    publisher: {},
+    subscriber: {
+      generation: 0,
+    },
+    media: {},
+    sendPath: {
+      datagramPreferredObjects: 0,
+      datagramFallbackObjects: 0,
+      streamSentObjects: 0,
+    },
   };
 }
 
@@ -73,18 +86,18 @@ export class MediaTransportController {
 
   updateStats() {
     const state = this.options.state();
-    const transport = state.transport.media;
+    const transport = state.transport.media.connection;
     if (!transport) {
-      state.transport.stats = undefined;
+      state.transport.media.stats = undefined;
       return;
     }
     void readWebTransportStats(transport)?.then((snapshot) => {
-      if (this.options.state().transport.media !== transport) {
+      if (this.options.state().transport.media.connection !== transport) {
         return;
       }
       const currentState = this.options.state();
-      const previousPacketsSent = currentState.transport.stats?.packetsSent;
-      const previousPacketsLost = currentState.transport.stats?.packetsLost;
+      const previousPacketsSent = currentState.transport.media.stats?.packetsSent;
+      const previousPacketsLost = currentState.transport.media.stats?.packetsLost;
       if (snapshot && snapshot.packetsSent !== undefined && previousPacketsSent !== undefined) {
         snapshot.packetsSentDelta = Math.max(0, snapshot.packetsSent - previousPacketsSent);
         snapshot.packetsLostDelta = previousPacketsLost === undefined || snapshot.packetsLost === undefined
@@ -95,14 +108,14 @@ export class MediaTransportController {
         snapshot.packetsSentDelta = 0;
         snapshot.packetsLostDelta = 0;
       }
-      const previousPtoCount = currentState.transport.stats?.ptoCount;
+      const previousPtoCount = currentState.transport.media.stats?.ptoCount;
       if (snapshot && snapshot.ptoCount !== undefined && previousPtoCount !== undefined) {
         snapshot.ptoCountDelta = Math.max(0, snapshot.ptoCount - previousPtoCount);
       } else if (snapshot && snapshot.ptoCount !== undefined) {
         // PTO is cumulative in browser stats; do not treat the baseline as a new event.
         snapshot.ptoCountDelta = 0;
       }
-      currentState.transport.stats = snapshot;
+      currentState.transport.media.stats = snapshot;
       this.options.scheduleMetricsRender();
     });
   }
@@ -116,29 +129,29 @@ export class MediaTransportController {
     if (!session.endpoint) {
       throw new Error("missing media endpoint");
     }
-    state.transport.media?.close();
+    state.transport.media.connection?.close();
     const browserSession = state.session.browser;
     if (!browserSession) throw new Error("missing browser session");
     const media = await browserSession.connectMedia("publisher");
     const transport = media.transport;
-    state.transport.media = transport;
-    state.transport.publisher = await browserSession.openPublisher({
-      videoDeltaTransportMode: state.adaptation.videoDeltaTransportMode,
+    state.transport.media.connection = transport;
+    state.transport.publisher.handle = await browserSession.openPublisher({
+      videoDeltaTransportMode: state.adaptation.video.deltaTransportMode,
       writeTimeoutMs: this.options.writeTimeoutMs(),
       onSend: (result) => {
         if (result.transport === "datagram") {
-          state.transport.datagramPreferredObjects += 1;
+          state.transport.sendPath.datagramPreferredObjects += 1;
         } else if (result.fallbackToStream) {
-          state.transport.datagramFallbackObjects += 1;
+          state.transport.sendPath.datagramFallbackObjects += 1;
         } else {
-          state.transport.streamSentObjects += 1;
+          state.transport.sendPath.streamSentObjects += 1;
         }
       },
     });
     // Do not advertise a track until Relay has accepted its MOQT PUBLISH.
     // Otherwise subscribers can discover a stream that has no media path.
-    await state.transport.publisher.publishTrack("camera/main/video");
-    await state.transport.publisher.publishTrack("microphone/main/audio");
+    await state.transport.publisher.handle.publishTrack("camera/main/video");
+    await state.transport.publisher.handle.publishTrack("microphone/main/audio");
     this.options.markPublisherTracksReady();
     this.updateStats();
     this.options.log("WebTransport 已连接，Relay 已确认每条 track 的 MOQT PUBLISH。");
@@ -157,59 +170,59 @@ export class MediaTransportController {
     if (!session.endpoint) {
       throw new Error("missing media endpoint");
     }
-    const generation = ++state.transport.subscriberTransportGeneration;
+    const generation = ++state.transport.subscriber.generation;
     this.options.resetVideoReception();
-    state.transport.stats = undefined;
+    state.transport.media.stats = undefined;
     // Detach before closing: the old connection's asynchronous close callback
     // must not schedule another reconnect while its replacement is opening.
-    const previousTransport = state.transport.media;
-    state.transport.media = undefined;
-    state.transport.subscriber?.close();
-    state.transport.subscriber = undefined;
+    const previousTransport = state.transport.media.connection;
+    state.transport.media.connection = undefined;
+    state.transport.subscriber.handle?.close();
+    state.transport.subscriber.handle = undefined;
     previousTransport?.close();
     const browserSession = state.session.browser;
     if (!browserSession) throw new Error("missing browser session");
     const media = await browserSession.connectMedia("subscriber");
     const transport = media.transport;
-    state.transport.media = transport;
-    if (generation !== state.transport.subscriberTransportGeneration) {
+    state.transport.media.connection = transport;
+    if (generation !== state.transport.subscriber.generation) {
       transport.close();
       return;
     }
-    state.transport.subscriber = await browserSession.openSubscriber({
+    state.transport.subscriber.handle = await browserSession.openSubscriber({
       onObject: (object) => {
-        if (generation !== state.transport.subscriberTransportGeneration) return;
+        if (generation !== state.transport.subscriber.generation) return;
         const receivedAtMs = performance.now() + performance.timeOrigin;
         state.counters.receivedObjects += 1;
         state.counters.receivedBytes += object.payloadLen;
         state.catalog.lastReceivedVideoTrack = state.catalog.selectedTrack;
-        state.codec.lastLatencyMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
+        state.codec.latency.lastMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
         this.options.decodeMediaObject(object, receivedAtMs);
         this.options.scheduleMetricsRender();
       },
       onError: (error) => {
-        if (generation === state.transport.subscriberTransportGeneration) {
+        if (generation === state.transport.subscriber.generation) {
           const detail = error as { source?: string; streamErrorCode?: number } | null;
           this.options.log(`观看接收循环退出：${String(error)} source=${detail?.source ?? "unknown"} code=${detail?.streamErrorCode ?? "unknown"}`);
           this.scheduleSubscriberReconnect();
         }
       },
     });
-    const subscribedAlias = await state.transport.subscriber.subscribeTrack(state.catalog.selectedTrack);
-    const subscribeRequestId = state.transport.subscriber.subscribeRequestId;
-    if (generation !== state.transport.subscriberTransportGeneration) {
+    const subscribedAlias = await state.transport.subscriber.handle.subscribeTrack(state.catalog.selectedTrack);
+    const subscribeRequestId = state.transport.subscriber.handle.subscribeRequestId;
+    if (generation !== state.transport.subscriber.generation) {
       transport.close();
       return;
     }
     this.videoWatchdog.progress(performance.now());
-    this.observedPaintAt = state.publisherSend.lastPaintedFrameAt;
+    this.observedPaintAt = state.publisherSend.video.lastPaintedFrameAt;
     if (this.healthTimer === undefined) this.healthTimer = setInterval(() => this.checkSubscriberHealth(), 500);
     void this.updateAudioSubscription();
     this.options.log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${subscribedAlias}）。`);
     this.updateStats();
 
-    void state.transport.subscriber.fetchJoining(subscribeRequestId).catch((error) => {
-      if (generation === state.transport.subscriberTransportGeneration) {
+    void state.transport.subscriber.handle.fetchJoining(subscribeRequestId).catch((error) => {
+      if (generation === state.transport.subscriber.generation) {
         // A just-created live track can legitimately have no cached group yet.
         // Its SUBSCRIBE remains valid and will receive the first new keyframe.
         this.options.log(`首帧 joining FETCH 未命中：${String(error)}`);
@@ -224,14 +237,14 @@ export class MediaTransportController {
 
   stopSubscriberTracks() {
     const state = this.options.state();
-    state.transport.subscriberTransportGeneration += 1;
-    if (state.transport.subscriberReconnectTimer !== undefined) clearTimeout(state.transport.subscriberReconnectTimer);
-    state.transport.subscriberReconnectTimer = undefined;
+    state.transport.subscriber.generation += 1;
+    if (state.transport.subscriber.reconnectTimer !== undefined) clearTimeout(state.transport.subscriber.reconnectTimer);
+    state.transport.subscriber.reconnectTimer = undefined;
     if (this.healthTimer !== undefined) clearInterval(this.healthTimer);
     this.healthTimer = undefined;
     this.stopAudioSubscription();
-    state.transport.subscriber?.close();
-    state.transport.subscriber = undefined;
+    state.transport.subscriber.handle?.close();
+    state.transport.subscriber.handle = undefined;
   }
 
   private stopAudioSubscription() {
@@ -298,8 +311,8 @@ export class MediaTransportController {
     const state = this.options.state();
     if (state.session.clientState !== "subscribing") return;
     const now = performance.now();
-    if (state.publisherSend.lastPaintedFrameAt !== this.observedPaintAt && state.publisherSend.lastPaintedFrameAt !== undefined) {
-      this.observedPaintAt = state.publisherSend.lastPaintedFrameAt;
+    if (state.publisherSend.video.lastPaintedFrameAt !== this.observedPaintAt && state.publisherSend.video.lastPaintedFrameAt !== undefined) {
+      this.observedPaintAt = state.publisherSend.video.lastPaintedFrameAt;
       this.videoWatchdog.progress(now);
     }
     // RAF may be intentionally paused in background tabs; audio should keep playing.
@@ -326,13 +339,13 @@ export class MediaTransportController {
     if (state.session.clientState !== "subscribing" && state.session.clientState !== "connecting_media") {
       return;
     }
-    if (state.transport.subscriberReconnectTimer !== undefined) {
+    if (state.transport.subscriber.reconnectTimer !== undefined) {
       return;
     }
     state.session.clientState = "reconnecting";
     this.options.render();
-    state.transport.subscriberReconnectTimer = window.setTimeout(() => {
-      state.transport.subscriberReconnectTimer = undefined;
+    state.transport.subscriber.reconnectTimer = window.setTimeout(() => {
+      state.transport.subscriber.reconnectTimer = undefined;
       if (state.session.role !== "subscriber" || state.session.clientState !== "reconnecting") {
         return;
       }
@@ -353,11 +366,11 @@ export class MediaTransportController {
   private handleTransportClosed(transport: WebTransport, message: string) {
     const state = this.options.state();
     this.options.log(message);
-    if (state.transport.media !== transport) {
+    if (state.transport.media.connection !== transport) {
       return;
     }
-    state.transport.media = undefined;
-    state.transport.stats = undefined;
+    state.transport.media.connection = undefined;
+    state.transport.media.stats = undefined;
     if (state.session.clientState === "reconnecting") {
       return;
     }

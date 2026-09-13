@@ -85,7 +85,7 @@ export class UiRenderer {
     this.updateText("#sessionId", state.session.response?.session_id ?? "未连接");
     this.updateText(
       "#videoProfileSummary",
-      `${this.options.transportModeLabel(state.adaptation.videoDeltaTransportMode)}, ${this.options.currentVideoProfile().label}`,
+      `${this.options.transportModeLabel(state.adaptation.video.deltaTransportMode)}, ${this.options.currentVideoProfile().label}`,
     );
     this.updateText("#trackCatalog", this.trackCatalogText());
     this.updateText("#watchTrackLabel", state.catalog.selectedTrack);
@@ -111,32 +111,32 @@ export class UiRenderer {
   updateMetrics() {
     this.options.updateDerivedMetrics();
     const state = this.options.state();
-    this.updateText("#signalHealthMs", formatOptionalNumber(state.transport.networkProbe?.signalingHealthMs, " ms"));
-    this.updateText("#browserNetworkType", state.transport.networkProbe?.browser?.effectiveType ?? "--");
+    this.updateText("#signalHealthMs", formatOptionalNumber(state.transport.media.networkProbe?.signalingHealthMs, " ms"));
+    this.updateText("#browserNetworkType", state.transport.media.networkProbe?.browser?.effectiveType ?? "--");
     this.updateText(
       "#browserNetworkDownlink",
-      state.transport.networkProbe?.browser?.downlinkMbps === undefined
+      state.transport.media.networkProbe?.browser?.downlinkMbps === undefined
         ? "-- Mbps"
-        : `${state.transport.networkProbe.browser.downlinkMbps.toFixed(1)} Mbps`,
+        : `${state.transport.media.networkProbe.browser.downlinkMbps.toFixed(1)} Mbps`,
     );
-    this.updateText("#mediaTransportRtt", formatOptionalNumber(state.transport.stats?.rttMs, " ms"));
+    this.updateText("#mediaTransportRtt", formatOptionalNumber(state.transport.media.stats?.rttMs, " ms"));
     this.updateText(
       "#mediaTransportSendRate",
-      state.transport.stats?.estimatedSendRateKbps === undefined
+      state.transport.media.stats?.estimatedSendRateKbps === undefined
         ? "-- kbps"
-        : `${state.transport.stats.estimatedSendRateKbps.toFixed(1)} kbps`,
+        : `${state.transport.media.stats.estimatedSendRateKbps.toFixed(1)} kbps`,
     );
     this.updateText(
       "#mediaTransportDatagrams",
-      `${state.transport.stats?.datagramsSent ?? "--"} / ${state.transport.stats?.datagramsReceived ?? "--"}`,
+      `${state.transport.media.stats?.datagramsSent ?? "--"} / ${state.transport.media.stats?.datagramsReceived ?? "--"}`,
     );
     this.updateText(
       "#mediaTransportLoss",
-      state.transport.stats?.packetsLost === undefined ? "--" : `${state.transport.stats.packetsLost} packets`,
+      state.transport.media.stats?.packetsLost === undefined ? "--" : `${state.transport.media.stats.packetsLost} packets`,
     );
-    this.updateText("#sentObjects", String(state.publisherSend.sentObjects));
+    this.updateText("#sentObjects", String(state.publisherSend.sent.objects));
     this.updateText("#receivedObjects", String(state.counters.receivedObjects));
-    this.updateText("#decodeErrors", String(state.codec.decodeErrors));
+    this.updateText("#decodeErrors", String(state.codec.video.decodeErrors));
     this.updateText("#receivedAudioObjects", String(state.counters.receivedAudioObjects));
     this.updateText("#playedAudioFrames", String(state.audio.playedFrames));
     this.updateText("#audioContextState", state.audio.contextState);
@@ -147,30 +147,30 @@ export class UiRenderer {
     this.updateText("#audioJitterQueue", `${audioQueueMs} ms`);
     this.updateText("#audioJitterUnderflows", String(state.audio.jitterStats.underflowFrames));
     this.updateText("#audioJitterDropped", String(state.audio.jitterStats.droppedFrames));
-    this.updateText("#audioDecodeErrors", String(state.codec.audioDecodeErrors));
-    this.updateText("#firstFrameMs", state.codec.firstFrameMs === undefined ? "-- ms" : `${state.codec.firstFrameMs} ms`);
-    this.updateText("#latencyMs", state.codec.lastLatencyMs === undefined ? "-- ms" : `${state.codec.lastLatencyMs} ms`);
-    this.updateText("#paintLatencyMs", state.codec.lastPaintLatencyMs === undefined ? "-- ms" : `${state.codec.lastPaintLatencyMs} ms`);
+    this.updateText("#audioDecodeErrors", String(state.codec.audio.decodeErrors));
+    this.updateText("#firstFrameMs", state.codec.video.firstFrameMs === undefined ? "-- ms" : `${state.codec.video.firstFrameMs} ms`);
+    this.updateText("#latencyMs", state.codec.latency.lastMs === undefined ? "-- ms" : `${state.codec.latency.lastMs} ms`);
+    this.updateText("#paintLatencyMs", state.codec.latency.lastPaintMs === undefined ? "-- ms" : `${state.codec.latency.lastPaintMs} ms`);
     this.updateText("#avSyncSkewMs", state.audio.avSyncSkewMs === undefined ? "-- ms" : `${Math.round(state.audio.avSyncSkewMs)} ms`);
     this.updateText("#videoProfile", this.options.currentVideoProfile().label);
     this.updateText("#encodeFps", state.view.derived.encodeFps.toFixed(1));
     this.updateText("#paintFps", state.view.derived.paintFps.toFixed(1));
     this.updateText("#sendKbps", `${formatMetric(state.view.derived.sendKbps)} kbps`);
     this.updateText("#receiveKbps", `${formatMetric(state.view.derived.receiveKbps)} kbps`);
-    this.updateText("#pendingObjects", String(state.publisherSend.pendingObjects));
-    this.updateText("#pendingBytes", formatBytes(state.publisherSend.pendingBytes));
-    this.updateText("#writeP95Ms", `${state.publisherSend.writeP95Ms.toFixed(1)} ms`);
-    this.updateText("#lastObjectAgeMs", state.adaptation.lastObjectAgeMs === undefined ? "-- ms" : `${state.adaptation.lastObjectAgeMs.toFixed(1)} ms`);
-    this.updateText("#congestionState", this.options.congestionLabel(state.adaptation.congestionState));
-    this.updateText("#congestionStateAge", `${((performance.now() - state.adaptation.congestionStateSince) / 1000).toFixed(1)}s`);
-    this.updateText("#droppedObjects", String(state.publisherSend.droppedObjects));
-    this.updateText("#droppedVideoDeltaObjects", String(state.publisherSend.droppedVideoDeltaObjects));
-    this.updateText("#keyframeRequestsSent", String(state.telemetry.keyframeRequestsSent));
-    this.updateText("#qoeAdaptationRequestsReceived", String(state.telemetry.qoeAdaptationRequestsReceived));
+    this.updateText("#pendingObjects", String(state.publisherSend.pending.objects));
+    this.updateText("#pendingBytes", formatBytes(state.publisherSend.pending.bytes));
+    this.updateText("#writeP95Ms", `${state.publisherSend.write.p95Ms.toFixed(1)} ms`);
+    this.updateText("#lastObjectAgeMs", state.adaptation.congestion.lastObjectAgeMs === undefined ? "-- ms" : `${state.adaptation.congestion.lastObjectAgeMs.toFixed(1)} ms`);
+    this.updateText("#congestionState", this.options.congestionLabel(state.adaptation.congestion.current));
+    this.updateText("#congestionStateAge", `${((performance.now() - state.adaptation.congestion.since) / 1000).toFixed(1)}s`);
+    this.updateText("#droppedObjects", String(state.publisherSend.drops.objects));
+    this.updateText("#droppedVideoDeltaObjects", String(state.publisherSend.drops.videoDeltaObjects));
+    this.updateText("#keyframeRequestsSent", String(state.telemetry.keyframe.sent));
+    this.updateText("#qoeAdaptationRequestsReceived", String(state.telemetry.qoe.adaptationRequestsReceived));
     this.updateText(
       "#remoteCongestion",
-      state.telemetry.remoteCongestionState
-        ? `${this.options.congestionLabel(state.telemetry.remoteCongestionState)} / ${state.telemetry.remoteCongestionSource ?? "--"} / ${state.telemetry.remoteCongestionReason ?? "--"}`
+      state.telemetry.remote.congestionState
+        ? `${this.options.congestionLabel(state.telemetry.remote.congestionState)} / ${state.telemetry.remote.congestionSource ?? "--"} / ${state.telemetry.remote.congestionReason ?? "--"}`
         : "--",
     );
   }
@@ -253,7 +253,7 @@ export class UiRenderer {
             <select id="trackSelect"></select>
           </label>
           <dl>
-            <div><dt>目标</dt><dd id="videoProfileSummary">${this.options.transportModeLabel(state.adaptation.videoDeltaTransportMode)}, ${this.options.currentVideoProfile().label}</dd></div>
+            <div><dt>目标</dt><dd id="videoProfileSummary">${this.options.transportModeLabel(state.adaptation.video.deltaTransportMode)}, ${this.options.currentVideoProfile().label}</dd></div>
             <div><dt>媒体</dt><dd>WebTransport + WebCodecs + MOQT</dd></div>
             <div><dt>对象</dt><dd>encoded frame per object</dd></div>
             <div><dt>信令</dt><dd id="sessionId">未连接</dd></div>

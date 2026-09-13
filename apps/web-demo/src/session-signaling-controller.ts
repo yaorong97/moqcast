@@ -127,7 +127,7 @@ export class SessionSignalingController {
         moq_draft: MOQ_DRAFT_VERSION,
         object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
         media_protocols: ["moqt"],
-        video_codecs: advertisedVideoProfiles(config, state.adaptation.videoProfile).map((profile) => ({
+        video_codecs: advertisedVideoProfiles(config, state.adaptation.profile.current).map((profile) => ({
           codec: VIDEO_CODEC,
           width: profile.width,
           height: profile.height,
@@ -284,11 +284,11 @@ export class SessionSignalingController {
       return;
     }
     const now = performance.now();
-    if (state.telemetry.lastKeyframeRequestAt && now - state.telemetry.lastKeyframeRequestAt < this.options.keyframeRequestMinIntervalMs) {
+    if (state.telemetry.keyframe.lastRequestAt && now - state.telemetry.keyframe.lastRequestAt < this.options.keyframeRequestMinIntervalMs) {
       return;
     }
-    state.telemetry.lastKeyframeRequestAt = now;
-    state.telemetry.keyframeRequestsSent += 1;
+    state.telemetry.keyframe.lastRequestAt = now;
+    state.telemetry.keyframe.sent += 1;
     const track = this.selectedTrackEntry();
     if (!this.sendSignalingEvent({
       type: "video.keyframe.request",
@@ -418,11 +418,11 @@ export class SessionSignalingController {
     if (event.type === "video.keyframe.request") {
       if (state.session.clientState === "publishing") {
         const now = performance.now();
-        if (state.telemetry.lastKeyframeRequestAt === undefined || now - state.telemetry.lastKeyframeRequestAt >= this.options.keyframeRequestHoldMs) {
-          state.adaptation.forceNextKeyframe = true;
-          state.telemetry.lastKeyframeRequestAt = now;
+        if (state.telemetry.keyframe.lastRequestAt === undefined || now - state.telemetry.keyframe.lastRequestAt >= this.options.keyframeRequestHoldMs) {
+          state.adaptation.video.forceNextKeyframe = true;
+          state.telemetry.keyframe.lastRequestAt = now;
         }
-        state.telemetry.keyframeRequestsReceived += 1;
+        state.telemetry.keyframe.received += 1;
         this.options.log(`收到关键帧请求：${event.track} (${event.reason})，下一帧将强制关键帧。`);
         this.options.scheduleMetricsRender();
       }

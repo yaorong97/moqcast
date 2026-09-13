@@ -85,13 +85,13 @@ function makePaintLatencySample(input: PaintLatencySampleInput): PaintLatencySam
     object_sequence: input.timing.sequence,
     object_priority: input.timing.priority,
     decoder_queue_size_at_input: input.timing.decoderQueueSizeAtInput,
-    decoder_queue_drop_count: input.state.publisherSend.dropReasons.decoder_queue,
-    keyframe_requests_sent: input.state.telemetry.keyframeRequestsSent,
+    decoder_queue_drop_count: input.state.publisherSend.drops.reasons.decoder_queue,
+    keyframe_requests_sent: input.state.telemetry.keyframe.sent,
     paint_gap_ms: input.gapMs,
-    congestion_state: input.state.adaptation.congestionState,
-    pending_objects: input.state.publisherSend.pendingObjects,
-    video_profile: input.state.adaptation.videoProfile,
-    waiting_for_keyframe: input.state.codec.waitingForKeyframe,
+    congestion_state: input.state.adaptation.congestion.current,
+    pending_objects: input.state.publisherSend.pending.objects,
+    video_profile: input.state.adaptation.profile.current,
+    waiting_for_keyframe: input.state.codec.video.waitingForKeyframe,
   };
 }
 
@@ -160,14 +160,14 @@ export class VideoRenderer {
     const state = this.options.state();
     const now = performance.now();
     let gapMs: number | undefined;
-    if (state.publisherSend.lastPaintedFrameAt !== undefined) {
-      gapMs = now - state.publisherSend.lastPaintedFrameAt;
-      if (gapMs >= state.adaptation.videoContinuousPlaybackGapThresholdMs) {
-        state.adaptation.videoDecodeGapCount += 1;
-        state.adaptation.videoDecodeMaxGapMs = Math.max(state.adaptation.videoDecodeMaxGapMs, gapMs);
+    if (state.publisherSend.video.lastPaintedFrameAt !== undefined) {
+      gapMs = now - state.publisherSend.video.lastPaintedFrameAt;
+      if (gapMs >= state.adaptation.video.continuousPlaybackGapThresholdMs) {
+        state.adaptation.video.decodeGapCount += 1;
+        state.adaptation.video.decodeMaxGapMs = Math.max(state.adaptation.video.decodeMaxGapMs, gapMs);
       }
     }
-    state.publisherSend.lastPaintedFrameAt = now;
+    state.publisherSend.video.lastPaintedFrameAt = now;
 
     const displayWidth = frame.displayWidth || VIDEO_WIDTH;
     const displayHeight = frame.displayHeight || VIDEO_HEIGHT;
@@ -191,7 +191,7 @@ export class VideoRenderer {
     paintedAtEpochMs: number,
   ) {
     const paintLatencyMs = latencySinceCaptureMs(timing.captureTimestampUs, paintedAtEpochMs);
-    state.codec.lastPaintLatencyMs = paintLatencyMs;
+    state.codec.latency.lastPaintMs = paintLatencyMs;
     const receiveLatencyMs = Math.max(
       0,
       Math.round(timing.receivedAtMs - timing.captureTimestampUs / 1000),
@@ -202,9 +202,9 @@ export class VideoRenderer {
       Math.round(timing.decodedAtMs - timing.captureTimestampUs / 1000),
     );
     const decodeToPaintMs = Math.max(0, Math.round(paintedAtEpochMs - timing.decodedAtMs));
-    state.codec.lastReceiveLatencyMs = receiveLatencyMs;
-    state.codec.lastReceiveToDecodeMs = receiveToDecodeMs;
-    state.codec.lastDecodeToPaintMs = decodeToPaintMs;
+    state.codec.latency.lastReceiveMs = receiveLatencyMs;
+    state.codec.latency.lastReceiveToDecodeMs = receiveToDecodeMs;
+    state.codec.latency.lastDecodeToPaintMs = decodeToPaintMs;
     this.paintSampleId += 1;
     this.paintSamples.push(makePaintLatencySample({
       sampleId: this.paintSampleId,

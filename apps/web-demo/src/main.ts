@@ -237,13 +237,13 @@ async function probeSignalingHealth() {
     if (!response.ok) {
       throw new Error(`healthz request failed: ${response.status}`);
     }
-    state.transport.networkProbe = {
+    state.transport.media.networkProbe = {
       at: performance.now(),
       signalingHealthMs: performance.now() - startedAt,
       browser: browserConnectionInfo(),
     };
   } catch {
-    state.transport.networkProbe = {
+    state.transport.media.networkProbe = {
       at: performance.now(),
       browser: browserConnectionInfo(),
     };
@@ -252,10 +252,10 @@ async function probeSignalingHealth() {
 }
 
 function currentVideoProfile() {
-  if (state.adaptation.useConfiguredVideoSettings) {
-    return configuredVideoProfile(connectionConfig, state.adaptation.videoProfile);
+  if (state.adaptation.profile.useConfiguredSettings) {
+    return configuredVideoProfile(connectionConfig, state.adaptation.profile.current);
   }
-  return videoProfileById(state.adaptation.videoProfile);
+  return videoProfileById(state.adaptation.profile.current);
 }
 
 function applyServerVideoProfilePolicy() {
@@ -277,7 +277,7 @@ function applyServerVideoProfilePolicy() {
   if (!permitted.length) {
     throw new Error("服务端允许的 profile 不受当前 Web Demo 支持");
   }
-  const configured = configuredVideoProfile(connectionConfig, state.adaptation.videoProfile);
+  const configured = configuredVideoProfile(connectionConfig, state.adaptation.profile.current);
   const configuredAllowed = allowed.some(
     (limit) =>
       limit.codec.toLowerCase() === VIDEO_CODEC &&
@@ -292,8 +292,8 @@ function applyServerVideoProfilePolicy() {
   // VIDEO_PROFILES are ordered from highest to lowest quality. Pick the
   // highest locally supported profile that fits the server ceiling.
   const fallback = permitted[0];
-  state.adaptation.videoProfile = fallback.id;
-  state.adaptation.useConfiguredVideoSettings = false;
+  state.adaptation.profile.current = fallback.id;
+  state.adaptation.profile.useConfiguredSettings = false;
   log(`服务端 profile 策略限制为 ${fallback.label} 或更低，已应用该上限。`);
 }
 
@@ -326,38 +326,38 @@ function resetReceiveMetrics() {
   state.counters.receivedObjects = 0;
   state.counters.receivedBytes = 0;
   state.counters.receiveBufferedBytes = 0;
-  state.codec.decodedFrames = 0;
+  state.codec.video.decodedFrames = 0;
   state.counters.paintedFrames = 0;
-  state.codec.decodeErrors = 0;
-  state.codec.audioDecodeErrors = 0;
+  state.codec.video.decodeErrors = 0;
+  state.codec.audio.decodeErrors = 0;
   state.counters.receivedAudioObjects = 0;
   state.counters.receivedAudioBytes = 0;
-  state.codec.decodedAudioFrames = 0;
+  state.codec.audio.decodedFrames = 0;
   state.audio.playedFrames = 0;
   state.audio.jitterStats = { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 };
-  state.telemetry.lastReportedAudioJitterUnderflowFrames = 0;
-  state.telemetry.lastReportedAudioJitterDroppedFrames = 0;
-  state.codec.lastAudioConfig = undefined;
+  state.telemetry.audioJitter.lastReportedUnderflowFrames = 0;
+  state.telemetry.audioJitter.lastReportedDroppedFrames = 0;
+  state.codec.audio.lastConfig = undefined;
   audioPlayback.resetJitterBuffer();
-  state.codec.firstFrameMs = undefined;
-  state.codec.lastLatencyMs = undefined;
-  state.codec.lastReceiveLatencyMs = undefined;
-  state.codec.lastReceiveToDecodeMs = undefined;
-  state.codec.lastDecodeLatencyMs = undefined;
-  state.codec.lastPaintLatencyMs = undefined;
-  state.codec.lastDecodeToPaintMs = undefined;
+  state.codec.video.firstFrameMs = undefined;
+  state.codec.latency.lastMs = undefined;
+  state.codec.latency.lastReceiveMs = undefined;
+  state.codec.latency.lastReceiveToDecodeMs = undefined;
+  state.codec.latency.lastDecodeMs = undefined;
+  state.codec.latency.lastPaintMs = undefined;
+  state.codec.latency.lastDecodeToPaintMs = undefined;
   state.audio.lastPlayoutLatencyMs = undefined;
   state.audio.lastCaptureTimestampUs = undefined;
   state.audio.avSyncSkewMs = undefined;
   state.audio.avSyncCorrections = 0;
   state.audio.lastAvSyncCorrectionAt = undefined;
   try {
-    state.codec.audioDecoder?.close();
+    state.codec.audio.decoder?.close();
   } catch {
     // Decoder may already be closed.
   }
-  state.codec.audioDecoder = undefined;
-  state.codec.audioDecoderConfig = undefined;
+  state.codec.audio.decoder = undefined;
+  state.codec.audio.decoderConfig = undefined;
   state.catalog.lastReceivedVideoTrack = undefined;
   videoRenderer.reset();
 }
@@ -365,9 +365,9 @@ function resetReceiveMetrics() {
 function updateDerivedMetrics() {
   const result = calculateDerivedMetrics(state.view.metricsSample, {
     encodedVideoObjects: state.counters.encodedVideoObjects,
-    sentBytes: state.publisherSend.sentBytes,
+    sentBytes: state.publisherSend.sent.bytes,
     receivedBytes: state.counters.receivedBytes,
-    decodedFrames: state.codec.decodedFrames,
+    decodedFrames: state.codec.video.decodedFrames,
     paintedFrames: state.counters.paintedFrames,
   });
   if (result.derived) {
@@ -409,19 +409,19 @@ async function stopMediaPipeline(stopTracks: boolean) {
   mediaTransport.stopSubscriberTracks();
   sessionSignaling.closeSignalingSocket();
   await sessionSignaling.closeSignalingSession();
-  while (state.publisherSend.mediaSendDrainActive) {
+  while (state.publisherSend.queue.drainActive) {
     await new Promise((resolve) => window.setTimeout(resolve, 10));
   }
 
   await mediaCodecs.stop();
   await audioPlayback.stop(stopTracks);
 
-  await state.transport.publisher?.close();
-  state.transport.publisher = undefined;
-  state.transport.subscriber?.close();
-  state.transport.subscriber = undefined;
-  state.transport.media?.close({ closeCode: 0, reason: "client stop" });
-  state.transport.media = undefined;
+  await state.transport.publisher.handle?.close();
+  state.transport.publisher.handle = undefined;
+  state.transport.subscriber.handle?.close();
+  state.transport.subscriber.handle = undefined;
+  state.transport.media.connection?.close({ closeCode: 0, reason: "client stop" });
+  state.transport.media.connection = undefined;
 
   sessionSignaling.closeSignalingSocket();
 
@@ -430,56 +430,56 @@ async function stopMediaPipeline(stopTracks: boolean) {
   }
 
   videoRenderer.closeLatestFrame();
-  state.publisherSend.pendingObjects = 0;
-  state.publisherSend.pendingBytes = 0;
-  state.publisherSend.mediaSendQueue = [];
-  state.publisherSend.mediaSendDrainActive = false;
-  state.publisherSend.maxPendingObjects = 0;
-  state.publisherSend.lastWriteMs = undefined;
-  state.publisherSend.writeP50Ms = 0;
-  state.publisherSend.writeP95Ms = 0;
-  state.publisherSend.maxWriteMs = 0;
-  state.publisherSend.writeSamples = [];
-  state.adaptation.congestionState = "normal";
-  state.adaptation.congestionStateSince = performance.now();
-  state.adaptation.congestionCandidateState = undefined;
-  state.adaptation.congestionCandidateSince = performance.now();
-  state.adaptation.lastObjectAgeMs = undefined;
-  state.adaptation.maxObjectAgeMs = 0;
-  state.adaptation.videoProfile = connectionConfig.videoProfile;
-  state.adaptation.useConfiguredVideoSettings = true;
-  state.adaptation.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
-  state.adaptation.videoProfileSince = performance.now();
-  state.adaptation.videoProfileTransitionCount = 0;
-  state.adaptation.healthyRecoverySince = undefined;
-  state.adaptation.healthyRecoveryScore = 0;
-  state.adaptation.lastVideoProfileChangeDrops = state.publisherSend.droppedObjects;
-  state.adaptation.lastVideoProfileChangePlaybackGaps = state.adaptation.videoDecodeGapCount;
-  state.adaptation.lastVideoProfileChangeRemoteAdaptations = state.telemetry.qoeAdaptationRequestsReceived;
-  state.adaptation.forceNextKeyframe = false;
-  state.adaptation.dropVideoDeltasUntilKeyframe = false;
-  state.telemetry.keyframeRequestsSent = 0;
-  state.telemetry.keyframeRequestsReceived = 0;
-  state.telemetry.lastKeyframeRequestAt = undefined;
-  state.telemetry.qoeReportsSent = 0;
-  state.telemetry.qoeReportsReceived = 0;
-  state.telemetry.qoeAdaptationRequestsReceived = 0;
-  state.telemetry.lastQoeReportAt = undefined;
-  state.telemetry.lastRemoteAdaptationAt = undefined;
-  state.telemetry.remoteCongestionState = undefined;
-  state.telemetry.remoteCongestionReason = undefined;
+  state.publisherSend.pending.objects = 0;
+  state.publisherSend.pending.bytes = 0;
+  state.publisherSend.queue.items = [];
+  state.publisherSend.queue.drainActive = false;
+  state.publisherSend.pending.maxObjects = 0;
+  state.publisherSend.write.lastMs = undefined;
+  state.publisherSend.write.p50Ms = 0;
+  state.publisherSend.write.p95Ms = 0;
+  state.publisherSend.write.maxMs = 0;
+  state.publisherSend.write.samples = [];
+  state.adaptation.congestion.current = "normal";
+  state.adaptation.congestion.since = performance.now();
+  state.adaptation.congestion.candidateState = undefined;
+  state.adaptation.congestion.candidateSince = performance.now();
+  state.adaptation.congestion.lastObjectAgeMs = undefined;
+  state.adaptation.congestion.maxObjectAgeMs = 0;
+  state.adaptation.profile.current = connectionConfig.videoProfile;
+  state.adaptation.profile.useConfiguredSettings = true;
+  state.adaptation.video.deltaTransportMode = connectionConfig.videoDeltaTransportMode;
+  state.adaptation.profile.since = performance.now();
+  state.adaptation.profile.transitionCount = 0;
+  state.adaptation.recovery.healthySince = undefined;
+  state.adaptation.recovery.healthyScore = 0;
+  state.adaptation.profile.lastChangeDrops = state.publisherSend.drops.objects;
+  state.adaptation.profile.lastChangePlaybackGaps = state.adaptation.video.decodeGapCount;
+  state.adaptation.profile.lastChangeRemoteAdaptations = state.telemetry.qoe.adaptationRequestsReceived;
+  state.adaptation.video.forceNextKeyframe = false;
+  state.adaptation.video.dropDeltasUntilKeyframe = false;
+  state.telemetry.keyframe.sent = 0;
+  state.telemetry.keyframe.received = 0;
+  state.telemetry.keyframe.lastRequestAt = undefined;
+  state.telemetry.qoe.reportsSent = 0;
+  state.telemetry.qoe.reportsReceived = 0;
+  state.telemetry.qoe.adaptationRequestsReceived = 0;
+  state.telemetry.qoe.lastReportAt = undefined;
+  state.telemetry.remote.lastAdaptationAt = undefined;
+  state.telemetry.remote.congestionState = undefined;
+  state.telemetry.remote.congestionReason = undefined;
   state.counters.receiveBufferedBytes = 0;
-  state.codec.waitingForKeyframe = true;
+  state.codec.video.waitingForKeyframe = true;
   state.audio.playheadTime = undefined;
-  state.transport.datagramPreferredObjects = 0;
-  state.transport.datagramFallbackObjects = 0;
-  state.transport.streamSentObjects = 0;
-  state.adaptation.videoDecodeGapCount = 0;
-  state.adaptation.videoDecodeMaxGapMs = 0;
-  state.publisherSend.lastPaintedFrameAt = undefined;
-  state.adaptation.lastCongestionSummaryAt = undefined;
-  state.adaptation.congestionCandidateState = undefined;
-  state.adaptation.congestionCandidateSince = performance.now();
+  state.transport.sendPath.datagramPreferredObjects = 0;
+  state.transport.sendPath.datagramFallbackObjects = 0;
+  state.transport.sendPath.streamSentObjects = 0;
+  state.adaptation.video.decodeGapCount = 0;
+  state.adaptation.video.decodeMaxGapMs = 0;
+  state.publisherSend.video.lastPaintedFrameAt = undefined;
+  state.adaptation.congestion.lastSummaryAt = undefined;
+  state.adaptation.congestion.candidateState = undefined;
+  state.adaptation.congestion.candidateSince = performance.now();
   log(stopTracks ? "已停止发布/观看并释放设备。" : "已停止发布/观看。");
   state.session.clientState = stopTracks ? "idle" : "closed";
   render();
@@ -490,14 +490,14 @@ function closeMediaPipelineOnPageExit() {
     state.session.clientState = "closed";
     mediaTransport.stopSubscriberTracks();
     sessionSignaling.closeSignalingSocket();
-    state.publisherSend.mediaSendQueue = [];
-    state.adaptation.dropVideoDeltasUntilKeyframe = false;
-    state.transport.publisher?.close().catch(() => undefined);
-    state.transport.publisher = undefined;
-    state.transport.subscriber?.close();
-    state.transport.subscriber = undefined;
-    state.transport.media?.close({ closeCode: 0, reason: "page exit" });
-    state.transport.media = undefined;
+    state.publisherSend.queue.items = [];
+    state.adaptation.video.dropDeltasUntilKeyframe = false;
+    state.transport.publisher.handle?.close().catch(() => undefined);
+    state.transport.publisher.handle = undefined;
+    state.transport.subscriber.handle?.close();
+    state.transport.subscriber.handle = undefined;
+    state.transport.media.connection?.close({ closeCode: 0, reason: "page exit" });
+    state.transport.media.connection = undefined;
     releaseLocalStream();
   } catch {
     // The browser may already be tearing down page resources.
@@ -584,11 +584,11 @@ async function publish() {
     state.session.clientState = "connecting_media";
     await mediaTransport.connectPublisherTransport();
     state.session.clientState = "publishing";
-    state.adaptation.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
-    state.transport.datagramPreferredObjects = 0;
-    state.transport.datagramFallbackObjects = 0;
-    state.transport.streamSentObjects = 0;
-    state.adaptation.lastCongestionSummaryAt = undefined;
+    state.adaptation.video.deltaTransportMode = connectionConfig.videoDeltaTransportMode;
+    state.transport.sendPath.datagramPreferredObjects = 0;
+    state.transport.sendPath.datagramFallbackObjects = 0;
+    state.transport.sendPath.streamSentObjects = 0;
+    state.adaptation.congestion.lastSummaryAt = undefined;
     await startVideoEncoder();
     try {
       await startAudioEncoder();
@@ -596,7 +596,7 @@ async function publish() {
       await mediaCodecs.stopAudioEncoder();
       log(`音频发布不可用，视频继续发布：${String(error)}`);
     }
-    log(`开始编码音视频并通过 WebTransport 发送 MoqCast object，视频 delta=${transportModeLabel(state.adaptation.videoDeltaTransportMode)}。`);
+    log(`开始编码音视频并通过 WebTransport 发送 MoqCast object，视频 delta=${transportModeLabel(state.adaptation.video.deltaTransportMode)}。`);
     render();
   } catch (error) {
     state.session.clientState = "failed";
@@ -616,9 +616,9 @@ async function subscribe() {
     await sessionSignaling.createSession("subscriber");
     await sessionSignaling.bindSubscriberSessionToDiscoveredTrack();
     state.session.clientState = "connecting_media";
-    state.codec.subscribeStartedAt = performance.now();
-    state.codec.firstFrameMs = undefined;
-    state.codec.waitingForKeyframe = true;
+    state.codec.video.subscribeStartedAt = performance.now();
+    state.codec.video.firstFrameMs = undefined;
+    state.codec.video.waitingForKeyframe = true;
     await mediaTransport.connectSubscriberTransport();
     state.session.clientState = "subscribing";
     void mediaTransport.updateAudioSubscription();
@@ -712,9 +712,9 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
       state.session.clientState === "closed" ||
       state.session.clientState === "failed"
     ) {
-      state.adaptation.videoProfile = connectionConfig.videoProfile;
-      state.adaptation.useConfiguredVideoSettings = true;
-      state.adaptation.videoDeltaTransportMode = connectionConfig.videoDeltaTransportMode;
+      state.adaptation.profile.current = connectionConfig.videoProfile;
+      state.adaptation.profile.useConfiguredSettings = true;
+      state.adaptation.video.deltaTransportMode = connectionConfig.videoDeltaTransportMode;
     }
     if (!options.silent) {
       log("推流 / 拉流配置已保存。");
