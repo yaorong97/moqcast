@@ -74,6 +74,7 @@ type SessionSignalingControllerOptions = {
   onAdaptationRequest: (event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>) => void;
   render: () => void;
   scheduleMetricsRender: () => void;
+  updateRelayStats: () => void;
   log: (message: string) => void;
   onAudioTracksChanged: () => void;
   keyframeRequestHoldMs: number;
@@ -89,6 +90,28 @@ export class SessionSignalingController {
   private subscriberTrackCatalogReady?: Promise<void>;
 
   constructor(private readonly options: SessionSignalingControllerOptions) {}
+
+  async fetchRelayStats() {
+    const state = this.options.state();
+    const relayStatsUrl = this.options.config().relayStatsUrl;
+    if (!relayStatsUrl) {
+      state.catalog.relayStats = undefined;
+      state.catalog.relayStatsError = undefined;
+      this.options.updateRelayStats();
+      return;
+    }
+    try {
+      const response = await fetch(relayStatsUrl, { cache: "no-store" });
+      if (!response.ok) {
+        throw new Error(`stats request failed: ${response.status}`);
+      }
+      state.catalog.relayStats = (await response.json()) as RelayStatsResponse;
+      state.catalog.relayStatsError = undefined;
+    } catch (error) {
+      state.catalog.relayStatsError = String(error);
+    }
+    this.options.updateRelayStats();
+  }
 
   async createSession(role: SessionRole, targetPublisherId?: string) {
     const state = this.options.state();

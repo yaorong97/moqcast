@@ -40,6 +40,15 @@ export function isVideoDeltaTransportMode(value: unknown): value is VideoDeltaTr
   return value === "stream_first" || value === "datagram_first";
 }
 
+export const VIDEO_DELTA_TRANSPORT_MODE_LABELS: Record<VideoDeltaTransportMode, string> = {
+  stream_first: "Stream-first",
+  datagram_first: "Datagram-first",
+};
+
+export function transportModeLabel(value: VideoDeltaTransportMode) {
+  return VIDEO_DELTA_TRANSPORT_MODE_LABELS[value];
+}
+
 type VideoProfileConfig = {
   videoProfile: VideoProfileId;
   videoWidth: number;

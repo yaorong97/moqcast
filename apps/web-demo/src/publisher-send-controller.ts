@@ -29,6 +29,19 @@ export type DropReason =
   | "encoder_queue"
   | "decoder_queue";
 
+export function congestionLabel(value: CongestionState) {
+  switch (value) {
+    case "normal":
+      return "Normal";
+    case "guarded":
+      return "Guarded";
+    case "congested":
+      return "Congested";
+    case "severe":
+      return "Severe";
+  }
+}
+
 export type PendingMediaSend = {
   header: EncodedObjectHeader;
   payload: Uint8Array;
@@ -255,7 +268,7 @@ export class PublisherSendController {
         state.adaptation.congestion.lastTransitionDwellMs = dwellMs;
         state.adaptation.congestion.candidateState = undefined;
         this.options.log(
-          `拥塞状态切换：${this.congestionLabel(previous)} -> ${this.congestionLabel(next)} ` +
+          `拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)} ` +
             `(dwell=${Math.round(dwellMs)}ms, transitions=${state.adaptation.congestion.transitionCount})`,
         );
         if (next === "severe") {
@@ -282,7 +295,7 @@ export class PublisherSendController {
     state.adaptation.congestion.lastTransitionAt = now;
     state.adaptation.congestion.lastTransitionDwellMs = dwellMs;
     state.adaptation.congestion.candidateState = undefined;
-    this.options.log(`拥塞快速止损：${this.congestionLabel(previous)} -> ${this.congestionLabel(target)} (${reason})`);
+    this.options.log(`拥塞快速止损：${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`);
     if (target === "severe") {
       this.shedSevereCongestion(reason);
     }
@@ -566,19 +579,6 @@ export class PublisherSendController {
         return policy.congested_pending_limit;
       case "severe":
         return policy.severe_pending_limit;
-    }
-  }
-
-  private congestionLabel(value: CongestionState) {
-    switch (value) {
-      case "normal":
-        return "Normal";
-      case "guarded":
-        return "Guarded";
-      case "congested":
-        return "Congested";
-      case "severe":
-        return "Severe";
     }
   }
 

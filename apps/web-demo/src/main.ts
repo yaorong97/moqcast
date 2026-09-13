@@ -2,13 +2,11 @@ import "./styles.css";
 import {
   DEFAULT_CONGESTION_POLICY,
   MoqCastBrowserClient,
-  browserConnectionInfo,
   isPublishSource,
   trimTrailingSlash,
   type EncodedObjectHeader,
   type CongestionPolicy,
   type ObjectPriority,
-  type RelayStatsResponse,
 } from "@moqcast/web-sdk";
 import { AudioPlayback } from "./audio-playback";
 import {
@@ -20,6 +18,7 @@ import {
   configuredVideoProfile,
   defaultVideoProfileId,
   isVideoDeltaTransportMode,
+  transportModeLabel,
   videoProfileById,
   VIDEO_CODEC,
   VIDEO_PROFILES,
@@ -44,6 +43,7 @@ import { MediaCodecsController } from "./media-codecs";
 import { MediaTransportController } from "./media-transport-controller";
 import { calculateDerivedMetrics } from "./metrics";
 import {
+  congestionLabel,
   PublisherSendController,
   type CongestionRank,
   type CongestionState,
@@ -165,6 +165,7 @@ sessionSignaling = new SessionSignalingController({
   onAdaptationRequest: (event) => qoeTelemetry.handleAdaptationRequest(event),
   render,
   scheduleMetricsRender,
+  updateRelayStats,
   log,
   onAudioTracksChanged: () => { void mediaTransport.updateAudioSubscription(); },
   keyframeRequestHoldMs: KEYFRAME_REQUEST_HOLD_MS,
@@ -226,30 +227,6 @@ const uiRenderer = new UiRenderer({
   isIdleForDeviceRelease: () =>
     state.session.clientState === "idle" || state.session.clientState === "closed" || state.session.clientState === "failed",
 });
-
-async function probeSignalingHealth() {
-  if (!connectionConfig.signalingBaseUrl) {
-    return;
-  }
-  const startedAt = performance.now();
-  try {
-    const response = await fetch(`${connectionConfig.signalingBaseUrl}/healthz`, { cache: "no-store" });
-    if (!response.ok) {
-      throw new Error(`healthz request failed: ${response.status}`);
-    }
-    state.transport.media.networkProbe = {
-      at: performance.now(),
-      signalingHealthMs: performance.now() - startedAt,
-      browser: browserConnectionInfo(),
-    };
-  } catch {
-    state.transport.media.networkProbe = {
-      at: performance.now(),
-      browser: browserConnectionInfo(),
-    };
-  }
-  scheduleMetricsRender();
-}
 
 function currentVideoProfile() {
   if (state.adaptation.profile.useConfiguredSettings) {
@@ -376,26 +353,6 @@ function updateDerivedMetrics() {
   }
 }
 
-async function fetchRelayStats() {
-  if (!connectionConfig.relayStatsUrl) {
-    state.catalog.relayStats = undefined;
-    state.catalog.relayStatsError = undefined;
-    updateRelayStats();
-    return;
-  }
-  try {
-    const response = await fetch(connectionConfig.relayStatsUrl, { cache: "no-store" });
-    if (!response.ok) {
-      throw new Error(`stats request failed: ${response.status}`);
-    }
-    state.catalog.relayStats = (await response.json()) as RelayStatsResponse;
-    state.catalog.relayStatsError = undefined;
-  } catch (error) {
-    state.catalog.relayStatsError = String(error);
-  }
-  updateRelayStats();
-}
-
 async function startPreview() {
   await mediaCapture.startPreview();
 }
@@ -518,23 +475,6 @@ function promoteCongestionImmediately(target: CongestionState, reason: string) {
 
 function congestionRank(value: CongestionState): CongestionRank {
   return publisherSendController.congestionRank(value);
-}
-
-function congestionLabel(value: CongestionState) {
-  switch (value) {
-    case "normal":
-      return "Normal";
-    case "guarded":
-      return "Guarded";
-    case "congested":
-      return "Congested";
-    case "severe":
-      return "Severe";
-  }
-}
-
-function transportModeLabel(value: VideoDeltaTransportMode) {
-  return value === "datagram_first" ? "Datagram-first" : "Stream-first";
 }
 
 function desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
@@ -719,7 +659,7 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
     if (!options.silent) {
       log("推流 / 拉流配置已保存。");
     }
-    void fetchRelayStats();
+    void sessionSignaling.fetchRelayStats();
     render();
   } catch (error) {
     log(`配置保存失败：${String(error)}`);
@@ -729,12 +669,8 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
   }
 }
 
-function testSnapshot(): MoqCastTestSnapshot {
-  return makeMoqCastTestSnapshot(state);
-}
-
 window.MOQCAST_TEST = installTestBridge<MoqCastTestSnapshot, PaintLatencySample, ConnectionConfig>({
-  snapshot: testSnapshot,
+  snapshot: () => makeMoqCastTestSnapshot(state),
   drainPaintSamples: () => videoRenderer.drainPaintSamples(),
   clearPaintSamples: () => videoRenderer.clearPaintSamples(),
   setPhase: (phase) => {
@@ -752,11 +688,11 @@ window.MOQCAST_TEST = installTestBridge<MoqCastTestSnapshot, PaintLatencySample,
 });
 
 render();
-void probeSignalingHealth();
-void fetchRelayStats();
+void mediaTransport.probeSignalingHealth(connectionConfig.signalingBaseUrl);
+void sessionSignaling.fetchRelayStats();
 window.setInterval(() => {
-  void probeSignalingHealth();
-  void fetchRelayStats();
+  void mediaTransport.probeSignalingHealth(connectionConfig.signalingBaseUrl);
+  void sessionSignaling.fetchRelayStats();
   mediaTransport.updateStats();
   qoeTelemetry.maybeSendQoeReport();
   qoeTelemetry.maybeSendPublisherTelemetry();

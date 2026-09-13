@@ -1,4 +1,5 @@
 import {
+  browserConnectionInfo,
   latencySinceCaptureMs,
   readWebTransportStats,
   type BrowserConnectionInfo,
@@ -83,6 +84,30 @@ export class MediaTransportController {
   private observedPaintAt?: number;
 
   constructor(private readonly options: MediaTransportControllerOptions) {}
+
+  async probeSignalingHealth(signalingBaseUrl: string) {
+    if (!signalingBaseUrl) {
+      return;
+    }
+    const startedAt = performance.now();
+    try {
+      const response = await fetch(`${signalingBaseUrl}/healthz`, { cache: "no-store" });
+      if (!response.ok) {
+        throw new Error(`healthz request failed: ${response.status}`);
+      }
+      this.options.state().transport.media.networkProbe = {
+        at: performance.now(),
+        signalingHealthMs: performance.now() - startedAt,
+        browser: browserConnectionInfo(),
+      };
+    } catch {
+      this.options.state().transport.media.networkProbe = {
+        at: performance.now(),
+        browser: browserConnectionInfo(),
+      };
+    }
+    this.options.scheduleMetricsRender();
+  }
 
   updateStats() {
     const state = this.options.state();
