@@ -7,6 +7,7 @@ use std::{
 };
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use wtransport::tls::Identity;
 
 #[derive(Debug, Parser)]
 #[command(name = "moqcast-relay-node")]
@@ -142,4 +143,35 @@ pub(super) fn init_logging(service: &str, default_filter: &str) -> anyhow::Resul
     }
 
     Ok(())
+}
+
+pub(super) async fn load_or_generate_identity(
+    cert_pem: &PathBuf,
+    key_pem: &PathBuf,
+) -> anyhow::Result<Identity> {
+    if cert_pem.exists() && key_pem.exists() {
+        tracing::info!(
+            cert = %cert_pem.display(),
+            key = %key_pem.display(),
+            "loading relay identity"
+        );
+        return Ok(Identity::load_pemfiles(cert_pem, key_pem).await?);
+    }
+
+    if let Some(parent) = cert_pem.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if let Some(parent) = key_pem.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let identity = Identity::self_signed(["localhost", "127.0.0.1", "::1"])?;
+    identity.certificate_chain().store_pemfile(cert_pem).await?;
+    identity.private_key().store_secret_pemfile(key_pem).await?;
+    tracing::info!(
+        cert = %cert_pem.display(),
+        key = %key_pem.display(),
+        "generated relay self-signed identity"
+    );
+    Ok(identity)
 }

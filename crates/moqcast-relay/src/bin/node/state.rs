@@ -1,4 +1,4 @@
-use super::{RelayStats, SubscriberQueue};
+use super::{stats::RelayStats, subscriber_queue::SubscriberQueue};
 use moqcast_core::{Namespace, TrackName};
 use moqcast_relay::RelayCatalog;
 use std::{
