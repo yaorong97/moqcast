@@ -11,14 +11,10 @@ export type AudioJitterStats = {
 };
 
 export type ClientAudioPlaybackState = {
-  context?: AudioContext;
-  gain?: GainNode;
-  jitterNode?: AudioWorkletNode;
   jitterState: "initializing" | "active" | "fallback" | "unsupported";
   jitterStats: AudioJitterStats;
   contextState: AudioContextState | "none";
-  playheadTime?: number;
-  activeSources: Set<AudioBufferSourceNode>;
+  sampleRate?: number;
   playedFrames: number;
   lastPlayoutLatencyMs?: number;
   lastCaptureTimestampUs?: number;
@@ -34,7 +30,6 @@ export function createAudioPlaybackState(): ClientAudioPlaybackState {
     contextState: "none",
     jitterState: "unsupported",
     jitterStats: { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 },
-    activeSources: new Set<AudioBufferSourceNode>(),
     playedFrames: 0,
     avSyncCorrections: 0,
   };
@@ -53,6 +48,11 @@ export type AudioPlaybackOptions = {
 };
 
 export class AudioPlayback {
+  private context?: AudioContext;
+  private gain?: GainNode;
+  private jitterNode?: AudioWorkletNode;
+  private playheadTime?: number;
+  private readonly activeSources = new Set<AudioBufferSourceNode>();
   private playoutClock?: { timestampUs: number; contextTime: number };
   private latestVideoClock?: { timestampUs: number; receivedAt: number };
   private fallbackNextTimestampUs?: number;
@@ -62,22 +62,25 @@ export class AudioPlayback {
 
   ensureAudioContext() {
     const state = this.options.state();
-    if (!state.audio.context) {
-      state.audio.context = new AudioContext({
+    if (!this.context) {
+      this.context = new AudioContext({
         latencyHint: "interactive",
       });
-      state.audio.context.addEventListener("statechange", () => {
-        state.audio.contextState = state.audio.context?.state ?? "none";
+      const context = this.context;
+      state.audio.sampleRate = context.sampleRate;
+      context.addEventListener("statechange", () => {
+        if (this.context !== context) return;
+        state.audio.contextState = context.state;
         this.options.scheduleMetricsRender();
       });
-      state.audio.gain = state.audio.context.createGain();
-      state.audio.gain.gain.value = 0.85;
-      state.audio.gain.connect(state.audio.context.destination);
-      state.audio.playheadTime = state.audio.context.currentTime + 0.04;
-      this.initialization = this.initializeAudioJitterBuffer(state.audio.context);
+      this.gain = context.createGain();
+      this.gain.gain.value = 0.85;
+      this.gain.connect(context.destination);
+      this.playheadTime = context.currentTime + 0.04;
+      this.initialization = this.initializeAudioJitterBuffer(context);
     }
-    state.audio.contextState = state.audio.context.state;
-    return state.audio.context;
+    state.audio.contextState = this.context.state;
+    return this.context;
   }
 
   async unlockAudioOutput() {
@@ -87,7 +90,7 @@ export class AudioPlayback {
       await audioContext.resume();
     }
     state.audio.contextState = audioContext.state;
-    state.audio.playheadTime = audioContext.currentTime + 0.04;
+    this.playheadTime = audioContext.currentTime + 0.04;
     await this.initialization;
     this.options.scheduleMetricsRender();
   }
@@ -102,7 +105,7 @@ export class AudioPlayback {
       }
       const captureTimestampUs = audioData.timestamp;
       state.audio.lastCaptureTimestampUs = captureTimestampUs;
-      if (state.audio.jitterNode) {
+      if (this.jitterNode) {
         const queuedMs = Math.round(
           (state.audio.jitterStats.queuedFrames / audioContext.sampleRate) * 1000,
         );
@@ -115,7 +118,7 @@ export class AudioPlayback {
           audioData.copyTo(samples, { planeIndex: channel, format: "f32-planar" });
           return samples.buffer;
         });
-        state.audio.jitterNode.port.postMessage(
+        this.jitterNode.port.postMessage(
           { type: "audio", sampleRate: audioData.sampleRate, timestampUs: captureTimestampUs, channels },
           channels,
         );
@@ -137,24 +140,24 @@ export class AudioPlayback {
 
       if (this.fallbackNextTimestampUs !== undefined && captureTimestampUs < this.fallbackNextTimestampUs - 1000) return;
       const gapSeconds = this.fallbackNextTimestampUs === undefined ? 0 : Math.max(0, (captureTimestampUs - this.fallbackNextTimestampUs) / 1_000_000);
-      if ((state.audio.playheadTime ?? 0) - audioContext.currentTime > 0.16 || gapSeconds > 0.06) {
+      if ((this.playheadTime ?? 0) - audioContext.currentTime > 0.16 || gapSeconds > 0.06) {
         this.resetJitterBuffer();
       }
       const source = audioContext.createBufferSource();
       source.buffer = buffer;
-      source.connect(state.audio.gain ?? audioContext.destination);
+      source.connect(this.gain ?? audioContext.destination);
       source.addEventListener("ended", () => {
-        state.audio.activeSources.delete(source);
+        this.activeSources.delete(source);
         this.options.scheduleMetricsRender();
       });
-      state.audio.activeSources.add(source);
+      this.activeSources.add(source);
 
       const startAt = Math.max(
         audioContext.currentTime + 0.03,
-        (state.audio.playheadTime ?? audioContext.currentTime) + Math.min(gapSeconds, 0.06),
+        (this.playheadTime ?? audioContext.currentTime) + Math.min(gapSeconds, 0.06),
       );
       source.start(startAt);
-      state.audio.playheadTime = startAt + buffer.duration;
+      this.playheadTime = startAt + buffer.duration;
       this.fallbackNextTimestampUs = captureTimestampUs + buffer.duration * 1_000_000;
       this.playoutClock = { timestampUs: captureTimestampUs, contextTime: startAt };
       state.audio.lastPlayoutLatencyMs =
@@ -163,7 +166,7 @@ export class AudioPlayback {
       this.updateAvSyncSkew();
       if (this.options.shouldDebugMedia(state.audio.playedFrames, this.options.debugInterval)) {
         this.options.debugMedia(
-          `音频播放：played=${state.audio.playedFrames} frames=${audioData.numberOfFrames} rate=${audioData.sampleRate} channels=${audioData.numberOfChannels} duration_ms=${Math.round(buffer.duration * 1000)} start_delay_ms=${Math.round((startAt - audioContext.currentTime) * 1000)} active=${state.audio.activeSources.size}`,
+          `音频播放：played=${state.audio.playedFrames} frames=${audioData.numberOfFrames} rate=${audioData.sampleRate} channels=${audioData.numberOfChannels} duration_ms=${Math.round(buffer.duration * 1000)} start_delay_ms=${Math.round((startAt - audioContext.currentTime) * 1000)} active=${this.activeSources.size}`,
         );
       }
     } finally {
@@ -178,7 +181,7 @@ export class AudioPlayback {
 
   updateAvSyncSkew() {
     const state = this.options.state();
-    const context = state.audio.context;
+    const context = this.context;
     const clock = this.playoutClock;
     const video = this.latestVideoClock;
     if (!context || !clock || !video || context.state !== "running") return;
@@ -191,21 +194,21 @@ export class AudioPlayback {
     state.audio.avSyncSkewMs = skew;
     state.audio.lastPlayoutLatencyMs = latencySinceCaptureMs(audioTimestampUs);
     const now = performance.now();
-    if (!state.audio.jitterNode || (state.audio.lastAvSyncCorrectionAt !== undefined && now - state.audio.lastAvSyncCorrectionAt < this.options.correctionMinIntervalMs)) return;
+    if (!this.jitterNode || (state.audio.lastAvSyncCorrectionAt !== undefined && now - state.audio.lastAvSyncCorrectionAt < this.options.correctionMinIntervalMs)) return;
     const rate = Math.abs(skew) < 40 ? 1 : skew < 0 ? 1.01 : 0.99;
-    state.audio.jitterNode.port.postMessage({ type: "playback_rate", rate });
+    this.jitterNode.port.postMessage({ type: "playback_rate", rate });
     state.audio.lastAvSyncCorrectionAt = now;
     if (rate !== 1) state.audio.avSyncCorrections++;
   }
 
   resetJitterBuffer() {
     const state = this.options.state();
-    state.audio.jitterNode?.port.postMessage({ type: "reset" });
-    for (const source of state.audio.activeSources) {
+    this.jitterNode?.port.postMessage({ type: "reset" });
+    for (const source of this.activeSources) {
       try { source.stop(); } catch { /* Already ended. */ }
     }
-    state.audio.activeSources.clear();
-    state.audio.playheadTime = state.audio.context ? state.audio.context.currentTime + 0.04 : undefined;
+    this.activeSources.clear();
+    this.playheadTime = this.context ? this.context.currentTime + 0.04 : undefined;
     state.audio.jitterStats = { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 };
     state.audio.lastPlayoutLatencyMs = undefined;
     state.audio.avSyncSkewMs = undefined;
@@ -217,27 +220,28 @@ export class AudioPlayback {
   async stop(stopTracks: boolean) {
     this.resetJitterBuffer();
     const state = this.options.state();
-    state.audio.activeSources.forEach((source) => {
+    this.activeSources.forEach((source) => {
       try {
         source.stop();
       } catch {
         // Source may already have ended.
       }
     });
-    state.audio.activeSources.clear();
+    this.activeSources.clear();
 
-    if (state.audio.context && stopTracks) {
-      state.audio.jitterNode?.disconnect();
-      state.audio.jitterNode = undefined;
+    if (this.context && stopTracks) {
+      this.jitterNode?.disconnect();
+      this.jitterNode = undefined;
       try {
-        await state.audio.context.close();
+        await this.context.close();
       } catch {
         // AudioContext may already be closed.
       }
-      state.audio.context = undefined;
-      state.audio.gain = undefined;
+      this.context = undefined;
+      this.gain = undefined;
       state.audio.contextState = "none";
-      state.audio.playheadTime = undefined;
+      state.audio.sampleRate = undefined;
+      this.playheadTime = undefined;
       state.audio.jitterState = "unsupported";
     }
   }
@@ -251,12 +255,12 @@ export class AudioPlayback {
     state.audio.jitterState = "initializing";
     try {
       await audioContext.audioWorklet.addModule("/audio-jitter-worklet.js");
-      if (state.audio.context !== audioContext) return;
+      if (this.context !== audioContext) return;
       const node = new AudioWorkletNode(audioContext, "moqcast-audio-jitter", {
         outputChannelCount: [2],
       });
       node.port.onmessage = ({ data }) => {
-        if (data.type !== "stats" || state.audio.jitterNode !== node) return;
+        if (data.type !== "stats" || this.jitterNode !== node) return;
         this.playoutClock = Number.isFinite(data.playout_timestamp_us)
           ? { timestampUs: data.playout_timestamp_us, contextTime: data.context_time }
           : undefined;
@@ -270,8 +274,8 @@ export class AudioPlayback {
         };
         this.options.scheduleMetricsRender();
       };
-      node.connect(state.audio.gain ?? audioContext.destination);
-      state.audio.jitterNode = node;
+      node.connect(this.gain ?? audioContext.destination);
+      this.jitterNode = node;
       state.audio.jitterState = "active";
       this.options.log("AudioWorklet jitter buffer 已启用（40–100ms 自适应 / 160ms 上限）。");
     } catch (error) {

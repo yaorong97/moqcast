@@ -1,23 +1,15 @@
 import "./styles.css";
 import {
   DEFAULT_CONGESTION_POLICY,
-  MoqCastBrowserClient,
-  isPublishSource,
-  trimTrailingSlash,
   type EncodedObjectHeader,
   type CongestionPolicy,
   type ObjectPriority,
 } from "@moqcast/web-sdk";
 import { AudioPlayback } from "./audio-playback";
-import {
-  CLIENT_CONFIG_STORAGE_KEY,
-  loadConnectionConfig,
-  type ConnectionConfig,
-} from "./client-config";
+import type { ConnectionConfig } from "./client-config";
+import { ClientConfigStore } from "./client-config-store";
 import {
   configuredVideoProfile,
-  defaultVideoProfileId,
-  isVideoDeltaTransportMode,
   transportModeLabel,
   videoProfileById,
   VIDEO_CODEC,
@@ -85,12 +77,8 @@ const VIDEO_DECODER_QUEUE_DROP_THRESHOLDS: Record<VideoDeltaTransportMode, numbe
 };
 const AUDIO_DEBUG_LOG_INTERVAL = 50;
 
-let connectionConfig: ConnectionConfig = loadConnectionConfig();
-let browserClient = new MoqCastBrowserClient({
-  signalingBaseUrl: connectionConfig.signalingBaseUrl,
-  signalingWsUrl: connectionConfig.signalingWsUrl,
-});
-const state: ClientAppState = createClientAppState(connectionConfig);
+const configStore = new ClientConfigStore();
+const state: ClientAppState = createClientAppState(configStore.current);
 
 const audioPlayback = new AudioPlayback({
   state: () => state,
@@ -114,17 +102,26 @@ const videoRenderer = new VideoRenderer({
   },
 });
 
+let mediaCodecs: MediaCodecsController;
+let mediaTransport: MediaTransportController;
 const publisherSendController = new PublisherSendController({
   state: () => state,
   congestionPolicy,
   currentVideoProfile,
+  hasVideoEncoder: () => mediaCodecs?.hasVideoEncoder() ?? false,
+  configureVideoEncoder: (profile, reset) => mediaCodecs?.configureVideoEncoder(profile, reset) ?? false,
+  hasMediaConnection: () => mediaTransport?.hasMediaConnection() ?? false,
+  sendMediaObject: (object) => mediaTransport.send(object),
+  resetReliableTrackWriter: (track, reason) => mediaTransport?.resetReliableTrackWriter(track, reason),
+  resetRetiringReliableTrackWriters: (reason) => mediaTransport?.resetRetiringReliableTrackWriters(reason),
+  finishReliableTrackWriter: (track) => mediaTransport?.finishReliableTrackWriter(track),
   log,
   scheduleMetricsRender,
 });
 
 const mediaCapture = new MediaCaptureController({
   state: () => state,
-  config: () => connectionConfig,
+  config: () => configStore.current,
   currentVideoProfile,
   render,
   log,
@@ -134,10 +131,12 @@ const mediaCapture = new MediaCaptureController({
 let sessionSignaling: SessionSignalingController;
 let qoeTelemetry: QoeTelemetryController;
 
-const mediaCodecs = new MediaCodecsController({
+mediaCodecs = new MediaCodecsController({
   state: () => state,
+  videoTrack: () => mediaCapture.videoTrack,
+  audioTrack: () => mediaCapture.audioTrack,
   currentVideoProfile,
-  configuredVideoProfileId: () => connectionConfig.videoProfile,
+  configuredVideoProfileId: () => configStore.current.videoProfile,
   sendObject,
   recordDrop,
   requestKeyframe: (reason) => sessionSignaling.requestKeyframe(reason),
@@ -158,8 +157,8 @@ const mediaCodecs = new MediaCodecsController({
 
 sessionSignaling = new SessionSignalingController({
   state: () => state,
-  browserClient: () => browserClient,
-  config: () => connectionConfig,
+  browserClient: () => configStore.browserClient,
+  config: () => configStore.current,
   currentVideoProfile,
   applyServerVideoProfilePolicy,
   onQoeReport: (event) => qoeTelemetry.handleQoeReport(event),
@@ -176,11 +175,13 @@ sessionSignaling = new SessionSignalingController({
 qoeTelemetry = new QoeTelemetryController({
   state: () => state,
   sendSignalingEvent: (event) => sessionSignaling.sendSignalingEvent(event),
+  isSignalingOpen: () => sessionSignaling.isSignalingOpen,
   updateDerivedMetrics,
   scheduleMetricsRender,
   desiredProfileForCongestion,
   applyVideoProfile,
   shedSevereCongestion,
+  hasVideoEncoder: () => mediaCodecs.hasVideoEncoder(),
   congestionLabel,
   log,
   qoeReportIntervalMs: QOE_REPORT_INTERVAL_MS,
@@ -188,8 +189,9 @@ qoeTelemetry = new QoeTelemetryController({
   publisherTelemetryIntervalMs: 10_000,
 });
 
-const mediaTransport = new MediaTransportController({
+mediaTransport = new MediaTransportController({
   state: () => state,
+  browserSession: () => sessionSignaling.session,
   writeTimeoutMs: () => congestionPolicy().severe_write_p95_ms,
   decodeMediaObject: (object, receivedAtMs) => mediaCodecs.decodeMediaObject(object, receivedAtMs),
   resetVideoReception: () => mediaCodecs.resetVideoReception(),
@@ -204,10 +206,11 @@ const mediaTransport = new MediaTransportController({
 
 const mediaPipeline = new MediaPipelineController({
   state: () => state,
-  config: () => connectionConfig,
+  config: () => configStore.current,
   mediaCapture,
   mediaCodecs,
   mediaTransport,
+  publisherSend: publisherSendController,
   audioPlayback,
   videoRenderer,
   sessionSignaling: () => sessionSignaling,
@@ -218,7 +221,8 @@ const mediaPipeline = new MediaPipelineController({
 
 const uiRenderer = new UiRenderer({
   state: () => state,
-  config: () => connectionConfig,
+  localStream: () => mediaCapture.stream,
+  config: () => configStore.current,
   currentVideoProfile,
   congestionLabel,
   transportModeLabel,
@@ -230,8 +234,7 @@ const uiRenderer = new UiRenderer({
   stopMediaPipeline,
   releaseLocalStream,
   updatePublishSource: (source) => {
-    connectionConfig = { ...connectionConfig, publishSource: source };
-    localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
+    configStore.updatePublishSource(source);
   },
   selectTrack: (track, publisherId) => sessionSignaling.selectTrack(track, publisherId),
   clearLogs: () => {
@@ -246,7 +249,7 @@ const uiRenderer = new UiRenderer({
 
 function currentVideoProfile() {
   if (state.adaptation.profile.useConfiguredSettings) {
-    return configuredVideoProfile(connectionConfig, state.adaptation.profile.current);
+    return configuredVideoProfile(configStore.current, state.adaptation.profile.current);
   }
   return videoProfileById(state.adaptation.profile.current);
 }
@@ -270,7 +273,7 @@ function applyServerVideoProfilePolicy() {
   if (!permitted.length) {
     throw new Error("服务端允许的 profile 不受当前 Web Demo 支持");
   }
-  const configured = configuredVideoProfile(connectionConfig, state.adaptation.profile.current);
+  const configured = configuredVideoProfile(configStore.current, state.adaptation.profile.current);
   const configuredAllowed = allowed.some(
     (limit) =>
       limit.codec.toLowerCase() === VIDEO_CODEC &&
@@ -397,73 +400,18 @@ function updateRelayStats() {
   uiRenderer.updateRelayStats();
 }
 
-function requiredConfigValue(selector: string, label: string) {
-  const input = document.querySelector<HTMLInputElement>(selector);
-  const value = input?.value.trim();
-  if (!value) {
-    throw new Error(`${label}不能为空`);
-  }
-  return value;
-}
-
-function requiredPositiveInteger(selector: string, label: string, min: number, max: number) {
-  const value = Number(requiredConfigValue(selector, label));
-  if (!Number.isInteger(value) || value < min || value > max) {
-    throw new Error(`${label}需为 ${min} 至 ${max} 的整数`);
-  }
-  return value;
-}
-
 function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: boolean } = {}) {
   try {
-    const signalingBaseUrl = trimTrailingSlash(requiredConfigValue("#signalingBaseUrl", "信令 HTTP 地址"));
-    const signalingWsUrl = requiredConfigValue("#signalingWsUrl", "信令 WebSocket 地址");
-    const relayStatsUrl = document.querySelector<HTMLInputElement>("#relayStatsUrl")?.value.trim() ?? "";
-    new URL(signalingBaseUrl);
-    new URL(signalingWsUrl);
-    if (relayStatsUrl) new URL(relayStatsUrl);
-    const videoWidth = requiredPositiveInteger("#videoWidth", "视频分辨率宽度", 160, 3840);
-    const videoHeight = requiredPositiveInteger("#videoHeight", "视频分辨率高度", 120, 2160);
-    const videoFps = requiredPositiveInteger("#videoFps", "视频帧率", 1, 60);
-    const videoBitrateKbps = requiredPositiveInteger("#videoBitrateKbps", "视频码率", 100, 20_000);
-    const publishSource = document.querySelector<HTMLSelectElement>("#publishSource")?.value;
-    const videoDeltaTransportMode = document.querySelector<HTMLSelectElement>("#videoDeltaTransportMode")?.value;
-    connectionConfig = {
-      signalingBaseUrl,
-      signalingWsUrl,
-      relayStatsUrl,
-      tenantId: requiredConfigValue("#tenantId", "租户 ID"),
-      roomId: requiredConfigValue("#roomId", "房间 ID"),
-      userId: requiredConfigValue("#userId", "发布者 ID"),
-      targetPublisherId: requiredConfigValue("#targetPublisherId", "拉流目标发布者 ID"),
-      publishSource: isPublishSource(publishSource) ? publishSource : connectionConfig.publishSource,
-      videoDeltaTransportMode: isVideoDeltaTransportMode(videoDeltaTransportMode)
-        ? videoDeltaTransportMode
-        : connectionConfig.videoDeltaTransportMode,
-      videoProfile: connectionConfig.videoProfile,
-      videoWidth,
-      videoHeight,
-      videoFps,
-      videoBitrateKbps,
-    };
-    connectionConfig.videoProfile = VIDEO_PROFILES.some((profile) => profile.id === connectionConfig.videoProfile)
-      ? connectionConfig.videoProfile
-      : defaultVideoProfileId();
-    browserClient = new MoqCastBrowserClient({
-      signalingBaseUrl: connectionConfig.signalingBaseUrl,
-      signalingWsUrl: connectionConfig.signalingWsUrl,
-    });
-    localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
-    localStorage.setItem("moqcast.userId", connectionConfig.userId);
+    const config = configStore.readForm();
     if (
       options.forceStateSync ||
       state.session.clientState === "idle" ||
       state.session.clientState === "closed" ||
       state.session.clientState === "failed"
     ) {
-      state.adaptation.profile.current = connectionConfig.videoProfile;
+      state.adaptation.profile.current = config.videoProfile;
       state.adaptation.profile.useConfiguredSettings = true;
-      state.adaptation.video.deltaTransportMode = connectionConfig.videoDeltaTransportMode;
+      state.adaptation.video.deltaTransportMode = config.videoDeltaTransportMode;
     }
     if (!options.silent) {
       log("推流 / 拉流配置已保存。");
@@ -489,19 +437,18 @@ window.MOQCAST_TEST = installTestBridge<MoqCastTestSnapshot, PaintLatencySample,
   subscribe,
   stop: (releaseDevices = false) => stopMediaPipeline(releaseDevices),
   setConfig: (patch) => {
-    connectionConfig = { ...connectionConfig, ...patch };
-    localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
+    const config = configStore.patch(patch);
     render();
-    return { ...connectionConfig };
+    return config;
   },
 });
 
 render();
-void mediaTransport.probeSignalingHealth(connectionConfig.signalingBaseUrl);
+void mediaTransport.probeSignalingHealth(configStore.current.signalingBaseUrl);
 void sessionSignaling.fetchRelayStats();
 const runtimeScheduler = new RuntimeScheduler({
   tick: () => {
-    void mediaTransport.probeSignalingHealth(connectionConfig.signalingBaseUrl);
+    void mediaTransport.probeSignalingHealth(configStore.current.signalingBaseUrl);
     void sessionSignaling.fetchRelayStats();
     mediaTransport.updateStats();
     qoeTelemetry.maybeSendQoeReport();

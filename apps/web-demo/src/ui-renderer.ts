@@ -41,6 +41,7 @@ export function createViewState(): ClientViewState {
 
 type UiRendererOptions = {
   state: () => UiRenderState;
+  localStream: () => MediaStream | undefined;
   config: () => ConnectionConfig;
   currentVideoProfile: () => VideoProfile;
   congestionLabel: (value: CongestionState) => string;
@@ -78,8 +79,9 @@ export class UiRenderer {
 
     const state = this.options.state();
     const preview = document.querySelector<HTMLVideoElement>("#localPreview");
-    if (preview && state.capture.localStream && preview.srcObject !== state.capture.localStream) {
-      preview.srcObject = state.capture.localStream;
+    const localStream = this.options.localStream();
+    if (preview && localStream && preview.srcObject !== localStream) {
+      preview.srcObject = localStream;
     }
 
     this.updateText("#clientStatus", state.session.clientState);
@@ -141,8 +143,8 @@ export class UiRenderer {
     this.updateText("#receivedAudioObjects", String(state.counters.receivedAudioObjects));
     this.updateText("#playedAudioFrames", String(state.audio.playedFrames));
     this.updateText("#audioContextState", state.audio.contextState);
-    const audioQueueMs = state.audio.context
-      ? Math.round((state.audio.jitterStats.queuedFrames / state.audio.context.sampleRate) * 1000)
+    const audioQueueMs = state.audio.sampleRate
+      ? Math.round((state.audio.jitterStats.queuedFrames / state.audio.sampleRate) * 1000)
       : 0;
     this.updateText("#audioJitterState", state.audio.jitterState);
     this.updateText("#audioJitterQueue", `${audioQueueMs} ms`);
@@ -438,7 +440,7 @@ export class UiRenderer {
         return;
       }
       this.options.updatePublishSource(value);
-      if (this.options.state().capture.localStream && this.options.isIdleForDeviceRelease()) {
+      if (this.options.state().capture.hasLocalStream && this.options.isIdleForDeviceRelease()) {
         this.options.releaseLocalStream();
       }
       this.options.log(`发布源已切换为：${value === "screen" ? "共享屏幕" : "摄像头"}。`);

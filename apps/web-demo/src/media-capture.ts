@@ -3,18 +3,14 @@ import type { VideoProfile } from "./video-profiles";
 import { setClientState, type ClientAppState } from "./client-state";
 
 export type ClientCaptureState = {
-  localStream?: MediaStream;
+  hasLocalStream: boolean;
   localStreamSource?: ConnectionConfig["publishSource"];
-  videoTrackProcessor?: MediaStreamTrackProcessor<VideoFrame>;
-  videoFrameReader?: ReadableStreamDefaultReader<VideoFrame>;
-  audioTrackProcessor?: MediaStreamTrackProcessor<AudioData>;
-  audioDataReader?: ReadableStreamDefaultReader<AudioData>;
 };
 
 type MediaCaptureState = Pick<ClientAppState, "session" | "capture">;
 
 export function createMediaCaptureState(): ClientCaptureState {
-  return {};
+  return { hasLocalStream: false };
 }
 
 type MediaCaptureControllerOptions = {
@@ -27,7 +23,21 @@ type MediaCaptureControllerOptions = {
 };
 
 export class MediaCaptureController {
+  private localStream?: MediaStream;
+
   constructor(private readonly options: MediaCaptureControllerOptions) {}
+
+  get stream() {
+    return this.localStream;
+  }
+
+  get videoTrack() {
+    return this.localStream?.getVideoTracks()[0];
+  }
+
+  get audioTrack() {
+    return this.localStream?.getAudioTracks()[0];
+  }
 
   async startPreview() {
     const state = this.options.state();
@@ -35,19 +45,20 @@ export class MediaCaptureController {
     setClientState(state, "signaling");
     this.options.render();
 
-    if (state.capture.localStream && state.capture.localStreamSource !== config.publishSource) {
+    if (this.localStream && state.capture.localStreamSource !== config.publishSource) {
       this.releaseLocalStream();
     }
-    if (state.capture.localStream) {
+    if (this.localStream) {
       setClientState(state, "idle");
       this.options.render();
       return;
     }
 
-    state.capture.localStream =
+    this.localStream =
       config.publishSource === "screen"
         ? await this.captureScreenStream()
         : await this.captureCameraStream();
+    state.capture.hasLocalStream = true;
     state.capture.localStreamSource = config.publishSource;
 
     setClientState(state, "idle");
@@ -60,8 +71,9 @@ export class MediaCaptureController {
 
   releaseLocalStream() {
     const state = this.options.state();
-    state.capture.localStream?.getTracks().forEach((track) => track.stop());
-    state.capture.localStream = undefined;
+    this.localStream?.getTracks().forEach((track) => track.stop());
+    this.localStream = undefined;
+    state.capture.hasLocalStream = false;
     state.capture.localStreamSource = undefined;
     const preview = document.querySelector<HTMLVideoElement>("#localPreview");
     if (preview) {

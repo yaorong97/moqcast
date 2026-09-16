@@ -77,11 +77,12 @@ test("watchdog requests one keyframe, escalates without packets, and resets on p
 
 function sender(t, send) {
   setWindow(t);
-  const value = state(); value.clientState = "publishing";
-  value.mediaTransport = { datagrams: { maxDatagramSize: 1200 } };
-  value.publisher = { send, resetReliableTrackWriter: noop, resetRetiringReliableTrackWriters: noop, finishReliableTrackWriter: noop };
+  const value = state(); value.session.clientState = "publishing";
   const controller = new PublisherSendController({ state: () => value, congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
-    currentVideoProfile: () => ({ id: "p720_mid", width: 1280, height: 720, fps: 30, bitrateBps: 1_000_000 }), log: noop, scheduleMetricsRender: noop });
+    currentVideoProfile: () => ({ id: "p720_mid", width: 1280, height: 720, fps: 30, bitrateBps: 1_000_000 }),
+    hasVideoEncoder: () => false, configureVideoEncoder: () => false, hasMediaConnection: () => true,
+    sendMediaObject: send, resetReliableTrackWriter: noop, resetRetiringReliableTrackWriters: noop,
+    finishReliableTrackWriter: noop, log: noop, scheduleMetricsRender: noop });
   controller.updateCongestionState = noop;
   return { value, controller };
 }
@@ -99,11 +100,11 @@ test("blocked video sends do not block audio; both lanes stay ordered and drain 
   await controller.sendObject(header("audio", 2n), new Uint8Array([1]), "audio");
   await delay(1);
   assert.deepEqual(calls, [["video_delta", 0n], ["audio", 1n], ["audio", 2n]]);
-  assert.equal(value.pendingObjects, 1);
+  assert.equal(value.publisherSend.pending.objects, 1);
   releaseVideo(); await delay(1);
-  assert.equal(value.pendingObjects, 0);
-  assert.equal(value.pendingBytes, 0);
-  assert.equal(value.mediaSendDrainActive, false);
+  assert.equal(value.publisherSend.pending.objects, 0);
+  assert.equal(value.publisherSend.pending.bytes, 0);
+  assert.equal(controller.activeLanes.size, 0);
 });
 
 test("audio queues discard old packets and severe video recovery preserves queued audio", async (t) => {
@@ -113,15 +114,15 @@ test("audio queues discard old packets and severe video recovery preserves queue
   });
   await controller.sendObject(header("audio"), new Uint8Array([1]), "audio");
   for (let i = 1; i <= 6; i++) await controller.sendObject(header("audio", BigInt(i)), new Uint8Array([i]), "audio");
-  assert.equal(value.mediaSendQueue.length, 3);
-  assert.deepEqual(value.mediaSendQueue.map((entry) => Number(entry.header.sequence)), [4, 5, 6]);
+  assert.equal(controller.queue.length, 3);
+  assert.deepEqual(controller.queue.map((entry) => Number(entry.header.sequence)), [4, 5, 6]);
   controller.shedSevereCongestion("test");
-  assert.equal(value.mediaSendQueue.length, 3);
-  for (const entry of value.mediaSendQueue) entry.createdAt = performance.now() - 121;
+  assert.equal(controller.queue.length, 3);
+  for (const entry of controller.queue) entry.createdAt = performance.now() - 121;
   controller.pruneMediaSendQueue();
-  assert.equal(value.mediaSendQueue.length, 0);
+  assert.equal(controller.queue.length, 0);
   release(); await delay(1);
-  assert.equal(value.pendingObjects, 0);
+  assert.equal(value.publisherSend.pending.objects, 0);
 });
 
 test("concurrent audio/video datagrams share one writer without lock errors", async () => {
@@ -141,45 +142,49 @@ test("concurrent audio/video datagrams share one writer without lock errors", as
 
 function transport(t) {
   setWindow(t);
-  const value = state(); value.clientState = "subscribing"; value.sessionRole = "subscriber"; value.session = { namespace };
+  const value = state();
+  value.session.clientState = "subscribing";
+  value.session.role = "subscriber";
+  value.session.response = { namespace };
   const opened = [], delivered = [], requests = [];
-  value.browserSession = { async openIndependentSubscriber(options) {
+  const browserSession = { async openIndependentSubscriber(options) {
     const subscriber = { options, closed: false, async subscribeTrack(track) { this.track = track; }, close() { this.closed = true; },
       connection: { transport: { closed: new Promise(() => {}) } } };
     opened.push(subscriber); return subscriber;
   } };
-  const controller = new MediaTransportController({ state: () => value, resetAudioReception: noop, resetVideoReception: noop,
+  const controller = new MediaTransportController({ state: () => value, browserSession: () => browserSession,
+    writeTimeoutMs: () => 1000, resetAudioReception: noop, resetVideoReception: noop,
     decodeMediaObject: (frame) => delivered.push(frame), requestKeyframe: (reason) => requests.push(reason),
-    render: noop, log: noop, scheduleMetricsRender: noop, subscriberReconnectDelayMs: 5 });
+    render: noop, log: noop, scheduleMetricsRender: noop, markPublisherTracksReady: noop, subscriberReconnectDelayMs: 5 });
   t.after(() => controller.stopSubscriberTracks());
-  return { value, controller, opened, delivered, requests };
+  return { value, controller, browserSession, opened, delivered, requests };
 }
 
 test("paired audio matches publisher namespace and can stop without stopping video", async (t) => {
   const { value, controller, opened, delivered } = transport(t);
-  value.availableAudioTracks = [{ ...audioTrack, namespace: { ...namespace, publisher_id: "other" } }];
+  value.catalog.audioTracks = [{ ...audioTrack, namespace: { ...namespace, publisher_id: "other" } }];
   await controller.updateAudioSubscription(); assert.equal(opened.length, 0);
-  value.availableAudioTracks.push(audioTrack);
+  value.catalog.audioTracks.push(audioTrack);
   await controller.updateAudioSubscription();
   assert.equal(opened[0].track, audioTrack.track);
   opened[0].options.onObject(media(0)); assert.equal(delivered.length, 1);
-  value.availableAudioTracks = [];
+  value.catalog.audioTracks = [];
   await controller.updateAudioSubscription();
   assert.equal(opened[0].closed, true);
-  assert.equal(value.clientState, "subscribing");
+  assert.equal(value.session.clientState, "subscribing");
   opened[0].options.onObject(media(1)); assert.equal(delivered.length, 1);
 });
 
 test("stopping during audio connection setup discards the late connection", async (t) => {
-  const { value, controller } = transport(t);
-  value.availableAudioTracks = [audioTrack];
+  const { value, controller, browserSession } = transport(t);
+  value.catalog.audioTracks = [audioTrack];
   let resolve;
   const connection = { closed: false, close() { this.closed = true; } };
-  value.browserSession.openIndependentSubscriber = () => new Promise((accept) => { resolve = accept; });
+  browserSession.openIndependentSubscriber = () => new Promise((accept) => { resolve = accept; });
   const pending = controller.updateAudioSubscription();
   controller.stopSubscriberTracks(); resolve(connection); await pending;
   assert.equal(connection.closed, true);
-  assert.equal(value.pairedAudioTrack, undefined);
+  assert.equal(value.catalog.pairedAudio, undefined);
 });
 
 test("catalog keeps audio separately and reacts to late audio publication/removal", () => {
@@ -187,9 +192,9 @@ test("catalog keeps audio separately and reacts to late audio publication/remova
   const controller = new SessionSignalingController({ state: () => value, onAudioTracksChanged: () => changes++, render: noop,
     config: () => ({ targetPublisherId: "publisher" }) });
   controller.handleSignalingEvent({ type: "track.published", track: audioTrack });
-  assert.equal(value.availableAudioTracks.length, 1); assert.equal(value.availableTracks.length, 0);
+  assert.equal(value.catalog.audioTracks.length, 1); assert.equal(value.catalog.videoTracks.length, 0);
   controller.handleSignalingEvent({ type: "track.unpublished", track: audioTrack });
-  assert.equal(value.availableAudioTracks.length, 0); assert.equal(changes, 2);
+  assert.equal(value.catalog.audioTracks.length, 0); assert.equal(changes, 2);
 });
 
 function worklet() {
@@ -228,27 +233,27 @@ test("worklet accounts for missing media time, rejects duplicates and bounds que
 
 test("fallback audio reset stops scheduled nodes even when devices remain open", () => {
   const value = state(); let stopped = 0;
-  value.activeAudioSources.add({ stop() { stopped++; } });
-  value.audioContext = { currentTime: 2 };
   const playback = new AudioPlayback({ state: () => value });
+  playback.activeSources.add({ stop() { stopped++; } });
+  playback.context = { currentTime: 2 };
   playback.resetJitterBuffer();
-  assert.equal(stopped, 1); assert.equal(value.activeAudioSources.size, 0); assert.equal(value.audioPlayheadTime, 2.04);
+  assert.equal(stopped, 1); assert.equal(playback.activeSources.size, 0); assert.equal(playback.playheadTime, 2.04);
 });
 
 test("retiring a video connection cannot schedule a second reconnect", async (t) => {
-  const { value, controller } = transport(t);
-  value.clientState = "connecting_media";
-  value.session.endpoint = "https://relay.test/moq";
+  const { value, controller, browserSession } = transport(t);
+  value.session.clientState = "connecting_media";
+  value.session.response.endpoint = "https://relay.test/moq";
   const oldTransport = { close() { controller.handleTransportClosed(oldTransport, "retired"); } };
-  value.mediaTransport = oldTransport;
-  value.subscriber = { close: noop };
+  controller.connection = oldTransport;
+  controller.subscriber = { close: noop };
   const replacement = { closed: new Promise(() => {}), close: noop };
-  value.browserSession.connectMedia = async () => ({ transport: replacement });
-  value.browserSession.openSubscriber = async () => ({ subscribeTrack: async () => 0, fetchJoining: async () => {}, close: noop });
+  browserSession.connectMedia = async () => ({ transport: replacement });
+  browserSession.openSubscriber = async () => ({ subscribeTrack: async () => 0, fetchJoining: async () => {}, close: noop });
   await controller.connectSubscriberTransport();
-  assert.equal(value.mediaTransport, replacement);
-  assert.equal(value.clientState, "connecting_media");
-  assert.equal(value.subscriberReconnectTimer, undefined);
+  assert.equal(controller.connection, replacement);
+  assert.equal(value.session.clientState, "connecting_media");
+  assert.equal(controller.reconnectTimer, undefined);
 });
 
 test("datagram timeouts bound outstanding writes and recover once the writer progresses", async () => {

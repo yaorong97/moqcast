@@ -32,8 +32,6 @@ export type ClientSessionState = {
   clientState: ClientState;
   role?: SessionRole;
   response?: SessionResponse;
-  browser?: MoqCastBrowserSession;
-  signaling?: SignalingChannel<CongestionState>;
 };
 
 export type ClientTrackCatalogState = {
@@ -82,6 +80,8 @@ type SessionSignalingControllerOptions = {
 };
 
 export class SessionSignalingController {
+  private browserSession?: MoqCastBrowserSession;
+  private signaling?: SignalingChannel<CongestionState>;
   private publisherTracksReady = false;
   private publishedTracksAnnounced = false;
   private audioTrackReady = false;
@@ -90,6 +90,14 @@ export class SessionSignalingController {
   private subscriberTrackCatalogReady?: Promise<void>;
 
   constructor(private readonly options: SessionSignalingControllerOptions) {}
+
+  get session() {
+    return this.browserSession;
+  }
+
+  get isSignalingOpen() {
+    return this.signaling?.isOpen ?? false;
+  }
 
   async fetchRelayStats() {
     const state = this.options.state();
@@ -170,7 +178,7 @@ export class SessionSignalingController {
             : [],
       },
     });
-    state.session.browser = browserSession;
+    this.browserSession = browserSession;
     state.session.response = browserSession.session;
     const negotiatedMediaProtocol =
       state.session.response.selected.media_protocol ??
@@ -217,10 +225,10 @@ export class SessionSignalingController {
       return;
     }
 
-    const staleSession = state.session.browser;
+    const staleSession = this.browserSession;
     this.closeSignalingSocket();
     state.session.response = undefined;
-    state.session.browser = undefined;
+    this.browserSession = undefined;
     try {
       await staleSession?.close();
     } catch (error) {
@@ -232,15 +240,15 @@ export class SessionSignalingController {
 
   connectSignalingSocket() {
     const state = this.options.state();
-    state.session.signaling?.close();
+    this.signaling?.close();
     if (!state.session.response) {
       return;
     }
     const signaling = new SignalingChannel<CongestionState>();
-    state.session.signaling = signaling;
+    this.signaling = signaling;
     signaling.connect(state.session.response, (session) => this.options.browserClient().connectSignalingSocket(session), {
       onOpen: () => {
-        if (state.session.signaling !== signaling) return;
+        if (this.signaling !== signaling) return;
         this.options.log("WebSocket 信令已连接。");
         if (state.session.role === "publisher") {
           this.announcePublishedTracks();
@@ -249,15 +257,15 @@ export class SessionSignalingController {
         }
       },
       onEvent: (event, raw) => {
-        if (state.session.signaling !== signaling) return;
+        if (this.signaling !== signaling) return;
         this.options.log(`信令事件：${raw}`);
         this.handleSignalingEvent(event);
       },
       onClose: () => {
-        if (state.session.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
+        if (this.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
       },
       onError: () => {
-        if (state.session.signaling === signaling) this.options.log("WebSocket 信令出错。");
+        if (this.signaling === signaling) this.options.log("WebSocket 信令出错。");
       },
     });
   }
@@ -269,8 +277,8 @@ export class SessionSignalingController {
       return;
     }
     try {
-      const response = state.session.browser
-        ? await state.session.browser.close()
+      const response = this.browserSession
+        ? await this.browserSession.close()
         : await this.options.browserClient().closeSession(session);
       if (response && !response.ok && response.status !== 404) {
         this.options.log(`信令 session 关闭失败：${response.status}`);
@@ -279,18 +287,18 @@ export class SessionSignalingController {
       this.options.log(`信令 session 关闭请求失败：${String(error)}`);
     } finally {
       state.session.response = undefined;
-      state.session.browser = undefined;
+      this.browserSession = undefined;
       state.session.role = undefined;
     }
   }
 
   sendSignalingEvent(event: unknown) {
-    return this.options.state().session.signaling?.send(event) ?? false;
+    return this.signaling?.send(event) ?? false;
   }
 
   closeSignalingSocket() {
     const state = this.options.state();
-    const signaling = state.session.signaling;
+    const signaling = this.signaling;
     if (!signaling) {
       return;
     }
@@ -298,12 +306,12 @@ export class SessionSignalingController {
       this.announceUnpublishedTracks();
     }
     signaling.close();
-    state.session.signaling = undefined;
+    this.signaling = undefined;
   }
 
   requestKeyframe(reason: string) {
     const state = this.options.state();
-    if (state.session.role !== "subscriber" || !state.session.signaling?.isOpen) {
+    if (state.session.role !== "subscriber" || !this.signaling?.isOpen) {
       return;
     }
     const now = performance.now();
@@ -339,7 +347,7 @@ export class SessionSignalingController {
   private announcePublishedTracks() {
     if (
       !this.publisherTracksReady ||
-      !this.options.state().session.signaling?.isOpen
+      !this.signaling?.isOpen
     ) {
       return;
     }

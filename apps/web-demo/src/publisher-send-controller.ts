@@ -1,12 +1,12 @@
 import {
   type CongestionPolicy,
+  type BrowserPublisher,
   type EncodedObjectHeader,
   type ObjectPriority,
   type PayloadKind,
 } from "@moqcast/web-sdk";
 import {
   defaultVideoProfileId,
-  videoEncoderConfig,
   videoProfileIndex,
   VIDEO_PROFILES,
   type VideoDeltaTransportMode,
@@ -50,10 +50,6 @@ export type PendingMediaSend = {
 };
 
 export type ClientPublisherSendState = {
-  queue: {
-    items: PendingMediaSend[];
-    drainActive: boolean;
-  };
   sent: {
     objects: number;
     bytes: number;
@@ -73,10 +69,6 @@ export type ClientPublisherSendState = {
     p50Ms: number;
     p95Ms: number;
     maxMs: number;
-    samples: number[];
-  };
-  video: {
-    lastPaintedFrameAt?: number;
   };
 };
 
@@ -125,10 +117,6 @@ export type ClientAdaptationState = {
 
 export function createPublisherSendState(): ClientPublisherSendState {
   return {
-    queue: {
-      items: [],
-      drainActive: false,
-    },
     sent: {
       objects: 0,
       bytes: 0,
@@ -156,9 +144,7 @@ export function createPublisherSendState(): ClientPublisherSendState {
       p50Ms: 0,
       p95Ms: 0,
       maxMs: 0,
-      samples: [],
     },
-    video: {},
   };
 }
 
@@ -218,19 +204,42 @@ type CongestionAction = {
 };
 
 export type PublisherSendControllerState =
-  Pick<ClientAppState, "session" | "transport" | "codec" | "publisherSend" | "adaptation" | "telemetry">;
+  Pick<ClientAppState, "session" | "transport" | "publisherSend" | "adaptation" | "telemetry">;
 
 export type PublisherSendControllerOptions = {
   state: () => PublisherSendControllerState;
   congestionPolicy: () => CongestionPolicy;
   currentVideoProfile: () => VideoProfile;
+  hasVideoEncoder: () => boolean;
+  configureVideoEncoder: (profile: VideoProfile, reset: boolean) => boolean;
+  hasMediaConnection: () => boolean;
+  sendMediaObject: (object: Parameters<BrowserPublisher["send"]>[0]) => ReturnType<BrowserPublisher["send"]>;
+  resetReliableTrackWriter: (track: string, reason: string) => void;
+  resetRetiringReliableTrackWriters: (reason: string) => void;
+  finishReliableTrackWriter: (track: string) => void;
   log: (message: string) => void;
   scheduleMetricsRender: () => void;
 };
 
 export class PublisherSendController {
   private readonly activeLanes = new Set<"audio" | "video">();
+  private queue: PendingMediaSend[] = [];
+  private writeSamples: number[] = [];
   constructor(private readonly options: PublisherSendControllerOptions) {}
+
+  async waitForIdle() {
+    while (this.activeLanes.size > 0) {
+      await new Promise((resolve) => window.setTimeout(resolve, 10));
+    }
+  }
+
+  clearQueue() {
+    this.queue = [];
+    this.writeSamples = [];
+    const state = this.options.state();
+    state.publisherSend.pending.objects = 0;
+    state.publisherSend.pending.bytes = 0;
+  }
 
   recordDrop(priority: ObjectPriority, reason: DropReason) {
     const state = this.options.state();
@@ -339,10 +348,7 @@ export class PublisherSendController {
     try {
       const previousProfile = this.options.currentVideoProfile();
       const now = performance.now();
-      if (reason !== "initial") {
-        state.codec.video.encoder?.reset();
-      }
-      state.codec.video.encoder?.configure(videoEncoderConfig(profile));
+      if (!this.options.configureVideoEncoder(profile, reason !== "initial")) return;
       state.adaptation.profile.current = profile.id;
       state.adaptation.profile.useConfiguredSettings = false;
       state.adaptation.profile.since = now;
@@ -385,8 +391,8 @@ export class PublisherSendController {
     if (state.adaptation.video.deltaTransportMode !== "stream_first") {
       return;
     }
-    const queued = state.publisherSend.queue.items.filter((item) => item.priority !== "audio");
-    state.publisherSend.queue.items = state.publisherSend.queue.items.filter((item) => item.priority === "audio");
+    const queued = this.queue.filter((item) => item.priority !== "audio");
+    this.queue = this.queue.filter((item) => item.priority === "audio");
     let droppedBytes = 0;
     for (const item of queued) {
       droppedBytes += item.payload.byteLength;
@@ -411,8 +417,7 @@ export class PublisherSendController {
     createdAt = performance.now(),
   ) {
     const state = this.options.state();
-    const transport = state.transport.media.connection;
-    if (!transport) {
+    if (!this.options.hasMediaConnection()) {
       this.recordDrop(priority, "writer_missing");
       if (priority === "video_delta" || priority === "video_keyframe") {
         this.requireFreshVideoKeyframe(header.track, "media transport missing");
@@ -422,13 +427,13 @@ export class PublisherSendController {
     const now = performance.now();
     this.pruneMediaSendQueue(now);
     if (priority === "audio") {
-      while (state.publisherSend.queue.items.filter((item) => item.priority === "audio").length >= 3) {
-        this.removeQueuedMediaAt(state.publisherSend.queue.items.findIndex((item) => item.priority === "audio"), "pending_limit", false);
+      while (this.queue.filter((item) => item.priority === "audio").length >= 3) {
+        this.removeQueuedMediaAt(this.queue.findIndex((item) => item.priority === "audio"), "pending_limit", false);
       }
     }
     // Bound memory as well as object count, including objects already in flight.
     while (state.publisherSend.pending.bytes + payload.byteLength > 2 * 1024 * 1024) {
-      const index = state.publisherSend.queue.items.findIndex((item) => item.priority === "video_delta");
+      const index = this.queue.findIndex((item) => item.priority === "video_delta");
       if (index < 0) {
         this.recordDrop(priority, "pending_limit");
         if (priority !== "audio") this.requireFreshVideoKeyframe(header.track, "media byte limit");
@@ -443,7 +448,7 @@ export class PublisherSendController {
       const discardPreviousStream =
         state.adaptation.video.dropDeltasUntilKeyframe ||
         this.congestionRank(state.adaptation.congestion.current) >= 2 ||
-        state.publisherSend.queue.items.some((item) => item.priority === "video_delta");
+        this.queue.some((item) => item.priority === "video_delta");
       state.adaptation.video.dropDeltasUntilKeyframe = true;
       if (discardPreviousStream) {
         this.resetReliableTrackWriter(header.track, "superseded by a recovery keyframe");
@@ -474,7 +479,7 @@ export class PublisherSendController {
     }
 
     state.publisherSend.pending.objects += 1;
-    state.publisherSend.queue.items.push({ header, payload, priority, createdAt });
+    this.queue.push({ header, payload, priority, createdAt });
     state.publisherSend.pending.bytes += payload.byteLength;
     state.publisherSend.pending.maxObjects = Math.max(state.publisherSend.pending.maxObjects, state.publisherSend.pending.objects);
     this.updateCongestionState();
@@ -484,8 +489,8 @@ export class PublisherSendController {
 
   discardQueuedVideoDeltas(reason: DropReason, requireKeyframe = true) {
     const state = this.options.state();
-    for (let index = state.publisherSend.queue.items.length - 1; index >= 0; index -= 1) {
-      if (state.publisherSend.queue.items[index].priority === "video_delta") {
+    for (let index = this.queue.length - 1; index >= 0; index -= 1) {
+      if (this.queue[index].priority === "video_delta") {
         this.removeQueuedMediaAt(index, reason, requireKeyframe);
       }
     }
@@ -534,12 +539,12 @@ export class PublisherSendController {
 
   private recordWriteSample(writeMs: number) {
     const state = this.options.state();
-    state.publisherSend.write.samples.push(writeMs);
-    if (state.publisherSend.write.samples.length > this.options.congestionPolicy().write_sample_window) {
-      state.publisherSend.write.samples.shift();
+    this.writeSamples.push(writeMs);
+    if (this.writeSamples.length > this.options.congestionPolicy().write_sample_window) {
+      this.writeSamples.shift();
     }
-    state.publisherSend.write.p50Ms = this.percentile(state.publisherSend.write.samples, 0.5);
-    state.publisherSend.write.p95Ms = this.percentile(state.publisherSend.write.samples, 0.95);
+    state.publisherSend.write.p50Ms = this.percentile(this.writeSamples, 0.5);
+    state.publisherSend.write.p95Ms = this.percentile(this.writeSamples, 0.95);
     state.publisherSend.write.maxMs = Math.max(state.publisherSend.write.maxMs, writeMs);
     this.updateCongestionState();
     if (writeMs >= this.options.congestionPolicy().severe_write_p95_ms) {
@@ -636,7 +641,7 @@ export class PublisherSendController {
 
   private maybeAdaptVideoProfile() {
     const state = this.options.state();
-    if (state.session.clientState !== "publishing" || !state.codec.video.encoder) {
+    if (state.session.clientState !== "publishing" || !this.options.hasVideoEncoder()) {
       return;
     }
     if (state.adaptation.profile.useConfiguredSettings && state.adaptation.congestion.current === "normal") {
@@ -682,20 +687,20 @@ export class PublisherSendController {
   }
 
   private resetReliableTrackWriter(track: string, reason: string) {
-    this.options.state().transport.publisher.handle?.resetReliableTrackWriter(track, reason);
+    this.options.resetReliableTrackWriter(track, reason);
   }
 
   private resetRetiringReliableTrackWriters(reason: string) {
-    this.options.state().transport.publisher.handle?.resetRetiringReliableTrackWriters(reason);
+    this.options.resetRetiringReliableTrackWriters(reason);
   }
 
   private finishReliableTrackWriter(track: string) {
-    this.options.state().transport.publisher.handle?.finishReliableTrackWriter(track);
+    this.options.finishReliableTrackWriter(track);
   }
 
   private removeQueuedMediaAt(index: number, reason: DropReason, requireKeyframe = true) {
     const state = this.options.state();
-    const [removed] = state.publisherSend.queue.items.splice(index, 1);
+    const [removed] = this.queue.splice(index, 1);
     if (!removed) return false;
     state.publisherSend.pending.objects = Math.max(0, state.publisherSend.pending.objects - 1);
     state.publisherSend.pending.bytes = Math.max(0, state.publisherSend.pending.bytes - removed.payload.byteLength);
@@ -713,8 +718,8 @@ export class PublisherSendController {
     const state = this.options.state();
     const maxAgeMs = this.congestionAction(state.adaptation.congestion.current).videoDeltaMaxAgeMs
       ?? this.options.congestionPolicy().normal_delta_max_age_ms;
-    for (let index = state.publisherSend.queue.items.length - 1; index >= 0; index -= 1) {
-      const item = state.publisherSend.queue.items[index];
+    for (let index = this.queue.length - 1; index >= 0; index -= 1) {
+      const item = this.queue[index];
       if ((item.priority === "video_delta" || item.priority === "audio") &&
           now - item.createdAt >= (item.priority === "audio" ? 120 : maxAgeMs)) {
         this.removeQueuedMediaAt(index, "object_age");
@@ -726,7 +731,7 @@ export class PublisherSendController {
     const state = this.options.state();
     const hardLimit = this.options.congestionPolicy().max_pending_objects;
     while (state.publisherSend.pending.objects >= hardLimit) {
-      const deltaIndex = state.publisherSend.queue.items.findIndex((item) => item.priority === "video_delta");
+      const deltaIndex = this.queue.findIndex((item) => item.priority === "video_delta");
       if (deltaIndex < 0 || !this.removeQueuedMediaAt(deltaIndex, "pending_limit")) break;
     }
   }
@@ -735,9 +740,9 @@ export class PublisherSendController {
     const state = this.options.state();
     const maxQueuedDeltas = Math.max(2, Math.min(4, this.pendingLimitForState(state.adaptation.congestion.current) - 1));
     while (
-      state.publisherSend.queue.items.filter((item) => item.priority === "video_delta").length >= maxQueuedDeltas
+      this.queue.filter((item) => item.priority === "video_delta").length >= maxQueuedDeltas
     ) {
-      const deltaIndex = state.publisherSend.queue.items.findIndex((item) => item.priority === "video_delta");
+      const deltaIndex = this.queue.findIndex((item) => item.priority === "video_delta");
       if (deltaIndex < 0 || !this.removeQueuedMediaAt(deltaIndex, "pending_limit")) break;
     }
   }
@@ -745,7 +750,7 @@ export class PublisherSendController {
   private nextMediaSendIndex(lane: "audio" | "video") {
     const state = this.options.state();
     for (const priority of lane === "audio" ? ["audio"] : ["video_keyframe", "metadata", "video_delta"]) {
-      const index = state.publisherSend.queue.items.findIndex((item) => item.priority === priority);
+      const index = this.queue.findIndex((item) => item.priority === priority);
       if (index >= 0) return index;
     }
     return -1;
@@ -760,13 +765,12 @@ export class PublisherSendController {
     const state = this.options.state();
     if (this.activeLanes.has(lane)) return;
     this.activeLanes.add(lane);
-    state.publisherSend.queue.drainActive = true;
     try {
-      while (state.publisherSend.queue.items.length > 0) {
+      while (this.queue.length > 0) {
         this.pruneMediaSendQueue(performance.now());
         const index = this.nextMediaSendIndex(lane);
         if (index < 0) break;
-        const [item] = state.publisherSend.queue.items.splice(index, 1);
+        const [item] = this.queue.splice(index, 1);
         if (!item) continue;
         const { header, payload, priority, createdAt } = item;
         if (priority === "video_delta" && state.adaptation.video.dropDeltasUntilKeyframe) {
@@ -792,10 +796,8 @@ export class PublisherSendController {
           continue;
         }
         try {
-          const publisher = state.transport.publisher.handle;
-          if (!publisher) throw new Error("missing SDK publisher");
           const writeStartedAt = performance.now();
-          const result = await publisher.send({ header, payload });
+          const result = await this.options.sendMediaObject({ header, payload });
           const writeMs = performance.now() - writeStartedAt;
           const completedObjectAgeMs = performance.now() - createdAt;
           state.publisherSend.write.lastMs = writeMs;
@@ -814,7 +816,7 @@ export class PublisherSendController {
             this.requireFreshVideoKeyframe(header.track, "reliable media write failed");
           }
         } finally {
-          state.publisherSend.pending.objects -= 1;
+          state.publisherSend.pending.objects = Math.max(0, state.publisherSend.pending.objects - 1);
           state.publisherSend.pending.bytes = Math.max(0, state.publisherSend.pending.bytes - payload.byteLength);
           this.updateCongestionState();
           this.options.scheduleMetricsRender();
@@ -822,7 +824,6 @@ export class PublisherSendController {
       }
     } finally {
       this.activeLanes.delete(lane);
-      state.publisherSend.queue.drainActive = this.activeLanes.size > 0;
     }
   }
 

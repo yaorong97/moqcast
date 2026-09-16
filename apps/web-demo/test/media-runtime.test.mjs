@@ -5,6 +5,7 @@ import { VideoReceiveBuffer } from "../src/video-receive-buffer.ts";
 import { VideoFramePacer } from "../src/video-frame-pacer.ts";
 import { MediaCodecsController } from "../src/media-codecs.ts";
 import { PublisherSendController } from "../src/publisher-send-controller.ts";
+import { createClientAppState } from "../src/client-state.ts";
 import { BrowserSubscriber, DEFAULT_CONGESTION_POLICY } from "../../../packages/web-sdk/src/client.ts";
 import { extractWebTransportStatsReport, readWebTransportStats } from "../../../packages/web-sdk/src/media-utils.ts";
 import { encodeMoqtSubgroup } from "../../../packages/web-sdk/src/moqt.ts";
@@ -154,10 +155,11 @@ test("optional/invalid stats never become fabricated bandwidth or RTT", async ()
 
 test("application-limited send rate does not force the lowest video profile", (t) => {
   setGlobal(t, "window", { location: { hostname: "localhost", protocol: "http:" } });
-  const state = { mediaTransportStats: { estimatedSendRateKbps: 100, atSendCapacity: false } };
+  const state = createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" });
+  state.transport.media.stats = { estimatedSendRateKbps: 100, atSendCapacity: false };
   const controller = new PublisherSendController({ state: () => state, congestionPolicy: () => DEFAULT_CONGESTION_POLICY });
   assert.equal(controller.desiredProfileForCongestion("normal"), "p720_mid");
-  state.mediaTransportStats.atSendCapacity = true;
+  state.transport.media.stats.atSendCapacity = true;
   assert.equal(controller.desiredProfileForCongestion("normal"), "p720_floor");
 });
 
@@ -183,14 +185,17 @@ test("decoder integration waits on missing references, requests recovery and res
   setGlobal(t, "window", { VideoDecoder: Decoder });
   setGlobal(t, "VideoDecoder", Decoder);
   setGlobal(t, "EncodedVideoChunk", class { constructor(init) { Object.assign(this, init); } });
-  const state = {
-    lastVideoSequence: -1n, waitingForKeyframe: true, videoTimingsByPresentationTimestamp: new Map(),
-    videoDeltaTransportMode: "stream_first", decodeErrors: 0,
-  };
+  const state = createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" });
   const controller = new MediaCodecsController({
     state: () => state, recordDrop() {}, requestKeyframe: (reason) => requests.push(reason),
-    debugMedia() {}, shouldDebugMedia: () => false, log() {},
-    staleVideoReceiveLatencyMs: 3000, videoDecoderQueueDropThresholds: { stream_first: 5 },
+    videoTrack: () => undefined, audioTrack: () => undefined,
+    currentVideoProfile: () => ({ id: "p720_mid", width: 1280, height: 720, fps: 30, bitrateBps: 1_000_000 }),
+    configuredVideoProfileId: () => "p720_mid", sendObject: async () => {},
+    promoteCongestionImmediately() {}, setDecodedVideoFrame() {}, playDecodedAudio() {},
+    scheduleMetricsRender() {}, debugMedia() {}, shouldDebugMedia: () => false, log() {},
+    keyframeIntervalMs: 2000, staleVideoReceiveLatencyMs: 3000,
+    videoDebugLogInterval: 30, audioDebugLogInterval: 50,
+    videoDecoderQueueDropThresholds: { stream_first: 5 },
   });
   t.after(() => controller.resetVideoReception());
   controller.decodeMediaObject(object(0, true), Date.now());
@@ -199,7 +204,7 @@ test("decoder integration waits on missing references, requests recovery and res
   assert.deepEqual(decoded, [0, 1, 2]);
   controller.decodeMediaObject(object(4), Date.now());
   await delay(60);
-  assert.equal(state.waitingForKeyframe, true);
+  assert.equal(state.codec.video.waitingForKeyframe, true);
   assert.equal(decoders[0].closed, true);
   assert.deepEqual(requests, ["sequence_gap"]);
   controller.decodeMediaObject(object(3), Date.now());
@@ -207,10 +212,10 @@ test("decoder integration waits on missing references, requests recovery and res
   controller.decodeMediaObject(object(5, true, 2n), Date.now());
   controller.decodeMediaObject(object(6, false, 2n), Date.now());
   assert.deepEqual(decoded, [0, 1, 2, 5, 6]);
-  assert.equal(state.waitingForKeyframe, false);
+  assert.equal(state.codec.video.waitingForKeyframe, false);
   // A late callback from a replaced decoder cannot close the new decoder.
   decoders[0].callbacks.error(new Error("obsolete decoder"));
-  assert.equal(state.videoDecoder, decoders[1]);
+  assert.equal(controller.videoDecoder, decoders[1]);
   let frameClosed = false;
   decoders[0].callbacks.output({ close() { frameClosed = true; } });
   assert.equal(frameClosed, true);

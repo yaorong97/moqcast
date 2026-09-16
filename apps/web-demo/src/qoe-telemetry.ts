@@ -67,11 +67,13 @@ export function createQoeTelemetryState(): ClientTelemetryState {
 type QoeTelemetryOptions = {
   state: () => QoeTelemetryState;
   sendSignalingEvent: (event: unknown) => boolean;
+  isSignalingOpen: () => boolean;
   updateDerivedMetrics: () => void;
   scheduleMetricsRender: () => void;
   desiredProfileForCongestion: (state: CongestionState) => VideoProfileId;
   applyVideoProfile: (profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") => void;
   shedSevereCongestion: (reason: string) => void;
+  hasVideoEncoder: () => boolean;
   congestionLabel: (state: CongestionState) => string;
   log: (message: string, level?: ClientLogLevel, source?: ClientLogSource) => void;
   qoeReportIntervalMs: number;
@@ -87,7 +89,7 @@ export class QoeTelemetryController {
     if (state.session.role !== "publisher" || state.session.clientState !== "publishing") {
       return;
     }
-    if (!state.session.signaling?.isOpen) {
+    if (!this.options.isSignalingOpen()) {
       return;
     }
     const now = performance.now();
@@ -207,7 +209,7 @@ export class QoeTelemetryController {
     if (state.session.role !== "subscriber" || state.session.clientState !== "subscribing") {
       return;
     }
-    if (!state.session.signaling?.isOpen) {
+    if (!this.options.isSignalingOpen()) {
       return;
     }
     const now = performance.now();
@@ -219,8 +221,8 @@ export class QoeTelemetryController {
     state.telemetry.qoe.reportsSent += 1;
     const track = this.selectedTrackEntry();
     const relayPressure = this.relayPressureForSelectedTrack();
-    const audioQueueMs = state.audio.context
-      ? Math.round((state.audio.jitterStats.queuedFrames / state.audio.context.sampleRate) * 1000)
+    const audioQueueMs = state.audio.sampleRate
+      ? Math.round((state.audio.jitterStats.queuedFrames / state.audio.sampleRate) * 1000)
       : 0;
     const audioUnderflowFrames = Math.max(
       0,
@@ -337,7 +339,7 @@ export class QoeTelemetryController {
 
   private applyRemoteCongestionSuggestion(targetState: CongestionState, reason: string, source = "subscriber_qoe") {
     const state = this.options.state();
-    if (!state.codec.video.encoder) {
+    if (!this.options.hasVideoEncoder()) {
       return;
     }
     state.telemetry.remote.congestionState = targetState;

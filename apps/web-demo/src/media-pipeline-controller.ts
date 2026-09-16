@@ -4,6 +4,7 @@ import { setClientState, type ClientAppState } from "./client-state";
 import { MediaCaptureController } from "./media-capture";
 import { MediaCodecsController } from "./media-codecs";
 import { MediaTransportController } from "./media-transport-controller";
+import type { PublisherSendController } from "./publisher-send-controller";
 import { SessionSignalingController } from "./session-signaling-controller";
 import { transportModeLabel } from "./video-profiles";
 import { VideoRenderer } from "./video-renderer";
@@ -14,6 +15,7 @@ type MediaPipelineOptions = {
   mediaCapture: MediaCaptureController;
   mediaCodecs: MediaCodecsController;
   mediaTransport: MediaTransportController;
+  publisherSend: PublisherSendController;
   audioPlayback: AudioPlayback;
   videoRenderer: VideoRenderer;
   sessionSignaling: () => SessionSignalingController;
@@ -41,7 +43,7 @@ export class MediaPipelineController {
         await this.stop(false);
       }
       this.options.saveConnectionConfig({ silent: true, forceStateSync: true });
-      if (!state.capture.localStream || state.capture.localStreamSource !== config.publishSource) {
+      if (!state.capture.hasLocalStream || state.capture.localStreamSource !== config.publishSource) {
         await this.startPreview();
       }
 
@@ -104,19 +106,12 @@ export class MediaPipelineController {
     this.options.mediaTransport.stopSubscriberTracks();
     this.options.sessionSignaling().closeSignalingSocket();
     await this.options.sessionSignaling().closeSignalingSession();
-    while (state.publisherSend.queue.drainActive) {
-      await new Promise((resolve) => window.setTimeout(resolve, 10));
-    }
+    await this.options.publisherSend.waitForIdle();
 
     await this.options.mediaCodecs.stop();
     await this.options.audioPlayback.stop(stopTracks);
 
-    await state.transport.publisher.handle?.close();
-    state.transport.publisher.handle = undefined;
-    state.transport.subscriber.handle?.close();
-    state.transport.subscriber.handle = undefined;
-    state.transport.media.connection?.close({ closeCode: 0, reason: "client stop" });
-    state.transport.media.connection = undefined;
+    await this.options.mediaTransport.close();
 
     this.options.sessionSignaling().closeSignalingSocket();
 
@@ -137,14 +132,9 @@ export class MediaPipelineController {
       setClientState(state, "closed");
       this.options.mediaTransport.stopSubscriberTracks();
       this.options.sessionSignaling().closeSignalingSocket();
-      state.publisherSend.queue.items = [];
+      this.options.publisherSend.clearQueue();
       state.adaptation.video.dropDeltasUntilKeyframe = false;
-      state.transport.publisher.handle?.close().catch(() => undefined);
-      state.transport.publisher.handle = undefined;
-      state.transport.subscriber.handle?.close();
-      state.transport.subscriber.handle = undefined;
-      state.transport.media.connection?.close({ closeCode: 0, reason: "page exit" });
-      state.transport.media.connection = undefined;
+      this.options.mediaTransport.closeOnPageExit();
       this.releaseLocalStream();
     } catch {
       // The browser may already be tearing down page resources.
@@ -182,13 +172,7 @@ export class MediaPipelineController {
     state.audio.avSyncSkewMs = undefined;
     state.audio.avSyncCorrections = 0;
     state.audio.lastAvSyncCorrectionAt = undefined;
-    try {
-      state.codec.audio.decoder?.close();
-    } catch {
-      // Decoder may already be closed.
-    }
-    state.codec.audio.decoder = undefined;
-    state.codec.audio.decoderConfig = undefined;
+    this.options.mediaCodecs.resetAudioReception();
     state.catalog.lastReceivedVideoTrack = undefined;
     this.options.videoRenderer.reset();
   }
@@ -198,14 +182,12 @@ export class MediaPipelineController {
     const config = this.options.config();
     state.publisherSend.pending.objects = 0;
     state.publisherSend.pending.bytes = 0;
-    state.publisherSend.queue.items = [];
-    state.publisherSend.queue.drainActive = false;
+    this.options.publisherSend.clearQueue();
     state.publisherSend.pending.maxObjects = 0;
     state.publisherSend.write.lastMs = undefined;
     state.publisherSend.write.p50Ms = 0;
     state.publisherSend.write.p95Ms = 0;
     state.publisherSend.write.maxMs = 0;
-    state.publisherSend.write.samples = [];
     state.adaptation.congestion.current = "normal";
     state.adaptation.congestion.since = performance.now();
     state.adaptation.congestion.candidateState = undefined;
@@ -236,13 +218,12 @@ export class MediaPipelineController {
     state.telemetry.remote.congestionReason = undefined;
     state.counters.receiveBufferedBytes = 0;
     state.codec.video.waitingForKeyframe = true;
-    state.audio.playheadTime = undefined;
     state.transport.sendPath.datagramPreferredObjects = 0;
     state.transport.sendPath.datagramFallbackObjects = 0;
     state.transport.sendPath.streamSentObjects = 0;
     state.adaptation.video.decodeGapCount = 0;
     state.adaptation.video.decodeMaxGapMs = 0;
-    state.publisherSend.video.lastPaintedFrameAt = undefined;
+    state.video.lastPaintedFrameAt = undefined;
     state.adaptation.congestion.lastSummaryAt = undefined;
     state.adaptation.congestion.candidateState = undefined;
     state.adaptation.congestion.candidateSince = performance.now();

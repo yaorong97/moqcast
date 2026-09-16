@@ -3,6 +3,14 @@ import { VIDEO_HEIGHT, VIDEO_WIDTH } from "./video-profiles";
 import type { PaintLatencySample } from "./test-bridge";
 import type { ClientAppState } from "./client-state";
 
+export type ClientVideoPlaybackState = {
+  lastPaintedFrameAt?: number;
+};
+
+export function createVideoPlaybackState(): ClientVideoPlaybackState {
+  return {};
+}
+
 export type RemoteFrameTiming = {
   captureTimestampUs: number;
   receivedAtMs: number;
@@ -16,7 +24,8 @@ export type RemoteFrameTiming = {
   decoderQueueSizeAtInput: number;
 };
 
-export type VideoRendererState = Pick<ClientAppState, "counters" | "publisherSend" | "codec" | "adaptation" | "telemetry">;
+export type VideoRendererState =
+  Pick<ClientAppState, "video" | "counters" | "publisherSend" | "codec" | "adaptation" | "telemetry">;
 
 export type VideoRendererOptions = {
   maxPaintSamples: number;
@@ -160,14 +169,14 @@ export class VideoRenderer {
     const state = this.options.state();
     const now = performance.now();
     let gapMs: number | undefined;
-    if (state.publisherSend.video.lastPaintedFrameAt !== undefined) {
-      gapMs = now - state.publisherSend.video.lastPaintedFrameAt;
+    if (state.video.lastPaintedFrameAt !== undefined) {
+      gapMs = now - state.video.lastPaintedFrameAt;
       if (gapMs >= state.adaptation.video.continuousPlaybackGapThresholdMs) {
         state.adaptation.video.decodeGapCount += 1;
         state.adaptation.video.decodeMaxGapMs = Math.max(state.adaptation.video.decodeMaxGapMs, gapMs);
       }
     }
-    state.publisherSend.video.lastPaintedFrameAt = now;
+    state.video.lastPaintedFrameAt = now;
 
     const displayWidth = frame.displayWidth || VIDEO_WIDTH;
     const displayHeight = frame.displayHeight || VIDEO_HEIGHT;

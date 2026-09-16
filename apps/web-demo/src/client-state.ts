@@ -18,6 +18,7 @@ import {
   type ClientTrackCatalogState,
 } from "./session-signaling-controller";
 import { createViewState, type ClientViewState } from "./ui-renderer";
+import { createVideoPlaybackState, type ClientVideoPlaybackState } from "./video-renderer";
 
 export type ClientState =
   | "idle"
@@ -32,6 +33,7 @@ export type ClientState =
 export type ClientAppState = {
   session: ClientSessionState;
   capture: ClientCaptureState;
+  video: ClientVideoPlaybackState;
   codec: ClientCodecState;
   audio: ClientAudioPlaybackState;
   transport: ClientTransportState;
@@ -74,6 +76,7 @@ export function createClientAppState(
   return {
     session: createSessionState(),
     capture: createMediaCaptureState(),
+    video: createVideoPlaybackState(),
     codec: createMediaCodecState(),
     audio: createAudioPlaybackState(),
     transport: createMediaTransportState(),
