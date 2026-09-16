@@ -20,7 +20,7 @@ import {
   VIDEO_CODEC,
   type VideoProfile,
 } from "./video-profiles";
-import type { ClientAppState, ClientState } from "./client-state";
+import { setClientState, type ClientAppState, type ClientState } from "./client-state";
 import type { CongestionState } from "./publisher-send-controller";
 import { SignalingChannel } from "./signaling-channel";
 
@@ -130,7 +130,7 @@ export class SessionSignalingController {
         this.resolveSubscriberTrackCatalog = resolve;
       });
     }
-    state.session.clientState = "signaling";
+    setClientState(state, "signaling");
     this.options.render();
     const selectedTrack = role === "subscriber" ? this.selectedTrackEntry() : undefined;
 
@@ -505,6 +505,13 @@ export class SessionSignalingController {
     const state = this.options.state();
     state.catalog.selectedTrack = track?.track ?? "camera/main/video";
     state.catalog.selectedTrackPublisherId = track?.namespace.publisher_id;
+  }
+
+  selectTrack(track: string, publisherId?: string) {
+    const state = this.options.state();
+    state.catalog.selectedTrack = track;
+    state.catalog.selectedTrackPublisherId = publisherId;
+    this.options.log(`已选择观看 Track：${track} (${publisherId ?? "未知发布者"})`);
   }
 
   private sortTracks(tracks: TrackCatalogEntry[]) {

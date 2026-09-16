@@ -53,6 +53,7 @@ type UiRendererOptions = {
   stopMediaPipeline: (releaseDevices: boolean) => Promise<void>;
   releaseLocalStream: () => void;
   updatePublishSource: (source: ConnectionConfig["publishSource"]) => void;
+  selectTrack: (track: string, publisherId?: string) => void;
   clearLogs: () => void;
   exportLogs: () => void;
   log: (message: string) => void;
@@ -426,12 +427,8 @@ export class UiRenderer {
     });
     document.querySelector("#trackSelect")?.addEventListener("change", (event) => {
       const select = event.currentTarget as HTMLSelectElement;
-      const state = this.options.state();
       const option = select.selectedOptions[0];
-      state.catalog.selectedTrack = option?.dataset.track ?? select.value;
-      state.catalog.selectedTrackPublisherId = option?.dataset.publisherId;
-      this.options.log(`已选择观看 Track：${state.catalog.selectedTrack} (${state.catalog.selectedTrackPublisherId ?? "未知发布者"})`);
-      this.render();
+      this.options.selectTrack(option?.dataset.track ?? select.value, option?.dataset.publisherId);
     });
     document.querySelector("#publishSource")?.addEventListener("change", (event) => {
       const select = event.currentTarget as HTMLSelectElement;

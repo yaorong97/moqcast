@@ -58,6 +58,7 @@ import {
   type MoqCastTestSnapshot,
 } from "./test-bridge";
 import { VideoRenderer } from "./video-renderer";
+import { RuntimeScheduler } from "./runtime-scheduler";
 
 const MAX_TEST_PAINT_SAMPLES = 20_000;
 let testPhase = "unlabeled";
@@ -232,6 +233,7 @@ const uiRenderer = new UiRenderer({
     connectionConfig = { ...connectionConfig, publishSource: source };
     localStorage.setItem(CLIENT_CONFIG_STORAGE_KEY, JSON.stringify(connectionConfig));
   },
+  selectTrack: (track, publisherId) => sessionSignaling.selectTrack(track, publisherId),
   clearLogs: () => {
     state.view.logs = [];
     render();
@@ -497,14 +499,21 @@ window.MOQCAST_TEST = installTestBridge<MoqCastTestSnapshot, PaintLatencySample,
 render();
 void mediaTransport.probeSignalingHealth(connectionConfig.signalingBaseUrl);
 void sessionSignaling.fetchRelayStats();
-window.setInterval(() => {
-  void mediaTransport.probeSignalingHealth(connectionConfig.signalingBaseUrl);
-  void sessionSignaling.fetchRelayStats();
-  mediaTransport.updateStats();
-  qoeTelemetry.maybeSendQoeReport();
-  qoeTelemetry.maybeSendPublisherTelemetry();
-  qoeTelemetry.maybeLogCongestionSummary();
-  updateMetrics();
-}, 1000);
-window.addEventListener("pagehide", closeMediaPipelineOnPageExit);
-window.addEventListener("beforeunload", closeMediaPipelineOnPageExit);
+const runtimeScheduler = new RuntimeScheduler({
+  tick: () => {
+    void mediaTransport.probeSignalingHealth(connectionConfig.signalingBaseUrl);
+    void sessionSignaling.fetchRelayStats();
+    mediaTransport.updateStats();
+    qoeTelemetry.maybeSendQoeReport();
+    qoeTelemetry.maybeSendPublisherTelemetry();
+    qoeTelemetry.maybeLogCongestionSummary();
+    updateMetrics();
+  },
+});
+runtimeScheduler.start();
+const stopRuntime = () => {
+  runtimeScheduler.stop();
+  closeMediaPipelineOnPageExit();
+};
+window.addEventListener("pagehide", stopRuntime);
+window.addEventListener("beforeunload", stopRuntime);

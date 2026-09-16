@@ -1,6 +1,6 @@
 import type { ConnectionConfig } from "./client-config";
 import type { VideoProfile } from "./video-profiles";
-import type { ClientAppState } from "./client-state";
+import { setClientState, type ClientAppState } from "./client-state";
 
 export type ClientCaptureState = {
   localStream?: MediaStream;
@@ -32,14 +32,14 @@ export class MediaCaptureController {
   async startPreview() {
     const state = this.options.state();
     const config = this.options.config();
-    state.session.clientState = "signaling";
+    setClientState(state, "signaling");
     this.options.render();
 
     if (state.capture.localStream && state.capture.localStreamSource !== config.publishSource) {
       this.releaseLocalStream();
     }
     if (state.capture.localStream) {
-      state.session.clientState = "idle";
+      setClientState(state, "idle");
       this.options.render();
       return;
     }
@@ -50,7 +50,7 @@ export class MediaCaptureController {
         : await this.captureCameraStream();
     state.capture.localStreamSource = config.publishSource;
 
-    state.session.clientState = "idle";
+    setClientState(state, "idle");
     this.options.log(
       config.publishSource === "screen"
         ? "已获取屏幕画面和麦克风。"

@@ -8,9 +8,7 @@ import {
   type DecodedMoqtObject,
   type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
-import type {
-  ClientAppState,
-} from "./client-state";
+import { setClientState, type ClientAppState } from "./client-state";
 import { MediaWatchdog } from "./media-watchdog";
 
 export type NetworkProbeSnapshot = {
@@ -367,18 +365,18 @@ export class MediaTransportController {
     if (state.transport.subscriber.reconnectTimer !== undefined) {
       return;
     }
-    state.session.clientState = "reconnecting";
+    setClientState(state, "reconnecting");
     this.options.render();
     state.transport.subscriber.reconnectTimer = window.setTimeout(() => {
       state.transport.subscriber.reconnectTimer = undefined;
       if (state.session.role !== "subscriber" || state.session.clientState !== "reconnecting") {
         return;
       }
-      state.session.clientState = "connecting_media";
+      setClientState(state, "connecting_media");
       this.options.render();
       void this.connectSubscriberTransport().then(() => {
         if (state.session.clientState === "connecting_media") {
-          state.session.clientState = "subscribing";
+          setClientState(state, "subscribing");
           this.options.render();
         }
       }).catch((error) => {
@@ -404,7 +402,7 @@ export class MediaTransportController {
       return;
     }
     if (state.session.clientState === "publishing") {
-      state.session.clientState = "closed";
+      setClientState(state, "closed");
       this.options.render();
     }
   }
