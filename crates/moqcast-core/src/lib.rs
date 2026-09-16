@@ -1,7 +1,10 @@
 //! Shared MoqCast domain types.
 
+pub mod protocol;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, Mac};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +18,7 @@ pub const ENCODED_FRAME_OBJECT_FORMAT: &str = "encoded-frame-v3";
 pub const CURRENT_MEDIA_PROTOCOL_CAPABILITY: &str = "moqt";
 
 /// Application media mapping selected during session negotiation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaProtocolVersion {
     Moqt,
@@ -30,8 +33,9 @@ impl MediaProtocolVersion {
 }
 
 pub const CURRENT_MEDIA_PROTOCOL: MediaProtocolVersion = MediaProtocolVersion::Moqt;
+pub const PROTOCOL_SCHEMA_VERSION: u16 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionRole {
     Publisher,
@@ -196,16 +200,16 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct RoomId(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct UserId(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct TrackName(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Namespace {
     pub tenant_id: String,
     pub room_id: RoomId,
@@ -337,7 +341,7 @@ pub enum PayloadKind {
 /// Shared application-level congestion policy. QUIC remains responsible for
 /// transport congestion control; this policy maps its observable symptoms to
 /// media-aware actions that every MoqCast client can apply consistently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MediaCongestionPolicy {
     #[serde(flatten)]
     pub thresholds: CongestionThresholds,
@@ -349,7 +353,7 @@ pub struct MediaCongestionPolicy {
     pub timing: CongestionTiming,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CongestionThresholds {
     pub write_sample_window: u32,
     pub guarded_write_p95_ms: u64,
@@ -371,7 +375,7 @@ pub struct CongestionThresholds {
     pub severe_object_age_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CongestionQueueLimits {
     pub max_pending_objects: usize,
     pub guarded_pending_limit: usize,
@@ -383,7 +387,7 @@ pub struct CongestionQueueLimits {
     pub severe_delta_max_age_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CongestionProfileActions {
     pub guarded_video_profile_downshift_steps: u8,
     pub congested_video_profile_downshift_steps: u8,
@@ -393,7 +397,7 @@ pub struct CongestionProfileActions {
     pub severe_video_bitrate_scale_per_mille: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CongestionTiming {
     pub promote_hold_ms: u64,
     pub recovery_hold_ms: u64,
@@ -454,7 +458,7 @@ impl Default for MediaCongestionPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaCongestionState {
     Normal,
@@ -695,8 +699,9 @@ impl MediaCongestionPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CreateSessionRequest {
+    pub schema_version: u16,
     pub role: SessionRole,
     pub tenant_id: String,
     pub room_id: RoomId,
@@ -707,7 +712,7 @@ pub struct CreateSessionRequest {
     pub capabilities: ClientCapabilities,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ClientCapabilities {
     pub transports: Vec<String>,
     pub moq_draft: String,
@@ -720,7 +725,7 @@ pub struct ClientCapabilities {
     pub tracks: Vec<TrackName>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VideoCodecCapability {
     pub codec: String,
     pub width: u32,
@@ -729,34 +734,36 @@ pub struct VideoCodecCapability {
     pub bitrate_bps: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AudioCodecCapability {
     pub codec: String,
     pub sample_rate: u32,
     pub channels: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CreateSessionResponse {
+    pub schema_version: u16,
     pub session_id: Uuid,
     pub endpoint: String,
     pub namespace: Namespace,
     pub token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_certificate_hash: Option<Vec<u8>>,
-    #[serde(default)]
     pub congestion_policy: MediaCongestionPolicy,
     pub selected: SelectedCapabilities,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SelectedCapabilities {
     pub transport: String,
     pub moq_draft: String,
     pub object_format: String,
     #[serde(default = "default_media_protocol")]
     pub media_protocol: MediaProtocolVersion,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<String>,
     /// The video encoder profiles accepted by the control plane for this
     /// session. Publishers must not exceed these values.

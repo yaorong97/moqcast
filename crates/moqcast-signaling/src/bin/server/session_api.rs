@@ -137,6 +137,9 @@ pub(super) async fn create_session(
 }
 
 pub(super) fn validate_session_request(request: &CreateSessionRequest) -> Result<(), StatusCode> {
+    if request.schema_version != moqcast_core::PROTOCOL_SCHEMA_VERSION {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     validate_identifier(&request.tenant_id)?;
     validate_identifier(&request.room_id.0)?;
     validate_identifier(&request.user_id.0)?;

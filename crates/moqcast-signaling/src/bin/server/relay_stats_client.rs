@@ -1,5 +1,8 @@
 use super::{QoePressure, RoomKey};
-use serde::Deserialize;
+pub(super) use moqcast_core::protocol::{
+    RelayStatsResponse as RelayStatsSnapshot, RelaySubscriberStats as RelaySubscriberStatsSnapshot,
+    RelayTrackStats as RelayTrackStatsSnapshot,
+};
 
 pub(super) const RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO: f64 = 0.10;
 pub(super) const RELAY_DATAGRAM_FAILURE_SEVERE_RATIO: f64 = 0.25;
@@ -10,62 +13,6 @@ pub(super) const RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST: u64 = 30;
 pub(super) struct RelayPressureConfig {
     pub(super) url: String,
     pub(super) client: reqwest::Client,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code)]
-pub(super) struct RelayStatsSnapshot {
-    pub(super) active_publishers: u64,
-    pub(super) active_subscribers: u64,
-    pub(super) ingested_objects: u64,
-    pub(super) ingested_bytes: u64,
-    pub(super) fanout_objects: u64,
-    pub(super) fanout_bytes: u64,
-    pub(super) slow_subscribers: u64,
-    pub(super) slow_subscriber_disconnects: u64,
-    #[serde(default)]
-    pub(super) ingested_datagram_objects: u64,
-    #[serde(default)]
-    pub(super) ingested_datagram_bytes: u64,
-    #[serde(default)]
-    pub(super) fanout_datagram_objects: u64,
-    #[serde(default)]
-    pub(super) fanout_datagram_send_failures: u64,
-    #[serde(default)]
-    pub(super) fanout_stream_objects: u64,
-    pub(super) track_stats: Vec<RelayTrackStatsSnapshot>,
-    pub(super) subscriber_stats: Vec<RelaySubscriberStatsSnapshot>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code)]
-pub(super) struct RelayTrackStatsSnapshot {
-    pub(super) namespace: String,
-    pub(super) track: String,
-    pub(super) ingested_objects: u64,
-    pub(super) ingested_bytes: u64,
-    pub(super) fanout_objects: u64,
-    pub(super) fanout_bytes: u64,
-    pub(super) slow_subscribers: u64,
-    #[serde(default)]
-    pub(super) ingested_datagram_objects: u64,
-    #[serde(default)]
-    pub(super) ingested_datagram_bytes: u64,
-    #[serde(default)]
-    pub(super) fanout_datagram_objects: u64,
-    #[serde(default)]
-    pub(super) fanout_datagram_send_failures: u64,
-    #[serde(default)]
-    pub(super) fanout_stream_objects: u64,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct RelaySubscriberStatsSnapshot {
-    pub(super) namespace: String,
-    pub(super) track: String,
-    pub(super) queued_objects: usize,
-    pub(super) queued_bytes: usize,
-    pub(super) slow_strikes: u32,
 }
 
 pub(super) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
@@ -92,11 +39,11 @@ pub(super) fn relay_track_pressure(
     let queued_objects = subscribers
         .iter()
         .map(|subscriber| subscriber.queued_objects)
-        .sum::<usize>();
+        .sum::<u64>();
     let queued_bytes = subscribers
         .iter()
         .map(|subscriber| subscriber.queued_bytes)
-        .sum::<usize>();
+        .sum::<u64>();
     let slow_strikes = subscribers
         .iter()
         .map(|subscriber| subscriber.slow_strikes)

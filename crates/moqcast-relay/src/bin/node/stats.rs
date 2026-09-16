@@ -5,6 +5,8 @@ use axum::{
     routing::get,
     Json, Router,
 };
+pub(super) use moqcast_core::protocol::RelayTrackStats;
+use moqcast_core::protocol::{RelayReplayGroupStats, RelayStatsResponse, RelaySubscriberStats};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
@@ -36,80 +38,18 @@ pub(super) struct RelayStats {
     pub(super) tracks: HashMap<String, RelayTrackStats>,
 }
 
-#[derive(Default, Clone, serde::Serialize)]
-pub(super) struct RelayTrackStats {
-    pub(super) namespace: String,
-    pub(super) track: String,
-    pub(super) ingested_objects: u64,
-    pub(super) ingested_bytes: u64,
-    pub(super) fanout_objects: u64,
-    pub(super) fanout_bytes: u64,
-    pub(super) queued_fanout_objects: u64,
-    pub(super) subscriber_queue_dropped_delta: u64,
-    pub(super) subscriber_queue_dropped_non_delta: u64,
-    pub(super) slow_subscribers: u64,
-    pub(super) ingested_datagram_objects: u64,
-    pub(super) ingested_datagram_bytes: u64,
-    pub(super) fanout_datagram_objects: u64,
-    pub(super) fanout_datagram_send_failures: u64,
-    pub(super) fanout_stream_objects: u64,
-}
-
-#[derive(serde::Serialize)]
-pub(super) struct RelayStatsResponse {
-    publisher_connections: u64,
-    subscriber_connections: u64,
-    active_publishers: u64,
-    active_subscribers: u64,
-    ingested_objects: u64,
-    ingested_bytes: u64,
-    fanout_objects: u64,
-    fanout_bytes: u64,
-    replay_objects: u64,
-    replay_bytes: u64,
-    dropped_subscribers: u64,
-    queued_fanout_objects: u64,
-    subscriber_queue_dropped_delta: u64,
-    subscriber_queue_dropped_non_delta: u64,
-    slow_subscribers: u64,
-    slow_subscriber_disconnects: u64,
-    ingested_datagram_objects: u64,
-    ingested_datagram_bytes: u64,
-    fanout_datagram_objects: u64,
-    fanout_datagram_send_failures: u64,
-    fanout_stream_objects: u64,
-    replay_groups: Vec<moqcast_relay::ReplayGroupStats>,
-    track_stats: Vec<RelayTrackStats>,
-    subscriber_stats: Vec<SubscriberStatsResponse>,
-}
-
-#[derive(serde::Serialize)]
-struct SubscriberStatsResponse {
-    subscriber_id: u64,
-    namespace: String,
-    track: String,
-    connected_seconds: u64,
-    queued_objects: usize,
-    queued_bytes: usize,
-    slow_strikes: u32,
-    total_queued_objects: u64,
-    dropped_delta: u64,
-    dropped_non_delta: u64,
-    slow_events: u64,
-    closed: bool,
-}
-
 impl RelayStats {
     fn to_response(
         self,
         replay_groups: Vec<moqcast_relay::ReplayGroupStats>,
-        subscriber_stats: Vec<SubscriberStatsResponse>,
+        subscriber_stats: Vec<RelaySubscriberStats>,
     ) -> RelayStatsResponse {
         let mut track_stats = self.tracks.values().cloned().collect::<Vec<_>>();
         track_stats.sort_by(|left, right| {
             (&left.namespace, &left.track).cmp(&(&right.namespace, &right.track))
         });
         RelayStatsResponse {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             publisher_connections: self.publisher_connections,
             subscriber_connections: self.subscriber_connections,
             active_publishers: self.active_publishers,
@@ -131,7 +71,16 @@ impl RelayStats {
             fanout_datagram_objects: self.fanout_datagram_objects,
             fanout_datagram_send_failures: self.fanout_datagram_send_failures,
             fanout_stream_objects: self.fanout_stream_objects,
-            replay_groups,
+            replay_groups: replay_groups
+                .into_iter()
+                .map(|group| RelayReplayGroupStats {
+                    namespace: group.namespace,
+                    track: group.track,
+                    group_id: group.group_id,
+                    objects: group.objects as u64,
+                    payload_bytes: group.payload_bytes as u64,
+                })
+                .collect(),
             track_stats,
             subscriber_stats,
         }
@@ -183,13 +132,13 @@ pub(super) async fn stats_handler(
     let mut subscriber_stats = Vec::with_capacity(subscribers.len());
     for (subscriber_id, subscriber) in subscribers {
         let snapshot = subscriber.queue.snapshot().await;
-        subscriber_stats.push(SubscriberStatsResponse {
+        subscriber_stats.push(RelaySubscriberStats {
             subscriber_id,
             namespace: subscriber.namespace.as_moq_path(),
             track: subscriber.track.0.clone(),
             connected_seconds: subscriber.connected_at.elapsed().as_secs(),
-            queued_objects: snapshot.queued_objects,
-            queued_bytes: snapshot.queued_bytes,
+            queued_objects: snapshot.queued_objects as u64,
+            queued_bytes: snapshot.queued_bytes as u64,
             slow_strikes: snapshot.slow_strikes,
             total_queued_objects: snapshot.total_queued_objects,
             dropped_delta: snapshot.dropped_delta,

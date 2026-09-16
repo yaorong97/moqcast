@@ -64,13 +64,18 @@ use session_api::{create_session, delete_session, load_media_certificate_hash};
 use session_registry::{SessionRecord, SessionRegistry};
 use state::AppState;
 use ws_events::{
-    AdaptationRequest, ConnectionInfo, PublisherTelemetryReport, RoomSnapshot, SessionClosedEvent,
-    SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackCatalogEntry,
-    TrackUnpublishedEvent, WsQuery,
+    AdaptationRequest, ClientSignalingMessage, ConnectionInfo, PublisherTelemetryReport,
+    RoomSnapshot, ServerSignalingEvent, ServerSignalingMessage, SessionClosed,
+    SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackCatalogEntry, TrackEvent,
+    WsQuery,
 };
 
 #[cfg(test)]
 use auth::{trusted_identity_header, TrustedIdentity};
+#[cfg(test)]
+use moqcast_core::protocol::{
+    AudioQoe, ProtocolNamespace as NamespaceValue, RelayPressure, ReportContext, VideoQoe,
+};
 #[cfg(test)]
 use moqcast_core::{
     CreateSessionRequest, MediaTokenClaims, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
@@ -83,8 +88,6 @@ use room_registry::RegistrySnapshot;
 use session_api::{validate_session_request, MAX_VIDEO_WIDTH};
 #[cfg(test)]
 use std::{fs, path::PathBuf};
-#[cfg(test)]
-use ws_events::{AudioQoe, NamespaceValue, RelayPressure, ReportContext, VideoQoe};
 
 const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
 const QOE_ADAPTATION_MIN_INTERVAL: Duration = Duration::from_secs(6);
@@ -309,20 +312,18 @@ async fn poll_relay_pressure(state: AppState) {
             let _ = state.events.send(SignalingEnvelope {
                 room: suggestion.room.clone(),
                 target_publisher_id: Some(suggestion.publisher_id.clone()),
-                text: AdaptationRequest {
-                    event_type: "publisher.adaptation.request",
+                text: adaptation_json(AdaptationRequest {
                     publisher_id: suggestion.publisher_id,
                     track: suggestion.track,
-                    target_state: suggestion.target_state,
-                    source: suggestion.source,
-                    reason: suggestion.reason,
-                    sample_count: suggestion.sample_count,
-                    bad_sample_count: suggestion.bad_sample_count,
-                    severe_sample_count: suggestion.severe_sample_count,
+                    target_state: congestion_state(suggestion.target_state),
+                    source: suggestion.source.to_string(),
+                    reason: suggestion.reason.to_string(),
+                    sample_count: suggestion.sample_count as u64,
+                    bad_sample_count: suggestion.bad_sample_count as u64,
+                    severe_sample_count: suggestion.severe_sample_count as u64,
                     max_score: suggestion.max_score,
                     avg_score: suggestion.avg_score,
-                }
-                .to_json(),
+                }),
             });
         }
     }
@@ -353,6 +354,9 @@ fn build_admin_overview(rooms: &RoomRegistry, relay: Option<&RelayStatsSnapshot>
     });
     let relay_available = relay.is_some();
     let relay = relay.cloned().unwrap_or_else(|| RelayStatsSnapshot {
+        schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+        publisher_connections: 0,
+        subscriber_connections: 0,
         active_publishers: 0,
         active_subscribers: 0,
         ingested_objects: 0,
@@ -361,11 +365,18 @@ fn build_admin_overview(rooms: &RoomRegistry, relay: Option<&RelayStatsSnapshot>
         fanout_bytes: 0,
         slow_subscribers: 0,
         slow_subscriber_disconnects: 0,
+        replay_objects: 0,
+        replay_bytes: 0,
+        dropped_subscribers: 0,
+        queued_fanout_objects: 0,
+        subscriber_queue_dropped_delta: 0,
+        subscriber_queue_dropped_non_delta: 0,
         ingested_datagram_objects: 0,
         ingested_datagram_bytes: 0,
         fanout_datagram_objects: 0,
         fanout_datagram_send_failures: 0,
         fanout_stream_objects: 0,
+        replay_groups: Vec::new(),
         track_stats: Vec::new(),
         subscriber_stats: Vec::new(),
     });
@@ -437,10 +448,12 @@ fn admin_stream_overview(
         queued_objects: subscribers
             .iter()
             .map(|subscriber| subscriber.queued_objects)
+            .map(|value| value as usize)
             .sum(),
         queued_bytes: subscribers
             .iter()
             .map(|subscriber| subscriber.queued_bytes)
+            .map(|value| value as usize)
             .sum(),
         slow_viewers: subscribers
             .iter()
@@ -719,7 +732,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                             let _ = events.send(SignalingEnvelope {
                                 room: connection.room.clone(),
                                 target_publisher_id: Some(adaptation.publisher_id.clone()),
-                                text: adaptation.to_json(),
+                                text: adaptation_json(adaptation),
                             });
                         }
                     }
@@ -774,11 +787,7 @@ fn room_snapshot_for(rooms: &Mutex<RoomRegistry>, room: &RoomKey) -> String {
         .ok()
         .and_then(|registry| registry.snapshot(room))
         .unwrap_or_default();
-    serde_json::to_string(&RoomSnapshot {
-        event_type: "room.snapshot",
-        tracks,
-    })
-    .unwrap_or_else(|_| r#"{"type":"room.snapshot","tracks":[]}"#.to_string())
+    server_event_json(ServerSignalingEvent::RoomSnapshot(RoomSnapshot { tracks }))
 }
 
 fn finalize_socket(state: &AppState, connection: &ConnectionInfo) {
@@ -801,35 +810,27 @@ fn finalize_socket(state: &AppState, connection: &ConnectionInfo) {
     }
 
     for track in removed_tracks {
-        let text = serde_json::to_string(&TrackUnpublishedEvent {
-            event_type: "track.unpublished",
-            track,
+        let text = server_event_json(ServerSignalingEvent::TrackUnpublished(TrackEvent { track }));
+        let _ = state.events.send(SignalingEnvelope {
+            room: connection.room.clone(),
+            target_publisher_id: None,
+            text,
         });
-        if let Ok(text) = text {
-            let _ = state.events.send(SignalingEnvelope {
-                room: connection.room.clone(),
-                target_publisher_id: None,
-                text,
-            });
-        }
     }
 
     if let Some(session_id) = removed_session
         .as_ref()
         .map(|record| record.session_id.to_string())
     {
-        let text = serde_json::to_string(&SessionClosedEvent {
-            event_type: "session.closed",
+        let text = server_event_json(ServerSignalingEvent::SessionClosed(SessionClosed {
             session_id,
-            role: "publisher".to_string(),
+            role: SessionRole::Publisher,
+        }));
+        let _ = state.events.send(SignalingEnvelope {
+            room: connection.room.clone(),
+            target_publisher_id: None,
+            text,
         });
-        if let Ok(text) = text {
-            let _ = state.events.send(SignalingEnvelope {
-                room: connection.room.clone(),
-                target_publisher_id: None,
-                text,
-            });
-        }
     }
 }
 
@@ -866,7 +867,7 @@ fn observe_room_event(
     connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> bool {
-    let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
+    let Some(event) = parse_client_event(text) else {
         return false;
     };
     if connection.role.as_deref() != Some("publisher") {
@@ -879,14 +880,14 @@ fn observe_room_event(
         return false;
     };
     match event {
-        SignalingClientEvent::TrackPublished { track } => {
+        SignalingClientEvent::TrackPublished(TrackEvent { track }) => {
             if !track_matches_publisher(&track, &connection.room, publisher_id) {
                 return false;
             }
             registry.publish_track(&connection.room, track);
             true
         }
-        SignalingClientEvent::TrackUnpublished { track } => {
+        SignalingClientEvent::TrackUnpublished(TrackEvent { track }) => {
             if !track_matches_publisher(&track, &connection.room, publisher_id) {
                 return false;
             }
@@ -908,14 +909,15 @@ fn target_publisher_for_event(
     connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> Option<String> {
-    let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
+    let Some(event) = parse_client_event(text) else {
         return None;
     };
     match event {
-        SignalingClientEvent::VideoKeyframeRequest {
+        SignalingClientEvent::VideoKeyframeRequest(ws_events::VideoKeyframeRequest {
             track,
             publisher_id,
-        } if connection.role.as_deref() == Some("subscriber") => {
+            ..
+        }) if connection.role.as_deref() == Some("subscriber") => {
             let expected_publisher_id = connection.publisher_id.as_deref()?;
             let requested_publisher_id =
                 publisher_id.or_else(|| publisher_for_track(rooms, &connection.room, &track));
@@ -943,7 +945,7 @@ fn adaptation_request_for(
     rooms: &Mutex<RoomRegistry>,
     qoe_controller: &Mutex<QoeController>,
 ) -> Option<AdaptationRequest> {
-    let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
+    let Some(event) = parse_client_event(text) else {
         return None;
     };
     if connection.role.as_deref() != Some("subscriber") {
@@ -987,15 +989,14 @@ fn adaptation_request_for(
         "publisher adaptation requested"
     );
     Some(AdaptationRequest {
-        event_type: "publisher.adaptation.request",
         publisher_id: suggestion.publisher_id,
         track: suggestion.track,
-        target_state: suggestion.target_state,
-        source: suggestion.source,
-        reason: suggestion.reason,
-        sample_count: suggestion.sample_count,
-        bad_sample_count: suggestion.bad_sample_count,
-        severe_sample_count: suggestion.severe_sample_count,
+        target_state: congestion_state(suggestion.target_state),
+        source: suggestion.source.to_string(),
+        reason: suggestion.reason.to_string(),
+        sample_count: suggestion.sample_count as u64,
+        bad_sample_count: suggestion.bad_sample_count as u64,
+        severe_sample_count: suggestion.severe_sample_count as u64,
         max_score: suggestion.max_score,
         avg_score: suggestion.avg_score,
     })
@@ -1006,7 +1007,7 @@ fn subscriber_qoe_for_event(
     connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> Option<SubscriberQoeReport> {
-    let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
+    let Some(event) = parse_client_event(text) else {
         return None;
     };
     if connection.role.as_deref() != Some("subscriber") {
@@ -1038,7 +1039,7 @@ fn publisher_telemetry_for_event(
     connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> Option<PublisherTelemetryReport> {
-    let Ok(event) = serde_json::from_str::<SignalingClientEvent>(text) else {
+    let Some(event) = parse_client_event(text) else {
         return None;
     };
     if connection.role.as_deref() != Some("publisher") {
@@ -1081,12 +1082,26 @@ impl SignalingEnvelope {
     }
 }
 
-impl AdaptationRequest {
-    fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            r#"{"type":"publisher.adaptation.request","publisher_id":"","track":"","target_state":"congested","source":"control","reason":"serialization_error","sample_count":0,"bad_sample_count":0,"severe_sample_count":0,"max_score":0,"avg_score":0}"#
-                .to_string()
-        })
+fn parse_client_event(text: &str) -> Option<SignalingClientEvent> {
+    let message = serde_json::from_str::<ClientSignalingMessage>(text).ok()?;
+    (message.schema_version == moqcast_core::PROTOCOL_SCHEMA_VERSION).then_some(message.event)
+}
+
+fn server_event_json(event: ServerSignalingEvent) -> String {
+    serde_json::to_string(&ServerSignalingMessage::new(event))
+        .expect("server signaling event must serialize")
+}
+
+fn adaptation_json(adaptation: AdaptationRequest) -> String {
+    server_event_json(ServerSignalingEvent::PublisherAdaptationRequest(adaptation))
+}
+
+fn congestion_state(value: &str) -> moqcast_core::MediaCongestionState {
+    match value {
+        "severe" => moqcast_core::MediaCongestionState::Severe,
+        "congested" => moqcast_core::MediaCongestionState::Congested,
+        "guarded" => moqcast_core::MediaCongestionState::Guarded,
+        _ => moqcast_core::MediaCongestionState::Normal,
     }
 }
 
@@ -1557,14 +1572,17 @@ mod tests {
     #[test]
     fn subscriber_qoe_report_accepts_legacy_optional_fields_and_unknown_extensions() {
         let event = serde_json::json!({
+            "schema_version": 1,
             "type": "subscriber.qoe.report",
-            "track": "camera/main/video",
-            "receive_kbps": 1_250.5,
-            "decode_fps": 30.0,
-            "paint_fps": 29.5,
-            "decode_errors": 0,
-            "waiting_for_keyframe": false,
-            "future_qoe_metric": 42,
+            "payload": {
+                "track": "camera/main/video",
+                "receive_kbps": 1_250.5,
+                "decode_fps": 30.0,
+                "paint_fps": 29.5,
+                "decode_errors": 0,
+                "waiting_for_keyframe": false,
+                "future_qoe_metric": 42,
+            }
         });
 
         let parsed = serde_json::from_value::<SignalingClientEvent>(event)
@@ -1584,32 +1602,41 @@ mod tests {
     #[test]
     fn publisher_telemetry_accepts_legacy_optional_fields_and_unknown_extensions() {
         let event = serde_json::json!({
+            "schema_version": 1,
             "type": "publisher.telemetry.report",
-            "track": "camera/main/video",
-            "video_delta_transport_mode": "reliable_stream",
-            "congestion_state": "normal",
-            "video_profile": "720p30",
-            "send_kbps": 1_500.0,
-            "pending_objects": 1,
-            "pending_bytes": 1_024,
-            "max_pending_objects": 8,
-            "write_p50_ms": 2.0,
-            "write_p95_ms": 5.0,
-            "max_write_ms": 8.0,
-            "max_object_age_ms": 12.0,
-            "dropped_objects": 0,
-            "dropped_video_delta_objects": 0,
-            "drop_reason_writer_missing": 0,
-            "drop_reason_pending_limit": 0,
-            "drop_reason_object_age": 0,
-            "drop_reason_writer_slow": 0,
-            "datagram_preferred_objects": 0,
-            "datagram_fallback_objects": 0,
-            "stream_sent_objects": 120,
-            "qoe_reports_sent": 4,
-            "qoe_reports_received": 3,
-            "qoe_adaptation_requests_received": 1,
-            "future_transport_metric": 42,
+            "payload": {
+                "track": "camera/main/video",
+                "video_delta_transport_mode": "reliable_stream",
+                "congestion_state": "normal",
+                "video_profile": "720p30",
+                "send_kbps": 1_500.0,
+                "pending_objects": 1,
+                "pending_bytes": 1_024,
+                "max_pending_objects": 8,
+                "write_p50_ms": 2.0,
+                "write_p95_ms": 5.0,
+                "max_write_ms": 8.0,
+                "max_object_age_ms": 12.0,
+                "dropped_objects": 0,
+                "dropped_video_delta_objects": 0,
+                "decoder_queue_drops": 0,
+                "keyframe_requests_sent": 0,
+                "drop_reason_writer_missing": 0,
+                "drop_reason_pending_limit": 0,
+                "drop_reason_object_age": 0,
+                "drop_reason_writer_slow": 0,
+                "drop_reason_severe_congestion": 0,
+                "drop_reason_dependency": 0,
+                "drop_reason_encoder_queue": 0,
+                "drop_reason_decoder_queue": 0,
+                "datagram_preferred_objects": 0,
+                "datagram_fallback_objects": 0,
+                "stream_sent_objects": 120,
+                "qoe_reports_sent": 4,
+                "qoe_reports_received": 3,
+                "qoe_adaptation_requests_received": 1,
+                "future_transport_metric": 42,
+            }
         });
 
         let parsed = serde_json::from_value::<SignalingClientEvent>(event)
@@ -1647,8 +1674,10 @@ mod tests {
                 paint_fps: 30.0,
                 latency_ms: Some(120),
                 receive_latency_ms: None,
+                receive_to_decode_ms: None,
                 decode_latency_ms: None,
                 paint_latency_ms: None,
+                decode_to_paint_ms: None,
                 video_decode_gap_count: None,
                 video_decode_max_gap_ms: None,
                 decode_errors: 0,
@@ -1712,6 +1741,9 @@ mod tests {
             fanout_datagram_objects: 0,
             fanout_datagram_send_failures: 0,
             fanout_stream_objects: 0,
+            queued_fanout_objects: 0,
+            subscriber_queue_dropped_delta: 0,
+            subscriber_queue_dropped_non_delta: 0,
         }
     }
 
@@ -1945,6 +1977,7 @@ mod tests {
             queued_objects: 4,
             queued_bytes: 4096,
             slow_strikes: 0,
+            ..Default::default()
         };
         assert_eq!(
             relay_track_pressure(&track, &[&normal_subscriber]),
@@ -2240,6 +2273,7 @@ mod tests {
     #[test]
     fn trusted_identity_overrides_client_supplied_session_identity() {
         let mut request = CreateSessionRequest {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             role: SessionRole::Subscriber,
             tenant_id: "attacker-tenant".to_string(),
             room_id: moqcast_core::RoomId("attacker-room".to_string()),
@@ -2290,6 +2324,7 @@ mod tests {
 
     fn valid_session_request() -> CreateSessionRequest {
         CreateSessionRequest {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             role: SessionRole::Publisher,
             tenant_id: "demo".to_string(),
             room_id: moqcast_core::RoomId("live_123".to_string()),
@@ -2428,6 +2463,15 @@ mod tests {
         let mut rooms = RoomRegistry::default();
         rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
         let relay = RelayStatsSnapshot {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            publisher_connections: 0,
+            subscriber_connections: 0,
+            replay_objects: 0,
+            replay_bytes: 0,
+            dropped_subscribers: 0,
+            queued_fanout_objects: 0,
+            subscriber_queue_dropped_delta: 0,
+            subscriber_queue_dropped_non_delta: 0,
             active_publishers: 1,
             active_subscribers: 2,
             ingested_objects: 100,
@@ -2441,6 +2485,7 @@ mod tests {
             fanout_datagram_objects: 0,
             fanout_datagram_send_failures: 0,
             fanout_stream_objects: 0,
+            replay_groups: Vec::new(),
             track_stats: vec![RelayTrackStatsSnapshot {
                 namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
                 track: "camera/main/video".to_string(),
@@ -2454,6 +2499,9 @@ mod tests {
                 fanout_datagram_objects: 0,
                 fanout_datagram_send_failures: 0,
                 fanout_stream_objects: 0,
+                queued_fanout_objects: 0,
+                subscriber_queue_dropped_delta: 0,
+                subscriber_queue_dropped_non_delta: 0,
             }],
             subscriber_stats: vec![
                 RelaySubscriberStatsSnapshot {
@@ -2462,6 +2510,7 @@ mod tests {
                     queued_objects: 3,
                     queued_bytes: 300,
                     slow_strikes: 1,
+                    ..Default::default()
                 },
                 RelaySubscriberStatsSnapshot {
                     namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
@@ -2469,6 +2518,7 @@ mod tests {
                     queued_objects: 2,
                     queued_bytes: 200,
                     slow_strikes: 0,
+                    ..Default::default()
                 },
             ],
         };
@@ -2491,6 +2541,15 @@ mod tests {
         rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
         rooms.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
         let relay = RelayStatsSnapshot {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            publisher_connections: 0,
+            subscriber_connections: 0,
+            replay_objects: 0,
+            replay_bytes: 0,
+            dropped_subscribers: 0,
+            queued_fanout_objects: 0,
+            subscriber_queue_dropped_delta: 0,
+            subscriber_queue_dropped_non_delta: 0,
             active_publishers: 2,
             active_subscribers: 0,
             ingested_objects: 0,
@@ -2504,6 +2563,7 @@ mod tests {
             fanout_datagram_objects: 0,
             fanout_datagram_send_failures: 0,
             fanout_stream_objects: 0,
+            replay_groups: Vec::new(),
             track_stats: vec![
                 RelayTrackStatsSnapshot {
                     namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
@@ -2518,6 +2578,9 @@ mod tests {
                     fanout_datagram_objects: 30,
                     fanout_datagram_send_failures: 0,
                     fanout_stream_objects: 0,
+                    queued_fanout_objects: 0,
+                    subscriber_queue_dropped_delta: 0,
+                    subscriber_queue_dropped_non_delta: 0,
                 },
                 RelayTrackStatsSnapshot {
                     namespace: "tenant/demo/room/live_123/publisher/publisher-2".to_string(),
@@ -2532,6 +2595,9 @@ mod tests {
                     fanout_datagram_objects: 0,
                     fanout_datagram_send_failures: 4,
                     fanout_stream_objects: 0,
+                    queued_fanout_objects: 0,
+                    subscriber_queue_dropped_delta: 0,
+                    subscriber_queue_dropped_non_delta: 0,
                 },
             ],
             subscriber_stats: Vec::new(),

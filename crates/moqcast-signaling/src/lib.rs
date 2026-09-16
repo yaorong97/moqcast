@@ -4,7 +4,7 @@ use moqcast_core::{
     dev_media_token, sign_media_token, CreateSessionRequest, CreateSessionResponse,
     MediaCongestionPolicy, MediaProtocolVersion, MediaTokenClaims, MediaTokenError, Namespace,
     SelectedCapabilities, VideoCodecCapability, CURRENT_MEDIA_PROTOCOL,
-    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION, PROTOCOL_SCHEMA_VERSION,
 };
 use rustls_pemfile::Item;
 use sha2::{Digest, Sha256};
@@ -65,6 +65,7 @@ impl SessionService {
             .collect::<Vec<_>>();
 
         CreateSessionResponse {
+            schema_version: PROTOCOL_SCHEMA_VERSION,
             session_id,
             endpoint: self.media_endpoint.clone(),
             namespace,
@@ -243,6 +244,7 @@ mod tests {
             },
         };
         let response = service.create_session(CreateSessionRequest {
+            schema_version: PROTOCOL_SCHEMA_VERSION,
             role: SessionRole::Publisher,
             tenant_id: "demo".to_string(),
             room_id: RoomId("live_123".to_string()),

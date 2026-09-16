@@ -74,6 +74,7 @@ pub struct SessionRequest {
 impl SessionRequest {
     pub fn into_wire(self) -> CreateSessionRequest {
         CreateSessionRequest {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             role: self.role,
             tenant_id: self.tenant_id,
             room_id: RoomId(self.room_id),
@@ -1928,6 +1929,7 @@ mod tests {
     #[test]
     fn moqt_selection_is_accepted_before_connecting() {
         let session = CreateSessionResponse {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             session_id: "00000000-0000-0000-0000-000000000000"
                 .parse()
                 .expect("valid UUID"),

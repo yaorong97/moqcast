@@ -1428,6 +1428,7 @@ mod tests {
         assert_eq!(
             encoded,
             serde_json::json!({
+                "schema_version": 1,
                 "publisher_connections": 1,
                 "subscriber_connections": 2,
                 "active_publishers": 3,
