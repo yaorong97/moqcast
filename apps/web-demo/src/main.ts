@@ -1,6 +1,5 @@
 import "./styles.css";
 import {
-  DEFAULT_CONGESTION_POLICY,
   type EncodedObjectHeader,
   type CongestionPolicy,
   type ObjectPriority,
@@ -57,7 +56,7 @@ let testPhase = "unlabeled";
 const KEYFRAME_INTERVAL_MS = 1000;
 const KEYFRAME_REQUEST_HOLD_MS = 1000;
 function congestionPolicy(): CongestionPolicy {
-  return state.session.response?.congestion_policy ?? DEFAULT_CONGESTION_POLICY;
+  return state.session.response?.congestion_policy ?? (() => { throw new Error("session 缺少拥塞策略"); })();
 }
 
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 800;

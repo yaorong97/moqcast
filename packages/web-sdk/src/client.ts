@@ -15,7 +15,22 @@ import {
   type DecodedMoqtObject,
   type EncodedObjectHeader,
 } from "./moqt";
-import { MOQ_FETCH_HEADER, MOQ_PUBLISH, MOQ_PUBLISH_DONE, MOQ_REQUEST_ERROR, MOQ_REQUEST_OK, MOQ_SUBSCRIBE } from "./media-protocol";
+import {
+  MOQ_FETCH_HEADER,
+  MOQ_PUBLISH,
+  MOQ_PUBLISH_DONE,
+  MOQ_REQUEST_ERROR,
+  MOQ_REQUEST_OK,
+  MOQ_SUBSCRIBE,
+} from "./media-protocol";
+import {
+  GENERATED_CONGESTION_POLICY,
+  PROTOCOL_SCHEMA_VERSION,
+} from "./generated/defaults";
+import {
+  validateCreateSessionResponse,
+  validateServerSignalingMessage,
+} from "./generated/validators.js";
 
 export type PublishSource = "camera" | "screen";
 
@@ -28,12 +43,13 @@ export type Namespace = {
 };
 
 export type SessionResponse = {
+  schema_version: number;
   session_id: string;
   endpoint: string;
   namespace: Namespace;
   token: string;
   media_certificate_hash?: number[];
-  congestion_policy?: {
+  congestion_policy: {
     write_sample_window: number;
     max_pending_objects: number;
     guarded_write_p95_ms: number;
@@ -89,49 +105,13 @@ export type SessionResponse = {
   };
 };
 
-export type CongestionPolicy = NonNullable<SessionResponse["congestion_policy"]>;
+export type CongestionPolicy = NonNullable<
+  SessionResponse["congestion_policy"]
+>;
 
-// Compatibility fallback for older signaling servers. Current sessions receive
-// this contract from moqcast-core through POST /v1/session.
-export const DEFAULT_CONGESTION_POLICY: CongestionPolicy = {
-  write_sample_window: 64,
-  max_pending_objects: 8,
-  guarded_write_p95_ms: 60,
-  congested_write_p95_ms: 120,
-  severe_write_p95_ms: 250,
-  guarded_rtt_ms: 250,
-  congested_rtt_ms: 500,
-  severe_rtt_ms: 1000,
-  guarded_loss_per_mille: 10,
-  congested_loss_per_mille: 30,
-  severe_loss_per_mille: 100,
-  severe_pto_count: 3,
-  send_rate_safety_margin_per_mille: 800,
-  guarded_pending_objects: 4,
-  congested_pending_objects: 6,
-  severe_pending_objects: 8,
-  guarded_pending_limit: 6,
-  congested_pending_limit: 4,
-  severe_pending_limit: 1,
-  guarded_object_age_ms: 300,
-  congested_object_age_ms: 600,
-  severe_object_age_ms: 1000,
-  normal_delta_max_age_ms: 250,
-  guarded_delta_max_age_ms: 180,
-  congested_delta_max_age_ms: 120,
-  severe_delta_max_age_ms: 80,
-  guarded_video_profile_downshift_steps: 1,
-  congested_video_profile_downshift_steps: 2,
-  severe_video_profile_downshift_steps: 3,
-  guarded_video_bitrate_scale_per_mille: 800,
-  congested_video_bitrate_scale_per_mille: 600,
-  severe_video_bitrate_scale_per_mille: 400,
-  promote_hold_ms: 500,
-  recovery_hold_ms: 15_000,
-  profile_min_switch_interval_ms: 1_000,
-  profile_downgrade_hold_ms: 500,
-  profile_upgrade_hold_ms: 45_000,
-};
+// Generated from the Rust default; kept as a client-facing named export.
+export const DEFAULT_CONGESTION_POLICY: CongestionPolicy =
+  GENERATED_CONGESTION_POLICY;
 
 export type TrackCatalogEntry = {
   namespace: Namespace;
@@ -328,11 +308,7 @@ export type BrowserClientConfig = {
 };
 
 export type BrowserClientErrorCode =
-  | "configuration"
-  | "network"
-  | "http"
-  | "protocol"
-  | "closed";
+  "configuration" | "network" | "http" | "protocol" | "closed";
 
 /** Stable error surface for embedders; callers do not need to parse strings. */
 export class MoqCastClientError extends Error {
@@ -372,7 +348,10 @@ export function signalingWebSocketUrl(baseUrl: string) {
   return url.toString();
 }
 
-export function signalingWebSocketSessionUrl(baseUrl: string, session?: Pick<SessionResponse, "session_id" | "token">) {
+export function signalingWebSocketSessionUrl(
+  baseUrl: string,
+  session?: Pick<SessionResponse, "session_id" | "token">,
+) {
   const url = new URL(baseUrl);
   if (session?.session_id) {
     url.searchParams.set("session_id", session.session_id);
@@ -387,7 +366,10 @@ export function isPublishSource(value: unknown): value is PublishSource {
   return value === "camera" || value === "screen";
 }
 
-export function signalingFetchFailureHint(url: string, pageLocation: Location = window.location) {
+export function signalingFetchFailureHint(
+  url: string,
+  pageLocation: Location = window.location,
+) {
   const target = new URL(url, pageLocation.href);
   const hints = [`当前页面 Origin=${pageLocation.origin}`];
   if (pageLocation.protocol === "https:" && target.protocol === "http:") {
@@ -397,7 +379,11 @@ export function signalingFetchFailureHint(url: string, pageLocation: Location = 
   return hints.join("；");
 }
 
-export async function fetchSignaling(url: string, init: RequestInit, label: string) {
+export async function fetchSignaling(
+  url: string,
+  init: RequestInit,
+  label: string,
+) {
   try {
     return await fetch(url, init);
   } catch (error) {
@@ -409,7 +395,10 @@ export async function fetchSignaling(url: string, init: RequestInit, label: stri
   }
 }
 
-export type SignalingEventHandler = (event: SignalingEvent, raw: string) => void;
+export type SignalingEventHandler = (
+  event: SignalingEvent,
+  raw: string,
+) => void;
 
 /** A small, lifecycle-aware WebSocket wrapper suitable for UI components. */
 export class BrowserSignalingConnection {
@@ -420,7 +409,10 @@ export class BrowserSignalingConnection {
 
   readonly ready: Promise<void>;
 
-  constructor(readonly socket: WebSocket, readonly session: SessionResponse) {
+  constructor(
+    readonly socket: WebSocket,
+    readonly session: SessionResponse,
+  ) {
     this.ready = new Promise<void>((resolve, reject) => {
       socket.addEventListener("open", () => {
         this.settled = true;
@@ -440,11 +432,24 @@ export class BrowserSignalingConnection {
       socket.addEventListener("message", (event) => {
         if (typeof event.data !== "string") return;
         try {
-          const parsed = JSON.parse(event.data) as SignalingEvent;
-          if (!parsed || typeof parsed.type !== "string") {
+          const raw = JSON.parse(event.data) as unknown;
+          if (!validateServerSignalingMessage(raw)) {
             throw new Error("missing event type");
           }
-          for (const handler of this.eventHandlers) handler(parsed, event.data);
+          const message = raw as {
+            schema_version: number;
+            type: string;
+            payload: Record<string, unknown>;
+          };
+          const payload =
+            message.payload && typeof message.payload === "object"
+              ? message.payload
+              : {};
+          for (const handler of this.eventHandlers)
+            handler(
+              { type: message.type, ...payload } as SignalingEvent,
+              event.data,
+            );
         } catch (error) {
           for (const handler of this.errorHandlers) {
             handler(
@@ -491,7 +496,18 @@ export class BrowserSignalingConnection {
     if (this.socket.readyState !== WebSocket.OPEN) {
       throw new MoqCastClientError("closed", "信令 WebSocket 尚未连接");
     }
-    this.socket.send(JSON.stringify(event));
+    const record =
+      event && typeof event === "object"
+        ? (event as Record<string, unknown>)
+        : {};
+    const { type, ...payload } = record;
+    this.socket.send(
+      JSON.stringify({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type,
+        payload,
+      }),
+    );
   }
 
   close(code?: number, reason?: string) {
@@ -530,16 +546,29 @@ export type BrowserSubscriberOptions = {
 
 export type BrowserSubscriberState = "idle" | "subscribed" | "closed";
 
-async function mediaDeadline<T>(operation: Promise<T>, cancel: () => void, timeoutMs = 5000): Promise<T> {
+async function mediaDeadline<T>(
+  operation: Promise<T>,
+  cancel: () => void,
+  timeoutMs = 5000,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([operation, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new MoqCastClientError("network", "media request timed out"));
-        try { cancel(); } catch { /* Cleanup must not prevent timeout rejection. */ }
-      }, timeoutMs);
-    })]);
-  } finally { if (timer !== undefined) clearTimeout(timer); }
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new MoqCastClientError("network", "media request timed out"));
+          try {
+            cancel();
+          } catch {
+            /* Cleanup must not prevent timeout rejection. */
+          }
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function nextRequestId(value: number) {
@@ -552,16 +581,27 @@ function nextRequestId(value: number) {
 /** MOQT publisher API: track announcement, object transport and graceful finish. */
 export class BrowserPublisher {
   private readonly aliases = new Map<string, number>();
-  private readonly publishRequests = new Map<string, WritableStreamDefaultWriter<Uint8Array>>();
-  private readonly subgroupWriters = new Map<string, WritableStreamDefaultWriter<Uint8Array>>();
-  private readonly retiringSubgroupWriters = new Set<WritableStreamDefaultWriter<Uint8Array>>();
+  private readonly publishRequests = new Map<
+    string,
+    WritableStreamDefaultWriter<Uint8Array>
+  >();
+  private readonly subgroupWriters = new Map<
+    string,
+    WritableStreamDefaultWriter<Uint8Array>
+  >();
+  private readonly retiringSubgroupWriters = new Set<
+    WritableStreamDefaultWriter<Uint8Array>
+  >();
   private readonly subgroupTracks = new Set<string>();
   private datagramWriter?: WritableStreamDefaultWriter<Uint8Array>;
   private pendingDatagrams = 0;
   private requestId = 0;
   private closed = false;
 
-  constructor(readonly connection: BrowserMediaConnection, readonly options: BrowserPublisherOptions = {}) {}
+  constructor(
+    readonly connection: BrowserMediaConnection,
+    readonly options: BrowserPublisherOptions = {},
+  ) {}
 
   get publishedTracks() {
     return [...this.aliases.keys()];
@@ -574,13 +614,24 @@ export class BrowserPublisher {
     const alias = this.aliases.size;
     const request = await this.connection.transport.createBidirectionalStream();
     const writer = request.writable.getWriter();
-    await writer.write(encodeRequest(MOQ_PUBLISH, nextRequestId(this.requestId), this.connection.session.namespace, track, alias));
+    await writer.write(
+      encodeRequest(
+        MOQ_PUBLISH,
+        nextRequestId(this.requestId),
+        this.connection.session.namespace,
+        track,
+        alias,
+      ),
+    );
     this.requestId += 2;
     const response = await readMoqtControlMessage(request.readable);
-    if (response[0] === undefined) throw new MoqCastClientError("protocol", "MOQT PUBLISH 响应为空");
+    if (response[0] === undefined)
+      throw new MoqCastClientError("protocol", "MOQT PUBLISH 响应为空");
     const responseType = readVarint(response, 0).value;
-    if (responseType === BigInt(MOQ_REQUEST_ERROR)) throw new MoqCastClientError("protocol", "MOQT PUBLISH 被 Relay 拒绝");
-    if (responseType !== BigInt(MOQ_REQUEST_OK)) throw new MoqCastClientError("protocol", "Relay 未返回 MOQT PUBLISH_OK");
+    if (responseType === BigInt(MOQ_REQUEST_ERROR))
+      throw new MoqCastClientError("protocol", "MOQT PUBLISH 被 Relay 拒绝");
+    if (responseType !== BigInt(MOQ_REQUEST_OK))
+      throw new MoqCastClientError("protocol", "Relay 未返回 MOQT PUBLISH_OK");
     this.aliases.set(track, alias);
     this.publishRequests.set(track, writer);
     return alias;
@@ -589,22 +640,39 @@ export class BrowserPublisher {
   async send(object: BrowserMediaObject) {
     if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
     const alias = await this.publishTrack(object.header.track);
-    const sendHeader = { ...object.header, sendTimestampUs: BigInt(Date.now()) * 1000n };
-    const datagramFirst = this.options.videoDeltaTransportMode === "datagram_first";
-    const useDatagram = sendHeader.payloadKind === "encoded_audio_batch" || (datagramFirst && sendHeader.priority === "video_delta");
-    if (useDatagram && encodeMoqtObjectDatagram(sendHeader, alias, object.payload).byteLength <= this.connection.transport.datagrams.maxDatagramSize) {
-      const writer = this.datagramWriter ??= this.connection.transport.datagrams.writable.getWriter();
+    const sendHeader = {
+      ...object.header,
+      sendTimestampUs: BigInt(Date.now()) * 1000n,
+    };
+    const datagramFirst =
+      this.options.videoDeltaTransportMode === "datagram_first";
+    const useDatagram =
+      sendHeader.payloadKind === "encoded_audio_batch" ||
+      (datagramFirst && sendHeader.priority === "video_delta");
+    if (
+      useDatagram &&
+      encodeMoqtObjectDatagram(sendHeader, alias, object.payload).byteLength <=
+        this.connection.transport.datagrams.maxDatagramSize
+    ) {
+      const writer = (this.datagramWriter ??=
+        this.connection.transport.datagrams.writable.getWriter());
       const frame = encodeMoqtObjectDatagram(sendHeader, alias, object.payload);
       // A single writer serializes concurrent audio/video datagrams. Each lane
       // remains bounded by the sender; a video stream write cannot hold this lock.
       await this.writeDatagram(writer, frame);
-      const result = { transport: "datagram" as const, fallbackToStream: false, wireBytes: frame.byteLength };
+      const result = {
+        transport: "datagram" as const,
+        fallbackToStream: false,
+        wireBytes: frame.byteLength,
+      };
       this.options.onSend?.(result);
       return result;
     }
     let writer = this.subgroupWriters.get(object.header.track);
     if (!writer) {
-      writer = (await this.connection.transport.createUnidirectionalStream()).getWriter();
+      writer = (
+        await this.connection.transport.createUnidirectionalStream()
+      ).getWriter();
       this.subgroupWriters.set(object.header.track, writer);
       this.subgroupTracks.add(object.header.track);
     }
@@ -619,17 +687,34 @@ export class BrowserPublisher {
     return result;
   }
 
-  private async writeDatagram(writer: WritableStreamDefaultWriter<Uint8Array>, frame: Uint8Array) {
-    if (this.pendingDatagrams >= 2) throw new MoqCastClientError("network", "datagram queue is full");
+  private async writeDatagram(
+    writer: WritableStreamDefaultWriter<Uint8Array>,
+    frame: Uint8Array,
+  ) {
+    if (this.pendingDatagrams >= 2)
+      throw new MoqCastClientError("network", "datagram queue is full");
     this.pendingDatagrams++;
     const write = writer.write(frame);
-    void write.then(() => { this.pendingDatagrams--; }, () => { this.pendingDatagrams--; });
+    void write.then(
+      () => {
+        this.pendingDatagrams--;
+      },
+      () => {
+        this.pendingDatagrams--;
+      },
+    );
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         write,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new MoqCastClientError("network", "datagram writer stalled")), this.options.writeTimeoutMs ?? 250);
+          timer = setTimeout(
+            () =>
+              reject(
+                new MoqCastClientError("network", "datagram writer stalled"),
+              ),
+            this.options.writeTimeoutMs ?? 250,
+          );
         }),
       ]);
     } finally {
@@ -657,7 +742,8 @@ export class BrowserPublisher {
     if (!writer) return;
     this.subgroupWriters.delete(track);
     this.retiringSubgroupWriters.add(writer);
-    void writer.close()
+    void writer
+      .close()
       .catch(() => undefined)
       .finally(() => this.retiringSubgroupWriters.delete(writer));
   }
@@ -676,7 +762,13 @@ export class BrowserPublisher {
       }
       await new Promise<void>((resolve, reject) => {
         timeoutId = window.setTimeout(
-          () => reject(new MoqCastClientError("network", `reliable media write exceeded ${timeoutMs}ms`)),
+          () =>
+            reject(
+              new MoqCastClientError(
+                "network",
+                `reliable media write exceeded ${timeoutMs}ms`,
+              ),
+            ),
           timeoutMs,
         );
         writer.write(frame).then(resolve, reject);
@@ -685,7 +777,9 @@ export class BrowserPublisher {
       if (this.subgroupWriters.get(track) === writer) {
         this.subgroupWriters.delete(track);
       }
-      void writer.abort("reliable media write exceeded live latency budget").catch(() => undefined);
+      void writer
+        .abort("reliable media write exceeded live latency budget")
+        .catch(() => undefined);
       throw error;
     } finally {
       if (timeoutId !== undefined) {
@@ -698,22 +792,33 @@ export class BrowserPublisher {
     if (this.closed) return;
     this.closed = true;
     void this.datagramWriter?.abort("publisher closed").catch(() => undefined);
-    await Promise.allSettled([
-      ...this.subgroupWriters.values(),
-      ...this.retiringSubgroupWriters.values(),
-    ].map((writer) => writer.close()));
+    await Promise.allSettled(
+      [
+        ...this.subgroupWriters.values(),
+        ...this.retiringSubgroupWriters.values(),
+      ].map((writer) => writer.close()),
+    );
     this.subgroupWriters.clear();
     this.retiringSubgroupWriters.clear();
     const reason = new TextEncoder().encode("publisher finished");
-    await Promise.allSettled([...this.publishRequests.entries()].map(async ([track, writer]) => {
-      const body: number[] = [];
-      writeVarint(2n, body);
-      writeVarint(this.subgroupTracks.has(track) ? 1n : 0n, body);
-      writeVarint(BigInt(reason.byteLength), body);
-      body.push(...reason);
-      await writer.write(new Uint8Array([MOQ_PUBLISH_DONE, body.length >> 8, body.length & 0xff, ...body]));
-      await writer.close();
-    }));
+    await Promise.allSettled(
+      [...this.publishRequests.entries()].map(async ([track, writer]) => {
+        const body: number[] = [];
+        writeVarint(2n, body);
+        writeVarint(this.subgroupTracks.has(track) ? 1n : 0n, body);
+        writeVarint(BigInt(reason.byteLength), body);
+        body.push(...reason);
+        await writer.write(
+          new Uint8Array([
+            MOQ_PUBLISH_DONE,
+            body.length >> 8,
+            body.length & 0xff,
+            ...body,
+          ]),
+        );
+        await writer.close();
+      }),
+    );
     this.connection.close();
   }
 }
@@ -727,21 +832,34 @@ export class BrowserSubscriber {
   private readonly onObject?: (object: DecodedMoqtObject) => void;
   private readonly onError?: (error: unknown) => void;
 
-  constructor(readonly connection: BrowserMediaConnection, options: BrowserSubscriberOptions = {}) {
+  constructor(
+    readonly connection: BrowserMediaConnection,
+    options: BrowserSubscriberOptions = {},
+  ) {
     this.onObject = options.onObject;
     this.onError = options.onError;
   }
 
   subscribeTrack(track: string) {
-    return mediaDeadline(this.subscribeTrackRequest(track), () => this.connection.close());
+    return mediaDeadline(this.subscribeTrackRequest(track), () =>
+      this.connection.close(),
+    );
   }
 
   private async subscribeTrackRequest(track: string) {
-    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
+    if (this.stopped)
+      throw new MoqCastClientError("closed", "subscriber 已关闭");
     const subscribeRequestId = nextRequestId(this.requestId);
     const request = await this.connection.transport.createBidirectionalStream();
     const writer = request.writable.getWriter();
-    await writer.write(encodeRequest(MOQ_SUBSCRIBE, subscribeRequestId, this.connection.session.namespace, track));
+    await writer.write(
+      encodeRequest(
+        MOQ_SUBSCRIBE,
+        subscribeRequestId,
+        this.connection.session.namespace,
+        track,
+      ),
+    );
     this.requestId += 2;
     await writer.close();
     this.alias = await readSubscribeOk(request.readable);
@@ -759,14 +877,25 @@ export class BrowserSubscriber {
   }
 
   get state(): BrowserSubscriberState {
-    return this.stopped ? "closed" : this.alias === undefined ? "idle" : "subscribed";
+    return this.stopped
+      ? "closed"
+      : this.alias === undefined
+        ? "idle"
+        : "subscribed";
   }
 
   async fetchJoining(joiningRequestId = this.subscribeRequestId) {
     if (joiningRequestId < 0) {
-      throw new MoqCastClientError("protocol", "缺少有效的 SUBSCRIBE request ID");
+      throw new MoqCastClientError(
+        "protocol",
+        "缺少有效的 SUBSCRIBE request ID",
+      );
     }
-    await requestJoiningFetch(this.connection.transport, nextRequestId(this.requestId), joiningRequestId);
+    await requestJoiningFetch(
+      this.connection.transport,
+      nextRequestId(this.requestId),
+      joiningRequestId,
+    );
     this.requestId += 2;
   }
 
@@ -781,8 +910,11 @@ export class BrowserSubscriber {
           const object = decodeMoqtObjectDatagram(new Uint8Array(value));
           if (object.trackAlias === this.alias) this.onObject?.(object);
         }
-      } catch (error) { this.onError?.(error); }
-      finally { datagrams.releaseLock(); }
+      } catch (error) {
+        this.onError?.(error);
+      } finally {
+        datagrams.releaseLock();
+      }
     })();
     const streams = transport.incomingUnidirectionalStreams.getReader();
     void (async () => {
@@ -794,13 +926,23 @@ export class BrowserSubscriber {
             // Relay cancels obsolete GOPs with 0x4d43. Some browser/relay
             // combinations expose that reset as code 0 instead. Both terminate
             // only this stream; sequence-gap recovery protects the decoder.
-            const reset = error as { source?: string; streamErrorCode?: number } | null;
-            if (reset?.source === "stream" && (reset.streamErrorCode === 0x4d43 || reset.streamErrorCode === 0)) return;
+            const reset = error as {
+              source?: string;
+              streamErrorCode?: number;
+            } | null;
+            if (
+              reset?.source === "stream" &&
+              (reset.streamErrorCode === 0x4d43 || reset.streamErrorCode === 0)
+            )
+              return;
             if (!this.stopped) this.onError?.(error);
           });
         }
-      } catch (error) { this.onError?.(error); }
-      finally { streams.releaseLock(); }
+      } catch (error) {
+        this.onError?.(error);
+      } finally {
+        streams.releaseLock();
+      }
     })();
   }
 
@@ -813,14 +955,22 @@ export class BrowserSubscriber {
         const { done, value } = await reader.read();
         if (done) break;
         const next = new Uint8Array(buffer.byteLength + value.byteLength);
-        next.set(buffer); next.set(value, buffer.byteLength); buffer = next;
-        if (!fetchHeaderConsumed && buffer.byteLength && buffer[0] === MOQ_FETCH_HEADER) {
+        next.set(buffer);
+        next.set(value, buffer.byteLength);
+        buffer = next;
+        if (
+          !fetchHeaderConsumed &&
+          buffer.byteLength &&
+          buffer[0] === MOQ_FETCH_HEADER
+        ) {
           try {
             const header = readVarint(buffer, 0);
             const request = readVarint(buffer, header.offset);
             buffer = buffer.slice(request.offset);
             fetchHeaderConsumed = true;
-          } catch { continue; }
+          } catch {
+            continue;
+          }
         }
         while (buffer.byteLength) {
           let decoded;
@@ -829,8 +979,13 @@ export class BrowserSubscriber {
               ? decodeMoqtFetchObjectPrefix(buffer)
               : decodeMoqtSubgroupPrefix(buffer);
             buffer = buffer.slice(decoded.consumed);
-          } catch { break; }
-          if (decoded.object.trackAlias === undefined || decoded.object.trackAlias === this.alias) {
+          } catch {
+            break;
+          }
+          if (
+            decoded.object.trackAlias === undefined ||
+            decoded.object.trackAlias === this.alias
+          ) {
             this.onObject?.(decoded.object);
           }
         }
@@ -840,7 +995,10 @@ export class BrowserSubscriber {
     }
   }
 
-  close() { this.stopped = true; this.connection.close(); }
+  close() {
+    this.stopped = true;
+    this.connection.close();
+  }
 }
 
 /** Owns one WebTransport + MOQT control session for an embeddable client. */
@@ -852,17 +1010,33 @@ export class BrowserMediaConnection {
   private control?: BrowserMediaControl;
   private closed = false;
 
-  constructor(readonly session: SessionResponse, readonly role: BrowserMediaRole) {
+  constructor(
+    readonly session: SessionResponse,
+    readonly role: BrowserMediaRole,
+  ) {
     if (!("WebTransport" in window)) {
-      throw new MoqCastClientError("configuration", "当前浏览器缺少 WebTransport");
+      throw new MoqCastClientError(
+        "configuration",
+        "当前浏览器缺少 WebTransport",
+      );
     }
     const endpoint = new URL(session.endpoint);
     endpoint.searchParams.set("token", session.token);
     if (role === "subscriber") endpoint.searchParams.set("role", "subscriber");
     this.endpoint = `${endpoint.origin}${endpoint.pathname}`;
-    this.transport = new WebTransport(endpoint.toString(), makeMediaTransportOptions(session));
+    this.transport = new WebTransport(
+      endpoint.toString(),
+      makeMediaTransportOptions(session),
+    );
     this.ready = this.connect();
-    void this.transport.closed.then(() => { this.closed = true; }, () => { this.closed = true; });
+    void this.transport.closed.then(
+      () => {
+        this.closed = true;
+      },
+      () => {
+        this.closed = true;
+      },
+    );
   }
 
   private async connect() {
@@ -873,10 +1047,15 @@ export class BrowserMediaConnection {
     } catch (error) {
       this.transport.close();
       if (error instanceof MoqCastClientError) throw error;
-      const detail = error instanceof Error && error.message ? `：${error.message}` : "";
-      throw new MoqCastClientError("network", `建立媒体 WebTransport/MOQT 连接失败（${this.endpoint}）${detail}`, {
-        cause: error,
-      });
+      const detail =
+        error instanceof Error && error.message ? `：${error.message}` : "";
+      throw new MoqCastClientError(
+        "network",
+        `建立媒体 WebTransport/MOQT 连接失败（${this.endpoint}）${detail}`,
+        {
+          cause: error,
+        },
+      );
     }
   }
 
@@ -912,9 +1091,7 @@ export class MoqCastBrowserSession {
 
   connectSignaling() {
     if (this.closed) {
-      return Promise.reject(
-        new MoqCastClientError("closed", "session 已关闭"),
-      );
+      return Promise.reject(new MoqCastClientError("closed", "session 已关闭"));
     }
     if (!this.signaling) {
       this.signaling = new BrowserSignalingConnection(
@@ -990,10 +1167,14 @@ export class MoqCastBrowserClient {
     try {
       const signaling = new URL(config.signalingBaseUrl);
       const websocket = new URL(config.signalingWsUrl);
-      if (!/^https?:$/.test(signaling.protocol)) throw new Error("signalingBaseUrl must use http(s)");
-      if (!/^wss?:$/.test(websocket.protocol)) throw new Error("signalingWsUrl must use ws(s)");
+      if (!/^https?:$/.test(signaling.protocol))
+        throw new Error("signalingBaseUrl must use http(s)");
+      if (!/^wss?:$/.test(websocket.protocol))
+        throw new Error("signalingWsUrl must use ws(s)");
     } catch (error) {
-      throw new MoqCastClientError("configuration", "无效的信令地址配置", { cause: error });
+      throw new MoqCastClientError("configuration", "无效的信令地址配置", {
+        cause: error,
+      });
     }
   }
 
@@ -1004,13 +1185,20 @@ export class MoqCastBrowserClient {
 
   async createSession(request: CreateSessionRequest) {
     const sessionUrl = `${this.config.signalingBaseUrl}/v1/session`;
-    const response = await fetchSignaling(sessionUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
+    const response = await fetchSignaling(
+      sessionUrl,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          ...request,
+        }),
       },
-      body: JSON.stringify(request),
-    }, "创建信令 session");
+      "创建信令 session",
+    );
 
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
@@ -1021,21 +1209,34 @@ export class MoqCastBrowserClient {
       );
     }
     try {
-      return (await response.json()) as SessionResponse;
+      const raw = (await response.json()) as unknown;
+      if (!validateCreateSessionResponse(raw)) {
+        throw new MoqCastClientError("protocol", "不支持的 session 协议版本");
+      }
+      const session = raw as SessionResponse;
+      return session;
     } catch (error) {
-      throw new MoqCastClientError("protocol", "信令 session 响应不是有效 JSON", {
-        cause: error,
-      });
+      throw new MoqCastClientError(
+        "protocol",
+        "信令 session 响应不是有效 JSON",
+        {
+          cause: error,
+        },
+      );
     }
   }
 
   async closeSession(session: SessionResponse) {
-    const response = await fetchSignaling(`${this.config.signalingBaseUrl}/v1/session/${session.session_id}`, {
-      method: "DELETE",
-      headers: {
-        authorization: `Bearer ${session.token}`,
+    const response = await fetchSignaling(
+      `${this.config.signalingBaseUrl}/v1/session/${session.session_id}`,
+      {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+        },
       },
-    }, "关闭信令 session");
+      "关闭信令 session",
+    );
     if (!response.ok && response.status !== 404) {
       throw new MoqCastClientError(
         "http",
@@ -1047,14 +1248,27 @@ export class MoqCastBrowserClient {
   }
 
   connectSignalingSocket(session: SessionResponse) {
-    return new WebSocket(signalingWebSocketSessionUrl(this.config.signalingWsUrl, session));
+    return new WebSocket(
+      signalingWebSocketSessionUrl(this.config.signalingWsUrl, session),
+    );
   }
 
   sendSignalingEvent(socket: WebSocket | undefined, event: unknown) {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return false;
     }
-    socket.send(JSON.stringify(event));
+    const record =
+      event && typeof event === "object"
+        ? (event as Record<string, unknown>)
+        : {};
+    const { type, ...payload } = record;
+    socket.send(
+      JSON.stringify({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type,
+        payload,
+      }),
+    );
     return true;
   }
 }

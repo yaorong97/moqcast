@@ -1,0 +1,935 @@
+{
+  "$defs": {
+    "ProtocolNamespace": {
+      "properties": {
+        "publisher_id": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tenant_id",
+        "room_id",
+        "publisher_id"
+      ],
+      "type": "object"
+    },
+    "PublisherTelemetryReport": {
+      "properties": {
+        "browser_downlink_mbps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "browser_rtt_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "congestion_candidate_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "congestion_candidate_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "congestion_state": {
+          "type": "string"
+        },
+        "congestion_state_since_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "congestion_transition_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "datagram_fallback_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "datagram_fallback_ratio": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "datagram_preferred_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "decoder_queue_drops": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_decoder_queue": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_dependency": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_encoder_queue": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_object_age": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_pending_limit": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_severe_congestion": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_writer_missing": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_reason_writer_slow": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dropped_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dropped_video_delta_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first_frame_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "healthy_recovery_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "healthy_recovery_score": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "keyframe_requests_sent": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_congestion_transition_dwell_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_congestion_transition_from": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_congestion_transition_to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_object_age_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "last_profile_transition_dwell_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_profile_transition_from": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_profile_transition_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_profile_transition_to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_write_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_object_age_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_pending_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_write_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "media_transport_bytes_received": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_bytes_sent": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_datagrams_received": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_datagrams_sent": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_estimated_send_rate_kbps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "media_transport_loss_per_mille": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "media_transport_min_rtt_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "media_transport_packets_lost": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_packets_lost_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_packets_sent_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_pto_count_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_transport_rtt_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "media_transport_smoothed_rtt_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "pending_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profile_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_transition_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_window_dropped_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_window_playback_gaps": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_window_remote_adaptations": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "publisher_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "qoe_adaptation_requests_received": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "qoe_reports_received": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "qoe_reports_sent": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relay_subscriber_queued_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_subscriber_queued_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_subscriber_slow_strikes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_track_dropped_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_track_slow_subscribers": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "remote_congestion_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote_congestion_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote_congestion_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "send_kbps": {
+          "format": "double",
+          "type": "number"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stream_sent_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "track": {
+          "type": "string"
+        },
+        "video_delta_transport_mode": {
+          "type": "string"
+        },
+        "video_profile": {
+          "type": "string"
+        },
+        "write_p50_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "write_p95_ms": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "track",
+        "video_delta_transport_mode",
+        "congestion_state",
+        "video_profile",
+        "send_kbps",
+        "pending_objects",
+        "pending_bytes",
+        "max_pending_objects",
+        "write_p50_ms",
+        "write_p95_ms",
+        "max_write_ms",
+        "max_object_age_ms",
+        "dropped_objects",
+        "dropped_video_delta_objects",
+        "decoder_queue_drops",
+        "keyframe_requests_sent",
+        "drop_reason_writer_missing",
+        "drop_reason_pending_limit",
+        "drop_reason_object_age",
+        "drop_reason_writer_slow",
+        "drop_reason_severe_congestion",
+        "drop_reason_dependency",
+        "drop_reason_encoder_queue",
+        "drop_reason_decoder_queue",
+        "datagram_preferred_objects",
+        "datagram_fallback_objects",
+        "stream_sent_objects",
+        "qoe_reports_sent",
+        "qoe_reports_received",
+        "qoe_adaptation_requests_received"
+      ],
+      "type": "object"
+    },
+    "SubscriberQoeReport": {
+      "properties": {
+        "audio_jitter_dropped_frames": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "audio_jitter_underflow_frames": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "audio_playout_latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "audio_playout_queue_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "av_sync_corrections": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "av_sync_skew_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "decode_errors": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "decode_fps": {
+          "format": "double",
+          "type": "number"
+        },
+        "decode_latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "decode_to_paint_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_frame_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "paint_fps": {
+          "format": "double",
+          "type": "number"
+        },
+        "paint_latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "publisher_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receive_kbps": {
+          "format": "double",
+          "type": "number"
+        },
+        "receive_latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "receive_to_decode_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_subscriber_queued_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_subscriber_queued_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_subscriber_slow_strikes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_track_dropped_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "relay_track_slow_subscribers": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "track": {
+          "type": "string"
+        },
+        "video_decode_gap_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "video_decode_max_gap_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "waiting_for_keyframe": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "track",
+        "receive_kbps",
+        "decode_fps",
+        "paint_fps",
+        "decode_errors",
+        "waiting_for_keyframe"
+      ],
+      "type": "object"
+    },
+    "TrackCatalogEntry": {
+      "properties": {
+        "bitrate_bps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "codec": {
+          "type": "string"
+        },
+        "fps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "namespace": {
+          "$ref": "#/$defs/ProtocolNamespace"
+        },
+        "track": {
+          "type": "string"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "namespace",
+        "track",
+        "kind",
+        "codec"
+      ],
+      "type": "object"
+    },
+    "TrackEvent": {
+      "properties": {
+        "track": {
+          "$ref": "#/$defs/TrackCatalogEntry"
+        }
+      },
+      "required": [
+        "track"
+      ],
+      "type": "object"
+    },
+    "VideoKeyframeRequest": {
+      "properties": {
+        "publisher_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "requested_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "track": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "track",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackEvent"
+        },
+        "type": {
+          "const": "track.published",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackEvent"
+        },
+        "type": {
+          "const": "track.unpublished",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/VideoKeyframeRequest"
+        },
+        "type": {
+          "const": "video.keyframe.request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/SubscriberQoeReport"
+        },
+        "type": {
+          "const": "subscriber.qoe.report",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/PublisherTelemetryReport"
+        },
+        "type": {
+          "const": "publisher.telemetry.report",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version"
+  ],
+  "title": "ClientSignalingMessage",
+  "type": "object"
+}

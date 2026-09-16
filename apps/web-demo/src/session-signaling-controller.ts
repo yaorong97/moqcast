@@ -7,6 +7,7 @@ import {
   type SessionResponse,
   type SignalingEvent,
   type TrackCatalogEntry,
+  validateRelayStatsResponse,
 } from "@moqcast/web-sdk";
 import {
   connectionNamespace,
@@ -114,7 +115,12 @@ export class SessionSignalingController {
       if (!response.ok) {
         throw new Error(`stats request failed: ${response.status}`);
       }
-      state.catalog.relayStats = (await response.json()) as RelayStatsResponse;
+      const raw = (await response.json()) as unknown;
+      if (!validateRelayStatsResponse(raw)) {
+        throw new Error("unsupported relay stats protocol version");
+      }
+      const stats = raw as RelayStatsResponse;
+      state.catalog.relayStats = stats;
       state.catalog.relayStatsError = undefined;
     } catch (error) {
       state.catalog.relayStatsError = String(error);
@@ -181,17 +187,11 @@ export class SessionSignalingController {
     });
     this.browserSession = browserSession;
     state.session.response = browserSession.session;
-    const negotiatedMediaProtocol =
-      state.session.response.selected.media_protocol ??
-      (state.session.response.selected as { mediaProtocol?: string }).mediaProtocol ??
-      "moqt";
+    const negotiatedMediaProtocol = state.session.response.selected.media_protocol;
     if (negotiatedMediaProtocol !== "moqt") {
       throw new Error(
         `服务端协商了 ${negotiatedMediaProtocol}，但当前 Web 播放器只实现 MOQT。`,
       );
-    }
-    if (state.session.response.selected.media_protocol === undefined) {
-      state.session.response.selected.media_protocol = "moqt";
     }
     state.session.role = role;
     if (role === "publisher") {

@@ -1192,6 +1192,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moqcast-protocol-schema"
+version = "0.2.10"
+dependencies = [
+ "moqcast-core",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "moqcast-relay"
 version = "0.2.10"
 dependencies = [

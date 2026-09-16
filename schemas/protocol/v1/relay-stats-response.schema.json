@@ -1,0 +1,362 @@
+{
+  "$defs": {
+    "RelayReplayGroupStats": {
+      "properties": {
+        "group_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "payload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "track": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "namespace",
+        "track",
+        "group_id",
+        "objects",
+        "payload_bytes"
+      ],
+      "type": "object"
+    },
+    "RelaySubscriberStats": {
+      "properties": {
+        "closed": {
+          "type": "boolean"
+        },
+        "connected_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dropped_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dropped_non_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "queued_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queued_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slow_events": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slow_strikes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subscriber_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_queued_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "track": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscriber_id",
+        "namespace",
+        "track",
+        "connected_seconds",
+        "queued_objects",
+        "queued_bytes",
+        "slow_strikes",
+        "total_queued_objects",
+        "dropped_delta",
+        "dropped_non_delta",
+        "slow_events",
+        "closed"
+      ],
+      "type": "object"
+    },
+    "RelayTrackStats": {
+      "properties": {
+        "fanout_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fanout_datagram_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fanout_datagram_send_failures": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fanout_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fanout_stream_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ingested_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ingested_datagram_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ingested_datagram_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ingested_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "queued_fanout_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slow_subscribers": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subscriber_queue_dropped_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subscriber_queue_dropped_non_delta": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "track": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "namespace",
+        "track",
+        "ingested_objects",
+        "ingested_bytes",
+        "fanout_objects",
+        "fanout_bytes",
+        "queued_fanout_objects",
+        "subscriber_queue_dropped_delta",
+        "subscriber_queue_dropped_non_delta",
+        "slow_subscribers",
+        "ingested_datagram_objects",
+        "ingested_datagram_bytes",
+        "fanout_datagram_objects",
+        "fanout_datagram_send_failures",
+        "fanout_stream_objects"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "active_publishers": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "active_subscribers": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "dropped_subscribers": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "fanout_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "fanout_datagram_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "fanout_datagram_send_failures": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "fanout_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "fanout_stream_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ingested_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ingested_datagram_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ingested_datagram_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ingested_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "publisher_connections": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "queued_fanout_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "replay_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "replay_groups": {
+      "items": {
+        "$ref": "#/$defs/RelayReplayGroupStats"
+      },
+      "type": "array"
+    },
+    "replay_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "slow_subscriber_disconnects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "slow_subscribers": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "subscriber_connections": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "subscriber_queue_dropped_delta": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "subscriber_queue_dropped_non_delta": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "subscriber_stats": {
+      "items": {
+        "$ref": "#/$defs/RelaySubscriberStats"
+      },
+      "type": "array"
+    },
+    "track_stats": {
+      "items": {
+        "$ref": "#/$defs/RelayTrackStats"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "publisher_connections",
+    "subscriber_connections",
+    "active_publishers",
+    "active_subscribers",
+    "ingested_objects",
+    "ingested_bytes",
+    "fanout_objects",
+    "fanout_bytes",
+    "replay_objects",
+    "replay_bytes",
+    "dropped_subscribers",
+    "queued_fanout_objects",
+    "subscriber_queue_dropped_delta",
+    "subscriber_queue_dropped_non_delta",
+    "slow_subscribers",
+    "slow_subscriber_disconnects",
+    "ingested_datagram_objects",
+    "ingested_datagram_bytes",
+    "fanout_datagram_objects",
+    "fanout_datagram_send_failures",
+    "fanout_stream_objects",
+    "replay_groups",
+    "track_stats",
+    "subscriber_stats"
+  ],
+  "title": "RelayStatsResponse",
+  "type": "object"
+}

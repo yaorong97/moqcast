@@ -1,0 +1,328 @@
+{
+  "$defs": {
+    "AdaptationRequest": {
+      "properties": {
+        "avg_score": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bad_sample_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_score": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "publisher_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "sample_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_sample_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        },
+        "target_state": {
+          "$ref": "#/$defs/MediaCongestionState"
+        },
+        "track": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "publisher_id",
+        "track",
+        "target_state",
+        "source",
+        "reason",
+        "sample_count",
+        "bad_sample_count",
+        "severe_sample_count",
+        "max_score",
+        "avg_score"
+      ],
+      "type": "object"
+    },
+    "MediaCongestionState": {
+      "enum": [
+        "normal",
+        "guarded",
+        "congested",
+        "severe"
+      ],
+      "type": "string"
+    },
+    "ProtocolNamespace": {
+      "properties": {
+        "publisher_id": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tenant_id",
+        "room_id",
+        "publisher_id"
+      ],
+      "type": "object"
+    },
+    "RoomSnapshot": {
+      "properties": {
+        "tracks": {
+          "items": {
+            "$ref": "#/$defs/TrackCatalogEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tracks"
+      ],
+      "type": "object"
+    },
+    "SessionClosed": {
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/SessionRole"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "role"
+      ],
+      "type": "object"
+    },
+    "SessionRole": {
+      "enum": [
+        "publisher",
+        "subscriber"
+      ],
+      "type": "string"
+    },
+    "TrackCatalogEntry": {
+      "properties": {
+        "bitrate_bps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "codec": {
+          "type": "string"
+        },
+        "fps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "namespace": {
+          "$ref": "#/$defs/ProtocolNamespace"
+        },
+        "track": {
+          "type": "string"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "namespace",
+        "track",
+        "kind",
+        "codec"
+      ],
+      "type": "object"
+    },
+    "TrackEvent": {
+      "properties": {
+        "track": {
+          "$ref": "#/$defs/TrackCatalogEntry"
+        }
+      },
+      "required": [
+        "track"
+      ],
+      "type": "object"
+    },
+    "VideoKeyframeRequest": {
+      "properties": {
+        "publisher_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "requested_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "track": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "track",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/RoomSnapshot"
+        },
+        "type": {
+          "const": "room.snapshot",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackEvent"
+        },
+        "type": {
+          "const": "track.published",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackEvent"
+        },
+        "type": {
+          "const": "track.unpublished",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/SessionClosed"
+        },
+        "type": {
+          "const": "session.closed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/VideoKeyframeRequest"
+        },
+        "type": {
+          "const": "video.keyframe.request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/AdaptationRequest"
+        },
+        "type": {
+          "const": "publisher.adaptation.request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version"
+  ],
+  "title": "ServerSignalingMessage",
+  "type": "object"
+}

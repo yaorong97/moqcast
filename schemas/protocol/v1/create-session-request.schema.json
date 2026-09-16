@@ -1,0 +1,183 @@
+{
+  "$defs": {
+    "AudioCodecCapability": {
+      "properties": {
+        "channels": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "codec": {
+          "type": "string"
+        },
+        "sample_rate": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "codec",
+        "sample_rate",
+        "channels"
+      ],
+      "type": "object"
+    },
+    "ClientCapabilities": {
+      "properties": {
+        "audio_codecs": {
+          "items": {
+            "$ref": "#/$defs/AudioCodecCapability"
+          },
+          "type": "array"
+        },
+        "media_protocols": {
+          "default": [],
+          "description": "Ordered application media mappings supported by the client.",
+          "items": {
+            "$ref": "#/$defs/MediaProtocolVersion"
+          },
+          "type": "array"
+        },
+        "moq_draft": {
+          "type": "string"
+        },
+        "object_formats": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tracks": {
+          "items": {
+            "$ref": "#/$defs/TrackName"
+          },
+          "type": "array"
+        },
+        "transports": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "video_codecs": {
+          "items": {
+            "$ref": "#/$defs/VideoCodecCapability"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "transports",
+        "moq_draft",
+        "object_formats",
+        "video_codecs",
+        "audio_codecs",
+        "tracks"
+      ],
+      "type": "object"
+    },
+    "MediaProtocolVersion": {
+      "description": "Application media mapping selected during session negotiation.",
+      "enum": [
+        "moqt"
+      ],
+      "type": "string"
+    },
+    "RoomId": {
+      "type": "string"
+    },
+    "SessionRole": {
+      "enum": [
+        "publisher",
+        "subscriber"
+      ],
+      "type": "string"
+    },
+    "TrackName": {
+      "type": "string"
+    },
+    "UserId": {
+      "type": "string"
+    },
+    "VideoCodecCapability": {
+      "properties": {
+        "bitrate_bps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "codec": {
+          "type": "string"
+        },
+        "fps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "codec",
+        "width",
+        "height",
+        "fps",
+        "bitrate_bps"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "capabilities": {
+      "$ref": "#/$defs/ClientCapabilities"
+    },
+    "role": {
+      "$ref": "#/$defs/SessionRole"
+    },
+    "room_id": {
+      "$ref": "#/$defs/RoomId"
+    },
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "target_publisher_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UserId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Subscriber sessions bind their media token to the publisher they want to watch."
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "user_id": {
+      "$ref": "#/$defs/UserId"
+    }
+  },
+  "required": [
+    "schema_version",
+    "role",
+    "tenant_id",
+    "room_id",
+    "user_id",
+    "capabilities"
+  ],
+  "title": "CreateSessionRequest",
+  "type": "object"
+}

@@ -1,0 +1,403 @@
+{
+  "$defs": {
+    "MediaCongestionPolicy": {
+      "description": "Shared application-level congestion policy. QUIC remains responsible for\ntransport congestion control; this policy maps its observable symptoms to\nmedia-aware actions that every MoqCast client can apply consistently.",
+      "properties": {
+        "congested_delta_max_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_loss_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_object_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_pending_limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_pending_objects": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_rtt_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_video_bitrate_scale_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_video_profile_downshift_steps": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_write_p95_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_delta_max_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_loss_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_object_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_pending_limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_pending_objects": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_rtt_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_video_bitrate_scale_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_video_profile_downshift_steps": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_write_p95_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_pending_objects": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "normal_delta_max_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profile_downgrade_hold_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profile_min_switch_interval_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profile_upgrade_hold_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "promote_hold_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recovery_hold_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "send_rate_safety_margin_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_delta_max_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_loss_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_object_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_pending_limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_pending_objects": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_pto_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_rtt_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_video_bitrate_scale_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_video_profile_downshift_steps": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_write_p95_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "write_sample_window": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "write_sample_window",
+        "guarded_write_p95_ms",
+        "congested_write_p95_ms",
+        "severe_write_p95_ms",
+        "guarded_rtt_ms",
+        "congested_rtt_ms",
+        "severe_rtt_ms",
+        "guarded_loss_per_mille",
+        "congested_loss_per_mille",
+        "severe_loss_per_mille",
+        "severe_pto_count",
+        "send_rate_safety_margin_per_mille",
+        "guarded_pending_objects",
+        "congested_pending_objects",
+        "severe_pending_objects",
+        "guarded_object_age_ms",
+        "congested_object_age_ms",
+        "severe_object_age_ms",
+        "max_pending_objects",
+        "guarded_pending_limit",
+        "congested_pending_limit",
+        "severe_pending_limit",
+        "normal_delta_max_age_ms",
+        "guarded_delta_max_age_ms",
+        "congested_delta_max_age_ms",
+        "severe_delta_max_age_ms",
+        "guarded_video_profile_downshift_steps",
+        "congested_video_profile_downshift_steps",
+        "severe_video_profile_downshift_steps",
+        "guarded_video_bitrate_scale_per_mille",
+        "congested_video_bitrate_scale_per_mille",
+        "severe_video_bitrate_scale_per_mille",
+        "promote_hold_ms",
+        "recovery_hold_ms",
+        "profile_min_switch_interval_ms",
+        "profile_downgrade_hold_ms",
+        "profile_upgrade_hold_ms"
+      ],
+      "type": "object"
+    },
+    "MediaProtocolVersion": {
+      "description": "Application media mapping selected during session negotiation.",
+      "enum": [
+        "moqt"
+      ],
+      "type": "string"
+    },
+    "Namespace": {
+      "properties": {
+        "publisher_id": {
+          "$ref": "#/$defs/UserId"
+        },
+        "room_id": {
+          "$ref": "#/$defs/RoomId"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tenant_id",
+        "room_id",
+        "publisher_id"
+      ],
+      "type": "object"
+    },
+    "RoomId": {
+      "type": "string"
+    },
+    "SelectedCapabilities": {
+      "properties": {
+        "allowed_video_profiles": {
+          "default": [],
+          "description": "The video encoder profiles accepted by the control plane for this\nsession. Publishers must not exceed these values.",
+          "items": {
+            "$ref": "#/$defs/VideoCodecCapability"
+          },
+          "type": "array"
+        },
+        "audio_codec": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "media_protocol": {
+          "$ref": "#/$defs/MediaProtocolVersion",
+          "default": "moqt"
+        },
+        "moq_draft": {
+          "type": "string"
+        },
+        "object_format": {
+          "type": "string"
+        },
+        "transport": {
+          "type": "string"
+        },
+        "video_codec": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "transport",
+        "moq_draft",
+        "object_format"
+      ],
+      "type": "object"
+    },
+    "UserId": {
+      "type": "string"
+    },
+    "VideoCodecCapability": {
+      "properties": {
+        "bitrate_bps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "codec": {
+          "type": "string"
+        },
+        "fps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "codec",
+        "width",
+        "height",
+        "fps",
+        "bitrate_bps"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "congestion_policy": {
+      "$ref": "#/$defs/MediaCongestionPolicy"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "media_certificate_hash": {
+      "items": {
+        "format": "uint8",
+        "maximum": 255,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "namespace": {
+      "$ref": "#/$defs/Namespace"
+    },
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "selected": {
+      "$ref": "#/$defs/SelectedCapabilities"
+    },
+    "session_id": {
+      "format": "uuid",
+      "type": "string"
+    },
+    "token": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "session_id",
+    "endpoint",
+    "namespace",
+    "token",
+    "congestion_policy",
+    "selected"
+  ],
+  "title": "CreateSessionResponse",
+  "type": "object"
+}

@@ -2,6 +2,7 @@ import type { Namespace } from "./client";
 import { namespacePath } from "./media-utils";
 
 export type RelayStatsResponse = {
+  schema_version: number;
   publisher_connections: number;
   subscriber_connections: number;
   active_publishers: number;
