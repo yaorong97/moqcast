@@ -623,79 +623,79 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                         ) {
                             info!(
                                 event = "publisher.telemetry.report",
-                                session_id = telemetry.session_id.as_deref().unwrap_or(""),
-                                publisher_id = telemetry.publisher_id.as_deref().unwrap_or(""),
-                                track = %telemetry.track,
-                                mode = %telemetry.video_delta_transport_mode,
-                                state = %telemetry.congestion_state,
-                                congestion_state_since_ms = telemetry.congestion_state_since_ms.unwrap_or_default(),
-                                congestion_transition_count = telemetry.congestion_transition_count.unwrap_or_default(),
-                                congestion_candidate_state = telemetry.congestion_candidate_state.as_deref().unwrap_or(""),
-                                congestion_candidate_age_ms = telemetry.congestion_candidate_age_ms.unwrap_or_default(),
-                                last_congestion_transition_from = telemetry.last_congestion_transition_from.as_deref().unwrap_or(""),
-                                last_congestion_transition_to = telemetry.last_congestion_transition_to.as_deref().unwrap_or(""),
-                                last_congestion_transition_dwell_ms = telemetry.last_congestion_transition_dwell_ms.unwrap_or_default(),
-                                profile = %telemetry.video_profile,
-                                profile_age_ms = telemetry.profile_age_ms.unwrap_or_default(),
-                                profile_transition_count = telemetry.profile_transition_count.unwrap_or_default(),
-                                last_profile_transition_from = telemetry.last_profile_transition_from.as_deref().unwrap_or(""),
-                                last_profile_transition_to = telemetry.last_profile_transition_to.as_deref().unwrap_or(""),
-                                last_profile_transition_reason = telemetry.last_profile_transition_reason.as_deref().unwrap_or(""),
-                                last_profile_transition_dwell_ms = telemetry.last_profile_transition_dwell_ms.unwrap_or_default(),
-                                healthy_recovery_score = telemetry.healthy_recovery_score.unwrap_or_default(),
-                                healthy_recovery_age_ms = telemetry.healthy_recovery_age_ms.unwrap_or_default(),
-                                profile_window_dropped_objects = telemetry.profile_window_dropped_objects.unwrap_or_default(),
-                                profile_window_playback_gaps = telemetry.profile_window_playback_gaps.unwrap_or_default(),
-                                profile_window_remote_adaptations = telemetry.profile_window_remote_adaptations.unwrap_or_default(),
-                                send_kbps = telemetry.send_kbps,
-                                pending_objects = telemetry.pending_objects,
-                                pending_bytes = telemetry.pending_bytes,
-                                max_pending_objects = telemetry.max_pending_objects,
-                                last_write_ms = telemetry.last_write_ms.unwrap_or_default(),
-                                write_p50_ms = telemetry.write_p50_ms,
-                                write_p95_ms = telemetry.write_p95_ms,
-                                max_write_ms = telemetry.max_write_ms,
-                                last_object_age_ms = telemetry.last_object_age_ms.unwrap_or_default(),
-                                max_object_age_ms = telemetry.max_object_age_ms,
-                                dropped_objects = telemetry.dropped_objects,
-                                dropped_video_delta_objects = telemetry.dropped_video_delta_objects,
-                                drop_reason_writer_missing = telemetry.drop_reason_writer_missing,
-                                drop_reason_pending_limit = telemetry.drop_reason_pending_limit,
-                                drop_reason_object_age = telemetry.drop_reason_object_age,
-                                drop_reason_writer_slow = telemetry.drop_reason_writer_slow,
-                                drop_reason_severe_congestion = telemetry.drop_reason_severe_congestion,
-                                drop_reason_dependency = telemetry.drop_reason_dependency,
-                                datagram_preferred_objects = telemetry.datagram_preferred_objects,
-                                datagram_fallback_objects = telemetry.datagram_fallback_objects,
-                                datagram_fallback_ratio = telemetry.datagram_fallback_ratio.unwrap_or_default(),
-                                stream_sent_objects = telemetry.stream_sent_objects,
-                                qoe_reports_sent = telemetry.qoe_reports_sent,
-                                qoe_reports_received = telemetry.qoe_reports_received,
-                                qoe_adaptation_requests_received = telemetry.qoe_adaptation_requests_received,
-                                first_frame_ms = telemetry.first_frame_ms.unwrap_or_default(),
-                                browser_rtt_ms = telemetry.browser_rtt_ms.unwrap_or_default(),
-                                browser_downlink_mbps = telemetry.browser_downlink_mbps.unwrap_or_default(),
-                                media_transport_rtt_ms = telemetry.media_transport_rtt_ms.unwrap_or_default(),
-                                media_transport_smoothed_rtt_ms = telemetry.media_transport_smoothed_rtt_ms.unwrap_or_default(),
-                                media_transport_min_rtt_ms = telemetry.media_transport_min_rtt_ms.unwrap_or_default(),
-                                media_transport_estimated_send_rate_kbps = telemetry.media_transport_estimated_send_rate_kbps.unwrap_or_default(),
-                                media_transport_datagrams_sent = telemetry.media_transport_datagrams_sent.unwrap_or_default(),
-                                media_transport_datagrams_received = telemetry.media_transport_datagrams_received.unwrap_or_default(),
-                                media_transport_bytes_sent = telemetry.media_transport_bytes_sent.unwrap_or_default(),
-                                media_transport_bytes_received = telemetry.media_transport_bytes_received.unwrap_or_default(),
-                                media_transport_packets_lost = telemetry.media_transport_packets_lost.unwrap_or_default(),
-                                media_transport_packets_sent_delta = telemetry.media_transport_packets_sent_delta.unwrap_or_default(),
-                                media_transport_packets_lost_delta = telemetry.media_transport_packets_lost_delta.unwrap_or_default(),
-                                media_transport_loss_per_mille = telemetry.media_transport_loss_per_mille.unwrap_or_default(),
-                                media_transport_pto_count_delta = telemetry.media_transport_pto_count_delta.unwrap_or_default(),
-                                relay_track_dropped_delta = telemetry.relay_track_dropped_delta.unwrap_or_default(),
-                                relay_track_slow_subscribers = telemetry.relay_track_slow_subscribers.unwrap_or_default(),
-                                relay_subscriber_queued_objects = telemetry.relay_subscriber_queued_objects.unwrap_or_default(),
-                                relay_subscriber_queued_bytes = telemetry.relay_subscriber_queued_bytes.unwrap_or_default(),
-                                relay_subscriber_slow_strikes = telemetry.relay_subscriber_slow_strikes.unwrap_or_default(),
-                                remote_congestion_state = telemetry.remote_congestion_state.as_deref().unwrap_or(""),
-                                remote_congestion_source = telemetry.remote_congestion_source.as_deref().unwrap_or(""),
-                                remote_congestion_reason = telemetry.remote_congestion_reason.as_deref().unwrap_or(""),
+                                session_id = telemetry.identity.session_id.as_deref().unwrap_or(""),
+                                publisher_id = telemetry.identity.publisher_id.as_deref().unwrap_or(""),
+                                track = %telemetry.identity.track,
+                                mode = %telemetry.identity.video_delta_transport_mode,
+                                state = %telemetry.congestion.congestion_state,
+                                congestion_state_since_ms = telemetry.congestion.congestion_state_since_ms.unwrap_or_default(),
+                                congestion_transition_count = telemetry.congestion.congestion_transition_count.unwrap_or_default(),
+                                congestion_candidate_state = telemetry.congestion.congestion_candidate_state.as_deref().unwrap_or(""),
+                                congestion_candidate_age_ms = telemetry.congestion.congestion_candidate_age_ms.unwrap_or_default(),
+                                last_congestion_transition_from = telemetry.congestion.last_congestion_transition_from.as_deref().unwrap_or(""),
+                                last_congestion_transition_to = telemetry.congestion.last_congestion_transition_to.as_deref().unwrap_or(""),
+                                last_congestion_transition_dwell_ms = telemetry.congestion.last_congestion_transition_dwell_ms.unwrap_or_default(),
+                                profile = %telemetry.profile.video_profile,
+                                profile_age_ms = telemetry.profile.profile_age_ms.unwrap_or_default(),
+                                profile_transition_count = telemetry.profile.profile_transition_count.unwrap_or_default(),
+                                last_profile_transition_from = telemetry.profile.last_profile_transition_from.as_deref().unwrap_or(""),
+                                last_profile_transition_to = telemetry.profile.last_profile_transition_to.as_deref().unwrap_or(""),
+                                last_profile_transition_reason = telemetry.profile.last_profile_transition_reason.as_deref().unwrap_or(""),
+                                last_profile_transition_dwell_ms = telemetry.profile.last_profile_transition_dwell_ms.unwrap_or_default(),
+                                healthy_recovery_score = telemetry.profile.healthy_recovery_score.unwrap_or_default(),
+                                healthy_recovery_age_ms = telemetry.profile.healthy_recovery_age_ms.unwrap_or_default(),
+                                profile_window_dropped_objects = telemetry.profile.profile_window_dropped_objects.unwrap_or_default(),
+                                profile_window_playback_gaps = telemetry.profile.profile_window_playback_gaps.unwrap_or_default(),
+                                profile_window_remote_adaptations = telemetry.profile.profile_window_remote_adaptations.unwrap_or_default(),
+                                send_kbps = telemetry.send.send_kbps,
+                                pending_objects = telemetry.send.pending_objects,
+                                pending_bytes = telemetry.send.pending_bytes,
+                                max_pending_objects = telemetry.send.max_pending_objects,
+                                last_write_ms = telemetry.send.last_write_ms.unwrap_or_default(),
+                                write_p50_ms = telemetry.send.write_p50_ms,
+                                write_p95_ms = telemetry.send.write_p95_ms,
+                                max_write_ms = telemetry.send.max_write_ms,
+                                last_object_age_ms = telemetry.send.last_object_age_ms.unwrap_or_default(),
+                                max_object_age_ms = telemetry.send.max_object_age_ms,
+                                dropped_objects = telemetry.send.dropped_objects,
+                                dropped_video_delta_objects = telemetry.send.dropped_video_delta_objects,
+                                drop_reason_writer_missing = telemetry.send.drop_reason_writer_missing,
+                                drop_reason_pending_limit = telemetry.send.drop_reason_pending_limit,
+                                drop_reason_object_age = telemetry.send.drop_reason_object_age,
+                                drop_reason_writer_slow = telemetry.send.drop_reason_writer_slow,
+                                drop_reason_severe_congestion = telemetry.send.drop_reason_severe_congestion,
+                                drop_reason_dependency = telemetry.send.drop_reason_dependency,
+                                datagram_preferred_objects = telemetry.send.datagram_preferred_objects,
+                                datagram_fallback_objects = telemetry.send.datagram_fallback_objects,
+                                datagram_fallback_ratio = telemetry.send.datagram_fallback_ratio.unwrap_or_default(),
+                                stream_sent_objects = telemetry.send.stream_sent_objects,
+                                qoe_reports_sent = telemetry.qoe.qoe_reports_sent,
+                                qoe_reports_received = telemetry.qoe.qoe_reports_received,
+                                qoe_adaptation_requests_received = telemetry.qoe.qoe_adaptation_requests_received,
+                                first_frame_ms = telemetry.transport.first_frame_ms.unwrap_or_default(),
+                                browser_rtt_ms = telemetry.transport.browser_rtt_ms.unwrap_or_default(),
+                                browser_downlink_mbps = telemetry.transport.browser_downlink_mbps.unwrap_or_default(),
+                                media_transport_rtt_ms = telemetry.transport.media_transport_rtt_ms.unwrap_or_default(),
+                                media_transport_smoothed_rtt_ms = telemetry.transport.media_transport_smoothed_rtt_ms.unwrap_or_default(),
+                                media_transport_min_rtt_ms = telemetry.transport.media_transport_min_rtt_ms.unwrap_or_default(),
+                                media_transport_estimated_send_rate_kbps = telemetry.transport.media_transport_estimated_send_rate_kbps.unwrap_or_default(),
+                                media_transport_datagrams_sent = telemetry.transport.media_transport_datagrams_sent.unwrap_or_default(),
+                                media_transport_datagrams_received = telemetry.transport.media_transport_datagrams_received.unwrap_or_default(),
+                                media_transport_bytes_sent = telemetry.transport.media_transport_bytes_sent.unwrap_or_default(),
+                                media_transport_bytes_received = telemetry.transport.media_transport_bytes_received.unwrap_or_default(),
+                                media_transport_packets_lost = telemetry.transport.media_transport_packets_lost.unwrap_or_default(),
+                                media_transport_packets_sent_delta = telemetry.transport.media_transport_packets_sent_delta.unwrap_or_default(),
+                                media_transport_packets_lost_delta = telemetry.transport.media_transport_packets_lost_delta.unwrap_or_default(),
+                                media_transport_loss_per_mille = telemetry.transport.media_transport_loss_per_mille.unwrap_or_default(),
+                                media_transport_pto_count_delta = telemetry.transport.media_transport_pto_count_delta.unwrap_or_default(),
+                                relay_track_dropped_delta = telemetry.relay.relay_track_dropped_delta.unwrap_or_default(),
+                                relay_track_slow_subscribers = telemetry.relay.relay_track_slow_subscribers.unwrap_or_default(),
+                                relay_subscriber_queued_objects = telemetry.relay.relay_subscriber_queued_objects.unwrap_or_default(),
+                                relay_subscriber_queued_bytes = telemetry.relay.relay_subscriber_queued_bytes.unwrap_or_default(),
+                                relay_subscriber_slow_strikes = telemetry.relay.relay_subscriber_slow_strikes.unwrap_or_default(),
+                                remote_congestion_state = telemetry.relay.remote_congestion_state.as_deref().unwrap_or(""),
+                                remote_congestion_source = telemetry.relay.remote_congestion_source.as_deref().unwrap_or(""),
+                                remote_congestion_reason = telemetry.relay.remote_congestion_reason.as_deref().unwrap_or(""),
                                 "publisher telemetry received"
                             );
                         }
@@ -1048,20 +1048,20 @@ fn publisher_telemetry_for_event(
         return None;
     };
     let expected_publisher_id = connection.publisher_id.as_deref()?;
-    if let Some(reported_publisher_id) = telemetry.publisher_id.as_deref() {
+    if let Some(reported_publisher_id) = telemetry.identity.publisher_id.as_deref() {
         if reported_publisher_id != expected_publisher_id {
             return None;
         }
     }
     if let Some(catalog_publisher_id) =
-        publisher_for_track(rooms, &connection.room, &telemetry.track)
+        publisher_for_track(rooms, &connection.room, &telemetry.identity.track)
     {
         if catalog_publisher_id != expected_publisher_id {
             return None;
         }
     }
-    telemetry.publisher_id = Some(expected_publisher_id.to_string());
-    telemetry.session_id = connection.session_id.clone();
+    telemetry.identity.publisher_id = Some(expected_publisher_id.to_string());
+    telemetry.identity.session_id = connection.session_id.clone();
     Some(telemetry)
 }
 
@@ -1618,12 +1618,12 @@ mod tests {
             panic!("expected publisher telemetry report");
         };
 
-        assert_eq!(report.track, "camera/main/video");
-        assert_eq!(report.session_id, None);
-        assert_eq!(report.congestion_candidate_state, None);
-        assert_eq!(report.media_transport_rtt_ms, None);
-        assert_eq!(report.drop_reason_severe_congestion, 0);
-        assert_eq!(report.drop_reason_dependency, 0);
+        assert_eq!(report.identity.track, "camera/main/video");
+        assert_eq!(report.identity.session_id, None);
+        assert_eq!(report.congestion.congestion_candidate_state, None);
+        assert_eq!(report.transport.media_transport_rtt_ms, None);
+        assert_eq!(report.send.drop_reason_severe_congestion, 0);
+        assert_eq!(report.send.drop_reason_dependency, 0);
     }
 
     fn room(room_id: &str) -> RoomKey {

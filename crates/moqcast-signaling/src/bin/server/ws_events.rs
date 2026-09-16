@@ -96,10 +96,32 @@ pub(super) struct RelayPressure {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct PublisherTelemetryReport {
+    #[serde(flatten)]
+    pub(super) identity: PublisherIdentity,
+    #[serde(flatten)]
+    pub(super) congestion: CongestionTelemetry,
+    #[serde(flatten)]
+    pub(super) profile: ProfileTelemetry,
+    #[serde(flatten)]
+    pub(super) send: SendTelemetry,
+    #[serde(flatten)]
+    pub(super) transport: TransportTelemetry,
+    #[serde(flatten)]
+    pub(super) relay: RelayTelemetry,
+    #[serde(flatten)]
+    pub(super) qoe: QoeCounters,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PublisherIdentity {
     pub(super) session_id: Option<String>,
     pub(super) publisher_id: Option<String>,
     pub(super) track: String,
     pub(super) video_delta_transport_mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CongestionTelemetry {
     pub(super) congestion_state: String,
     pub(super) congestion_state_since_ms: Option<u64>,
     pub(super) congestion_transition_count: Option<u64>,
@@ -108,6 +130,10 @@ pub(super) struct PublisherTelemetryReport {
     pub(super) last_congestion_transition_from: Option<String>,
     pub(super) last_congestion_transition_to: Option<String>,
     pub(super) last_congestion_transition_dwell_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ProfileTelemetry {
     pub(super) video_profile: String,
     pub(super) profile_age_ms: Option<u64>,
     pub(super) profile_transition_count: Option<u64>,
@@ -120,6 +146,10 @@ pub(super) struct PublisherTelemetryReport {
     pub(super) profile_window_dropped_objects: Option<u64>,
     pub(super) profile_window_playback_gaps: Option<u64>,
     pub(super) profile_window_remote_adaptations: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SendTelemetry {
     pub(super) send_kbps: f64,
     pub(super) pending_objects: usize,
     pub(super) pending_bytes: usize,
@@ -144,9 +174,17 @@ pub(super) struct PublisherTelemetryReport {
     pub(super) datagram_fallback_objects: u64,
     pub(super) datagram_fallback_ratio: Option<f64>,
     pub(super) stream_sent_objects: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct QoeCounters {
     pub(super) qoe_reports_sent: u64,
     pub(super) qoe_reports_received: u64,
     pub(super) qoe_adaptation_requests_received: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct TransportTelemetry {
     pub(super) first_frame_ms: Option<u64>,
     pub(super) browser_rtt_ms: Option<f64>,
     pub(super) browser_downlink_mbps: Option<f64>,
@@ -163,6 +201,10 @@ pub(super) struct PublisherTelemetryReport {
     pub(super) media_transport_packets_lost_delta: Option<u64>,
     pub(super) media_transport_loss_per_mille: Option<f64>,
     pub(super) media_transport_pto_count_delta: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct RelayTelemetry {
     pub(super) relay_track_dropped_delta: Option<u64>,
     pub(super) relay_track_slow_subscribers: Option<u64>,
     pub(super) relay_subscriber_queued_objects: Option<u64>,
