@@ -339,8 +339,19 @@ pub enum PayloadKind {
 /// media-aware actions that every MoqCast client can apply consistently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCongestionPolicy {
+    #[serde(flatten)]
+    pub thresholds: CongestionThresholds,
+    #[serde(flatten)]
+    pub queue_limits: CongestionQueueLimits,
+    #[serde(flatten)]
+    pub profile_actions: CongestionProfileActions,
+    #[serde(flatten)]
+    pub timing: CongestionTiming,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CongestionThresholds {
     pub write_sample_window: u32,
-    pub max_pending_objects: usize,
     pub guarded_write_p95_ms: u64,
     pub congested_write_p95_ms: u64,
     pub severe_write_p95_ms: u64,
@@ -355,22 +366,35 @@ pub struct MediaCongestionPolicy {
     pub guarded_pending_objects: usize,
     pub congested_pending_objects: usize,
     pub severe_pending_objects: usize,
-    pub guarded_pending_limit: usize,
-    pub congested_pending_limit: usize,
-    pub severe_pending_limit: usize,
     pub guarded_object_age_ms: u64,
     pub congested_object_age_ms: u64,
     pub severe_object_age_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CongestionQueueLimits {
+    pub max_pending_objects: usize,
+    pub guarded_pending_limit: usize,
+    pub congested_pending_limit: usize,
+    pub severe_pending_limit: usize,
     pub normal_delta_max_age_ms: u64,
     pub guarded_delta_max_age_ms: u64,
     pub congested_delta_max_age_ms: u64,
     pub severe_delta_max_age_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CongestionProfileActions {
     pub guarded_video_profile_downshift_steps: u8,
     pub congested_video_profile_downshift_steps: u8,
     pub severe_video_profile_downshift_steps: u8,
     pub guarded_video_bitrate_scale_per_mille: u16,
     pub congested_video_bitrate_scale_per_mille: u16,
     pub severe_video_bitrate_scale_per_mille: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CongestionTiming {
     pub promote_hold_ms: u64,
     pub recovery_hold_ms: u64,
     pub profile_min_switch_interval_ms: u64,
@@ -381,43 +405,51 @@ pub struct MediaCongestionPolicy {
 impl Default for MediaCongestionPolicy {
     fn default() -> Self {
         Self {
-            write_sample_window: 64,
-            max_pending_objects: 8,
-            guarded_write_p95_ms: 60,
-            congested_write_p95_ms: 120,
-            severe_write_p95_ms: 250,
-            guarded_rtt_ms: 250,
-            congested_rtt_ms: 500,
-            severe_rtt_ms: 1_000,
-            guarded_loss_per_mille: 10,
-            congested_loss_per_mille: 30,
-            severe_loss_per_mille: 100,
-            severe_pto_count: 3,
-            send_rate_safety_margin_per_mille: 800,
-            guarded_pending_objects: 4,
-            congested_pending_objects: 6,
-            severe_pending_objects: 8,
-            guarded_pending_limit: 6,
-            congested_pending_limit: 4,
-            severe_pending_limit: 1,
-            guarded_object_age_ms: 300,
-            congested_object_age_ms: 600,
-            severe_object_age_ms: 1_000,
-            normal_delta_max_age_ms: 250,
-            guarded_delta_max_age_ms: 180,
-            congested_delta_max_age_ms: 120,
-            severe_delta_max_age_ms: 80,
-            guarded_video_profile_downshift_steps: 1,
-            congested_video_profile_downshift_steps: 2,
-            severe_video_profile_downshift_steps: 3,
-            guarded_video_bitrate_scale_per_mille: 800,
-            congested_video_bitrate_scale_per_mille: 600,
-            severe_video_bitrate_scale_per_mille: 400,
-            promote_hold_ms: 500,
-            recovery_hold_ms: 15_000,
-            profile_min_switch_interval_ms: 1_000,
-            profile_downgrade_hold_ms: 500,
-            profile_upgrade_hold_ms: 45_000,
+            thresholds: CongestionThresholds {
+                write_sample_window: 64,
+                guarded_write_p95_ms: 60,
+                congested_write_p95_ms: 120,
+                severe_write_p95_ms: 250,
+                guarded_rtt_ms: 250,
+                congested_rtt_ms: 500,
+                severe_rtt_ms: 1_000,
+                guarded_loss_per_mille: 10,
+                congested_loss_per_mille: 30,
+                severe_loss_per_mille: 100,
+                severe_pto_count: 3,
+                send_rate_safety_margin_per_mille: 800,
+                guarded_pending_objects: 4,
+                congested_pending_objects: 6,
+                severe_pending_objects: 8,
+                guarded_object_age_ms: 300,
+                congested_object_age_ms: 600,
+                severe_object_age_ms: 1_000,
+            },
+            queue_limits: CongestionQueueLimits {
+                max_pending_objects: 8,
+                guarded_pending_limit: 6,
+                congested_pending_limit: 4,
+                severe_pending_limit: 1,
+                normal_delta_max_age_ms: 250,
+                guarded_delta_max_age_ms: 180,
+                congested_delta_max_age_ms: 120,
+                severe_delta_max_age_ms: 80,
+            },
+            profile_actions: CongestionProfileActions {
+                guarded_video_profile_downshift_steps: 1,
+                congested_video_profile_downshift_steps: 2,
+                severe_video_profile_downshift_steps: 3,
+                guarded_video_bitrate_scale_per_mille: 800,
+                congested_video_bitrate_scale_per_mille: 600,
+                severe_video_bitrate_scale_per_mille: 400,
+            },
+            timing: CongestionTiming {
+                promote_hold_ms: 500,
+                recovery_hold_ms: 15_000,
+                profile_min_switch_interval_ms: 1_000,
+                profile_downgrade_hold_ms: 500,
+                profile_upgrade_hold_ms: 45_000,
+            },
         }
     }
 }
@@ -535,9 +567,9 @@ impl MediaCongestionTracker {
             }
             candidate_age_ms = now_ms.saturating_sub(self.candidate_since_ms);
             let required_hold_ms = if desired_state.rank() < self.state.rank() {
-                policy.recovery_hold_ms
+                policy.timing.recovery_hold_ms
             } else {
-                policy.promote_hold_ms
+                policy.timing.promote_hold_ms
             };
             if candidate_age_ms >= required_hold_ms {
                 self.state = desired_state;
@@ -567,47 +599,47 @@ impl MediaCongestionPolicy {
         signals: MediaCongestionSignals,
         transport: MediaTransportSignals,
     ) -> MediaCongestionDecision {
-        let queue_state = if signals.write_p95_ms >= self.severe_write_p95_ms
-            || signals.pending_objects >= self.severe_pending_objects
-            || signals.oldest_object_age_ms >= self.severe_object_age_ms
+        let queue_state = if signals.write_p95_ms >= self.thresholds.severe_write_p95_ms
+            || signals.pending_objects >= self.thresholds.severe_pending_objects
+            || signals.oldest_object_age_ms >= self.thresholds.severe_object_age_ms
         {
             MediaCongestionState::Severe
-        } else if signals.write_p95_ms >= self.congested_write_p95_ms
-            || signals.pending_objects >= self.congested_pending_objects
-            || signals.oldest_object_age_ms >= self.congested_object_age_ms
+        } else if signals.write_p95_ms >= self.thresholds.congested_write_p95_ms
+            || signals.pending_objects >= self.thresholds.congested_pending_objects
+            || signals.oldest_object_age_ms >= self.thresholds.congested_object_age_ms
         {
             MediaCongestionState::Congested
-        } else if signals.write_p95_ms >= self.guarded_write_p95_ms
-            || signals.pending_objects >= self.guarded_pending_objects
-            || signals.oldest_object_age_ms >= self.guarded_object_age_ms
+        } else if signals.write_p95_ms >= self.thresholds.guarded_write_p95_ms
+            || signals.pending_objects >= self.thresholds.guarded_pending_objects
+            || signals.oldest_object_age_ms >= self.thresholds.guarded_object_age_ms
         {
             MediaCongestionState::Guarded
         } else {
             MediaCongestionState::Normal
         };
-        let transport_state = if transport.pto_count >= self.severe_pto_count
+        let transport_state = if transport.pto_count >= self.thresholds.severe_pto_count
             || transport
                 .smoothed_rtt_ms
-                .is_some_and(|value| value >= self.severe_rtt_ms)
+                .is_some_and(|value| value >= self.thresholds.severe_rtt_ms)
             || transport
                 .packet_loss_per_mille
-                .is_some_and(|value| value >= self.severe_loss_per_mille)
+                .is_some_and(|value| value >= self.thresholds.severe_loss_per_mille)
         {
             MediaCongestionState::Severe
         } else if transport
             .smoothed_rtt_ms
-            .is_some_and(|value| value >= self.congested_rtt_ms)
+            .is_some_and(|value| value >= self.thresholds.congested_rtt_ms)
             || transport
                 .packet_loss_per_mille
-                .is_some_and(|value| value >= self.congested_loss_per_mille)
+                .is_some_and(|value| value >= self.thresholds.congested_loss_per_mille)
         {
             MediaCongestionState::Congested
         } else if transport
             .smoothed_rtt_ms
-            .is_some_and(|value| value >= self.guarded_rtt_ms)
+            .is_some_and(|value| value >= self.thresholds.guarded_rtt_ms)
             || transport
                 .packet_loss_per_mille
-                .is_some_and(|value| value >= self.guarded_loss_per_mille)
+                .is_some_and(|value| value >= self.thresholds.guarded_loss_per_mille)
         {
             MediaCongestionState::Guarded
         } else {
@@ -629,28 +661,28 @@ impl MediaCongestionPolicy {
             video_bitrate_scale_per_mille,
         ) = match state {
             MediaCongestionState::Normal => (
-                self.max_pending_objects,
-                Some(self.normal_delta_max_age_ms),
+                self.queue_limits.max_pending_objects,
+                Some(self.queue_limits.normal_delta_max_age_ms),
                 0,
                 1_000,
             ),
             MediaCongestionState::Guarded => (
-                self.guarded_pending_limit,
-                Some(self.guarded_delta_max_age_ms),
-                self.guarded_video_profile_downshift_steps,
-                self.guarded_video_bitrate_scale_per_mille,
+                self.queue_limits.guarded_pending_limit,
+                Some(self.queue_limits.guarded_delta_max_age_ms),
+                self.profile_actions.guarded_video_profile_downshift_steps,
+                self.profile_actions.guarded_video_bitrate_scale_per_mille,
             ),
             MediaCongestionState::Congested => (
-                self.congested_pending_limit,
-                Some(self.congested_delta_max_age_ms),
-                self.congested_video_profile_downshift_steps,
-                self.congested_video_bitrate_scale_per_mille,
+                self.queue_limits.congested_pending_limit,
+                Some(self.queue_limits.congested_delta_max_age_ms),
+                self.profile_actions.congested_video_profile_downshift_steps,
+                self.profile_actions.congested_video_bitrate_scale_per_mille,
             ),
             MediaCongestionState::Severe => (
-                self.severe_pending_limit,
-                Some(self.severe_delta_max_age_ms),
-                self.severe_video_profile_downshift_steps,
-                self.severe_video_bitrate_scale_per_mille,
+                self.queue_limits.severe_pending_limit,
+                Some(self.queue_limits.severe_delta_max_age_ms),
+                self.profile_actions.severe_video_profile_downshift_steps,
+                self.profile_actions.severe_video_bitrate_scale_per_mille,
             ),
         };
         MediaCongestionDecision {
@@ -757,8 +789,8 @@ mod tests {
 
     #[test]
     fn default_congestion_policy_keeps_its_flat_wire_contract() {
-        let encoded = serde_json::to_value(MediaCongestionPolicy::default())
-            .expect("serialize default congestion policy");
+        let expected = MediaCongestionPolicy::default();
+        let encoded = serde_json::to_value(expected).expect("serialize default congestion policy");
 
         assert_eq!(
             encoded,
@@ -801,6 +833,11 @@ mod tests {
                 "profile_downgrade_hold_ms": 500,
                 "profile_upgrade_hold_ms": 45_000,
             })
+        );
+        assert_eq!(
+            serde_json::from_value::<MediaCongestionPolicy>(encoded)
+                .expect("deserialize flat congestion policy"),
+            expected
         );
     }
 
@@ -974,7 +1011,7 @@ mod tests {
                 oldest_object_age_ms: 0,
             },
             MediaTransportSignals {
-                pto_count: policy.severe_pto_count,
+                pto_count: policy.thresholds.severe_pto_count,
                 ..MediaTransportSignals::default()
             },
         );
@@ -984,10 +1021,10 @@ mod tests {
     #[test]
     fn congestion_tracker_applies_shared_promotion_and_recovery_holds() {
         let mut policy = MediaCongestionPolicy::default();
-        policy.promote_hold_ms = 100;
-        policy.recovery_hold_ms = 200;
+        policy.timing.promote_hold_ms = 100;
+        policy.timing.recovery_hold_ms = 200;
         let congested_signals = MediaCongestionSignals {
-            write_p95_ms: policy.congested_write_p95_ms,
+            write_p95_ms: policy.thresholds.congested_write_p95_ms,
             pending_objects: 0,
             oldest_object_age_ms: 0,
         };

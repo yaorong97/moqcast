@@ -686,7 +686,7 @@ mod linux {
         let policy = publisher_session.congestion_policy();
         video_capture.set_remote_congestion_decision(
             publisher_session.congestion_decision_for_state(target_state),
-            policy.recovery_hold_ms,
+            policy.timing.recovery_hold_ms,
         );
         video_capture.apply_congestion_decision(
             publisher_session.congestion_decision(),
