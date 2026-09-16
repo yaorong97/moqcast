@@ -1,11 +1,104 @@
 # MoqCast Web SDK
 
-Web SDK 位于 `packages/web-sdk/src`，用于把信令、WebTransport、MOQT 发布和订阅能力嵌入到其他 Web 页面或组件中。Demo 页面继续负责摄像头 / 屏幕采集、WebCodecs 编解码、渲染和 QoE UI；嵌入方不需要复制 MOQT wire 编解码。
+`packages/web-sdk` 提供浏览器侧的 session、信令、WebTransport 和 MOQT API。它面向仓库内 Web Demo 以及其他需要嵌入 MoqCast 的页面或组件。
+
+SDK 负责：
+
+- 创建、校验和关闭 signaling session；
+- 管理版本化 WebSocket signaling envelope；
+- 建立 WebTransport 和 MOQT control session；
+- 发布、订阅和 joining FETCH；
+- 编解码 MoqCast 使用的 MOQT object；
+- 提供媒体 payload、延迟、WebTransport stats 和 Relay stats helper。
+
+SDK 不负责设备采集、WebCodecs 生命周期、播放渲染、页面状态、自动重连或完整的拥塞队列策略。这些职责当前由 `apps/web-demo` 承担。
+
+## 当前集成方式
+
+SDK 目前是私有源码包，没有独立的 `dist` 发布产物。Web Demo 通过 Vite alias 和 TypeScript paths 直接引用：
+
+```text
+@moqcast/web-sdk -> packages/web-sdk/src/index.ts
+```
+
+公开入口重新导出：
+
+- `client.ts`；
+- `media-protocol.ts`；
+- `media-utils.ts`；
+- `moqt.ts`；
+- `relay-stats.ts`；
+- 生成的协议 validators 和 `Protocol*` 类型。
+
+## 浏览器要求
+
+使用媒体 API 的浏览器必须提供：
+
+- WebTransport；
+- Web Streams；
+- BigInt；
+- 受信任上下文所需的 HTTPS 配置。
+
+WebCodecs、Canvas、WebAudio 和设备权限不由 SDK 直接要求，而由上层媒体实现决定。
+
+## 创建客户端
+
+```ts
+import { MoqCastBrowserClient } from "@moqcast/web-sdk";
+
+const client = new MoqCastBrowserClient({
+  signalingBaseUrl: "https://signal.example.com",
+  signalingWsUrl: "wss://signal.example.com/v1/ws",
+});
+```
+
+构造函数会校验 URL scheme。HTTP 地址必须使用 `http:`/`https:`，WebSocket 地址必须使用 `ws:`/`wss:`。
+
+## Session capabilities
+
+发布和观看都必须在创建 session 时声明能力：
+
+```ts
+import {
+  ENCODED_FRAME_OBJECT_FORMAT,
+  MOQ_DRAFT_VERSION,
+  type CreateSessionRequest,
+} from "@moqcast/web-sdk";
+
+const capabilities: CreateSessionRequest["capabilities"] = {
+  transports: ["webtransport"],
+  moq_draft: MOQ_DRAFT_VERSION,
+  object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
+  media_protocols: ["moqt"],
+  video_codecs: [
+    {
+      codec: "vp8",
+      width: 1280,
+      height: 720,
+      fps: 30,
+      bitrate_bps: 2_000_000,
+    },
+  ],
+  audio_codecs: [
+    {
+      codec: "opus",
+      sample_rate: 48_000,
+      channels: 2,
+    },
+  ],
+  tracks: [],
+};
+```
+
+Publisher 通常把准备发布的 track 放入 `tracks`。Subscriber 可以传空数组，通过 signaling room snapshot 发现 track。
 
 ## 最小发布端
 
 ```ts
-import { MoqCastBrowserClient } from "@moqcast/web-sdk";
+import {
+  MoqCastBrowserClient,
+  type EncodedObjectHeader,
+} from "@moqcast/web-sdk";
 
 const client = new MoqCastBrowserClient({
   signalingBaseUrl: "https://signal.example.com",
@@ -17,20 +110,78 @@ const session = await client.openSession({
   tenant_id: "demo",
   room_id: "room-1",
   user_id: "publisher-1",
-  capabilities,
+  capabilities: {
+    ...capabilities,
+    tracks: ["camera/main/video"],
+  },
 });
 
 const signaling = await session.connectSignaling();
 const publisher = await session.openPublisher({
   videoDeltaTransportMode: "stream_first",
+  writeTimeoutMs: 250,
+  onSend: (result) => {
+    console.debug(result.transport, result.wireBytes);
+  },
 });
+
 await publisher.publishTrack("camera/main/video");
+signaling.send({
+  type: "track.published",
+  track: {
+    namespace: session.session.namespace,
+    track: "camera/main/video",
+    kind: "video",
+    codec: "vp8",
+  },
+});
+
+const header: EncodedObjectHeader = {
+  track: "camera/main/video",
+  priority: "video_keyframe",
+  payloadKind: "encoded_video_chunk",
+  sequence: 0n,
+  groupId: 0n,
+  objectId: 0n,
+  captureTimestampUs: BigInt(Date.now()) * 1000n,
+  encodeTimestampUs: BigInt(Date.now()) * 1000n,
+  sendTimestampUs: 0n,
+};
+
+declare const payload: Uint8Array;
 await publisher.send({ header, payload });
 
-// 停止时可重复调用，session 会关闭媒体和信令连接。
 await publisher.close();
 await session.close();
 ```
+
+`publisher.send()` 会在需要时自动调用 `publishTrack()`。显式提前 publish 可以让调用方在编码前确认 Relay 已接受该 track。
+
+## 对象发送规则
+
+`BrowserPublisher.send()` 根据 payload 和配置选择传输：
+
+| 对象 | 默认路径 |
+| --- | --- |
+| 视频关键帧 | subgroup stream |
+| `stream_first` 视频 delta | subgroup stream |
+| `datagram_first` 视频 delta | datagram |
+| 音频批次 | datagram |
+| 超过最大 datagram 的对象 | subgroup stream fallback |
+
+返回值为：
+
+```ts
+type BrowserSendResult = {
+  transport: "datagram" | "stream";
+  fallbackToStream: boolean;
+  wireBytes: number;
+};
+```
+
+上层可用 `resetReliableTrackWriter()`、`finishReliableTrackWriter()` 和 `resetRetiringReliableTrackWriters()` 控制可靠 track stream 的切换与清理。
+
+SDK 只实现单次发送和 writer 生命周期。pending queue、对象过期、latest-delta-wins、profile 降级和严重拥塞清理属于上层 sender controller。
 
 ## 最小观看端
 
@@ -45,21 +196,185 @@ const session = await client.openSession({
 });
 
 const signaling = await session.connectSignaling();
+const stopEvents = signaling.onEvent((event, raw) => {
+  console.debug(event.type, raw);
+});
+
 const subscriber = await session.openSubscriber({
   onObject: (object) => decodeAndRender(object),
   onError: (error) => report(error),
 });
-const subscribeRequestId = await subscriber.subscribeTrack("camera/main/video");
-await subscriber.fetchJoining(subscribeRequestId);
+
+await subscriber.subscribeTrack("camera/main/video");
+await subscriber.fetchJoining();
+
+// 停止时释放事件处理器、media connection 和 signaling session。
+stopEvents();
+subscriber.close();
+await session.close();
 ```
 
-## API 约定
+`subscribeTrack()` 返回 Relay 分配的 track alias。`fetchJoining()` 默认使用 subscriber 内部保存的 SUBSCRIBE request ID，通常不应把 alias 作为参数传入。
 
-- `MoqCastClientError.code` 是稳定错误分类：`configuration`、`network`、`http`、`protocol`、`closed`。
-- `DEFAULT_CONGESTION_POLICY` 是旧信令服务没有返回 `congestion_policy` 时的兼容默认值。
-- `BrowserSignalingConnection.onEvent()` 返回取消订阅函数；事件已解析为 `SignalingEvent`，同时保留原始 JSON。
-- `BrowserPublisher.send()` 自动在 datagram 和 subgroup stream 之间选择；音频批次默认优先 datagram，超出大小限制时回退到 stream。
-- `BrowserSubscriber` 将 datagram、subgroup 和 joining FETCH 对象统一交给 `onObject`。
-- `session.close()` 是幂等的；组件卸载时只需调用一次即可释放所有连接。
-- `media-utils` 导出音频 payload 编解码、对象调试摘要、命名空间路径、墙钟时间戳、捕获延迟和浏览器 WebTransport stats 解析等 helper；Demo 或嵌入方不需要重复维护这些协议/平台细节。
-- `relay-stats` 导出 Relay `/stats` 响应类型和 `relayPressureForTrack()`，用于把 track / subscriber 队列压力统一归一成发布端 QoE/自适应输入。
+`BrowserSubscriber` 把 datagram、subgroup stream 和 joining FETCH object 统一交给 `onObject`。`state` 可用于区分 `idle`、`subscribed` 和 `closed`。
+
+## 独立音频订阅
+
+当前 Relay session 绑定单个 track 时，配对音频需要独立媒体连接：
+
+```ts
+const audioSubscriber = await session.openIndependentSubscriber({
+  onObject: (object) => decodeAudio(object),
+  onError: (error) => report(error),
+});
+
+await audioSubscriber.subscribeTrack("microphone/main/audio");
+```
+
+`MoqCastBrowserSession.close()` 会同时关闭默认媒体连接和所有 independent media connections。
+
+## Signaling API
+
+Wire 上的 signaling message 使用稳定 envelope：
+
+```json
+{
+  "schema_version": 1,
+  "type": "video.keyframe.request",
+  "payload": {
+    "track": "camera/main/video",
+    "reason": "subscriber_join"
+  }
+}
+```
+
+SDK 对调用者暴露扁平事件：
+
+```ts
+signaling.send({
+  type: "video.keyframe.request",
+  track: "camera/main/video",
+  reason: "subscriber_join",
+});
+```
+
+SDK 会自动加入 `schema_version` 并把其余字段放进 `payload`。收到服务端消息时，SDK 使用生成 validator 校验 envelope，再向 `onEvent()` 发送 `{ type, ...payload }`。
+
+`onEvent()`、`onClose()` 和 `onError()` 都返回取消监听函数。`ready` 在 WebSocket open 后完成；连接建立前关闭或失败时会 reject。
+
+## 协议校验与生成类型
+
+以下 validator 从 Rust 协议 Schema 生成并由 SDK 导出：
+
+- `validateCreateSessionRequest`；
+- `validateCreateSessionResponse`；
+- `validateClientSignalingMessage`；
+- `validateServerSignalingMessage`；
+- `validateRelayStatsResponse`。
+
+SDK 创建 session 时会自动添加当前 `schema_version`，并校验 response。调用方不需要在 `CreateSessionRequest` 中手工填写版本。
+
+生成的原始 wire 类型使用 `Protocol*` 名称导出：
+
+```ts
+import type {
+  ProtocolCreateSessionRequest,
+  ProtocolCreateSessionResponse,
+  ProtocolClientSignalingMessage,
+  ProtocolServerSignalingMessage,
+  ProtocolRelayStatsResponse,
+} from "@moqcast/web-sdk";
+```
+
+`CreateSessionRequest`、`SessionResponse`、`SignalingEvent` 等无前缀类型是面向 SDK 调用者的领域 API；`Protocol*` 表示原始 wire contract。
+
+## Congestion policy
+
+当前协议要求 session response 始终返回完整 `congestion_policy`。上层发送策略应使用：
+
+```ts
+const policy = session.session.congestion_policy;
+```
+
+`DEFAULT_CONGESTION_POLICY` 由 Rust 默认值生成，保留为具名导出，适合测试、离线策略计算或构造初始状态；它不用于兼容缺少该字段的旧服务端。
+
+## Relay stats
+
+Relay `/stats` 是版本化 JSON 契约。读取外部 JSON 时先校验：
+
+```ts
+import {
+  relayPressureForTrack,
+  validateRelayStatsResponse,
+  type RelayStatsResponse,
+} from "@moqcast/web-sdk";
+
+const raw: unknown = await response.json();
+if (!validateRelayStatsResponse(raw)) {
+  throw new Error("unsupported relay stats protocol");
+}
+
+const stats = raw as RelayStatsResponse;
+const pressure = relayPressureForTrack(
+  stats,
+  "camera/main/video",
+  session.session.namespace,
+);
+```
+
+`relayPressureForTrack()` 从匹配的 track 和最慢 subscriber 中提取 dropped delta、queued objects/bytes 和 slow strikes。
+
+## Media helpers
+
+`media-utils.ts` 提供：
+
+- `encodeAudioPayload()` / `decodeAudioPayload()`；
+- `wallClockTimestampUs()` / `latencySinceCaptureMs()`；
+- `namespacePath()`；
+- `mediaObjectDebugSummary()`；
+- `browserConnectionInfo()`；
+- `readWebTransportStats()` / `extractWebTransportStatsReport()`。
+
+`moqt.ts` 公开更底层的 setup、varint、request、subgroup、datagram 和 FETCH 编解码函数。一般嵌入方优先使用 `BrowserPublisher`/`BrowserSubscriber`，只有协议测试或实现特殊媒体管道时才直接调用这些函数。
+
+## 错误处理
+
+SDK 对外抛出 `MoqCastClientError`，稳定错误分类为：
+
+| code | 含义 |
+| --- | --- |
+| `configuration` | URL 或浏览器能力不满足要求 |
+| `network` | fetch、WebSocket、WebTransport 或写入超时 |
+| `http` | signaling HTTP 返回非成功状态 |
+| `protocol` | 响应校验失败或 MOQT 响应非法 |
+| `closed` | 对已关闭对象执行操作 |
+
+调用方应根据 `code` 决定重试、回退或终止，不应解析错误字符串。
+
+## 生命周期约定
+
+- `MoqCastBrowserSession.connectSignaling()` 和 `connectMedia()` 会复用当前活动连接。
+- 同一默认 media slot 在 publisher/subscriber role 变化或连接关闭后重建。
+- `BrowserPublisher.close()`、`BrowserSubscriber.close()` 和 `MoqCastBrowserSession.close()` 可以重复调用。
+- `session.close()` 会关闭媒体连接、WebSocket，并调用 signaling DELETE session；服务端返回 404 视为已经关闭。
+- 页面组件卸载时应取消 signaling handlers，并关闭 subscriber/publisher 和 session。
+
+## 协议代码生成
+
+Rust 是 wire contract 的唯一源定义。修改 `moqcast-core` 协议 DTO 后，在仓库根目录执行：
+
+```bash
+npm --prefix packages/web-sdk ci
+./scripts/generate-web-protocol.sh
+```
+
+生成链路为：
+
+```text
+moqcast-core
+  -> tools/protocol-schema
+  -> schemas/protocol/v1
+  -> packages/web-sdk/src/generated
+```
+
+`schemas/protocol/v1` 和 `packages/web-sdk/package-lock.json` 纳入版本管理；`packages/web-sdk/src/generated` 由构建生成，不提交。
