@@ -84,7 +84,7 @@ use session_api::{validate_session_request, MAX_VIDEO_WIDTH};
 #[cfg(test)]
 use std::{fs, path::PathBuf};
 #[cfg(test)]
-use ws_events::NamespaceValue;
+use ws_events::{AudioQoe, NamespaceValue, RelayPressure, ReportContext, VideoQoe};
 
 const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
 const QOE_ADAPTATION_MIN_INTERVAL: Duration = Duration::from_secs(6);
@@ -587,32 +587,32 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                         ) {
                             info!(
                                 event = "subscriber.qoe.report",
-                                session_id = report.session_id.as_deref().unwrap_or(""),
-                                publisher_id = report.publisher_id.as_deref().unwrap_or(""),
-                                track = %report.track,
-                                first_frame_ms = report.first_frame_ms.unwrap_or_default(),
-                                receive_kbps = report.receive_kbps,
-                                decode_fps = report.decode_fps,
-                                paint_fps = report.paint_fps,
-                                latency_ms = report.latency_ms.unwrap_or_default(),
-                                receive_latency_ms = report.receive_latency_ms.unwrap_or_default(),
-                                decode_latency_ms = report.decode_latency_ms.unwrap_or_default(),
-                                paint_latency_ms = report.paint_latency_ms.unwrap_or_default(),
-                                audio_playout_queue_ms = report.audio_playout_queue_ms.unwrap_or_default(),
-                                audio_playout_latency_ms = report.audio_playout_latency_ms.unwrap_or_default(),
-                                av_sync_skew_ms = report.av_sync_skew_ms.unwrap_or_default(),
-                                av_sync_corrections = report.av_sync_corrections.unwrap_or_default(),
-                                audio_jitter_underflow_frames = report.audio_jitter_underflow_frames.unwrap_or_default(),
-                                audio_jitter_dropped_frames = report.audio_jitter_dropped_frames.unwrap_or_default(),
-                                video_decode_gap_count = report.video_decode_gap_count.unwrap_or_default(),
-                                video_decode_max_gap_ms = report.video_decode_max_gap_ms.unwrap_or_default(),
-                                decode_errors = report.decode_errors,
-                                waiting_for_keyframe = report.waiting_for_keyframe,
-                                relay_track_dropped_delta = report.relay_track_dropped_delta.unwrap_or_default(),
-                                relay_track_slow_subscribers = report.relay_track_slow_subscribers.unwrap_or_default(),
-                                relay_subscriber_queued_objects = report.relay_subscriber_queued_objects.unwrap_or_default(),
-                                relay_subscriber_queued_bytes = report.relay_subscriber_queued_bytes.unwrap_or_default(),
-                                relay_subscriber_slow_strikes = report.relay_subscriber_slow_strikes.unwrap_or_default(),
+                                session_id = report.context.session_id.as_deref().unwrap_or(""),
+                                publisher_id = report.context.publisher_id.as_deref().unwrap_or(""),
+                                track = %report.context.track,
+                                first_frame_ms = report.video.first_frame_ms.unwrap_or_default(),
+                                receive_kbps = report.video.receive_kbps,
+                                decode_fps = report.video.decode_fps,
+                                paint_fps = report.video.paint_fps,
+                                latency_ms = report.video.latency_ms.unwrap_or_default(),
+                                receive_latency_ms = report.video.receive_latency_ms.unwrap_or_default(),
+                                decode_latency_ms = report.video.decode_latency_ms.unwrap_or_default(),
+                                paint_latency_ms = report.video.paint_latency_ms.unwrap_or_default(),
+                                audio_playout_queue_ms = report.audio.audio_playout_queue_ms.unwrap_or_default(),
+                                audio_playout_latency_ms = report.audio.audio_playout_latency_ms.unwrap_or_default(),
+                                av_sync_skew_ms = report.audio.av_sync_skew_ms.unwrap_or_default(),
+                                av_sync_corrections = report.audio.av_sync_corrections.unwrap_or_default(),
+                                audio_jitter_underflow_frames = report.audio.audio_jitter_underflow_frames.unwrap_or_default(),
+                                audio_jitter_dropped_frames = report.audio.audio_jitter_dropped_frames.unwrap_or_default(),
+                                video_decode_gap_count = report.video.video_decode_gap_count.unwrap_or_default(),
+                                video_decode_max_gap_ms = report.video.video_decode_max_gap_ms.unwrap_or_default(),
+                                decode_errors = report.video.decode_errors,
+                                waiting_for_keyframe = report.video.waiting_for_keyframe,
+                                relay_track_dropped_delta = report.relay.relay_track_dropped_delta.unwrap_or_default(),
+                                relay_track_slow_subscribers = report.relay.relay_track_slow_subscribers.unwrap_or_default(),
+                                relay_subscriber_queued_objects = report.relay.relay_subscriber_queued_objects.unwrap_or_default(),
+                                relay_subscriber_queued_bytes = report.relay.relay_subscriber_queued_bytes.unwrap_or_default(),
+                                relay_subscriber_slow_strikes = report.relay.relay_subscriber_slow_strikes.unwrap_or_default(),
                                 "subscriber qoe received"
                             );
                         }
@@ -953,19 +953,20 @@ fn adaptation_request_for(
         return None;
     };
     let expected_publisher_id = connection.publisher_id.as_deref()?;
-    if let Some(reported_publisher_id) = report.publisher_id.as_deref() {
+    if let Some(reported_publisher_id) = report.context.publisher_id.as_deref() {
         if reported_publisher_id != expected_publisher_id {
             return None;
         }
     }
-    if let Some(catalog_publisher_id) = publisher_for_track(rooms, &connection.room, &report.track)
+    if let Some(catalog_publisher_id) =
+        publisher_for_track(rooms, &connection.room, &report.context.track)
     {
         if catalog_publisher_id != expected_publisher_id {
             return None;
         }
     }
-    report.publisher_id = Some(expected_publisher_id.to_string());
-    report.session_id = connection.session_id.clone();
+    report.context.publisher_id = Some(expected_publisher_id.to_string());
+    report.context.session_id = connection.session_id.clone();
     let suggestion = qoe_controller
         .lock()
         .ok()?
@@ -1015,19 +1016,20 @@ fn subscriber_qoe_for_event(
         return None;
     };
     let expected_publisher_id = connection.publisher_id.as_deref()?;
-    if let Some(reported_publisher_id) = report.publisher_id.as_deref() {
+    if let Some(reported_publisher_id) = report.context.publisher_id.as_deref() {
         if reported_publisher_id != expected_publisher_id {
             return None;
         }
     }
-    if let Some(catalog_publisher_id) = publisher_for_track(rooms, &connection.room, &report.track)
+    if let Some(catalog_publisher_id) =
+        publisher_for_track(rooms, &connection.room, &report.context.track)
     {
         if catalog_publisher_id != expected_publisher_id {
             return None;
         }
     }
-    report.publisher_id = Some(expected_publisher_id.to_string());
-    report.session_id = connection.session_id.clone();
+    report.context.publisher_id = Some(expected_publisher_id.to_string());
+    report.context.session_id = connection.session_id.clone();
     Some(report)
 }
 
@@ -1095,8 +1097,9 @@ fn observe_qoe_report(
 ) -> Option<QoeSuggestion> {
     let now = Instant::now();
     let signal = qoe_pressure_signal(&report);
-    let track = report.track.clone();
+    let track = report.context.track.clone();
     let publisher_id = report
+        .context
         .publisher_id
         .clone()
         .unwrap_or_else(|| "unknown".to_string());
@@ -1106,8 +1109,9 @@ fn observe_qoe_report(
         track: track.clone(),
     };
     let subscriber = report
+        .context
         .session_id
-        .unwrap_or_else(|| format!("anonymous:{}", report.track));
+        .unwrap_or_else(|| format!("anonymous:{}", report.context.track));
     let window = controller.tracks.entry(track_key).or_default();
     let previous = window
         .samples
@@ -1368,30 +1372,50 @@ fn relay_pressure_score(pressure: QoePressure) -> u32 {
 
 fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
     let receive_latency_ms = report
+        .video
         .receive_latency_ms
-        .or(report.latency_ms)
+        .or(report.video.latency_ms)
         .unwrap_or_default();
-    let decode_latency_ms = report.decode_latency_ms.unwrap_or_default();
-    let paint_latency_ms = report.paint_latency_ms.unwrap_or_default();
-    let audio_playout_queue_ms = report.audio_playout_queue_ms.unwrap_or_default();
-    let audio_playout_latency_ms = report.audio_playout_latency_ms.unwrap_or_default();
-    let av_sync_skew_ms = report.av_sync_skew_ms.unwrap_or_default().unsigned_abs();
-    let av_sync_corrections = report.av_sync_corrections.unwrap_or_default();
-    let audio_jitter_underflow_frames = report.audio_jitter_underflow_frames.unwrap_or_default();
-    let audio_jitter_dropped_frames = report.audio_jitter_dropped_frames.unwrap_or_default();
-    let relay_queued_objects = report.relay_subscriber_queued_objects.unwrap_or_default();
-    let relay_queued_bytes = report.relay_subscriber_queued_bytes.unwrap_or_default();
-    let relay_slow_strikes = report.relay_subscriber_slow_strikes.unwrap_or_default();
-    let relay_track_dropped_delta = report.relay_track_dropped_delta.unwrap_or_default();
-    let relay_track_slow_subscribers = report.relay_track_slow_subscribers.unwrap_or_default();
-    if report.waiting_for_keyframe && report.decode_errors > 0 {
+    let decode_latency_ms = report.video.decode_latency_ms.unwrap_or_default();
+    let paint_latency_ms = report.video.paint_latency_ms.unwrap_or_default();
+    let audio_playout_queue_ms = report.audio.audio_playout_queue_ms.unwrap_or_default();
+    let audio_playout_latency_ms = report.audio.audio_playout_latency_ms.unwrap_or_default();
+    let av_sync_skew_ms = report
+        .audio
+        .av_sync_skew_ms
+        .unwrap_or_default()
+        .unsigned_abs();
+    let av_sync_corrections = report.audio.av_sync_corrections.unwrap_or_default();
+    let audio_jitter_underflow_frames = report
+        .audio
+        .audio_jitter_underflow_frames
+        .unwrap_or_default();
+    let audio_jitter_dropped_frames = report.audio.audio_jitter_dropped_frames.unwrap_or_default();
+    let relay_queued_objects = report
+        .relay
+        .relay_subscriber_queued_objects
+        .unwrap_or_default();
+    let relay_queued_bytes = report
+        .relay
+        .relay_subscriber_queued_bytes
+        .unwrap_or_default();
+    let relay_slow_strikes = report
+        .relay
+        .relay_subscriber_slow_strikes
+        .unwrap_or_default();
+    let relay_track_dropped_delta = report.relay.relay_track_dropped_delta.unwrap_or_default();
+    let relay_track_slow_subscribers = report
+        .relay
+        .relay_track_slow_subscribers
+        .unwrap_or_default();
+    if report.video.waiting_for_keyframe && report.video.decode_errors > 0 {
         return pressure_signal(
             QoePressure::Severe,
             "subscriber_qoe",
             "waiting_for_keyframe",
         );
     }
-    if report.decode_errors >= 3 {
+    if report.video.decode_errors >= 3 {
         return pressure_signal(QoePressure::Severe, "subscriber_qoe", "decode_errors");
     }
     if receive_latency_ms >= 1200 || decode_latency_ms >= 1400 || paint_latency_ms >= 1500 {
@@ -1425,8 +1449,8 @@ fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
             "relay_queue_severe",
         );
     }
-    if report.video_decode_gap_count.unwrap_or_default() >= 2
-        && report.video_decode_max_gap_ms.unwrap_or_default() >= 500
+    if report.video.video_decode_gap_count.unwrap_or_default() >= 2
+        && report.video.video_decode_max_gap_ms.unwrap_or_default() >= 500
     {
         return pressure_signal(
             QoePressure::Congested,
@@ -1434,10 +1458,10 @@ fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
             "continuous_playback_gap",
         );
     }
-    if report.paint_fps > 0.0 && report.paint_fps < 12.0 {
+    if report.video.paint_fps > 0.0 && report.video.paint_fps < 12.0 {
         return pressure_signal(QoePressure::Congested, "subscriber_qoe", "paint_fps_low");
     }
-    if report.decode_fps > 0.0 && report.decode_fps < 12.0 {
+    if report.video.decode_fps > 0.0 && report.video.decode_fps < 12.0 {
         return pressure_signal(QoePressure::Congested, "subscriber_qoe", "decode_fps_low");
     }
     if receive_latency_ms >= 700 || decode_latency_ms >= 850 || paint_latency_ms >= 950 {
@@ -1468,7 +1492,7 @@ fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
             "audio_jitter_congested",
         );
     }
-    if report.receive_kbps > 0.0 && report.receive_kbps < 250.0 {
+    if report.video.receive_kbps > 0.0 && report.video.receive_kbps < 250.0 {
         return pressure_signal(
             QoePressure::Congested,
             "subscriber_qoe",
@@ -1549,12 +1573,12 @@ mod tests {
             panic!("expected subscriber QoE report");
         };
 
-        assert_eq!(report.track, "camera/main/video");
-        assert_eq!(report.receive_kbps, 1_250.5);
-        assert_eq!(report.session_id, None);
-        assert_eq!(report.first_frame_ms, None);
-        assert_eq!(report.audio_playout_queue_ms, None);
-        assert_eq!(report.relay_subscriber_queued_bytes, None);
+        assert_eq!(report.context.track, "camera/main/video");
+        assert_eq!(report.video.receive_kbps, 1_250.5);
+        assert_eq!(report.context.session_id, None);
+        assert_eq!(report.video.first_frame_ms, None);
+        assert_eq!(report.audio.audio_playout_queue_ms, None);
+        assert_eq!(report.relay.relay_subscriber_queued_bytes, None);
     }
 
     #[test]
@@ -1611,32 +1635,40 @@ mod tests {
 
     fn report(session_id: &str, track: &str) -> SubscriberQoeReport {
         SubscriberQoeReport {
-            session_id: Some(session_id.to_string()),
-            publisher_id: Some("publisher-1".to_string()),
-            track: track.to_string(),
-            first_frame_ms: None,
-            receive_kbps: 1000.0,
-            decode_fps: 30.0,
-            paint_fps: 30.0,
-            latency_ms: Some(120),
-            receive_latency_ms: None,
-            decode_latency_ms: None,
-            paint_latency_ms: None,
-            audio_playout_queue_ms: None,
-            audio_playout_latency_ms: None,
-            av_sync_skew_ms: None,
-            av_sync_corrections: None,
-            audio_jitter_underflow_frames: None,
-            audio_jitter_dropped_frames: None,
-            video_decode_gap_count: None,
-            video_decode_max_gap_ms: None,
-            decode_errors: 0,
-            waiting_for_keyframe: false,
-            relay_track_dropped_delta: None,
-            relay_track_slow_subscribers: None,
-            relay_subscriber_queued_objects: None,
-            relay_subscriber_queued_bytes: None,
-            relay_subscriber_slow_strikes: None,
+            context: ReportContext {
+                session_id: Some(session_id.to_string()),
+                publisher_id: Some("publisher-1".to_string()),
+                track: track.to_string(),
+            },
+            video: VideoQoe {
+                first_frame_ms: None,
+                receive_kbps: 1000.0,
+                decode_fps: 30.0,
+                paint_fps: 30.0,
+                latency_ms: Some(120),
+                receive_latency_ms: None,
+                decode_latency_ms: None,
+                paint_latency_ms: None,
+                video_decode_gap_count: None,
+                video_decode_max_gap_ms: None,
+                decode_errors: 0,
+                waiting_for_keyframe: false,
+            },
+            audio: AudioQoe {
+                audio_playout_queue_ms: None,
+                audio_playout_latency_ms: None,
+                av_sync_skew_ms: None,
+                av_sync_corrections: None,
+                audio_jitter_underflow_frames: None,
+                audio_jitter_dropped_frames: None,
+            },
+            relay: RelayPressure {
+                relay_track_dropped_delta: None,
+                relay_track_slow_subscribers: None,
+                relay_subscriber_queued_objects: None,
+                relay_subscriber_queued_bytes: None,
+                relay_subscriber_slow_strikes: None,
+            },
         }
     }
 
@@ -1699,9 +1731,9 @@ mod tests {
     fn congested_majority_triggers_adaptation() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.paint_fps = 8.0;
+        first.video.paint_fps = 8.0;
         let mut congested = report("subscriber-2", "camera/main/video");
-        congested.paint_fps = 8.0;
+        congested.video.paint_fps = 8.0;
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -1720,7 +1752,7 @@ mod tests {
     fn hard_decode_error_triggers_severe_immediately() {
         let mut controller = QoeController::default();
         let mut severe = report("subscriber-1", "camera/main/video");
-        severe.decode_errors = 3;
+        severe.video.decode_errors = 3;
 
         let suggestion = controller
             .observe_report(room("live_123"), severe)
@@ -1738,7 +1770,7 @@ mod tests {
     fn single_latency_severe_sample_does_not_trigger_immediately() {
         let mut controller = QoeController::default();
         let mut severe = report("subscriber-1", "camera/main/video");
-        severe.paint_latency_ms = Some(1_500);
+        severe.video.paint_latency_ms = Some(1_500);
 
         assert!(controller
             .observe_report(room("live_123"), severe)
@@ -1749,9 +1781,9 @@ mod tests {
     fn consecutive_latency_severe_reports_from_one_subscriber_trigger_adaptation() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.paint_latency_ms = Some(1_500);
+        first.video.paint_latency_ms = Some(1_500);
         let mut second = report("subscriber-1", "camera/main/video");
-        second.paint_latency_ms = Some(1_500);
+        second.video.paint_latency_ms = Some(1_500);
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -1767,9 +1799,9 @@ mod tests {
     fn consecutive_congested_reports_from_one_subscriber_trigger_adaptation() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.paint_fps = 8.0;
+        first.video.paint_fps = 8.0;
         let mut second = report("subscriber-1", "camera/main/video");
-        second.paint_fps = 8.0;
+        second.video.paint_fps = 8.0;
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -1792,9 +1824,9 @@ mod tests {
             .is_none());
 
         let mut first = report("subscriber-1", "camera/main/video");
-        first.paint_fps = 8.0;
+        first.video.paint_fps = 8.0;
         let mut second = report("subscriber-1", "camera/main/video");
-        second.paint_fps = 8.0;
+        second.video.paint_fps = 8.0;
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         assert!(controller
@@ -1806,7 +1838,7 @@ mod tests {
     fn healthy_report_resets_single_subscriber_pressure_streak() {
         let mut controller = QoeController::default();
         let mut severe = report("subscriber-1", "camera/main/video");
-        severe.paint_latency_ms = Some(1_500);
+        severe.video.paint_latency_ms = Some(1_500);
 
         assert!(controller
             .observe_report(room("live_123"), severe)
@@ -1819,7 +1851,7 @@ mod tests {
             .is_none());
 
         let mut severe_again = report("subscriber-1", "camera/main/video");
-        severe_again.paint_latency_ms = Some(1_500);
+        severe_again.video.paint_latency_ms = Some(1_500);
         assert!(controller
             .observe_report(room("live_123"), severe_again)
             .is_none());
@@ -1829,11 +1861,11 @@ mod tests {
     fn stage_latency_is_compatible_with_legacy_latency_and_can_trigger_adaptation() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.latency_ms = None;
-        first.paint_latency_ms = Some(1_500);
+        first.video.latency_ms = None;
+        first.video.paint_latency_ms = Some(1_500);
         let mut second = report("subscriber-2", "camera/main/video");
-        second.latency_ms = None;
-        second.paint_latency_ms = Some(1_500);
+        second.video.latency_ms = None;
+        second.video.paint_latency_ms = Some(1_500);
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -1847,9 +1879,9 @@ mod tests {
     fn audio_jitter_underflow_triggers_congested_adaptation() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.audio_jitter_underflow_frames = Some(960);
+        first.audio.audio_jitter_underflow_frames = Some(960);
         let mut second = report("subscriber-2", "camera/main/video");
-        second.audio_jitter_underflow_frames = Some(960);
+        second.audio.audio_jitter_underflow_frames = Some(960);
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -1863,9 +1895,9 @@ mod tests {
     fn relay_queue_pressure_counts_as_congested() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.relay_subscriber_queued_objects = Some(16);
+        first.relay.relay_subscriber_queued_objects = Some(16);
         let mut second = report("subscriber-2", "camera/main/video");
-        second.relay_subscriber_queued_objects = Some(16);
+        second.relay.relay_subscriber_queued_objects = Some(16);
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -1881,7 +1913,7 @@ mod tests {
     fn severe_relay_queue_pressure_triggers_immediately() {
         let mut controller = QoeController::default();
         let mut report = report("subscriber-1", "camera/main/video");
-        report.relay_subscriber_slow_strikes = Some(8);
+        report.relay.relay_subscriber_slow_strikes = Some(8);
 
         let suggestion = controller
             .observe_report(room("live_123"), report)
@@ -1965,11 +1997,11 @@ mod tests {
     fn adaptation_is_throttled_per_track() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.latency_ms = Some(1400);
+        first.video.latency_ms = Some(1400);
         let mut second = report("subscriber-2", "camera/main/video");
-        second.latency_ms = Some(1400);
+        second.video.latency_ms = Some(1400);
         let mut third = report("subscriber-3", "camera/main/video");
-        third.latency_ms = Some(1400);
+        third.video.latency_ms = Some(1400);
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         assert!(controller
@@ -1982,15 +2014,15 @@ mod tests {
     fn adaptation_throttle_is_isolated_per_publisher() {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
-        first.latency_ms = Some(1400);
+        first.video.latency_ms = Some(1400);
         let mut first_confirm = report("subscriber-2", "camera/main/video");
-        first_confirm.latency_ms = Some(1400);
+        first_confirm.video.latency_ms = Some(1400);
         let mut second = report("subscriber-3", "camera/main/video");
-        second.publisher_id = Some("publisher-2".to_string());
-        second.latency_ms = Some(1400);
+        second.context.publisher_id = Some("publisher-2".to_string());
+        second.video.latency_ms = Some(1400);
         let mut second_confirm = report("subscriber-4", "camera/main/video");
-        second_confirm.publisher_id = Some("publisher-2".to_string());
-        second_confirm.latency_ms = Some(1400);
+        second_confirm.context.publisher_id = Some("publisher-2".to_string());
+        second_confirm.video.latency_ms = Some(1400);
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let first_suggestion = controller
@@ -2139,17 +2171,17 @@ mod tests {
     #[test]
     fn subscriber_qoe_report_must_target_its_bound_publisher() {
         let mut mismatched = report("subscriber-1", "camera/main/video");
-        mismatched.publisher_id = Some("publisher-2".to_string());
+        mismatched.context.publisher_id = Some("publisher-2".to_string());
         let event = serde_json::json!({
             "type": "subscriber.qoe.report",
-            "session_id": mismatched.session_id,
-            "publisher_id": mismatched.publisher_id,
-            "track": mismatched.track,
-            "receive_kbps": mismatched.receive_kbps,
-            "decode_fps": mismatched.decode_fps,
-            "paint_fps": mismatched.paint_fps,
-            "decode_errors": mismatched.decode_errors,
-            "waiting_for_keyframe": mismatched.waiting_for_keyframe,
+            "session_id": mismatched.context.session_id,
+            "publisher_id": mismatched.context.publisher_id,
+            "track": mismatched.context.track,
+            "receive_kbps": mismatched.video.receive_kbps,
+            "decode_fps": mismatched.video.decode_fps,
+            "paint_fps": mismatched.video.paint_fps,
+            "decode_errors": mismatched.video.decode_errors,
+            "waiting_for_keyframe": mismatched.video.waiting_for_keyframe,
         })
         .to_string();
 

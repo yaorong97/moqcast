@@ -42,9 +42,25 @@ pub(super) struct NamespaceValue {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct SubscriberQoeReport {
+    #[serde(flatten)]
+    pub(super) context: ReportContext,
+    #[serde(flatten)]
+    pub(super) video: VideoQoe,
+    #[serde(flatten)]
+    pub(super) audio: AudioQoe,
+    #[serde(flatten)]
+    pub(super) relay: RelayPressure,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ReportContext {
     pub(super) session_id: Option<String>,
     pub(super) publisher_id: Option<String>,
     pub(super) track: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct VideoQoe {
     pub(super) first_frame_ms: Option<u64>,
     pub(super) receive_kbps: f64,
     pub(super) decode_fps: f64,
@@ -53,16 +69,24 @@ pub(super) struct SubscriberQoeReport {
     pub(super) receive_latency_ms: Option<u64>,
     pub(super) decode_latency_ms: Option<u64>,
     pub(super) paint_latency_ms: Option<u64>,
+    pub(super) video_decode_gap_count: Option<u64>,
+    pub(super) video_decode_max_gap_ms: Option<u64>,
+    pub(super) decode_errors: u64,
+    pub(super) waiting_for_keyframe: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AudioQoe {
     pub(super) audio_playout_queue_ms: Option<u64>,
     pub(super) audio_playout_latency_ms: Option<u64>,
     pub(super) av_sync_skew_ms: Option<i64>,
     pub(super) av_sync_corrections: Option<u64>,
     pub(super) audio_jitter_underflow_frames: Option<u64>,
     pub(super) audio_jitter_dropped_frames: Option<u64>,
-    pub(super) video_decode_gap_count: Option<u64>,
-    pub(super) video_decode_max_gap_ms: Option<u64>,
-    pub(super) decode_errors: u64,
-    pub(super) waiting_for_keyframe: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct RelayPressure {
     pub(super) relay_track_dropped_delta: Option<u64>,
     pub(super) relay_track_slow_subscribers: Option<u64>,
     pub(super) relay_subscriber_queued_objects: Option<u64>,
