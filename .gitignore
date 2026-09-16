@@ -3,6 +3,7 @@
 **/node_modules/
 /dist/
 **/dist/
+/packages/web-sdk/src/generated/
 # Android / Gradle build outputs and local IDE state.
 **/.gradle/
 **/.kotlin/

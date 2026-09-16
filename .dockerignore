@@ -6,6 +6,7 @@ node_modules
 **/node_modules
 dist
 **/dist
+packages/web-sdk/src/generated
 dev-certs
 deploy/certs
 *.log

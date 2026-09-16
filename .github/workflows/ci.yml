@@ -25,8 +25,8 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: |
+            packages/web-sdk/package-lock.json
             apps/web-demo/package-lock.json
             apps/admin-console/package-lock.json
       - name: Verify Rust and web applications
         run: sh scripts/release/ci-check.sh
-

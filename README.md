@@ -14,6 +14,23 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体方案，把�
 
 ## 部署
 
+### Web 协议代码生成
+
+Rust 是 Web 协议的唯一代码源。生成过程需要 Node.js 20 或更高版本。首次生成前执行：
+
+```bash
+npm --prefix packages/web-sdk ci
+```
+
+修改 `moqcast-core` 中的协议类型后，在仓库根目录执行：
+
+```bash
+./scripts/generate-web-protocol.sh
+```
+
+该命令先更新 `schemas/protocol/v1`，再生成 `packages/web-sdk/src/generated`。JSON Schema
+作为协议制品纳入版本管理；`src/generated` 是构建产物，已被 Git 忽略，不需要提交。
+
 ### 本地 Docker Compose
 
 启动：
