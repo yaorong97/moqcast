@@ -1218,8 +1218,8 @@ async fn record_datagram_ingest(
 }
 
 async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, mut object: MediaObject) {
-    let subscribers = state.subscribers.lock().await.clone();
     let track = object.header.track.clone();
+    let subscribers = state.subscribers.lock().await.for_track(namespace, &track);
     let priority = object.header.priority;
     let mut delivered = 0_u64;
     let mut dropped_delta = 0_u64;
@@ -1230,12 +1230,6 @@ async fn broadcast_object(state: &Arc<RelayState>, namespace: &Namespace, mut ob
     let mut disconnects = Vec::new();
 
     for (subscriber_id, subscriber) in subscribers {
-        if subscriber.namespace != *namespace {
-            continue;
-        }
-        if subscriber.track != track {
-            continue;
-        }
         object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
         let frame_result =
             if object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch {
@@ -1555,8 +1549,9 @@ mod tests {
         let track = TrackName("camera/main/video".to_string());
         let first_queue = Arc::new(SubscriberQueue::new());
         let other_queue = Arc::new(SubscriberQueue::new());
-        state.subscribers.lock().await.extend([
-            (
+        {
+            let mut subscribers = state.subscribers.lock().await;
+            subscribers.insert(
                 1,
                 SubscriberHandle {
                     queue: Arc::clone(&first_queue),
@@ -1565,8 +1560,8 @@ mod tests {
                     track_alias: 1,
                     connected_at: Instant::now(),
                 },
-            ),
-            (
+            );
+            subscribers.insert(
                 2,
                 SubscriberHandle {
                     queue: Arc::clone(&other_queue),
@@ -1575,8 +1570,8 @@ mod tests {
                     track_alias: 1,
                     connected_at: Instant::now(),
                 },
-            ),
-        ]);
+            );
+        }
 
         broadcast_object(
             &state,
@@ -1599,6 +1594,29 @@ mod tests {
 
         assert!(first_queue.try_pop().await.is_some());
         assert!(other_queue.try_pop().await.is_none());
+    }
+
+    #[test]
+    fn subscriber_registry_removes_track_index_with_last_subscriber() {
+        let namespace = namespace("room-a", "publisher-a");
+        let track = TrackName("camera/main/video".to_string());
+        let mut subscribers = state::SubscriberRegistry::default();
+        subscribers.insert(
+            1,
+            SubscriberHandle {
+                queue: Arc::new(SubscriberQueue::new()),
+                namespace: namespace.clone(),
+                track: track.clone(),
+                track_alias: 1,
+                connected_at: Instant::now(),
+            },
+        );
+
+        assert_eq!(subscribers.len(), 1);
+        assert_eq!(subscribers.for_track(&namespace, &track).len(), 1);
+        assert!(subscribers.remove(&1).is_some());
+        assert_eq!(subscribers.len(), 0);
+        assert!(subscribers.for_track(&namespace, &track).is_empty());
     }
 
     #[tokio::test]
@@ -1628,6 +1646,22 @@ mod tests {
         let queued_keyframe = queue.try_pop().await.unwrap();
         assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
         assert!(queue.try_pop().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_subscriber_queue_wakes_waiting_consumer() {
+        let queue = Arc::new(SubscriberQueue::new());
+        let waiting_queue = Arc::clone(&queue);
+        let waiter = tokio::spawn(async move { waiting_queue.pop().await });
+        tokio::task::yield_now().await;
+
+        queue.close().await;
+
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("queue waiter should wake")
+            .expect("queue waiter should not panic");
+        assert!(result.is_none());
     }
 
     #[test]

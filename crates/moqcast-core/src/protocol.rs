@@ -331,9 +331,9 @@ pub enum ClientSignalingEvent {
     #[serde(rename = "video.keyframe.request")]
     VideoKeyframeRequest(VideoKeyframeRequest),
     #[serde(rename = "subscriber.qoe.report")]
-    SubscriberQoeReport(SubscriberQoeReport),
+    SubscriberQoeReport(Box<SubscriberQoeReport>),
     #[serde(rename = "publisher.telemetry.report")]
-    PublisherTelemetryReport(PublisherTelemetryReport),
+    PublisherTelemetryReport(Box<PublisherTelemetryReport>),
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]

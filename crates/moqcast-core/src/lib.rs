@@ -34,6 +34,15 @@ impl MediaProtocolVersion {
 
 pub const CURRENT_MEDIA_PROTOCOL: MediaProtocolVersion = MediaProtocolVersion::Moqt;
 pub const PROTOCOL_SCHEMA_VERSION: u16 = 1;
+pub const MAX_NAMESPACE_COMPONENT_LENGTH: usize = 256;
+
+pub fn is_valid_namespace_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_NAMESPACE_COMPONENT_LENGTH
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | ':' | '@')
+        })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +148,9 @@ fn verify_signed_media_token(
         .map_err(|_| MediaTokenError::Invalid)?;
     let claims = serde_json::from_slice::<MediaTokenClaims>(&payload)
         .map_err(|_| MediaTokenError::Invalid)?;
+    if !claims_have_valid_namespace(&claims) {
+        return Err(MediaTokenError::Invalid);
+    }
     if claims.exp <= unix_seconds() {
         return Err(MediaTokenError::Expired);
     }
@@ -174,7 +186,10 @@ fn parse_dev_media_token(token: &str) -> Result<MediaTokenClaims, MediaTokenErro
         .get("publisher")
         .ok_or(MediaTokenError::Invalid)?
         .to_string();
-    if tenant_id.is_empty() || room_id.is_empty() || publisher_id.is_empty() {
+    if !is_valid_namespace_component(&tenant_id)
+        || !is_valid_namespace_component(&room_id)
+        || !is_valid_namespace_component(&publisher_id)
+    {
         return Err(MediaTokenError::Invalid);
     }
     Ok(MediaTokenClaims {
@@ -185,6 +200,12 @@ fn parse_dev_media_token(token: &str) -> Result<MediaTokenClaims, MediaTokenErro
         publisher_id,
         exp: u64::MAX,
     })
+}
+
+fn claims_have_valid_namespace(claims: &MediaTokenClaims) -> bool {
+    is_valid_namespace_component(&claims.tenant_id)
+        && is_valid_namespace_component(&claims.room_id)
+        && is_valid_namespace_component(&claims.publisher_id)
 }
 
 fn sign_token_payload(payload: &[u8], secret: &[u8]) -> Vec<u8> {
@@ -914,6 +935,27 @@ mod tests {
         assert_eq!(
             verify_media_token(&token, Some("shared-secret")).expect_err("reject expiry"),
             MediaTokenError::Expired
+        );
+    }
+
+    #[test]
+    fn media_tokens_reject_namespace_delimiters() {
+        let mut claims = token_claims(u64::MAX);
+        claims.room_id = "room/other".to_string();
+        let token = sign_media_token(&claims, "shared-secret").expect("sign token");
+        assert_eq!(
+            verify_media_token(&token, Some("shared-secret"))
+                .expect_err("reject ambiguous namespace"),
+            MediaTokenError::Invalid
+        );
+
+        let token = format!(
+            "mcdev.role=publisher;tenant=demo;room=room/other;publisher=web_pub;session={}",
+            Uuid::new_v4()
+        );
+        assert_eq!(
+            verify_media_token(&token, None).expect_err("reject ambiguous dev token"),
+            MediaTokenError::Invalid
         );
     }
 

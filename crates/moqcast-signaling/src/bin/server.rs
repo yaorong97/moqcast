@@ -11,7 +11,6 @@ use axum::{
 use moqcast_core::SessionRole;
 use moqcast_signaling::{SessionService, VideoProfilePolicy};
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -26,6 +25,8 @@ mod admin_api;
 mod auth;
 #[path = "server/config.rs"]
 mod config;
+#[path = "server/event_hub.rs"]
+mod event_hub;
 #[path = "server/qoe_controller.rs"]
 mod qoe_controller;
 #[path = "server/relay_stats_client.rs"]
@@ -49,17 +50,17 @@ use auth::{
     trusted_identity_for_session_creation, verified_session_claims, SessionCreationAuth,
 };
 use config::{init_logging, Args};
-use qoe_controller::{
-    PressureSignal, QoeController, QoePressure, QoeSample, QoeSuggestion, QoeTrackKey,
-    TrackQoeWindow,
-};
+use event_hub::RoomEventHub;
+use qoe_controller::{QoeController, QoePressure, QOE_SAMPLE_TTL};
 use relay_stats_client::{
     ratio, relay_track_pressure, room_for_relay_namespace, RelayPressureConfig, RelayStatsSnapshot,
     RelayTrackStatsSnapshot, RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO,
     RELAY_DATAGRAM_FAILURE_SEVERE_RATIO, RELAY_STREAM_FALLBACK_CONGESTED_RATIO,
     RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST,
 };
-use room_registry::{persist_room_registry, RegistryStore, RoomKey, RoomRegistry};
+use room_registry::{
+    persist_room_registry, RegistryPersistence, RegistryStore, RoomKey, RoomRegistry,
+};
 use session_api::{create_session, delete_session, load_media_certificate_hash};
 use session_registry::{SessionRecord, SessionRegistry};
 use state::AppState;
@@ -89,8 +90,7 @@ use session_api::{validate_session_request, MAX_VIDEO_WIDTH};
 #[cfg(test)]
 use std::{fs, path::PathBuf};
 
-const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
-const QOE_ADAPTATION_MIN_INTERVAL: Duration = Duration::from_secs(6);
+const STATE_JANITOR_INTERVAL: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -100,18 +100,16 @@ async fn main() -> anyhow::Result<()> {
     let media_certificate_hash =
         load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)
             .await?;
-    let registry_store = args.registry_path.map(|path| {
+    let registry_persistence = args.registry_path.map(|path| {
         let registry = RegistryStore::load(&path);
-        (
-            Arc::new(RegistryStore {
-                path,
-                write_lock: Mutex::new(()),
-            }),
-            registry,
-        )
+        let store = Arc::new(RegistryStore {
+            path,
+            write_lock: Mutex::new(()),
+        });
+        (RegistryPersistence::start(store), registry)
     });
-    let (registry_store, rooms) = registry_store
-        .map(|(store, rooms)| (Some(store), rooms))
+    let (registry_persistence, rooms) = registry_persistence
+        .map(|(persistence, rooms)| (Some(persistence), rooms))
         .unwrap_or_else(|| (None, RoomRegistry::default()));
     let admin = args
         .admin_secret
@@ -152,9 +150,9 @@ async fn main() -> anyhow::Result<()> {
             },
         }),
         sessions: Arc::new(Mutex::new(SessionRegistry::default())),
-        events: broadcast::channel(256).0,
+        events: Arc::new(RoomEventHub::new(256)),
         rooms: Arc::new(Mutex::new(rooms)),
-        registry_store,
+        registry_persistence,
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: args
             .session_creation_secret
@@ -167,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
     if state.relay_pressure.is_some() {
         tokio::spawn(poll_relay_pressure(state.clone()));
     }
+    tokio::spawn(run_state_janitor(state.clone()));
 
     let web_origin = args.web_origin.parse::<HeaderValue>()?;
     let admin_origin = args.admin_origin.parse::<HeaderValue>()?;
@@ -326,6 +325,29 @@ async fn poll_relay_pressure(state: AppState) {
                 }),
             });
         }
+    }
+}
+
+async fn run_state_janitor(state: AppState) {
+    let mut interval = tokio::time::interval(STATE_JANITOR_INTERVAL);
+    loop {
+        interval.tick().await;
+        prune_expired_state(&state);
+    }
+}
+
+fn prune_expired_state(state: &AppState) {
+    let now = Instant::now();
+    let expired_sessions = state
+        .sessions
+        .lock()
+        .map(|mut sessions| sessions.drain_expired(now))
+        .unwrap_or_default();
+    for record in expired_sessions {
+        finalize_removed_session(state, &record);
+    }
+    if let Ok(mut controller) = state.qoe_controller.lock() {
+        controller.prune_stale(now, QOE_SAMPLE_TTL);
     }
 }
 
@@ -550,9 +572,17 @@ async fn ws_handler(
         .and_then(|session_id| Uuid::parse_str(session_id).ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let token = query.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
-    let session_record =
+    let authorized_record =
         authorized_session(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?;
+    let connection_id = Uuid::new_v4();
+    let session_record = state
+        .sessions
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .claim_connection(&authorized_record.session_id, connection_id)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
     let connection = ConnectionInfo {
+        connection_id: Some(connection_id),
         room: session_record.room.clone(),
         role: Some(role_name(session_record.role).to_string()),
         publisher_id: Some(session_record.publisher_id.clone()),
@@ -570,20 +600,32 @@ async fn ws_handler(
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, connection: ConnectionInfo) {
-    let events = state.events.clone();
-    let mut receiver = events.subscribe();
+    let events = Arc::clone(&state.events);
+    let mut receiver = events.subscribe(&connection.room);
+    let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
     let snapshot = room_snapshot_for(&state.rooms, &connection.room);
     if socket
         .send(Message::Text(snapshot.to_string()))
         .await
         .is_err()
     {
+        drop(receiver);
+        events.remove_if_idle(&connection.room);
+        finalize_socket(&state, &connection);
         return;
     }
 
     loop {
         tokio::select! {
+            _ = ownership_check.tick() => {
+                if !connection_is_current(&state, &connection) {
+                    break;
+                }
+            }
             message = socket.recv() => {
+                if !connection_is_current(&state, &connection) {
+                    break;
+                }
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         info!(%text, "received signaling ws message");
@@ -750,6 +792,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                 }
             }
             event = receiver.recv() => {
+                if !connection_is_current(&state, &connection) {
+                    break;
+                }
                 match event {
                     Ok(event) => {
                         if event.room != connection.room {
@@ -764,6 +809,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "signaling websocket receiver lagged");
+                        let snapshot = room_snapshot_for(&state.rooms, &connection.room);
+                        if socket.send(Message::Text(snapshot)).await.is_err() {
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -771,6 +820,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
         }
     }
 
+    drop(receiver);
+    events.remove_if_idle(&connection.room);
     finalize_socket(&state, &connection);
 }
 
@@ -791,18 +842,21 @@ fn room_snapshot_for(rooms: &Mutex<RoomRegistry>, room: &RoomKey) -> String {
 }
 
 fn finalize_socket(state: &AppState, connection: &ConnectionInfo) {
-    let removed_session = remove_session_by_connection(state, connection);
-    if connection.role.as_deref() != Some("publisher") {
-        return;
-    }
-    let Some(publisher_id) = connection.publisher_id.as_deref() else {
+    let Some(record) = remove_session_by_connection(state, connection) else {
         return;
     };
+    finalize_removed_session(state, &record);
+}
+
+fn finalize_removed_session(state: &AppState, record: &SessionRecord) {
+    if record.role != SessionRole::Publisher {
+        return;
+    }
     let removed_tracks = state
         .rooms
         .lock()
         .ok()
-        .map(|mut registry| registry.remove_publisher_tracks(&connection.room, publisher_id))
+        .map(|mut registry| registry.remove_publisher_tracks(&record.room, &record.publisher_id))
         .unwrap_or_default();
 
     if !removed_tracks.is_empty() {
@@ -812,54 +866,67 @@ fn finalize_socket(state: &AppState, connection: &ConnectionInfo) {
     for track in removed_tracks {
         let text = server_event_json(ServerSignalingEvent::TrackUnpublished(TrackEvent { track }));
         let _ = state.events.send(SignalingEnvelope {
-            room: connection.room.clone(),
+            room: record.room.clone(),
             target_publisher_id: None,
             text,
         });
     }
 
-    if let Some(session_id) = removed_session
-        .as_ref()
-        .map(|record| record.session_id.to_string())
-    {
-        let text = server_event_json(ServerSignalingEvent::SessionClosed(SessionClosed {
-            session_id,
-            role: SessionRole::Publisher,
-        }));
-        let _ = state.events.send(SignalingEnvelope {
-            room: connection.room.clone(),
-            target_publisher_id: None,
-            text,
-        });
-    }
+    let text = server_event_json(ServerSignalingEvent::SessionClosed(SessionClosed {
+        session_id: record.session_id.to_string(),
+        role: SessionRole::Publisher,
+    }));
+    let _ = state.events.send(SignalingEnvelope {
+        room: record.room.clone(),
+        target_publisher_id: None,
+        text,
+    });
 }
 
 fn remove_session_by_connection(
     state: &AppState,
     connection: &ConnectionInfo,
 ) -> Option<SessionRecord> {
+    let session_id = connection
+        .session_id
+        .as_deref()
+        .and_then(|session_id| Uuid::parse_str(session_id).ok())?;
+    let connection_id = connection.connection_id?;
+    state
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|mut sessions| sessions.remove_if_connection(&session_id, connection_id))
+}
+
+fn finalize_session_record(state: &AppState, record: &SessionRecord) {
+    let removed = state
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|mut sessions| sessions.remove(&record.session_id));
+    if let Some(record) = removed {
+        finalize_removed_session(state, &record);
+    }
+}
+
+fn connection_is_current(state: &AppState, connection: &ConnectionInfo) -> bool {
     let Some(session_id) = connection
         .session_id
         .as_deref()
         .and_then(|session_id| Uuid::parse_str(session_id).ok())
     else {
-        return None;
+        return false;
+    };
+    let Some(connection_id) = connection.connection_id else {
+        return false;
     };
     state
         .sessions
         .lock()
         .ok()
-        .and_then(|mut sessions| sessions.remove(&session_id))
-}
-
-fn finalize_session_record(state: &AppState, record: &SessionRecord) {
-    let connection = ConnectionInfo {
-        room: record.room.clone(),
-        role: Some(role_name(record.role).to_string()),
-        publisher_id: Some(record.publisher_id.clone()),
-        session_id: Some(record.session_id.to_string()),
-    };
-    finalize_socket(state, &connection);
+        .and_then(|sessions| sessions.get(&session_id))
+        .is_some_and(|record| record.active_connection_id == Some(connection_id))
 }
 
 fn observe_room_event(
@@ -909,9 +976,7 @@ fn target_publisher_for_event(
     connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> Option<String> {
-    let Some(event) = parse_client_event(text) else {
-        return None;
-    };
+    let event = parse_client_event(text)?;
     match event {
         SignalingClientEvent::VideoKeyframeRequest(ws_events::VideoKeyframeRequest {
             track,
@@ -945,15 +1010,14 @@ fn adaptation_request_for(
     rooms: &Mutex<RoomRegistry>,
     qoe_controller: &Mutex<QoeController>,
 ) -> Option<AdaptationRequest> {
-    let Some(event) = parse_client_event(text) else {
-        return None;
-    };
+    let event = parse_client_event(text)?;
     if connection.role.as_deref() != Some("subscriber") {
         return None;
     }
-    let SignalingClientEvent::SubscriberQoeReport(mut report) = event else {
+    let SignalingClientEvent::SubscriberQoeReport(report) = event else {
         return None;
     };
+    let mut report = *report;
     let expected_publisher_id = connection.publisher_id.as_deref()?;
     if let Some(reported_publisher_id) = report.context.publisher_id.as_deref() {
         if reported_publisher_id != expected_publisher_id {
@@ -1007,15 +1071,14 @@ fn subscriber_qoe_for_event(
     connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> Option<SubscriberQoeReport> {
-    let Some(event) = parse_client_event(text) else {
-        return None;
-    };
+    let event = parse_client_event(text)?;
     if connection.role.as_deref() != Some("subscriber") {
         return None;
     }
-    let SignalingClientEvent::SubscriberQoeReport(mut report) = event else {
+    let SignalingClientEvent::SubscriberQoeReport(report) = event else {
         return None;
     };
+    let mut report = *report;
     let expected_publisher_id = connection.publisher_id.as_deref()?;
     if let Some(reported_publisher_id) = report.context.publisher_id.as_deref() {
         if reported_publisher_id != expected_publisher_id {
@@ -1039,15 +1102,14 @@ fn publisher_telemetry_for_event(
     connection: &ConnectionInfo,
     rooms: &Mutex<RoomRegistry>,
 ) -> Option<PublisherTelemetryReport> {
-    let Some(event) = parse_client_event(text) else {
-        return None;
-    };
+    let event = parse_client_event(text)?;
     if connection.role.as_deref() != Some("publisher") {
         return None;
     }
-    let SignalingClientEvent::PublisherTelemetryReport(mut telemetry) = event else {
+    let SignalingClientEvent::PublisherTelemetryReport(telemetry) = event else {
         return None;
     };
+    let mut telemetry = *telemetry;
     let expected_publisher_id = connection.publisher_id.as_deref()?;
     if let Some(reported_publisher_id) = telemetry.identity.publisher_id.as_deref() {
         if reported_publisher_id != expected_publisher_id {
@@ -1102,466 +1164,6 @@ fn congestion_state(value: &str) -> moqcast_core::MediaCongestionState {
         "congested" => moqcast_core::MediaCongestionState::Congested,
         "guarded" => moqcast_core::MediaCongestionState::Guarded,
         _ => moqcast_core::MediaCongestionState::Normal,
-    }
-}
-
-fn observe_qoe_report(
-    controller: &mut QoeController,
-    room: RoomKey,
-    report: SubscriberQoeReport,
-) -> Option<QoeSuggestion> {
-    let now = Instant::now();
-    let signal = qoe_pressure_signal(&report);
-    let track = report.context.track.clone();
-    let publisher_id = report
-        .context
-        .publisher_id
-        .clone()
-        .unwrap_or_else(|| "unknown".to_string());
-    let track_key = QoeTrackKey {
-        room: room.clone(),
-        publisher_id: publisher_id.clone(),
-        track: track.clone(),
-    };
-    let subscriber = report
-        .context
-        .session_id
-        .unwrap_or_else(|| format!("anonymous:{}", report.context.track));
-    let window = controller.tracks.entry(track_key).or_default();
-    let previous = window
-        .samples
-        .get(&subscriber)
-        .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-    let consecutive_bad_reports = if signal.pressure >= QoePressure::Congested {
-        previous
-            .filter(|sample| sample.pressure >= QoePressure::Congested)
-            .map_or(1, |sample| sample.consecutive_bad_reports.saturating_add(1))
-    } else {
-        0
-    };
-    let consecutive_severe_reports = if signal.pressure == QoePressure::Severe {
-        previous
-            .filter(|sample| sample.pressure == QoePressure::Severe)
-            .map_or(1, |sample| {
-                sample.consecutive_severe_reports.saturating_add(1)
-            })
-    } else {
-        0
-    };
-    window.samples.insert(
-        subscriber,
-        QoeSample {
-            reported_at: now,
-            pressure: signal.pressure,
-            source: signal.source,
-            reason: signal.reason,
-            score: signal.score,
-            consecutive_bad_reports,
-            consecutive_severe_reports,
-        },
-    );
-    window
-        .samples
-        .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-
-    if window
-        .last_adaptation_at
-        .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
-    {
-        return None;
-    }
-
-    let sample_count = window.samples.len();
-    if sample_count == 0 {
-        return None;
-    }
-    let subscriber_sample_count = window
-        .samples
-        .keys()
-        .filter(|session_id| !session_id.starts_with("relay:"))
-        .count();
-    let is_single_subscriber = subscriber_sample_count == 1;
-    let severe_sample_count = window
-        .samples
-        .values()
-        .filter(|sample| sample.pressure == QoePressure::Severe)
-        .count();
-    let bad_sample_count = window
-        .samples
-        .values()
-        .filter(|sample| sample.pressure >= QoePressure::Congested)
-        .count();
-    let max_score = window
-        .samples
-        .values()
-        .map(|sample| sample.score)
-        .max()
-        .unwrap_or_default();
-    let avg_score = average_qoe_score(&window.samples);
-    let bad_threshold = sample_count.div_ceil(2).max(2);
-
-    let dominant_signal =
-        dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
-            pressure: QoePressure::Congested,
-            source: "subscriber_qoe",
-            reason: "subscriber_qoe_aggregate",
-            score: 45,
-        });
-    let (target_state, source, reason) = if (is_single_subscriber
-        && consecutive_severe_reports >= 2)
-        || should_trigger_severe(window, sample_count, severe_sample_count)
-    {
-        ("severe", dominant_signal.source, dominant_signal.reason)
-    } else if (is_single_subscriber && consecutive_bad_reports >= 2)
-        || bad_sample_count >= bad_threshold
-    {
-        ("congested", dominant_signal.source, dominant_signal.reason)
-    } else {
-        return None;
-    };
-
-    window.last_adaptation_at = Some(now);
-    Some(QoeSuggestion {
-        room,
-        publisher_id,
-        track,
-        target_state,
-        source,
-        reason,
-        sample_count,
-        bad_sample_count,
-        severe_sample_count,
-        max_score,
-        avg_score,
-    })
-}
-
-fn observe_relay_pressure(
-    controller: &mut QoeController,
-    room: RoomKey,
-    publisher_id: String,
-    track: String,
-    pressure: QoePressure,
-) -> Option<QoeSuggestion> {
-    let now = Instant::now();
-    let track_key = QoeTrackKey {
-        room: room.clone(),
-        publisher_id: publisher_id.clone(),
-        track: track.clone(),
-    };
-    let window = controller.tracks.entry(track_key).or_default();
-    window.samples.insert(
-        format!("relay:{track}"),
-        QoeSample {
-            reported_at: now,
-            pressure,
-            source: "relay_pressure",
-            reason: relay_pressure_reason(pressure),
-            score: relay_pressure_score(pressure),
-            consecutive_bad_reports: 0,
-            consecutive_severe_reports: 0,
-        },
-    );
-    window
-        .samples
-        .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-
-    if window
-        .last_adaptation_at
-        .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
-    {
-        return None;
-    }
-
-    let sample_count = window.samples.len();
-    if sample_count == 0 {
-        return None;
-    }
-    let severe_sample_count = window
-        .samples
-        .values()
-        .filter(|sample| sample.pressure == QoePressure::Severe)
-        .count();
-    let bad_sample_count = window
-        .samples
-        .values()
-        .filter(|sample| sample.pressure >= QoePressure::Congested)
-        .count();
-    let max_score = window
-        .samples
-        .values()
-        .map(|sample| sample.score)
-        .max()
-        .unwrap_or_default();
-    let avg_score = average_qoe_score(&window.samples);
-    let bad_threshold = sample_count.div_ceil(2).max(2);
-
-    let dominant_signal =
-        dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
-            pressure: QoePressure::Congested,
-            source: "relay_pressure",
-            reason: relay_pressure_reason(QoePressure::Congested),
-            score: relay_pressure_score(QoePressure::Congested),
-        });
-    let (target_state, source, reason) =
-        if should_trigger_severe(window, sample_count, severe_sample_count) {
-            ("severe", dominant_signal.source, dominant_signal.reason)
-        } else if bad_sample_count >= bad_threshold {
-            ("congested", dominant_signal.source, dominant_signal.reason)
-        } else {
-            return None;
-        };
-
-    window.last_adaptation_at = Some(now);
-    Some(QoeSuggestion {
-        room,
-        publisher_id,
-        track,
-        target_state,
-        source,
-        reason,
-        sample_count,
-        bad_sample_count,
-        severe_sample_count,
-        max_score,
-        avg_score,
-    })
-}
-
-fn average_qoe_score(samples: &HashMap<String, QoeSample>) -> u32 {
-    if samples.is_empty() {
-        return 0;
-    }
-    let total: u32 = samples.values().map(|sample| sample.score).sum();
-    total / samples.len() as u32
-}
-
-fn should_trigger_severe(
-    window: &TrackQoeWindow,
-    sample_count: usize,
-    severe_sample_count: usize,
-) -> bool {
-    let severe_threshold = sample_count.div_ceil(2).max(2);
-    let hard_severe = window.samples.values().any(|sample| {
-        sample.pressure == QoePressure::Severe
-            && matches!(sample.reason, "decode_errors" | "relay_queue_severe")
-    });
-    hard_severe || severe_sample_count >= severe_threshold
-}
-
-fn dominant_signal(
-    samples: &HashMap<String, QoeSample>,
-    minimum_pressure: QoePressure,
-) -> Option<PressureSignal> {
-    samples
-        .values()
-        .filter(|sample| sample.pressure >= minimum_pressure)
-        .max_by(|left, right| {
-            left.pressure
-                .cmp(&right.pressure)
-                .then_with(|| left.reported_at.cmp(&right.reported_at))
-        })
-        .map(|sample| PressureSignal {
-            pressure: sample.pressure,
-            source: sample.source,
-            reason: sample.reason,
-            score: sample.score,
-        })
-}
-
-fn relay_pressure_reason(pressure: QoePressure) -> &'static str {
-    match pressure {
-        QoePressure::Severe => "relay_pressure_severe",
-        QoePressure::Congested => "relay_pressure_congested",
-        QoePressure::Normal => "relay_pressure_normal",
-    }
-}
-
-fn relay_pressure_score(pressure: QoePressure) -> u32 {
-    match pressure {
-        QoePressure::Severe => 90,
-        QoePressure::Congested => 55,
-        QoePressure::Normal => 0,
-    }
-}
-
-fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
-    let receive_latency_ms = report
-        .video
-        .receive_latency_ms
-        .or(report.video.latency_ms)
-        .unwrap_or_default();
-    let decode_latency_ms = report.video.decode_latency_ms.unwrap_or_default();
-    let paint_latency_ms = report.video.paint_latency_ms.unwrap_or_default();
-    let audio_playout_queue_ms = report.audio.audio_playout_queue_ms.unwrap_or_default();
-    let audio_playout_latency_ms = report.audio.audio_playout_latency_ms.unwrap_or_default();
-    let av_sync_skew_ms = report
-        .audio
-        .av_sync_skew_ms
-        .unwrap_or_default()
-        .unsigned_abs();
-    let av_sync_corrections = report.audio.av_sync_corrections.unwrap_or_default();
-    let audio_jitter_underflow_frames = report
-        .audio
-        .audio_jitter_underflow_frames
-        .unwrap_or_default();
-    let audio_jitter_dropped_frames = report.audio.audio_jitter_dropped_frames.unwrap_or_default();
-    let relay_queued_objects = report
-        .relay
-        .relay_subscriber_queued_objects
-        .unwrap_or_default();
-    let relay_queued_bytes = report
-        .relay
-        .relay_subscriber_queued_bytes
-        .unwrap_or_default();
-    let relay_slow_strikes = report
-        .relay
-        .relay_subscriber_slow_strikes
-        .unwrap_or_default();
-    let relay_track_dropped_delta = report.relay.relay_track_dropped_delta.unwrap_or_default();
-    let relay_track_slow_subscribers = report
-        .relay
-        .relay_track_slow_subscribers
-        .unwrap_or_default();
-    if report.video.waiting_for_keyframe && report.video.decode_errors > 0 {
-        return pressure_signal(
-            QoePressure::Severe,
-            "subscriber_qoe",
-            "waiting_for_keyframe",
-        );
-    }
-    if report.video.decode_errors >= 3 {
-        return pressure_signal(QoePressure::Severe, "subscriber_qoe", "decode_errors");
-    }
-    if receive_latency_ms >= 1200 || decode_latency_ms >= 1400 || paint_latency_ms >= 1500 {
-        return pressure_signal(
-            QoePressure::Severe,
-            "subscriber_qoe",
-            "media_latency_severe",
-        );
-    }
-    if audio_playout_latency_ms >= 1500 {
-        return pressure_signal(
-            QoePressure::Severe,
-            "subscriber_qoe",
-            "audio_playout_latency_severe",
-        );
-    }
-    if av_sync_skew_ms >= 400 {
-        return pressure_signal(QoePressure::Severe, "subscriber_qoe", "av_sync_severe");
-    }
-    if audio_jitter_underflow_frames >= 4_800 {
-        return pressure_signal(
-            QoePressure::Severe,
-            "subscriber_qoe",
-            "audio_jitter_underflow_severe",
-        );
-    }
-    if relay_slow_strikes >= 8 || relay_queued_objects >= 48 || relay_queued_bytes >= 786_432 {
-        return pressure_signal(
-            QoePressure::Severe,
-            "subscriber_relay_queue",
-            "relay_queue_severe",
-        );
-    }
-    if report.video.video_decode_gap_count.unwrap_or_default() >= 2
-        && report.video.video_decode_max_gap_ms.unwrap_or_default() >= 500
-    {
-        return pressure_signal(
-            QoePressure::Congested,
-            "subscriber_qoe",
-            "continuous_playback_gap",
-        );
-    }
-    if report.video.paint_fps > 0.0 && report.video.paint_fps < 12.0 {
-        return pressure_signal(QoePressure::Congested, "subscriber_qoe", "paint_fps_low");
-    }
-    if report.video.decode_fps > 0.0 && report.video.decode_fps < 12.0 {
-        return pressure_signal(QoePressure::Congested, "subscriber_qoe", "decode_fps_low");
-    }
-    if receive_latency_ms >= 700 || decode_latency_ms >= 850 || paint_latency_ms >= 950 {
-        return pressure_signal(
-            QoePressure::Congested,
-            "subscriber_qoe",
-            "media_latency_congested",
-        );
-    }
-    if audio_playout_latency_ms >= 950 || audio_playout_queue_ms >= 140 {
-        return pressure_signal(
-            QoePressure::Congested,
-            "subscriber_qoe",
-            "audio_playout_congested",
-        );
-    }
-    if av_sync_skew_ms >= 180 || (av_sync_corrections >= 3 && av_sync_skew_ms >= 120) {
-        return pressure_signal(
-            QoePressure::Congested,
-            "subscriber_qoe",
-            "av_sync_congested",
-        );
-    }
-    if audio_jitter_underflow_frames >= 960 || audio_jitter_dropped_frames >= 960 {
-        return pressure_signal(
-            QoePressure::Congested,
-            "subscriber_qoe",
-            "audio_jitter_congested",
-        );
-    }
-    if report.video.receive_kbps > 0.0 && report.video.receive_kbps < 250.0 {
-        return pressure_signal(
-            QoePressure::Congested,
-            "subscriber_qoe",
-            "receive_bitrate_low",
-        );
-    }
-    if relay_track_dropped_delta > 0
-        || relay_track_slow_subscribers > 0
-        || relay_slow_strikes > 0
-        || relay_queued_objects >= 16
-        || relay_queued_bytes >= 262_144
-    {
-        return pressure_signal(
-            QoePressure::Congested,
-            "subscriber_relay_queue",
-            "relay_queue_congested",
-        );
-    }
-    pressure_signal(QoePressure::Normal, "subscriber_qoe", "healthy")
-}
-
-fn pressure_signal(
-    pressure: QoePressure,
-    source: &'static str,
-    reason: &'static str,
-) -> PressureSignal {
-    PressureSignal {
-        pressure,
-        source,
-        reason,
-        score: pressure_score(pressure, reason),
-    }
-}
-
-fn pressure_score(pressure: QoePressure, reason: &str) -> u32 {
-    match pressure {
-        QoePressure::Normal => 0,
-        QoePressure::Congested => match reason {
-            "media_latency_congested" => 65,
-            "continuous_playback_gap" => 62,
-            "paint_fps_low" | "decode_fps_low" => 58,
-            "audio_playout_congested" | "audio_jitter_congested" => 55,
-            "relay_queue_congested" => 55,
-            "receive_bitrate_low" | "av_sync_congested" => 50,
-            _ => 45,
-        },
-        QoePressure::Severe => match reason {
-            "decode_errors" | "waiting_for_keyframe" => 100,
-            "relay_queue_severe" => 95,
-            "media_latency_severe" => 90,
-            "audio_playout_latency_severe" | "audio_jitter_underflow_severe" => 85,
-            "av_sync_severe" => 80,
-            _ => 75,
-        },
     }
 }
 
@@ -1724,6 +1326,8 @@ mod tests {
             room: room("live_123"),
             role,
             publisher_id: publisher_id.to_string(),
+            active_connection_id: None,
+            expires_at: Instant::now() + Duration::from_secs(3_600),
         }
     }
 
@@ -2080,6 +1684,7 @@ mod tests {
             text: "{}".to_string(),
         };
         let target = ConnectionInfo {
+            connection_id: None,
             room: room("live_123"),
             role: Some("publisher".to_string()),
             publisher_id: Some("publisher-1".to_string()),
@@ -2098,6 +1703,38 @@ mod tests {
         assert!(envelope.is_visible_to(&target));
         assert!(!envelope.is_visible_to(&other_publisher));
         assert!(!envelope.is_visible_to(&subscriber));
+    }
+
+    #[tokio::test]
+    async fn room_event_hub_isolates_rooms_and_removes_idle_channels() {
+        let hub = RoomEventHub::new(2);
+        let first_room = room("room-a");
+        let second_room = room("room-b");
+        let mut first = hub.subscribe(&first_room);
+        let mut second = hub.subscribe(&second_room);
+
+        hub.send(SignalingEnvelope {
+            room: first_room.clone(),
+            target_publisher_id: None,
+            text: "first-room-event".to_string(),
+        })
+        .expect("deliver event to first room");
+
+        assert_eq!(
+            first.recv().await.expect("receive first room event").text,
+            "first-room-event"
+        );
+        assert!(matches!(
+            second.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        drop(first);
+        hub.remove_if_idle(&first_room);
+        assert_eq!(hub.room_count(), 1);
+        drop(second);
+        hub.remove_if_idle(&second_room);
+        assert_eq!(hub.room_count(), 0);
     }
 
     #[test]
@@ -2137,8 +1774,73 @@ mod tests {
         assert!(registry.remove(&session_id).is_none());
     }
 
+    #[test]
+    fn superseded_connection_cannot_remove_session() {
+        let session_id = Uuid::new_v4();
+        let first_connection = Uuid::new_v4();
+        let current_connection = Uuid::new_v4();
+        let mut registry = SessionRegistry::default();
+        registry.sessions.insert(
+            session_id,
+            session_record(session_id, SessionRole::Publisher, "publisher-1"),
+        );
+
+        registry
+            .claim_connection(&session_id, first_connection)
+            .expect("claim first connection");
+        registry
+            .claim_connection(&session_id, current_connection)
+            .expect("replace active connection");
+
+        assert!(registry
+            .remove_if_connection(&session_id, first_connection)
+            .is_none());
+        assert_eq!(
+            registry
+                .get(&session_id)
+                .and_then(|record| record.active_connection_id),
+            Some(current_connection)
+        );
+        assert!(registry
+            .remove_if_connection(&session_id, current_connection)
+            .is_some());
+    }
+
+    #[test]
+    fn session_registry_drains_expired_sessions() {
+        let session_id = Uuid::new_v4();
+        let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
+        record.expires_at = Instant::now();
+        let mut registry = SessionRegistry::default();
+        registry.sessions.insert(session_id, record);
+
+        assert!(registry.get(&session_id).is_none());
+        let expired = registry.drain_expired(Instant::now());
+        assert_eq!(expired.len(), 1);
+        assert!(registry.sessions.is_empty());
+    }
+
+    #[test]
+    fn qoe_controller_prunes_inactive_track_windows() {
+        let mut controller = QoeController::default();
+        assert!(controller
+            .observe_report(
+                room("live_123"),
+                report("subscriber-1", "camera/main/video"),
+            )
+            .is_none());
+        assert_eq!(controller.tracks.len(), 1);
+
+        controller.prune_stale(
+            Instant::now() + QOE_SAMPLE_TTL + Duration::from_millis(1),
+            QOE_SAMPLE_TTL,
+        );
+        assert!(controller.tracks.is_empty());
+    }
+
     fn connection(role: &str, publisher_id: &str) -> ConnectionInfo {
         ConnectionInfo {
+            connection_id: None,
             room: room("live_123"),
             role: Some(role.to_string()),
             publisher_id: Some(publisher_id.to_string()),
@@ -2366,6 +2068,15 @@ mod tests {
             Err(StatusCode::BAD_REQUEST)
         );
 
+        for invalid in ["bad/identity", "bad;identity", "bad=identity", "身份"] {
+            let mut request = valid_session_request();
+            request.room_id = moqcast_core::RoomId(invalid.to_string());
+            assert_eq!(
+                validate_session_request(&request),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+
         let mut request = valid_session_request();
         request.capabilities.video_codecs[0].width = MAX_VIDEO_WIDTH + 1;
         assert_eq!(
@@ -2394,7 +2105,7 @@ mod tests {
 
     #[test]
     fn metrics_expose_current_control_plane_counts() {
-        let (events, _) = broadcast::channel(1);
+        let events = Arc::new(RoomEventHub::new(1));
         let mut sessions = SessionRegistry::default();
         let session_id = Uuid::new_v4();
         sessions.sessions.insert(
@@ -2415,7 +2126,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(sessions)),
             events,
             rooms: Arc::new(Mutex::new(rooms)),
-            registry_store: None,
+            registry_persistence: None,
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
             session_creation_auth: None,
             admin: None,
@@ -2432,7 +2143,7 @@ mod tests {
 
     #[test]
     fn readyz_accepts_an_initialized_control_plane() {
-        let (events, _) = broadcast::channel(1);
+        let events = Arc::new(RoomEventHub::new(1));
         let state = AppState {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
@@ -2445,7 +2156,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(SessionRegistry::default())),
             events,
             rooms: Arc::new(Mutex::new(RoomRegistry::default())),
-            registry_store: None,
+            registry_persistence: None,
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
             session_creation_auth: None,
             admin: None,
@@ -2678,6 +2389,38 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
         assert!(!path.with_extension("json.tmp").exists());
+
+        fs::remove_file(path).expect("remove snapshot fixture");
+    }
+
+    #[tokio::test]
+    async fn registry_persistence_writes_latest_pending_snapshot() {
+        let path = registry_store_path("async-latest");
+        let persistence = RegistryPersistence::start(Arc::new(RegistryStore {
+            path: path.clone(),
+            write_lock: Mutex::new(()),
+        }));
+        let mut first = RoomRegistry::default();
+        first.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let mut latest = RoomRegistry::default();
+        latest.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+
+        persistence.enqueue(first);
+        persistence.enqueue(latest);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let tracks = RegistryStore::load(&path).snapshot(&room("live_123"));
+                if tracks.as_ref().is_some_and(|tracks| {
+                    tracks.len() == 1 && tracks[0].namespace.publisher_id == "publisher-2"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("latest registry snapshot is persisted");
 
         fs::remove_file(path).expect("remove snapshot fixture");
     }

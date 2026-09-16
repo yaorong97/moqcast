@@ -163,6 +163,8 @@ impl RequestIdAllocator {
     pub fn server() -> Self {
         Self { next: 1 }
     }
+    // This allocator can fail on overflow, so its API intentionally differs from Iterator.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<u64, TransportError> {
         let id = self.next;
         self.next = self
@@ -815,6 +817,8 @@ pub fn priority_from_moq(priority: u8) -> ObjectPriority {
     }
 }
 
+// Keep the wire fields explicit at this low-level protocol boundary.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_application_payload(
     sequence: u64,
     capture_timestamp_us: u64,

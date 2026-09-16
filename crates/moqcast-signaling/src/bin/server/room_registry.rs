@@ -5,8 +5,9 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 const REGISTRY_SNAPSHOT_VERSION: u32 = 1;
@@ -42,6 +43,11 @@ struct PersistedRoom {
 pub(super) struct RegistryStore {
     pub(super) path: PathBuf,
     pub(super) write_lock: Mutex<()>,
+}
+
+#[derive(Clone)]
+pub(super) struct RegistryPersistence {
+    sender: watch::Sender<Option<RoomRegistry>>,
 }
 
 impl RoomRegistry {
@@ -93,9 +99,8 @@ impl RoomRegistry {
         let keys = state
             .tracks
             .iter()
-            .filter_map(|(key, track)| {
-                (track.namespace.publisher_id == publisher_id).then(|| key.clone())
-            })
+            .filter(|(_, track)| track.namespace.publisher_id == publisher_id)
+            .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         let removed = keys
             .into_iter()
@@ -180,7 +185,6 @@ impl RegistryStore {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn persist(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
         let _write_guard = self
             .write_lock
@@ -210,16 +214,40 @@ impl RegistryStore {
     }
 }
 
-pub(super) fn persist_room_registry(state: &AppState) {
-    let Some(store) = state.registry_store.as_ref() else {
-        return;
-    };
-    let write_guard = match store.write_lock.lock() {
-        Ok(write_guard) => write_guard,
-        Err(_) => {
-            warn!("room registry write lock poisoned; skipping snapshot write");
-            return;
+impl RegistryPersistence {
+    pub(super) fn start(store: Arc<RegistryStore>) -> Self {
+        let (sender, mut receiver) = watch::channel::<Option<RoomRegistry>>(None);
+        tokio::spawn(async move {
+            while receiver.changed().await.is_ok() {
+                let Some(snapshot) = receiver.borrow_and_update().clone() else {
+                    continue;
+                };
+                let store = Arc::clone(&store);
+                let path = store.path.clone();
+                match tokio::task::spawn_blocking(move || store.persist(&snapshot)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        warn!(path = %path.display(), %error, "could not persist room registry snapshot");
+                    }
+                    Err(error) => {
+                        warn!(%error, "room registry persistence task failed");
+                    }
+                }
+            }
+        });
+        Self { sender }
+    }
+
+    pub(super) fn enqueue(&self, snapshot: RoomRegistry) {
+        if self.sender.send(Some(snapshot)).is_err() {
+            warn!("room registry persistence worker is unavailable");
         }
+    }
+}
+
+pub(super) fn persist_room_registry(state: &AppState) {
+    let Some(persistence) = state.registry_persistence.as_ref() else {
+        return;
     };
     let snapshot = match state.rooms.lock() {
         Ok(registry) => registry.clone(),
@@ -228,10 +256,7 @@ pub(super) fn persist_room_registry(state: &AppState) {
             return;
         }
     };
-    if let Err(error) = store.persist_locked(&snapshot) {
-        warn!(path = %store.path.display(), %error, "could not persist room registry snapshot");
-    }
-    drop(write_guard);
+    persistence.enqueue(snapshot);
 }
 
 fn track_key(track: &TrackCatalogEntry) -> String {

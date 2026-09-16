@@ -33,14 +33,12 @@ pub struct VideoProfilePolicy {
 
 impl VideoProfilePolicy {
     fn allows(&self, profile: &VideoCodecCapability) -> bool {
-        self.max_width.map_or(true, |value| profile.width <= value)
-            && self
-                .max_height
-                .map_or(true, |value| profile.height <= value)
-            && self.max_fps.map_or(true, |value| profile.fps <= value)
+        self.max_width.is_none_or(|value| profile.width <= value)
+            && self.max_height.is_none_or(|value| profile.height <= value)
+            && self.max_fps.is_none_or(|value| profile.fps <= value)
             && self
                 .max_bitrate_bps
-                .map_or(true, |value| profile.bitrate_bps <= value)
+                .is_none_or(|value| profile.bitrate_bps <= value)
     }
 }
 
@@ -203,7 +201,7 @@ mod tests {
             max_bitrate_bps: Some(800_000),
             ..VideoProfilePolicy::default()
         };
-        let profiles = vec![
+        let profiles = [
             VideoCodecCapability {
                 codec: "vp8".to_string(),
                 width: 1280,

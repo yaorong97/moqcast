@@ -11,15 +11,19 @@ use axum::{
     Json,
 };
 use moqcast_core::{
-    CreateSessionRequest, CreateSessionResponse, CURRENT_MEDIA_PROTOCOL,
-    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+    is_valid_namespace_component, CreateSessionRequest, CreateSessionResponse,
+    CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
 use rustls_pemfile::Item;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Cursor, path::PathBuf};
+use std::{
+    fs,
+    io::Cursor,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
-pub(super) const MAX_ID_LENGTH: usize = 256;
 const MAX_CAPABILITY_LIST: usize = 32;
 pub(super) const MAX_VIDEO_WIDTH: u32 = 16_384;
 const MAX_VIDEO_HEIGHT: u32 = 16_384;
@@ -123,10 +127,13 @@ pub(super) async fn create_session(
     }
     validate_session_request(&request)?;
     let response = state.session_service.create_session(request.clone());
+    let expires_at = Instant::now()
+        .checked_add(Duration::from_secs(state.session_service.token_ttl_seconds))
+        .unwrap_or_else(Instant::now);
     let _ = state
         .sessions
         .lock()
-        .map(|mut sessions| sessions.insert(&request, &response));
+        .map(|mut sessions| sessions.insert(&request, &response, expires_at));
     Ok((
         [
             (CACHE_CONTROL.as_str(), "no-store"),
@@ -200,10 +207,7 @@ pub(super) fn validate_session_request(request: &CreateSessionRequest) -> Result
 }
 
 fn validate_identifier(value: &str) -> Result<(), StatusCode> {
-    if value.is_empty()
-        || value.len() > MAX_ID_LENGTH
-        || value.chars().any(|character| character.is_control())
-    {
+    if !is_valid_namespace_component(value) {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(())

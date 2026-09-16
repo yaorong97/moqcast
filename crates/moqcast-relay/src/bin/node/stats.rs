@@ -39,7 +39,7 @@ pub(super) struct RelayStats {
 }
 
 impl RelayStats {
-    fn to_response(
+    fn into_response(
         self,
         replay_groups: Vec<moqcast_relay::ReplayGroupStats>,
         subscriber_stats: Vec<RelaySubscriberStats>,
@@ -128,7 +128,7 @@ pub(super) async fn stats_handler(
 ) -> Json<RelayStatsResponse> {
     let stats = state.stats.lock().await.clone();
     let replay_groups = state.catalog.lock().await.replay_group_stats();
-    let subscribers = state.subscribers.lock().await.clone();
+    let subscribers = state.subscribers.lock().await.all();
     let mut subscriber_stats = Vec::with_capacity(subscribers.len());
     for (subscriber_id, subscriber) in subscribers {
         let snapshot = subscriber.queue.snapshot().await;
@@ -148,5 +148,5 @@ pub(super) async fn stats_handler(
         });
     }
     subscriber_stats.sort_by_key(|subscriber| subscriber.subscriber_id);
-    Json(stats.to_response(replay_groups, subscriber_stats))
+    Json(stats.into_response(replay_groups, subscriber_stats))
 }

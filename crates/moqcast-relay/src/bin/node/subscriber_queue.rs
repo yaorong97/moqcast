@@ -137,16 +137,28 @@ impl SubscriberQueue {
 
     pub(super) async fn pop(&self) -> Option<QueuedFrame> {
         loop {
-            if let Some(frame) = self.try_pop().await {
-                return Some(frame);
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut inner = self.inner.lock().await;
+                let expired = remove_expired_delta(&mut inner, Instant::now());
+                inner.dropped_delta += expired;
+                if let Some(frame) = inner.frames.pop_front() {
+                    inner.bytes = inner.bytes.saturating_sub(frame.frame.len());
+                    return Some(frame);
+                }
+                if inner.closed {
+                    return None;
+                }
             }
-            if self.is_closed().await {
-                return None;
-            }
-            self.notify.notified().await;
+
+            notified.await;
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn try_pop(&self) -> Option<QueuedFrame> {
         let mut inner = self.inner.lock().await;
         let expired = remove_expired_delta(&mut inner, Instant::now());
@@ -181,10 +193,6 @@ impl SubscriberQueue {
             inner.dropped_non_delta += 1;
             (0, 1)
         }
-    }
-
-    async fn is_closed(&self) -> bool {
-        self.inner.lock().await.closed
     }
 
     pub(super) async fn snapshot(&self) -> SubscriberQueueSnapshot {
