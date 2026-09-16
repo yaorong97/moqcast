@@ -26,3 +26,6 @@ x509-parser.workspace = true
 [[bin]]
 name = "moqcast-relay-node"
 path = "src/bin/node.rs"
+
+[dev-dependencies]
+serde_json.workspace = true

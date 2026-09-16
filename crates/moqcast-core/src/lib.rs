@@ -756,6 +756,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_congestion_policy_keeps_its_flat_wire_contract() {
+        let encoded = serde_json::to_value(MediaCongestionPolicy::default())
+            .expect("serialize default congestion policy");
+
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "write_sample_window": 64,
+                "max_pending_objects": 8,
+                "guarded_write_p95_ms": 60,
+                "congested_write_p95_ms": 120,
+                "severe_write_p95_ms": 250,
+                "guarded_rtt_ms": 250,
+                "congested_rtt_ms": 500,
+                "severe_rtt_ms": 1_000,
+                "guarded_loss_per_mille": 10,
+                "congested_loss_per_mille": 30,
+                "severe_loss_per_mille": 100,
+                "severe_pto_count": 3,
+                "send_rate_safety_margin_per_mille": 800,
+                "guarded_pending_objects": 4,
+                "congested_pending_objects": 6,
+                "severe_pending_objects": 8,
+                "guarded_pending_limit": 6,
+                "congested_pending_limit": 4,
+                "severe_pending_limit": 1,
+                "guarded_object_age_ms": 300,
+                "congested_object_age_ms": 600,
+                "severe_object_age_ms": 1_000,
+                "normal_delta_max_age_ms": 250,
+                "guarded_delta_max_age_ms": 180,
+                "congested_delta_max_age_ms": 120,
+                "severe_delta_max_age_ms": 80,
+                "guarded_video_profile_downshift_steps": 1,
+                "congested_video_profile_downshift_steps": 2,
+                "severe_video_profile_downshift_steps": 3,
+                "guarded_video_bitrate_scale_per_mille": 800,
+                "congested_video_bitrate_scale_per_mille": 600,
+                "severe_video_bitrate_scale_per_mille": 400,
+                "promote_hold_ms": 500,
+                "recovery_hold_ms": 15_000,
+                "profile_min_switch_interval_ms": 1_000,
+                "profile_downgrade_hold_ms": 500,
+                "profile_upgrade_hold_ms": 45_000,
+            })
+        );
+    }
+
+    #[test]
     fn selected_capabilities_enforce_video_profile_ceiling() {
         let selected = SelectedCapabilities {
             transport: "webtransport".to_string(),

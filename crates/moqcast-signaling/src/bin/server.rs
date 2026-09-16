@@ -2699,6 +2699,78 @@ fn pressure_score(pressure: QoePressure, reason: &str) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn subscriber_qoe_report_accepts_legacy_optional_fields_and_unknown_extensions() {
+        let event = serde_json::json!({
+            "type": "subscriber.qoe.report",
+            "track": "camera/main/video",
+            "receive_kbps": 1_250.5,
+            "decode_fps": 30.0,
+            "paint_fps": 29.5,
+            "decode_errors": 0,
+            "waiting_for_keyframe": false,
+            "future_qoe_metric": 42,
+        });
+
+        let parsed = serde_json::from_value::<SignalingClientEvent>(event)
+            .expect("parse legacy subscriber QoE report");
+        let SignalingClientEvent::SubscriberQoeReport(report) = parsed else {
+            panic!("expected subscriber QoE report");
+        };
+
+        assert_eq!(report.track, "camera/main/video");
+        assert_eq!(report.receive_kbps, 1_250.5);
+        assert_eq!(report.session_id, None);
+        assert_eq!(report.first_frame_ms, None);
+        assert_eq!(report.audio_playout_queue_ms, None);
+        assert_eq!(report.relay_subscriber_queued_bytes, None);
+    }
+
+    #[test]
+    fn publisher_telemetry_accepts_legacy_optional_fields_and_unknown_extensions() {
+        let event = serde_json::json!({
+            "type": "publisher.telemetry.report",
+            "track": "camera/main/video",
+            "video_delta_transport_mode": "reliable_stream",
+            "congestion_state": "normal",
+            "video_profile": "720p30",
+            "send_kbps": 1_500.0,
+            "pending_objects": 1,
+            "pending_bytes": 1_024,
+            "max_pending_objects": 8,
+            "write_p50_ms": 2.0,
+            "write_p95_ms": 5.0,
+            "max_write_ms": 8.0,
+            "max_object_age_ms": 12.0,
+            "dropped_objects": 0,
+            "dropped_video_delta_objects": 0,
+            "drop_reason_writer_missing": 0,
+            "drop_reason_pending_limit": 0,
+            "drop_reason_object_age": 0,
+            "drop_reason_writer_slow": 0,
+            "datagram_preferred_objects": 0,
+            "datagram_fallback_objects": 0,
+            "stream_sent_objects": 120,
+            "qoe_reports_sent": 4,
+            "qoe_reports_received": 3,
+            "qoe_adaptation_requests_received": 1,
+            "future_transport_metric": 42,
+        });
+
+        let parsed = serde_json::from_value::<SignalingClientEvent>(event)
+            .expect("parse legacy publisher telemetry report");
+        let SignalingClientEvent::PublisherTelemetryReport(report) = parsed else {
+            panic!("expected publisher telemetry report");
+        };
+
+        assert_eq!(report.track, "camera/main/video");
+        assert_eq!(report.session_id, None);
+        assert_eq!(report.congestion_candidate_state, None);
+        assert_eq!(report.media_transport_rtt_ms, None);
+        assert_eq!(report.drop_reason_severe_congestion, 0);
+        assert_eq!(report.drop_reason_dependency, 0);
+    }
+
     fn room(room_id: &str) -> RoomKey {
         RoomKey {
             tenant_id: "demo".to_string(),

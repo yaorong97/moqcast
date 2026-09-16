@@ -1194,6 +1194,7 @@ dependencies = [
  "moqcast-core",
  "moqcast-transport",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "time",
  "tokio",
