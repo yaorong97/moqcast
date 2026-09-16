@@ -20,6 +20,7 @@ for package in \
   moqcast-client \
   moqcast-core \
   moqcast-linux \
+  moqcast-protocol-schema \
   moqcast-relay \
   moqcast-signaling \
   moqcast-transport
