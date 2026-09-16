@@ -1,0 +1,245 @@
+use super::{AppState, TrackCatalogEntry};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use tracing::{info, warn};
+
+const REGISTRY_SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub(super) struct RoomKey {
+    pub(super) tenant_id: String,
+    pub(super) room_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(super) struct RoomRegistry {
+    pub(super) rooms: HashMap<RoomKey, RoomState>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(super) struct RoomState {
+    pub(super) tracks: HashMap<String, TrackCatalogEntry>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct RegistrySnapshot {
+    version: u32,
+    rooms: Vec<PersistedRoom>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PersistedRoom {
+    key: RoomKey,
+    state: RoomState,
+}
+
+pub(super) struct RegistryStore {
+    pub(super) path: PathBuf,
+    pub(super) write_lock: Mutex<()>,
+}
+
+impl RoomRegistry {
+    pub(super) fn snapshot(&self, room: &RoomKey) -> Option<Vec<TrackCatalogEntry>> {
+        let mut tracks = self
+            .rooms
+            .get(room)?
+            .tracks
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        tracks.sort_by(|left, right| left.track.cmp(&right.track));
+        Some(tracks)
+    }
+
+    pub(super) fn publish_track(&mut self, room: &RoomKey, track: TrackCatalogEntry) {
+        self.rooms
+            .entry(room.clone())
+            .or_default()
+            .tracks
+            .insert(track_key(&track), track);
+    }
+
+    pub(super) fn unpublish_track(&mut self, room: &RoomKey, track: &TrackCatalogEntry) {
+        if let Some(state) = self.rooms.get_mut(room) {
+            state.tracks.remove(&track_key(track));
+            if state.tracks.is_empty() {
+                self.rooms.remove(room);
+            }
+        }
+    }
+
+    pub(super) fn publisher_for_track(&self, room: &RoomKey, track: &str) -> Option<String> {
+        self.rooms
+            .get(room)?
+            .tracks
+            .values()
+            .find_map(|entry| (entry.track == track).then(|| entry.namespace.publisher_id.clone()))
+    }
+
+    pub(super) fn remove_publisher_tracks(
+        &mut self,
+        room: &RoomKey,
+        publisher_id: &str,
+    ) -> Vec<TrackCatalogEntry> {
+        let Some(state) = self.rooms.get_mut(room) else {
+            return Vec::new();
+        };
+        let keys = state
+            .tracks
+            .iter()
+            .filter_map(|(key, track)| {
+                (track.namespace.publisher_id == publisher_id).then(|| key.clone())
+            })
+            .collect::<Vec<_>>();
+        let removed = keys
+            .into_iter()
+            .filter_map(|key| state.tracks.remove(&key))
+            .collect::<Vec<_>>();
+        if state.tracks.is_empty() {
+            self.rooms.remove(room);
+        }
+        removed
+    }
+}
+
+impl RegistrySnapshot {
+    pub(super) fn from_registry(registry: &RoomRegistry) -> Self {
+        let mut rooms = registry
+            .rooms
+            .iter()
+            .map(|(key, state)| PersistedRoom {
+                key: key.clone(),
+                state: state.clone(),
+            })
+            .collect::<Vec<_>>();
+        rooms.sort_by(|left, right| {
+            (&left.key.tenant_id, &left.key.room_id)
+                .cmp(&(&right.key.tenant_id, &right.key.room_id))
+        });
+        Self {
+            version: REGISTRY_SNAPSHOT_VERSION,
+            rooms,
+        }
+    }
+
+    pub(super) fn into_registry(self) -> anyhow::Result<RoomRegistry> {
+        if self.version != REGISTRY_SNAPSHOT_VERSION {
+            anyhow::bail!(
+                "unsupported registry snapshot version {}; expected {}",
+                self.version,
+                REGISTRY_SNAPSHOT_VERSION
+            );
+        }
+        Ok(RoomRegistry {
+            rooms: self
+                .rooms
+                .into_iter()
+                .map(|room| (room.key, room.state))
+                .collect(),
+        })
+    }
+}
+
+impl RegistryStore {
+    pub(super) fn load(path: &Path) -> RoomRegistry {
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                info!(path = %path.display(), "room registry snapshot does not exist; starting empty");
+                return RoomRegistry::default();
+            }
+            Err(error) => {
+                warn!(path = %path.display(), %error, "could not read room registry snapshot; starting empty");
+                return RoomRegistry::default();
+            }
+        };
+        match serde_json::from_str::<RegistrySnapshot>(&contents)
+            .map_err(anyhow::Error::from)
+            .and_then(RegistrySnapshot::into_registry)
+        {
+            Ok(registry) => {
+                let room_count = registry.rooms.len();
+                let track_count = registry
+                    .rooms
+                    .values()
+                    .map(|room| room.tracks.len())
+                    .sum::<usize>();
+                info!(path = %path.display(), room_count, track_count, "restored room registry snapshot");
+                registry
+            }
+            Err(error) => {
+                warn!(path = %path.display(), %error, "invalid room registry snapshot; starting empty");
+                RoomRegistry::default()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn persist(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("room registry write lock poisoned"))?;
+        self.persist_locked(registry)
+    }
+
+    fn persist_locked(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
+        let snapshot = RegistrySnapshot::from_registry(registry);
+        let encoded = serde_json::to_vec_pretty(&snapshot)?;
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let temporary_path = self.path.with_extension("json.tmp");
+        let mut file = fs::File::create(&temporary_path)?;
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(&temporary_path, &self.path)?;
+        Ok(())
+    }
+}
+
+pub(super) fn persist_room_registry(state: &AppState) {
+    let Some(store) = state.registry_store.as_ref() else {
+        return;
+    };
+    let write_guard = match store.write_lock.lock() {
+        Ok(write_guard) => write_guard,
+        Err(_) => {
+            warn!("room registry write lock poisoned; skipping snapshot write");
+            return;
+        }
+    };
+    let snapshot = match state.rooms.lock() {
+        Ok(registry) => registry.clone(),
+        Err(_) => {
+            warn!("room registry lock poisoned; skipping snapshot write");
+            return;
+        }
+    };
+    if let Err(error) = store.persist_locked(&snapshot) {
+        warn!(path = %store.path.display(), %error, "could not persist room registry snapshot");
+    }
+    drop(write_guard);
+}
+
+fn track_key(track: &TrackCatalogEntry) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        track.namespace.tenant_id,
+        track.namespace.room_id,
+        track.namespace.publisher_id,
+        track.track
+    )
+}

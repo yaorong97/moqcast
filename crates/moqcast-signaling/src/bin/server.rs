@@ -1,909 +1,93 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        Query, State,
     },
-    http::{
-        header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA},
-        HeaderMap, HeaderValue, Method, StatusCode,
-    },
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     routing::{delete, get, post},
     Json, Router,
 };
-use clap::Parser;
-use moqcast_core::{
-    verify_media_token, CreateSessionRequest, CreateSessionResponse, MediaTokenClaims, SessionRole,
-    CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
-};
+use moqcast_core::SessionRole;
 use moqcast_signaling::{SessionService, VideoProfilePolicy};
-use rustls_pemfile::Item;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    env, fs,
-    io::{self, Cursor, Write},
-    net::SocketAddr,
-    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::broadcast};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{info, warn};
-use tracing_subscriber::fmt::writer::MakeWriter;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use uuid::Uuid;
+
+#[path = "server/admin_api.rs"]
+mod admin_api;
+#[path = "server/auth.rs"]
+mod auth;
+#[path = "server/config.rs"]
+mod config;
+#[path = "server/qoe_controller.rs"]
+mod qoe_controller;
+#[path = "server/relay_stats_client.rs"]
+mod relay_stats_client;
+#[path = "server/room_registry.rs"]
+mod room_registry;
+#[path = "server/session_api.rs"]
+mod session_api;
+#[path = "server/session_registry.rs"]
+mod session_registry;
+#[path = "server/state.rs"]
+mod state;
+#[path = "server/ws_events.rs"]
+mod ws_events;
+
+use admin_api::{
+    admin_overview, AdminConfig, AdminOverview, AdminRoomOverview, AdminStreamOverview,
+};
+use auth::{
+    apply_trusted_identity, authorized_session, bearer_token, claims_match_session_record,
+    trusted_identity_for_session_creation, verified_session_claims, SessionCreationAuth,
+};
+use config::{init_logging, Args};
+use qoe_controller::{
+    PressureSignal, QoeController, QoePressure, QoeSample, QoeSuggestion, QoeTrackKey,
+    TrackQoeWindow,
+};
+use relay_stats_client::{
+    ratio, relay_track_pressure, room_for_relay_namespace, RelayPressureConfig, RelayStatsSnapshot,
+    RelayTrackStatsSnapshot, RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO,
+    RELAY_DATAGRAM_FAILURE_SEVERE_RATIO, RELAY_STREAM_FALLBACK_CONGESTED_RATIO,
+    RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST,
+};
+use room_registry::{persist_room_registry, RegistryStore, RoomKey, RoomRegistry};
+use session_api::{create_session, delete_session, load_media_certificate_hash};
+use session_registry::{SessionRecord, SessionRegistry};
+use state::AppState;
+use ws_events::{
+    AdaptationRequest, ConnectionInfo, PublisherTelemetryReport, RoomSnapshot, SessionClosedEvent,
+    SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackCatalogEntry,
+    TrackUnpublishedEvent, WsQuery,
+};
+
+#[cfg(test)]
+use auth::{trusted_identity_header, TrustedIdentity};
+#[cfg(test)]
+use moqcast_core::{
+    CreateSessionRequest, MediaTokenClaims, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+};
+#[cfg(test)]
+use relay_stats_client::RelaySubscriberStatsSnapshot;
+#[cfg(test)]
+use room_registry::RegistrySnapshot;
+#[cfg(test)]
+use session_api::{validate_session_request, MAX_VIDEO_WIDTH};
+#[cfg(test)]
+use std::{fs, path::PathBuf};
+#[cfg(test)]
+use ws_events::NamespaceValue;
 
 const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
 const QOE_ADAPTATION_MIN_INTERVAL: Duration = Duration::from_secs(6);
-const MAX_ID_LENGTH: usize = 256;
-const MAX_CAPABILITY_LIST: usize = 32;
-const MAX_VIDEO_WIDTH: u32 = 16_384;
-const MAX_VIDEO_HEIGHT: u32 = 16_384;
-const MAX_VIDEO_FPS: u32 = 240;
-const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
-const RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO: f64 = 0.10;
-const RELAY_DATAGRAM_FAILURE_SEVERE_RATIO: f64 = 0.25;
-const RELAY_STREAM_FALLBACK_CONGESTED_RATIO: f64 = 0.50;
-const RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST: u64 = 30;
-
-#[derive(Debug, Parser)]
-#[command(name = "moqcast-signaling-server")]
-struct Args {
-    #[arg(long, env = "MOQCAST_SIGNALING_ADDR", default_value = "127.0.0.1:8080")]
-    addr: SocketAddr,
-
-    #[arg(
-        long,
-        env = "MOQCAST_MEDIA_ENDPOINT",
-        default_value = "https://127.0.0.1:4443/moq"
-    )]
-    media_endpoint: String,
-
-    #[arg(long, env = "MOQCAST_MEDIA_CERTIFICATE_HASH")]
-    media_certificate_hash: Option<String>,
-
-    #[arg(
-        long,
-        env = "MOQCAST_MEDIA_CERT_PEM",
-        default_value = "dev-certs/moqcast-relay.cert.pem"
-    )]
-    media_cert_pem: PathBuf,
-
-    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
-    media_token_secret: Option<String>,
-
-    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS", default_value_t = 3600)]
-    media_token_ttl_seconds: u64,
-
-    /// Enables trusted-gateway identity enforcement for POST /v1/session.
-    /// The gateway supplies this value as a Bearer token plus the authenticated
-    /// tenant and user headers; browsers must never receive this secret.
-    #[arg(long, env = "MOQCAST_SESSION_CREATION_SECRET")]
-    session_creation_secret: Option<String>,
-
-    /// Enables the read-only management API. This secret is distinct from
-    /// media/session credentials and must only be held by administrators.
-    #[arg(long, env = "MOQCAST_ADMIN_SECRET")]
-    admin_secret: Option<String>,
-
-    #[arg(
-        long,
-        env = "MOQCAST_RELAY_STATS_URL",
-        default_value = "http://127.0.0.1:4444/stats"
-    )]
-    relay_stats_url: String,
-
-    /// Enables control-plane polling of Relay queue pressure. The poller
-    /// consumes the same read-only stats shape as the management API, but it
-    /// does not require the admin UI or admin secret to be enabled.
-    #[arg(long, env = "MOQCAST_RELAY_PRESSURE_URL")]
-    relay_pressure_url: Option<String>,
-
-    /// Optional maximum dimensions and encoder rate offered to publisher
-    /// sessions. These are control-plane limits, not Relay bandwidth limits.
-    #[arg(long, env = "MOQCAST_MAX_VIDEO_WIDTH")]
-    max_video_width: Option<u32>,
-
-    #[arg(long, env = "MOQCAST_MAX_VIDEO_HEIGHT")]
-    max_video_height: Option<u32>,
-
-    #[arg(long, env = "MOQCAST_MAX_VIDEO_FPS")]
-    max_video_fps: Option<u32>,
-
-    #[arg(long, env = "MOQCAST_MAX_VIDEO_BITRATE_BPS")]
-    max_video_bitrate_bps: Option<u32>,
-
-    /// Optional JSON snapshot for the room and track catalog. Active sessions
-    /// are deliberately not restored because their WebSocket connections no
-    /// longer exist after a process restart.
-    #[arg(long, env = "MOQCAST_REGISTRY_PATH")]
-    registry_path: Option<PathBuf>,
-
-    #[arg(
-        long,
-        env = "MOQCAST_WEB_ORIGIN",
-        default_value = "https://127.0.0.1:5173"
-    )]
-    web_origin: String,
-
-    #[arg(
-        long,
-        env = "MOQCAST_ADMIN_ORIGIN",
-        default_value = "http://127.0.0.1:5174"
-    )]
-    admin_origin: String,
-}
-
-#[derive(Clone)]
-struct AppState {
-    session_service: Arc<SessionService>,
-    sessions: Arc<Mutex<SessionRegistry>>,
-    events: broadcast::Sender<SignalingEnvelope>,
-    rooms: Arc<Mutex<RoomRegistry>>,
-    registry_store: Option<Arc<RegistryStore>>,
-    qoe_controller: Arc<Mutex<QoeController>>,
-    session_creation_auth: Option<SessionCreationAuth>,
-    admin: Option<AdminConfig>,
-    relay_pressure: Option<RelayPressureConfig>,
-}
-
-#[derive(Clone)]
-struct SessionCreationAuth {
-    secret: String,
-}
-
-struct TrustedIdentity {
-    tenant_id: String,
-    room_id: String,
-    user_id: String,
-    publisher_id: String,
-}
-
-#[derive(Clone)]
-struct AdminConfig {
-    secret: String,
-    relay_stats_url: String,
-    client: reqwest::Client,
-}
-
-#[derive(Clone)]
-struct RelayPressureConfig {
-    url: String,
-    client: reqwest::Client,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code)]
-struct RelayStatsSnapshot {
-    active_publishers: u64,
-    active_subscribers: u64,
-    ingested_objects: u64,
-    ingested_bytes: u64,
-    fanout_objects: u64,
-    fanout_bytes: u64,
-    slow_subscribers: u64,
-    slow_subscriber_disconnects: u64,
-    #[serde(default)]
-    ingested_datagram_objects: u64,
-    #[serde(default)]
-    ingested_datagram_bytes: u64,
-    #[serde(default)]
-    fanout_datagram_objects: u64,
-    #[serde(default)]
-    fanout_datagram_send_failures: u64,
-    #[serde(default)]
-    fanout_stream_objects: u64,
-    track_stats: Vec<RelayTrackStatsSnapshot>,
-    subscriber_stats: Vec<RelaySubscriberStatsSnapshot>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code)]
-struct RelayTrackStatsSnapshot {
-    namespace: String,
-    track: String,
-    ingested_objects: u64,
-    ingested_bytes: u64,
-    fanout_objects: u64,
-    fanout_bytes: u64,
-    slow_subscribers: u64,
-    #[serde(default)]
-    ingested_datagram_objects: u64,
-    #[serde(default)]
-    ingested_datagram_bytes: u64,
-    #[serde(default)]
-    fanout_datagram_objects: u64,
-    #[serde(default)]
-    fanout_datagram_send_failures: u64,
-    #[serde(default)]
-    fanout_stream_objects: u64,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct RelaySubscriberStatsSnapshot {
-    namespace: String,
-    track: String,
-    queued_objects: usize,
-    queued_bytes: usize,
-    slow_strikes: u32,
-}
-
-#[derive(Serialize)]
-struct AdminOverview {
-    relay_available: bool,
-    active_publishers: u64,
-    active_subscribers: u64,
-    ingested_objects: u64,
-    ingested_bytes: u64,
-    fanout_objects: u64,
-    fanout_bytes: u64,
-    slow_subscribers: u64,
-    slow_subscriber_disconnects: u64,
-    transport_normal: usize,
-    transport_guarded: usize,
-    transport_congested: usize,
-    transport_severe: usize,
-    rooms: Vec<AdminRoomOverview>,
-}
-
-#[derive(Serialize)]
-struct AdminRoomOverview {
-    tenant_id: String,
-    room_id: String,
-    streams: Vec<AdminStreamOverview>,
-}
-
-#[derive(Serialize)]
-struct AdminStreamOverview {
-    publisher_id: String,
-    track: String,
-    kind: String,
-    codec: String,
-    viewers: usize,
-    queued_objects: usize,
-    queued_bytes: usize,
-    slow_viewers: usize,
-    ingested_objects: u64,
-    ingested_bytes: u64,
-    fanout_objects: u64,
-    fanout_bytes: u64,
-    slow_subscribers: u64,
-    ingested_datagram_objects: u64,
-    ingested_datagram_bytes: u64,
-    fanout_datagram_objects: u64,
-    fanout_datagram_send_failures: u64,
-    fanout_stream_objects: u64,
-    transport_state: &'static str,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-enum SignalingClientEvent {
-    #[serde(rename = "track.published")]
-    TrackPublished { track: TrackCatalogEntry },
-    #[serde(rename = "track.unpublished")]
-    TrackUnpublished { track: TrackCatalogEntry },
-    #[serde(rename = "video.keyframe.request")]
-    VideoKeyframeRequest {
-        track: String,
-        publisher_id: Option<String>,
-    },
-    #[serde(rename = "subscriber.qoe.report")]
-    SubscriberQoeReport(SubscriberQoeReport),
-    #[serde(rename = "publisher.telemetry.report")]
-    PublisherTelemetryReport(PublisherTelemetryReport),
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct TrackCatalogEntry {
-    namespace: NamespaceValue,
-    track: String,
-    kind: String,
-    codec: String,
-    width: Option<u32>,
-    height: Option<u32>,
-    fps: Option<u32>,
-    bitrate_bps: Option<u32>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-struct NamespaceValue {
-    tenant_id: String,
-    room_id: String,
-    publisher_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SubscriberQoeReport {
-    session_id: Option<String>,
-    publisher_id: Option<String>,
-    track: String,
-    first_frame_ms: Option<u64>,
-    receive_kbps: f64,
-    decode_fps: f64,
-    paint_fps: f64,
-    latency_ms: Option<u64>,
-    receive_latency_ms: Option<u64>,
-    decode_latency_ms: Option<u64>,
-    paint_latency_ms: Option<u64>,
-    audio_playout_queue_ms: Option<u64>,
-    audio_playout_latency_ms: Option<u64>,
-    av_sync_skew_ms: Option<i64>,
-    av_sync_corrections: Option<u64>,
-    audio_jitter_underflow_frames: Option<u64>,
-    audio_jitter_dropped_frames: Option<u64>,
-    video_decode_gap_count: Option<u64>,
-    video_decode_max_gap_ms: Option<u64>,
-    decode_errors: u64,
-    waiting_for_keyframe: bool,
-    relay_track_dropped_delta: Option<u64>,
-    relay_track_slow_subscribers: Option<u64>,
-    relay_subscriber_queued_objects: Option<u64>,
-    relay_subscriber_queued_bytes: Option<u64>,
-    relay_subscriber_slow_strikes: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PublisherTelemetryReport {
-    session_id: Option<String>,
-    publisher_id: Option<String>,
-    track: String,
-    video_delta_transport_mode: String,
-    congestion_state: String,
-    congestion_state_since_ms: Option<u64>,
-    congestion_transition_count: Option<u64>,
-    congestion_candidate_state: Option<String>,
-    congestion_candidate_age_ms: Option<u64>,
-    last_congestion_transition_from: Option<String>,
-    last_congestion_transition_to: Option<String>,
-    last_congestion_transition_dwell_ms: Option<u64>,
-    video_profile: String,
-    profile_age_ms: Option<u64>,
-    profile_transition_count: Option<u64>,
-    last_profile_transition_from: Option<String>,
-    last_profile_transition_to: Option<String>,
-    last_profile_transition_reason: Option<String>,
-    last_profile_transition_dwell_ms: Option<u64>,
-    healthy_recovery_score: Option<u64>,
-    healthy_recovery_age_ms: Option<u64>,
-    profile_window_dropped_objects: Option<u64>,
-    profile_window_playback_gaps: Option<u64>,
-    profile_window_remote_adaptations: Option<u64>,
-    send_kbps: f64,
-    pending_objects: usize,
-    pending_bytes: usize,
-    max_pending_objects: usize,
-    last_write_ms: Option<f64>,
-    write_p50_ms: f64,
-    write_p95_ms: f64,
-    max_write_ms: f64,
-    last_object_age_ms: Option<f64>,
-    max_object_age_ms: f64,
-    dropped_objects: u64,
-    dropped_video_delta_objects: u64,
-    drop_reason_writer_missing: u64,
-    drop_reason_pending_limit: u64,
-    drop_reason_object_age: u64,
-    drop_reason_writer_slow: u64,
-    #[serde(default)]
-    drop_reason_severe_congestion: u64,
-    #[serde(default)]
-    drop_reason_dependency: u64,
-    datagram_preferred_objects: u64,
-    datagram_fallback_objects: u64,
-    datagram_fallback_ratio: Option<f64>,
-    stream_sent_objects: u64,
-    qoe_reports_sent: u64,
-    qoe_reports_received: u64,
-    qoe_adaptation_requests_received: u64,
-    first_frame_ms: Option<u64>,
-    browser_rtt_ms: Option<f64>,
-    browser_downlink_mbps: Option<f64>,
-    media_transport_rtt_ms: Option<f64>,
-    media_transport_smoothed_rtt_ms: Option<f64>,
-    media_transport_min_rtt_ms: Option<f64>,
-    media_transport_estimated_send_rate_kbps: Option<f64>,
-    media_transport_datagrams_sent: Option<u64>,
-    media_transport_datagrams_received: Option<u64>,
-    media_transport_bytes_sent: Option<u64>,
-    media_transport_bytes_received: Option<u64>,
-    media_transport_packets_lost: Option<u64>,
-    media_transport_packets_sent_delta: Option<u64>,
-    media_transport_packets_lost_delta: Option<u64>,
-    media_transport_loss_per_mille: Option<f64>,
-    media_transport_pto_count_delta: Option<u64>,
-    relay_track_dropped_delta: Option<u64>,
-    relay_track_slow_subscribers: Option<u64>,
-    relay_subscriber_queued_objects: Option<u64>,
-    relay_subscriber_queued_bytes: Option<u64>,
-    relay_subscriber_slow_strikes: Option<u64>,
-    remote_congestion_state: Option<String>,
-    remote_congestion_source: Option<String>,
-    remote_congestion_reason: Option<String>,
-}
-
-#[derive(Debug, serde::Serialize)]
-struct AdaptationRequest {
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    publisher_id: String,
-    track: String,
-    target_state: &'static str,
-    source: &'static str,
-    reason: &'static str,
-    sample_count: usize,
-    bad_sample_count: usize,
-    severe_sample_count: usize,
-    max_score: u32,
-    avg_score: u32,
-}
-
-#[derive(Clone, Debug)]
-struct SignalingEnvelope {
-    room: RoomKey,
-    target_publisher_id: Option<String>,
-    text: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-struct RoomKey {
-    tenant_id: String,
-    room_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct WsQuery {
-    session_id: Option<String>,
-    token: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct ConnectionInfo {
-    room: RoomKey,
-    role: Option<String>,
-    publisher_id: Option<String>,
-    session_id: Option<String>,
-}
-
-#[derive(Clone)]
-struct SessionRecord {
-    session_id: Uuid,
-    room: RoomKey,
-    role: SessionRole,
-    publisher_id: String,
-}
-
-#[derive(Default)]
-struct SessionRegistry {
-    sessions: HashMap<Uuid, SessionRecord>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct RoomRegistry {
-    rooms: HashMap<RoomKey, RoomState>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct RoomState {
-    tracks: HashMap<String, TrackCatalogEntry>,
-}
-
-const REGISTRY_SNAPSHOT_VERSION: u32 = 1;
-
-#[derive(Debug, Deserialize, Serialize)]
-struct RegistrySnapshot {
-    version: u32,
-    rooms: Vec<PersistedRoom>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct PersistedRoom {
-    key: RoomKey,
-    state: RoomState,
-}
-
-struct RegistryStore {
-    path: PathBuf,
-    write_lock: Mutex<()>,
-}
-
-#[derive(Serialize)]
-struct RoomSnapshot {
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    tracks: Vec<TrackCatalogEntry>,
-}
-
-#[derive(Serialize)]
-struct TrackUnpublishedEvent {
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    track: TrackCatalogEntry,
-}
-
-#[derive(Serialize)]
-struct SessionClosedEvent {
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    session_id: String,
-    role: String,
-}
-
-#[derive(Default)]
-struct QoeController {
-    tracks: HashMap<QoeTrackKey, TrackQoeWindow>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct QoeTrackKey {
-    room: RoomKey,
-    publisher_id: String,
-    track: String,
-}
-
-#[derive(Default)]
-struct TrackQoeWindow {
-    samples: HashMap<String, QoeSample>,
-    last_adaptation_at: Option<Instant>,
-}
-
-struct QoeSample {
-    reported_at: Instant,
-    pressure: QoePressure,
-    source: &'static str,
-    reason: &'static str,
-    score: u32,
-    consecutive_bad_reports: u32,
-    consecutive_severe_reports: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum QoePressure {
-    Normal,
-    Congested,
-    Severe,
-}
-
-struct QoeSuggestion {
-    room: RoomKey,
-    publisher_id: String,
-    track: String,
-    target_state: &'static str,
-    source: &'static str,
-    reason: &'static str,
-    sample_count: usize,
-    bad_sample_count: usize,
-    severe_sample_count: usize,
-    max_score: u32,
-    avg_score: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PressureSignal {
-    pressure: QoePressure,
-    source: &'static str,
-    reason: &'static str,
-    score: u32,
-}
-
-impl SessionRegistry {
-    fn insert(&mut self, request: &CreateSessionRequest, response: &CreateSessionResponse) {
-        self.sessions.insert(
-            response.session_id,
-            SessionRecord {
-                session_id: response.session_id,
-                room: RoomKey {
-                    tenant_id: request.tenant_id.clone(),
-                    room_id: request.room_id.0.clone(),
-                },
-                role: request.role,
-                publisher_id: response.namespace.publisher_id.0.clone(),
-            },
-        );
-    }
-
-    fn get(&self, session_id: &Uuid) -> Option<SessionRecord> {
-        self.sessions.get(session_id).cloned()
-    }
-
-    fn remove(&mut self, session_id: &Uuid) -> Option<SessionRecord> {
-        self.sessions.remove(session_id)
-    }
-}
-
-impl RoomRegistry {
-    fn snapshot(&self, room: &RoomKey) -> Option<Vec<TrackCatalogEntry>> {
-        let mut tracks = self
-            .rooms
-            .get(room)?
-            .tracks
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        tracks.sort_by(|left, right| left.track.cmp(&right.track));
-        Some(tracks)
-    }
-
-    fn publish_track(&mut self, room: &RoomKey, track: TrackCatalogEntry) {
-        self.rooms
-            .entry(room.clone())
-            .or_default()
-            .tracks
-            .insert(track_key(&track), track);
-    }
-
-    fn unpublish_track(&mut self, room: &RoomKey, track: &TrackCatalogEntry) {
-        if let Some(state) = self.rooms.get_mut(room) {
-            state.tracks.remove(&track_key(track));
-            if state.tracks.is_empty() {
-                self.rooms.remove(room);
-            }
-        }
-    }
-
-    fn publisher_for_track(&self, room: &RoomKey, track: &str) -> Option<String> {
-        self.rooms
-            .get(room)?
-            .tracks
-            .values()
-            .find_map(|entry| (entry.track == track).then(|| entry.namespace.publisher_id.clone()))
-    }
-
-    fn remove_publisher_tracks(
-        &mut self,
-        room: &RoomKey,
-        publisher_id: &str,
-    ) -> Vec<TrackCatalogEntry> {
-        let Some(state) = self.rooms.get_mut(room) else {
-            return Vec::new();
-        };
-        let keys = state
-            .tracks
-            .iter()
-            .filter_map(|(key, track)| {
-                (track.namespace.publisher_id == publisher_id).then(|| key.clone())
-            })
-            .collect::<Vec<_>>();
-        let removed = keys
-            .into_iter()
-            .filter_map(|key| state.tracks.remove(&key))
-            .collect::<Vec<_>>();
-        if state.tracks.is_empty() {
-            self.rooms.remove(room);
-        }
-        removed
-    }
-}
-
-impl RegistrySnapshot {
-    fn from_registry(registry: &RoomRegistry) -> Self {
-        let mut rooms = registry
-            .rooms
-            .iter()
-            .map(|(key, state)| PersistedRoom {
-                key: key.clone(),
-                state: state.clone(),
-            })
-            .collect::<Vec<_>>();
-        rooms.sort_by(|left, right| {
-            (&left.key.tenant_id, &left.key.room_id)
-                .cmp(&(&right.key.tenant_id, &right.key.room_id))
-        });
-        Self {
-            version: REGISTRY_SNAPSHOT_VERSION,
-            rooms,
-        }
-    }
-
-    fn into_registry(self) -> anyhow::Result<RoomRegistry> {
-        if self.version != REGISTRY_SNAPSHOT_VERSION {
-            anyhow::bail!(
-                "unsupported registry snapshot version {}; expected {}",
-                self.version,
-                REGISTRY_SNAPSHOT_VERSION
-            );
-        }
-        Ok(RoomRegistry {
-            rooms: self
-                .rooms
-                .into_iter()
-                .map(|room| (room.key, room.state))
-                .collect(),
-        })
-    }
-}
-
-impl RegistryStore {
-    fn load(path: &FsPath) -> RoomRegistry {
-        let contents = match fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                info!(path = %path.display(), "room registry snapshot does not exist; starting empty");
-                return RoomRegistry::default();
-            }
-            Err(error) => {
-                warn!(path = %path.display(), %error, "could not read room registry snapshot; starting empty");
-                return RoomRegistry::default();
-            }
-        };
-        match serde_json::from_str::<RegistrySnapshot>(&contents)
-            .map_err(anyhow::Error::from)
-            .and_then(RegistrySnapshot::into_registry)
-        {
-            Ok(registry) => {
-                let room_count = registry.rooms.len();
-                let track_count = registry
-                    .rooms
-                    .values()
-                    .map(|room| room.tracks.len())
-                    .sum::<usize>();
-                info!(path = %path.display(), room_count, track_count, "restored room registry snapshot");
-                registry
-            }
-            Err(error) => {
-                warn!(path = %path.display(), %error, "invalid room registry snapshot; starting empty");
-                RoomRegistry::default()
-            }
-        }
-    }
-
-    fn persist(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
-        let _write_guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("room registry write lock poisoned"))?;
-        self.persist_locked(registry)
-    }
-
-    fn persist_locked(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
-        let snapshot = RegistrySnapshot::from_registry(registry);
-        let encoded = serde_json::to_vec_pretty(&snapshot)?;
-        if let Some(parent) = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)?;
-        }
-
-        let temporary_path = self.path.with_extension("json.tmp");
-        let mut file = fs::File::create(&temporary_path)?;
-        file.write_all(&encoded)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary_path, &self.path)?;
-        Ok(())
-    }
-}
-
-fn persist_room_registry(state: &AppState) {
-    let Some(store) = state.registry_store.as_ref() else {
-        return;
-    };
-    let write_guard = match store.write_lock.lock() {
-        Ok(write_guard) => write_guard,
-        Err(_) => {
-            warn!("room registry write lock poisoned; skipping snapshot write");
-            return;
-        }
-    };
-    let snapshot = match state.rooms.lock() {
-        Ok(registry) => registry.clone(),
-        Err(_) => {
-            warn!("room registry lock poisoned; skipping snapshot write");
-            return;
-        }
-    };
-    if let Err(error) = store.persist_locked(&snapshot) {
-        warn!(path = %store.path.display(), %error, "could not persist room registry snapshot");
-    }
-    drop(write_guard);
-}
-
-fn track_key(track: &TrackCatalogEntry) -> String {
-    format!(
-        "{}/{}/{}/{}",
-        track.namespace.tenant_id,
-        track.namespace.room_id,
-        track.namespace.publisher_id,
-        track.track
-    )
-}
-
-#[derive(Clone)]
-struct DailyLogMakeWriter {
-    dir: PathBuf,
-    service: String,
-}
-
-struct DailyLogWriter {
-    path: PathBuf,
-    file: Option<fs::File>,
-}
-
-impl DailyLogMakeWriter {
-    fn new(dir: PathBuf, service: &str) -> Self {
-        Self {
-            dir,
-            service: service.to_owned(),
-        }
-    }
-}
-
-impl<'a> MakeWriter<'a> for DailyLogMakeWriter {
-    type Writer = DailyLogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        let date = time::OffsetDateTime::now_utc().date();
-        let file_name = format!(
-            "{}.log.{:04}-{:02}-{:02}",
-            self.service,
-            date.year(),
-            u8::from(date.month()),
-            date.day()
-        );
-        DailyLogWriter {
-            path: self.dir.join(file_name),
-            file: None,
-        }
-    }
-}
-
-impl DailyLogWriter {
-    fn file(&mut self) -> io::Result<&mut fs::File> {
-        if self.file.is_none() {
-            self.file = Some(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)?,
-            );
-        }
-        Ok(self.file.as_mut().expect("daily log file is initialized"))
-    }
-}
-
-impl Write for DailyLogWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file()?.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file()?.flush()
-    }
-}
-
-fn init_logging(service: &str, default_filter: &str) -> anyhow::Result<()> {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
-    let stdout_layer = tracing_subscriber::fmt::layer();
-
-    if let Some(log_dir) = env::var_os("MOQCAST_LOG_DIR") {
-        fs::create_dir_all(&log_dir)?;
-        let file_writer = DailyLogMakeWriter::new(PathBuf::from(log_dir), service);
-        let file_layer = tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .with_writer(file_writer);
-
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(stdout_layer)
-            .with(file_layer)
-            .init();
-    } else {
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(stdout_layer)
-            .init();
-    }
-
-    Ok(())
-}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -1022,8 +206,8 @@ async fn readyz(State(state): State<AppState>) -> Result<&'static str, StatusCod
     Ok("ok")
 }
 
-async fn admin_overview(
-    State(state): State<AppState>,
+async fn handle_admin_overview(
+    state: AppState,
     headers: HeaderMap,
 ) -> Result<Json<AdminOverview>, StatusCode> {
     let admin = state.admin.as_ref().ok_or(StatusCode::NOT_FOUND)?;
@@ -1142,76 +326,6 @@ async fn poll_relay_pressure(state: AppState) {
             });
         }
     }
-}
-
-fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
-    let parts = namespace.split('/').collect::<Vec<_>>();
-    if parts.len() != 6 {
-        return None;
-    }
-    if parts[0] != "tenant" || parts[2] != "room" || parts[4] != "publisher" {
-        return None;
-    }
-    Some((
-        RoomKey {
-            tenant_id: parts[1].to_string(),
-            room_id: parts[3].to_string(),
-        },
-        parts[5].to_string(),
-    ))
-}
-
-fn relay_track_pressure(
-    track: &RelayTrackStatsSnapshot,
-    subscribers: &[&RelaySubscriberStatsSnapshot],
-) -> QoePressure {
-    let queued_objects = subscribers
-        .iter()
-        .map(|subscriber| subscriber.queued_objects)
-        .sum::<usize>();
-    let queued_bytes = subscribers
-        .iter()
-        .map(|subscriber| subscriber.queued_bytes)
-        .sum::<usize>();
-    let slow_strikes = subscribers
-        .iter()
-        .map(|subscriber| subscriber.slow_strikes)
-        .sum::<u32>();
-    let datagram_attempts = track.fanout_datagram_objects + track.fanout_datagram_send_failures;
-    let datagram_failure_ratio = ratio(
-        track.fanout_datagram_send_failures,
-        datagram_attempts.max(1),
-    );
-    let fanout_delivery = track.fanout_datagram_objects + track.fanout_stream_objects;
-    let stream_fallback_ratio = ratio(track.fanout_stream_objects, fanout_delivery.max(1));
-    if track.slow_subscribers >= 8
-        || queued_objects >= 48
-        || queued_bytes >= 786_432
-        || slow_strikes >= 8
-        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_SEVERE_RATIO)
-    {
-        return QoePressure::Severe;
-    }
-    if track.slow_subscribers > 0
-        || queued_objects >= 16
-        || queued_bytes >= 262_144
-        || slow_strikes > 0
-        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO)
-        || (track.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && stream_fallback_ratio >= RELAY_STREAM_FALLBACK_CONGESTED_RATIO)
-    {
-        return QoePressure::Congested;
-    }
-    QoePressure::Normal
-}
-
-fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        return 0.0;
-    }
-    numerator as f64 / denominator as f64
 }
 
 fn build_admin_overview(rooms: &RoomRegistry, relay: Option<&RelayStatsSnapshot>) -> AdminOverview {
@@ -1412,256 +526,6 @@ async fn metrics(State(state): State<AppState>) -> String {
     )
 }
 
-fn parse_certificate_hash(input: &str) -> anyhow::Result<Vec<u8>> {
-    let trimmed = input.trim();
-
-    if trimmed.starts_with('[') {
-        let bytes = trimmed
-            .trim_matches(|value| value == '[' || value == ']')
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                value
-                    .parse::<u8>()
-                    .map_err(|error| anyhow::anyhow!("invalid certificate hash byte: {error}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        ensure_sha256_hash(&bytes)?;
-        return Ok(bytes);
-    }
-
-    if trimmed.contains(',') {
-        let bytes = trimmed
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                value
-                    .parse::<u8>()
-                    .map_err(|error| anyhow::anyhow!("invalid certificate hash byte: {error}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        ensure_sha256_hash(&bytes)?;
-        return Ok(bytes);
-    }
-
-    let hex = trimmed
-        .chars()
-        .filter(|value| value.is_ascii_hexdigit())
-        .collect::<String>();
-    if hex.len() != 64 {
-        anyhow::bail!("certificate hash must be 32 bytes or 64 hex characters");
-    }
-
-    let mut bytes = Vec::with_capacity(32);
-    for index in (0..hex.len()).step_by(2) {
-        bytes.push(u8::from_str_radix(&hex[index..index + 2], 16)?);
-    }
-    ensure_sha256_hash(&bytes)?;
-    Ok(bytes)
-}
-
-fn ensure_sha256_hash(bytes: &[u8]) -> anyhow::Result<()> {
-    if bytes.len() != 32 {
-        anyhow::bail!("certificate hash must be 32 bytes");
-    }
-    Ok(())
-}
-
-async fn load_media_certificate_hash(
-    configured_hash: Option<&str>,
-    cert_pem: &PathBuf,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    if let Some(value) = configured_hash.filter(|value| !value.trim().is_empty()) {
-        return Ok(Some(parse_certificate_hash(value)?));
-    }
-    if !cert_pem.exists() {
-        return Ok(None);
-    }
-
-    let bytes = fs::read(cert_pem)?;
-    let mut reader = Cursor::new(bytes);
-    let cert = loop {
-        match rustls_pemfile::read_one(&mut reader)? {
-            Some(Item::X509Certificate(cert)) => break cert,
-            Some(_) => continue,
-            None => anyhow::bail!("no certificate found in {}", cert_pem.display()),
-        }
-    };
-    let digest = Sha256::digest(cert.as_ref());
-    Ok(Some(digest.to_vec()))
-}
-
-async fn create_session(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(mut request): Json<CreateSessionRequest>,
-) -> Result<
-    (
-        [(&'static str, &'static str); 2],
-        Json<CreateSessionResponse>,
-    ),
-    StatusCode,
-> {
-    if let Some(identity) = trusted_identity_for_session_creation(&state, &headers)? {
-        apply_trusted_identity(&mut request, identity);
-    }
-    validate_session_request(&request)?;
-    let response = state.session_service.create_session(request.clone());
-    let _ = state
-        .sessions
-        .lock()
-        .map(|mut sessions| sessions.insert(&request, &response));
-    Ok((
-        [
-            (CACHE_CONTROL.as_str(), "no-store"),
-            (PRAGMA.as_str(), "no-cache"),
-        ],
-        Json(response),
-    ))
-}
-
-fn validate_session_request(request: &CreateSessionRequest) -> Result<(), StatusCode> {
-    validate_identifier(&request.tenant_id)?;
-    validate_identifier(&request.room_id.0)?;
-    validate_identifier(&request.user_id.0)?;
-    if let Some(publisher_id) = request.target_publisher_id.as_ref() {
-        validate_identifier(&publisher_id.0)?;
-    }
-    let capabilities = &request.capabilities;
-    if capabilities.transports.len() > MAX_CAPABILITY_LIST
-        || capabilities.object_formats.len() > MAX_CAPABILITY_LIST
-        || capabilities.media_protocols.len() > MAX_CAPABILITY_LIST
-        || capabilities.video_codecs.len() > MAX_CAPABILITY_LIST
-        || capabilities.audio_codecs.len() > MAX_CAPABILITY_LIST
-        || capabilities.tracks.len() > MAX_CAPABILITY_LIST
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if capabilities.moq_draft != MOQ_DRAFT_VERSION
-        || !capabilities
-            .transports
-            .iter()
-            .any(|value| value == "webtransport")
-        || !capabilities
-            .object_formats
-            .iter()
-            .any(|value| value == ENCODED_FRAME_OBJECT_FORMAT)
-        // Empty is the compatibility path for clients which predate protocol
-        // negotiation. Any explicit list must include the mapping selected by
-        // this server; never silently downgrade an explicit MOQT-only client.
-        || (!capabilities.media_protocols.is_empty()
-            && !capabilities
-                .media_protocols
-                .contains(&CURRENT_MEDIA_PROTOCOL))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    for profile in &capabilities.video_codecs {
-        if profile.codec.trim().is_empty()
-            || profile.width == 0
-            || profile.height == 0
-            || profile.fps == 0
-            || profile.bitrate_bps == 0
-            || profile.width > MAX_VIDEO_WIDTH
-            || profile.height > MAX_VIDEO_HEIGHT
-            || profile.fps > MAX_VIDEO_FPS
-            || profile.bitrate_bps > MAX_VIDEO_BITRATE_BPS
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-    for codec in &capabilities.audio_codecs {
-        if codec.codec.trim().is_empty()
-            || codec.sample_rate == 0
-            || codec.sample_rate > 192_000
-            || codec.channels == 0
-            || codec.channels > 16
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-    Ok(())
-}
-
-fn validate_identifier(value: &str) -> Result<(), StatusCode> {
-    if value.is_empty()
-        || value.len() > MAX_ID_LENGTH
-        || value.chars().any(|character| character.is_control())
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    Ok(())
-}
-
-fn apply_trusted_identity(request: &mut CreateSessionRequest, identity: TrustedIdentity) {
-    request.tenant_id = identity.tenant_id;
-    request.room_id = moqcast_core::RoomId(identity.room_id);
-    request.user_id = moqcast_core::UserId(identity.user_id.clone());
-    request.target_publisher_id = match request.role {
-        SessionRole::Publisher => None,
-        SessionRole::Subscriber => Some(moqcast_core::UserId(identity.publisher_id)),
-    };
-}
-
-fn trusted_identity_for_session_creation(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<Option<TrustedIdentity>, StatusCode> {
-    let Some(auth) = state.session_creation_auth.as_ref() else {
-        return Ok(None);
-    };
-    if bearer_token(headers) != Some(auth.secret.as_str()) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let tenant_id = trusted_identity_header(headers, "x-moqcast-tenant-id")?;
-    let room_id = trusted_identity_header(headers, "x-moqcast-room-id")?;
-    let user_id = trusted_identity_header(headers, "x-moqcast-user-id")?;
-    let publisher_id = trusted_identity_header(headers, "x-moqcast-publisher-id")?;
-    Ok(Some(TrustedIdentity {
-        tenant_id,
-        room_id,
-        user_id,
-        publisher_id,
-    }))
-}
-
-fn trusted_identity_header(headers: &HeaderMap, name: &'static str) -> Result<String, StatusCode> {
-    let value = headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if value.len() > 256 || value.chars().any(char::is_control) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    Ok(value.to_string())
-}
-
-async fn delete_session(
-    State(state): State<AppState>,
-    Path(session_id): Path<Uuid>,
-    headers: HeaderMap,
-) -> Result<&'static str, StatusCode> {
-    let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let claims =
-        verified_session_claims(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?;
-    if let Some(record) = state
-        .sessions
-        .lock()
-        .ok()
-        .and_then(|sessions| sessions.get(&session_id))
-    {
-        if !claims_match_session_record(&claims, &record) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        finalize_session_record(&state, &record);
-    }
-    Ok("ok")
-}
-
 async fn ws_handler(
     State(state): State<AppState>,
     Query(query): Query<WsQuery>,
@@ -1690,37 +554,6 @@ async fn ws_handler(
         "signaling websocket upgrade"
     );
     Ok(ws.on_upgrade(|socket| handle_socket(socket, state, connection)))
-}
-
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .filter(|token| !token.is_empty())
-}
-
-fn authorized_session(state: &AppState, session_id: Uuid, token: &str) -> Option<SessionRecord> {
-    let claims = verified_session_claims(state, session_id, token)?;
-    let record = state.sessions.lock().ok()?.get(&session_id)?;
-    claims_match_session_record(&claims, &record).then_some(record)
-}
-
-fn verified_session_claims(
-    state: &AppState,
-    session_id: Uuid,
-    token: &str,
-) -> Option<MediaTokenClaims> {
-    let claims = verify_media_token(token, state.session_service.token_secret.as_deref()).ok()?;
-    (claims.session_id == session_id).then_some(claims)
-}
-
-fn claims_match_session_record(claims: &MediaTokenClaims, record: &SessionRecord) -> bool {
-    claims.role == record.role
-        && claims.tenant_id == record.room.tenant_id
-        && claims.room_id == record.room.room_id
-        && claims.publisher_id == record.publisher_id
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, connection: ConnectionInfo) {
@@ -2255,227 +1088,225 @@ impl AdaptationRequest {
     }
 }
 
-impl QoeController {
-    fn observe_report(
-        &mut self,
-        room: RoomKey,
-        report: SubscriberQoeReport,
-    ) -> Option<QoeSuggestion> {
-        let now = Instant::now();
-        let signal = qoe_pressure_signal(&report);
-        let track = report.track.clone();
-        let publisher_id = report
-            .publisher_id
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string());
-        let track_key = QoeTrackKey {
-            room: room.clone(),
-            publisher_id: publisher_id.clone(),
-            track: track.clone(),
-        };
-        let subscriber = report
-            .session_id
-            .unwrap_or_else(|| format!("anonymous:{}", report.track));
-        let window = self.tracks.entry(track_key).or_default();
-        let previous = window
-            .samples
-            .get(&subscriber)
-            .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-        let consecutive_bad_reports = if signal.pressure >= QoePressure::Congested {
-            previous
-                .filter(|sample| sample.pressure >= QoePressure::Congested)
-                .map_or(1, |sample| sample.consecutive_bad_reports.saturating_add(1))
-        } else {
-            0
-        };
-        let consecutive_severe_reports = if signal.pressure == QoePressure::Severe {
-            previous
-                .filter(|sample| sample.pressure == QoePressure::Severe)
-                .map_or(1, |sample| {
-                    sample.consecutive_severe_reports.saturating_add(1)
-                })
-        } else {
-            0
-        };
-        window.samples.insert(
-            subscriber,
-            QoeSample {
-                reported_at: now,
-                pressure: signal.pressure,
-                source: signal.source,
-                reason: signal.reason,
-                score: signal.score,
-                consecutive_bad_reports,
-                consecutive_severe_reports,
-            },
-        );
-        window
-            .samples
-            .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-
-        if window
-            .last_adaptation_at
-            .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
-        {
-            return None;
-        }
-
-        let sample_count = window.samples.len();
-        if sample_count == 0 {
-            return None;
-        }
-        let subscriber_sample_count = window
-            .samples
-            .keys()
-            .filter(|session_id| !session_id.starts_with("relay:"))
-            .count();
-        let is_single_subscriber = subscriber_sample_count == 1;
-        let severe_sample_count = window
-            .samples
-            .values()
-            .filter(|sample| sample.pressure == QoePressure::Severe)
-            .count();
-        let bad_sample_count = window
-            .samples
-            .values()
+fn observe_qoe_report(
+    controller: &mut QoeController,
+    room: RoomKey,
+    report: SubscriberQoeReport,
+) -> Option<QoeSuggestion> {
+    let now = Instant::now();
+    let signal = qoe_pressure_signal(&report);
+    let track = report.track.clone();
+    let publisher_id = report
+        .publisher_id
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
+    let track_key = QoeTrackKey {
+        room: room.clone(),
+        publisher_id: publisher_id.clone(),
+        track: track.clone(),
+    };
+    let subscriber = report
+        .session_id
+        .unwrap_or_else(|| format!("anonymous:{}", report.track));
+    let window = controller.tracks.entry(track_key).or_default();
+    let previous = window
+        .samples
+        .get(&subscriber)
+        .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
+    let consecutive_bad_reports = if signal.pressure >= QoePressure::Congested {
+        previous
             .filter(|sample| sample.pressure >= QoePressure::Congested)
-            .count();
-        let max_score = window
-            .samples
-            .values()
-            .map(|sample| sample.score)
-            .max()
-            .unwrap_or_default();
-        let avg_score = average_qoe_score(&window.samples);
-        let bad_threshold = sample_count.div_ceil(2).max(2);
+            .map_or(1, |sample| sample.consecutive_bad_reports.saturating_add(1))
+    } else {
+        0
+    };
+    let consecutive_severe_reports = if signal.pressure == QoePressure::Severe {
+        previous
+            .filter(|sample| sample.pressure == QoePressure::Severe)
+            .map_or(1, |sample| {
+                sample.consecutive_severe_reports.saturating_add(1)
+            })
+    } else {
+        0
+    };
+    window.samples.insert(
+        subscriber,
+        QoeSample {
+            reported_at: now,
+            pressure: signal.pressure,
+            source: signal.source,
+            reason: signal.reason,
+            score: signal.score,
+            consecutive_bad_reports,
+            consecutive_severe_reports,
+        },
+    );
+    window
+        .samples
+        .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
 
-        let dominant_signal =
-            dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
-                pressure: QoePressure::Congested,
-                source: "subscriber_qoe",
-                reason: "subscriber_qoe_aggregate",
-                score: 45,
-            });
-        let (target_state, source, reason) = if (is_single_subscriber
-            && consecutive_severe_reports >= 2)
-            || should_trigger_severe(window, sample_count, severe_sample_count)
-        {
+    if window
+        .last_adaptation_at
+        .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
+    {
+        return None;
+    }
+
+    let sample_count = window.samples.len();
+    if sample_count == 0 {
+        return None;
+    }
+    let subscriber_sample_count = window
+        .samples
+        .keys()
+        .filter(|session_id| !session_id.starts_with("relay:"))
+        .count();
+    let is_single_subscriber = subscriber_sample_count == 1;
+    let severe_sample_count = window
+        .samples
+        .values()
+        .filter(|sample| sample.pressure == QoePressure::Severe)
+        .count();
+    let bad_sample_count = window
+        .samples
+        .values()
+        .filter(|sample| sample.pressure >= QoePressure::Congested)
+        .count();
+    let max_score = window
+        .samples
+        .values()
+        .map(|sample| sample.score)
+        .max()
+        .unwrap_or_default();
+    let avg_score = average_qoe_score(&window.samples);
+    let bad_threshold = sample_count.div_ceil(2).max(2);
+
+    let dominant_signal =
+        dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
+            pressure: QoePressure::Congested,
+            source: "subscriber_qoe",
+            reason: "subscriber_qoe_aggregate",
+            score: 45,
+        });
+    let (target_state, source, reason) = if (is_single_subscriber
+        && consecutive_severe_reports >= 2)
+        || should_trigger_severe(window, sample_count, severe_sample_count)
+    {
+        ("severe", dominant_signal.source, dominant_signal.reason)
+    } else if (is_single_subscriber && consecutive_bad_reports >= 2)
+        || bad_sample_count >= bad_threshold
+    {
+        ("congested", dominant_signal.source, dominant_signal.reason)
+    } else {
+        return None;
+    };
+
+    window.last_adaptation_at = Some(now);
+    Some(QoeSuggestion {
+        room,
+        publisher_id,
+        track,
+        target_state,
+        source,
+        reason,
+        sample_count,
+        bad_sample_count,
+        severe_sample_count,
+        max_score,
+        avg_score,
+    })
+}
+
+fn observe_relay_pressure(
+    controller: &mut QoeController,
+    room: RoomKey,
+    publisher_id: String,
+    track: String,
+    pressure: QoePressure,
+) -> Option<QoeSuggestion> {
+    let now = Instant::now();
+    let track_key = QoeTrackKey {
+        room: room.clone(),
+        publisher_id: publisher_id.clone(),
+        track: track.clone(),
+    };
+    let window = controller.tracks.entry(track_key).or_default();
+    window.samples.insert(
+        format!("relay:{track}"),
+        QoeSample {
+            reported_at: now,
+            pressure,
+            source: "relay_pressure",
+            reason: relay_pressure_reason(pressure),
+            score: relay_pressure_score(pressure),
+            consecutive_bad_reports: 0,
+            consecutive_severe_reports: 0,
+        },
+    );
+    window
+        .samples
+        .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
+
+    if window
+        .last_adaptation_at
+        .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
+    {
+        return None;
+    }
+
+    let sample_count = window.samples.len();
+    if sample_count == 0 {
+        return None;
+    }
+    let severe_sample_count = window
+        .samples
+        .values()
+        .filter(|sample| sample.pressure == QoePressure::Severe)
+        .count();
+    let bad_sample_count = window
+        .samples
+        .values()
+        .filter(|sample| sample.pressure >= QoePressure::Congested)
+        .count();
+    let max_score = window
+        .samples
+        .values()
+        .map(|sample| sample.score)
+        .max()
+        .unwrap_or_default();
+    let avg_score = average_qoe_score(&window.samples);
+    let bad_threshold = sample_count.div_ceil(2).max(2);
+
+    let dominant_signal =
+        dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
+            pressure: QoePressure::Congested,
+            source: "relay_pressure",
+            reason: relay_pressure_reason(QoePressure::Congested),
+            score: relay_pressure_score(QoePressure::Congested),
+        });
+    let (target_state, source, reason) =
+        if should_trigger_severe(window, sample_count, severe_sample_count) {
             ("severe", dominant_signal.source, dominant_signal.reason)
-        } else if (is_single_subscriber && consecutive_bad_reports >= 2)
-            || bad_sample_count >= bad_threshold
-        {
+        } else if bad_sample_count >= bad_threshold {
             ("congested", dominant_signal.source, dominant_signal.reason)
         } else {
             return None;
         };
 
-        window.last_adaptation_at = Some(now);
-        Some(QoeSuggestion {
-            room,
-            publisher_id,
-            track,
-            target_state,
-            source,
-            reason,
-            sample_count,
-            bad_sample_count,
-            severe_sample_count,
-            max_score,
-            avg_score,
-        })
-    }
-
-    fn observe_relay_pressure(
-        &mut self,
-        room: RoomKey,
-        publisher_id: String,
-        track: String,
-        pressure: QoePressure,
-    ) -> Option<QoeSuggestion> {
-        let now = Instant::now();
-        let track_key = QoeTrackKey {
-            room: room.clone(),
-            publisher_id: publisher_id.clone(),
-            track: track.clone(),
-        };
-        let window = self.tracks.entry(track_key).or_default();
-        window.samples.insert(
-            format!("relay:{track}"),
-            QoeSample {
-                reported_at: now,
-                pressure,
-                source: "relay_pressure",
-                reason: relay_pressure_reason(pressure),
-                score: relay_pressure_score(pressure),
-                consecutive_bad_reports: 0,
-                consecutive_severe_reports: 0,
-            },
-        );
-        window
-            .samples
-            .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-
-        if window
-            .last_adaptation_at
-            .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
-        {
-            return None;
-        }
-
-        let sample_count = window.samples.len();
-        if sample_count == 0 {
-            return None;
-        }
-        let severe_sample_count = window
-            .samples
-            .values()
-            .filter(|sample| sample.pressure == QoePressure::Severe)
-            .count();
-        let bad_sample_count = window
-            .samples
-            .values()
-            .filter(|sample| sample.pressure >= QoePressure::Congested)
-            .count();
-        let max_score = window
-            .samples
-            .values()
-            .map(|sample| sample.score)
-            .max()
-            .unwrap_or_default();
-        let avg_score = average_qoe_score(&window.samples);
-        let bad_threshold = sample_count.div_ceil(2).max(2);
-
-        let dominant_signal =
-            dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
-                pressure: QoePressure::Congested,
-                source: "relay_pressure",
-                reason: relay_pressure_reason(QoePressure::Congested),
-                score: relay_pressure_score(QoePressure::Congested),
-            });
-        let (target_state, source, reason) =
-            if should_trigger_severe(window, sample_count, severe_sample_count) {
-                ("severe", dominant_signal.source, dominant_signal.reason)
-            } else if bad_sample_count >= bad_threshold {
-                ("congested", dominant_signal.source, dominant_signal.reason)
-            } else {
-                return None;
-            };
-
-        window.last_adaptation_at = Some(now);
-        Some(QoeSuggestion {
-            room,
-            publisher_id,
-            track,
-            target_state,
-            source,
-            reason,
-            sample_count,
-            bad_sample_count,
-            severe_sample_count,
-            max_score,
-            avg_score,
-        })
-    }
+    window.last_adaptation_at = Some(now);
+    Some(QoeSuggestion {
+        room,
+        publisher_id,
+        track,
+        target_state,
+        source,
+        reason,
+        sample_count,
+        bad_sample_count,
+        severe_sample_count,
+        max_score,
+        avg_score,
+    })
 }
 
 fn average_qoe_score(samples: &HashMap<String, QoeSample>) -> u32 {
