@@ -5,7 +5,13 @@ import { VideoReceiveBuffer } from "../src/video-receive-buffer.ts";
 import { VideoFramePacer } from "../src/video-frame-pacer.ts";
 import { MediaCodecsController } from "../src/media-codecs.ts";
 import { PublisherSendController } from "../src/publisher-send-controller.ts";
+import {
+  calculateCongestionState,
+  desiredVideoProfile,
+  senderControllerDecision,
+} from "../src/publisher-congestion-policy.ts";
 import { createClientAppState } from "../src/client-state.ts";
+import { setClientState } from "../src/client-lifecycle.ts";
 import { BrowserSubscriber, DEFAULT_CONGESTION_POLICY } from "../../../packages/web-sdk/src/client.ts";
 import { extractWebTransportStatsReport, readWebTransportStats } from "../../../packages/web-sdk/src/media-utils.ts";
 import { encodeMoqtSubgroup } from "../../../packages/web-sdk/src/moqt.ts";
@@ -16,6 +22,21 @@ const object = (sequence, keyframe = false, groupId = 1n) => ({
   payloadKind: "encoded_video_chunk", payload: new Uint8Array([sequence, 2, 3]), payloadLen: 3,
   captureTimestampUs: Date.now() * 1000, encodeTimestampUs: 0, sendTimestampUs: 0,
   relayIngestTimestampUs: 0, relayFanoutTimestampUs: 0,
+});
+
+test("client lifecycle applies expected transitions and reports unexpected transitions", (t) => {
+  const state = { session: { clientState: "idle" } };
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (message) => warnings.push(message);
+  t.after(() => { console.warn = originalWarn; });
+
+  setClientState(state, "signaling");
+  setClientState(state, "publishing");
+
+  assert.equal(state.session.clientState, "publishing");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /signaling -> publishing/);
 });
 
 function bufferFixture(t, maxWaitMs = 40, maxObjects = 8, maxBytes = 2 * 1024 * 1024) {
@@ -161,6 +182,47 @@ test("application-limited send rate does not force the lowest video profile", (t
   assert.equal(controller.desiredProfileForCongestion("normal"), "p720_mid");
   state.transport.media.stats.atSendCapacity = true;
   assert.equal(controller.desiredProfileForCongestion("normal"), "p720_floor");
+});
+
+test("congestion policy selects severity from transport and sender pressure", () => {
+  const baseline = { writeP95Ms: 0, pendingObjects: 0, lastObjectAgeMs: 0 };
+  assert.equal(calculateCongestionState(baseline, DEFAULT_CONGESTION_POLICY), "normal");
+  assert.equal(calculateCongestionState({
+    ...baseline,
+    pendingObjects: DEFAULT_CONGESTION_POLICY.congested_pending_objects,
+  }, DEFAULT_CONGESTION_POLICY), "congested");
+  assert.equal(calculateCongestionState({
+    ...baseline,
+    transport: {
+      packetsSentDelta: 100,
+      packetsLostDelta: Math.ceil(DEFAULT_CONGESTION_POLICY.severe_loss_per_mille / 10),
+    },
+  }, DEFAULT_CONGESTION_POLICY), "severe");
+});
+
+test("congestion policy keeps application-limited profiles and makes datagram decisions", (t) => {
+  setGlobal(t, "window", { location: { hostname: "localhost", protocol: "http:" } });
+  assert.equal(desiredVideoProfile(
+    "normal",
+    { estimatedSendRateKbps: 100, atSendCapacity: false },
+    DEFAULT_CONGESTION_POLICY,
+  ), "p720_mid");
+  const decision = senderControllerDecision({
+    priority: "video_delta",
+    payloadKind: "encoded_video_chunk",
+    payloadBytes: 1400,
+    maxDatagramSize: 1200,
+    objectAgeMs: DEFAULT_CONGESTION_POLICY.guarded_delta_max_age_ms,
+  }, {
+    congestion: "guarded",
+    pendingObjects: 0,
+    deltaTransportMode: "datagram_first",
+    profileTarget: "p720_low",
+  }, DEFAULT_CONGESTION_POLICY);
+  assert.equal(decision.dropReason, "object_age");
+  assert.equal(decision.preferDatagram, true);
+  assert.equal(decision.fallbackToStream, true);
+  assert.equal(decision.profileTarget, "p720_low");
 });
 
 function setGlobal(t, name, value) {

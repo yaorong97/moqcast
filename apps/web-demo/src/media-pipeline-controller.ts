@@ -1,6 +1,7 @@
 import { AudioPlayback } from "./audio-playback";
 import type { ConnectionConfig } from "./client-config";
-import { setClientState, type ClientAppState } from "./client-state";
+import type { ClientAppState } from "./client-state";
+import { setClientState } from "./client-lifecycle";
 import { MediaCaptureController } from "./media-capture";
 import { MediaCodecsController } from "./media-codecs";
 import { MediaTransportController } from "./media-transport-controller";

@@ -20,15 +20,7 @@ import {
 import { createViewState, type ClientViewState } from "./ui-renderer";
 import { createVideoPlaybackState, type ClientVideoPlaybackState } from "./video-renderer";
 
-export type ClientState =
-  | "idle"
-  | "signaling"
-  | "connecting_media"
-  | "publishing"
-  | "subscribing"
-  | "reconnecting"
-  | "failed"
-  | "closed";
+export type { ClientState } from "./client-lifecycle";
 
 export type ClientAppState = {
   session: ClientSessionState;
@@ -44,30 +36,6 @@ export type ClientAppState = {
   view: ClientViewState;
   catalog: ClientTrackCatalogState;
 };
-
-const CLIENT_STATE_TRANSITIONS: Record<ClientState, readonly ClientState[]> = {
-  idle: ["idle", "signaling", "connecting_media", "failed", "closed"],
-  signaling: ["signaling", "connecting_media", "failed", "closed", "idle"],
-  connecting_media: ["connecting_media", "publishing", "subscribing", "reconnecting", "failed", "closed"],
-  publishing: ["publishing", "connecting_media", "reconnecting", "failed", "closed", "idle"],
-  subscribing: ["subscribing", "reconnecting", "failed", "closed", "idle"],
-  reconnecting: ["reconnecting", "connecting_media", "subscribing", "failed", "closed", "idle"],
-  failed: ["failed", "idle", "signaling", "closed"],
-  closed: ["closed", "idle", "signaling"],
-};
-
-/** Keep lifecycle writes in one place while allowing teardown races to finish. */
-export type ClientStateOwner = {
-  session: Pick<ClientSessionState, "clientState">;
-};
-
-export function setClientState(state: ClientStateOwner, next: ClientState) {
-  const previous = state.session.clientState;
-  if (!CLIENT_STATE_TRANSITIONS[previous].includes(next)) {
-    console.warn(`[moqcast] unexpected client state transition: ${previous} -> ${next}`);
-  }
-  state.session.clientState = next;
-}
 
 export function createClientAppState(
   config: Pick<ConnectionConfig, "videoProfile" | "videoDeltaTransportMode">,

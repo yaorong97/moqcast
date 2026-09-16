@@ -9,7 +9,8 @@ import {
   type DecodedMoqtObject,
   type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
-import { setClientState, type ClientAppState } from "./client-state";
+import type { ClientAppState } from "./client-state";
+import { setClientState } from "./client-lifecycle";
 import { MediaWatchdog } from "./media-watchdog";
 
 export type NetworkProbeSnapshot = {

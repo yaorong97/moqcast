@@ -1,6 +1,7 @@
 import type { ConnectionConfig } from "./client-config";
 import type { VideoProfile } from "./video-profiles";
-import { setClientState, type ClientAppState } from "./client-state";
+import type { ClientAppState } from "./client-state";
+import { setClientState } from "./client-lifecycle";
 
 export type ClientCaptureState = {
   hasLocalStream: boolean;

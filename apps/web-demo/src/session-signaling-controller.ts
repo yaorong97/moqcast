@@ -20,7 +20,8 @@ import {
   VIDEO_CODEC,
   type VideoProfile,
 } from "./video-profiles";
-import { setClientState, type ClientAppState, type ClientState } from "./client-state";
+import type { ClientAppState } from "./client-state";
+import { setClientState, type ClientState } from "./client-lifecycle";
 import type { CongestionState } from "./publisher-send-controller";
 import { SignalingChannel } from "./signaling-channel";
 

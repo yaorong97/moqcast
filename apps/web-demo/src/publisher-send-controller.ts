@@ -3,10 +3,8 @@ import {
   type BrowserPublisher,
   type EncodedObjectHeader,
   type ObjectPriority,
-  type PayloadKind,
 } from "@moqcast/web-sdk";
 import {
-  defaultVideoProfileId,
   videoProfileIndex,
   VIDEO_PROFILES,
   type VideoDeltaTransportMode,
@@ -16,31 +14,30 @@ import {
 import { formatBytes } from "./display-format";
 import type { ClientAppState } from "./client-state";
 import type { ConnectionConfig } from "./client-config";
+import {
+  calculateCongestionState,
+  congestionAction,
+  congestionLabel,
+  congestionRank,
+  desiredVideoProfile,
+  pendingLimitForState,
+  percentile,
+  senderControllerDecision,
+  type CongestionRank,
+  type CongestionState,
+  type DropReason,
+  type SenderControllerInput,
+  type SenderControllerDecision,
+} from "./publisher-congestion-policy";
 
-export type CongestionState = "normal" | "guarded" | "congested" | "severe";
-export type CongestionRank = 0 | 1 | 2 | 3;
-export type DropReason =
-  | "writer_missing"
-  | "pending_limit"
-  | "object_age"
-  | "writer_slow"
-  | "severe_congestion"
-  | "dependency"
-  | "encoder_queue"
-  | "decoder_queue";
-
-export function congestionLabel(value: CongestionState) {
-  switch (value) {
-    case "normal":
-      return "Normal";
-    case "guarded":
-      return "Guarded";
-    case "congested":
-      return "Congested";
-    case "severe":
-      return "Severe";
-  }
-}
+export { congestionLabel } from "./publisher-congestion-policy";
+export type {
+  CongestionRank,
+  CongestionState,
+  DropReason,
+  SenderControllerDecision,
+  SenderControllerInput,
+} from "./publisher-congestion-policy";
 
 export type PendingMediaSend = {
   header: EncodedObjectHeader;
@@ -183,26 +180,6 @@ export function createPublisherAdaptationState(
   };
 }
 
-export type SenderControllerInput = {
-  priority: ObjectPriority;
-  payloadKind: PayloadKind;
-  payloadBytes: number;
-  maxDatagramSize: number;
-  objectAgeMs: number;
-};
-
-export type SenderControllerDecision = {
-  dropReason?: DropReason;
-  preferDatagram: boolean;
-  fallbackToStream: boolean;
-  profileTarget: VideoProfileId;
-};
-
-type CongestionAction = {
-  videoDeltaMaxAgeMs?: number;
-  profileDownshiftSteps: number;
-};
-
 export type PublisherSendControllerState =
   Pick<ClientAppState, "session" | "transport" | "publisherSend" | "adaptation" | "telemetry">;
 
@@ -252,7 +229,12 @@ export class PublisherSendController {
   updateCongestionState() {
     const state = this.options.state();
     const previous = state.adaptation.congestion.current;
-    const next = this.calculateCongestionState();
+    const next = calculateCongestionState({
+      transport: state.transport.media.stats,
+      writeP95Ms: state.publisherSend.write.p95Ms,
+      pendingObjects: state.publisherSend.pending.objects,
+      lastObjectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
+    }, this.options.congestionPolicy());
     const now = performance.now();
     if (next !== previous) {
       if (state.adaptation.congestion.candidateState !== next) {
@@ -260,8 +242,8 @@ export class PublisherSendController {
         state.adaptation.congestion.candidateSince = now;
       }
       const candidateAgeMs = now - state.adaptation.congestion.candidateSince;
-      const previousRank = this.congestionRank(previous);
-      const nextRank = this.congestionRank(next);
+      const previousRank = congestionRank(previous);
+      const nextRank = congestionRank(next);
       const dwellMs = now - state.adaptation.congestion.since;
       const policy = this.options.congestionPolicy();
       const requiredHoldMs = nextRank < previousRank
@@ -292,7 +274,7 @@ export class PublisherSendController {
 
   promoteCongestionImmediately(target: CongestionState, reason: string) {
     const state = this.options.state();
-    if (this.congestionRank(target) <= this.congestionRank(state.adaptation.congestion.current)) return;
+    if (congestionRank(target) <= congestionRank(state.adaptation.congestion.current)) return;
     const previous = state.adaptation.congestion.current;
     const now = performance.now();
     const dwellMs = now - state.adaptation.congestion.since;
@@ -312,35 +294,12 @@ export class PublisherSendController {
   }
 
   congestionRank(value: CongestionState): CongestionRank {
-    switch (value) {
-      case "normal":
-        return 0;
-      case "guarded":
-        return 1;
-      case "congested":
-        return 2;
-      case "severe":
-        return 3;
-    }
+    return congestionRank(value);
   }
 
   desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
     const state = this.options.state();
-    const nominalIndex = videoProfileIndex(defaultVideoProfileId());
-    let targetIndex = Math.min(
-      VIDEO_PROFILES.length - 1,
-      nominalIndex + this.congestionAction(congestionState).profileDownshiftSteps,
-    );
-    // An application-limited send rate is not a measurement of link capacity.
-    const sendRateKbps = state.transport.media.stats?.atSendCapacity === false
-      ? undefined
-      : state.transport.media.stats?.estimatedSendRateKbps;
-    if (sendRateKbps !== undefined && sendRateKbps > 0) {
-      const capacityKbps = sendRateKbps * (this.options.congestionPolicy().send_rate_safety_margin_per_mille / 1000);
-      const capacityIndex = VIDEO_PROFILES.findIndex((profile) => profile.bitrateBps / 1000 <= capacityKbps);
-      targetIndex = Math.max(targetIndex, capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex);
-    }
-    return VIDEO_PROFILES[targetIndex]?.id ?? defaultVideoProfileId();
+    return desiredVideoProfile(congestionState, state.transport.media.stats, this.options.congestionPolicy());
   }
 
   applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
@@ -447,7 +406,7 @@ export class PublisherSendController {
       // stream as well so its unacknowledged bytes become obsolete.
       const discardPreviousStream =
         state.adaptation.video.dropDeltasUntilKeyframe ||
-        this.congestionRank(state.adaptation.congestion.current) >= 2 ||
+        congestionRank(state.adaptation.congestion.current) >= 2 ||
         this.queue.some((item) => item.priority === "video_delta");
       state.adaptation.video.dropDeltasUntilKeyframe = true;
       if (discardPreviousStream) {
@@ -496,55 +455,14 @@ export class PublisherSendController {
     }
   }
 
-  private calculateCongestionState(): CongestionState {
-    const state = this.options.state();
-    const policy = this.options.congestionPolicy();
-    const transport = state.transport.media.stats;
-    const packetLossPerMille = transport?.packetsSentDelta && transport.packetsLostDelta !== undefined
-      ? Math.min(1000, Math.round((transport.packetsLostDelta / Math.max(1, transport.packetsSentDelta)) * 1000))
-      : undefined;
-    const transportSevere = (transport?.smoothedRttMs ?? 0) >= policy.severe_rtt_ms
-      || (packetLossPerMille ?? 0) >= policy.severe_loss_per_mille
-      || (transport?.ptoCountDelta ?? 0) >= policy.severe_pto_count;
-    const transportCongested = (transport?.smoothedRttMs ?? 0) >= policy.congested_rtt_ms
-      || (packetLossPerMille ?? 0) >= policy.congested_loss_per_mille;
-    const transportGuarded = (transport?.smoothedRttMs ?? 0) >= policy.guarded_rtt_ms
-      || (packetLossPerMille ?? 0) >= policy.guarded_loss_per_mille;
-    if (transportSevere) return "severe";
-    if (
-      state.publisherSend.write.p95Ms >= policy.severe_write_p95_ms ||
-      state.publisherSend.pending.objects >= policy.severe_pending_objects ||
-      (state.adaptation.congestion.lastObjectAgeMs ?? 0) >= policy.severe_object_age_ms
-    ) {
-      return "severe";
-    }
-    if (
-      state.publisherSend.write.p95Ms >= policy.congested_write_p95_ms ||
-      state.publisherSend.pending.objects >= policy.congested_pending_objects ||
-      (state.adaptation.congestion.lastObjectAgeMs ?? 0) >= policy.congested_object_age_ms
-    ) {
-      return "congested";
-    }
-    if (transportCongested) return "congested";
-    if (
-      state.publisherSend.write.p95Ms >= policy.guarded_write_p95_ms ||
-      state.publisherSend.pending.objects >= policy.guarded_pending_objects ||
-      (state.adaptation.congestion.lastObjectAgeMs ?? 0) >= policy.guarded_object_age_ms
-    ) {
-      return "guarded";
-    }
-    if (transportGuarded) return "guarded";
-    return "normal";
-  }
-
   private recordWriteSample(writeMs: number) {
     const state = this.options.state();
     this.writeSamples.push(writeMs);
     if (this.writeSamples.length > this.options.congestionPolicy().write_sample_window) {
       this.writeSamples.shift();
     }
-    state.publisherSend.write.p50Ms = this.percentile(this.writeSamples, 0.5);
-    state.publisherSend.write.p95Ms = this.percentile(this.writeSamples, 0.95);
+    state.publisherSend.write.p50Ms = percentile(this.writeSamples, 0.5);
+    state.publisherSend.write.p95Ms = percentile(this.writeSamples, 0.95);
     state.publisherSend.write.maxMs = Math.max(state.publisherSend.write.maxMs, writeMs);
     this.updateCongestionState();
     if (writeMs >= this.options.congestionPolicy().severe_write_p95_ms) {
@@ -553,38 +471,15 @@ export class PublisherSendController {
     }
   }
 
-  private percentile(values: number[], quantile: number) {
-    if (!values.length) {
-      return 0;
-    }
-    const sorted = [...values].sort((left, right) => left - right);
-    const index = Math.min(sorted.length - 1, Math.ceil(sorted.length * quantile) - 1);
-    return sorted[index];
-  }
-
   private shouldDropBeforeSend(priority: ObjectPriority, objectAgeMs: number) {
     this.updateCongestionState();
-    return this.senderControllerDecision({
+    return this.senderDecision({
       priority,
       payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk",
       payloadBytes: 0,
       maxDatagramSize: Number.POSITIVE_INFINITY,
       objectAgeMs,
     }).dropReason;
-  }
-
-  private pendingLimitForState(congestionState: CongestionState) {
-    const policy = this.options.congestionPolicy();
-    switch (congestionState) {
-      case "normal":
-        return policy.max_pending_objects;
-      case "guarded":
-        return policy.guarded_pending_limit;
-      case "congested":
-        return policy.congested_pending_limit;
-      case "severe":
-        return policy.severe_pending_limit;
-    }
   }
 
   private updateHealthyRecoveryScore(now = performance.now()) {
@@ -614,29 +509,15 @@ export class PublisherSendController {
     state.adaptation.recovery.healthyScore = Math.min(100, Math.floor((now - state.adaptation.recovery.healthySince) / 1_000));
   }
 
-  private senderControllerDecision(input: SenderControllerInput): SenderControllerDecision {
+  private senderDecision(input: SenderControllerInput): SenderControllerDecision {
     const state = this.options.state();
     const profileTarget = this.desiredProfileForCongestion(state.adaptation.congestion.current);
-    let dropReason: DropReason | undefined;
-    if (input.priority === "video_delta") {
-      const maxAge = this.congestionAction(state.adaptation.congestion.current).videoDeltaMaxAgeMs;
-      if (maxAge !== undefined && input.objectAgeMs >= maxAge) {
-        dropReason = "object_age";
-      } else if (state.publisherSend.pending.objects >= Math.min(this.pendingLimitForState(state.adaptation.congestion.current), this.options.congestionPolicy().max_pending_objects - 1)) {
-        dropReason = "pending_limit";
-      }
-    } else if (state.publisherSend.pending.objects >= this.options.congestionPolicy().max_pending_objects - (input.priority === "audio" ? 0 : 1)) {
-      dropReason = "pending_limit";
-    }
-    const preferDatagram =
-      input.payloadKind === "encoded_audio_batch" ||
-      (input.priority === "video_delta" && state.adaptation.video.deltaTransportMode === "datagram_first");
-    return {
-      dropReason,
-      preferDatagram,
-      fallbackToStream: preferDatagram && input.payloadBytes > input.maxDatagramSize,
+    return senderControllerDecision(input, {
+      congestion: state.adaptation.congestion.current,
+      pendingObjects: state.publisherSend.pending.objects,
+      deltaTransportMode: state.adaptation.video.deltaTransportMode,
       profileTarget,
-    };
+    }, this.options.congestionPolicy());
   }
 
   private maybeAdaptVideoProfile() {
@@ -656,7 +537,7 @@ export class PublisherSendController {
 
     const currentIndex = videoProfileIndex(state.adaptation.profile.current);
     const desiredIndex = videoProfileIndex(
-      this.senderControllerDecision({
+      this.senderDecision({
         priority: "metadata",
         payloadKind: "metadata_json",
         payloadBytes: 0,
@@ -716,7 +597,10 @@ export class PublisherSendController {
 
   private pruneMediaSendQueue(now = performance.now()) {
     const state = this.options.state();
-    const maxAgeMs = this.congestionAction(state.adaptation.congestion.current).videoDeltaMaxAgeMs
+    const maxAgeMs = congestionAction(
+      this.options.congestionPolicy(),
+      state.adaptation.congestion.current,
+    ).videoDeltaMaxAgeMs
       ?? this.options.congestionPolicy().normal_delta_max_age_ms;
     for (let index = this.queue.length - 1; index >= 0; index -= 1) {
       const item = this.queue[index];
@@ -738,7 +622,9 @@ export class PublisherSendController {
 
   private enforceLatestVideoDeltaWins() {
     const state = this.options.state();
-    const maxQueuedDeltas = Math.max(2, Math.min(4, this.pendingLimitForState(state.adaptation.congestion.current) - 1));
+    const maxQueuedDeltas = Math.max(2, Math.min(4,
+      pendingLimitForState(this.options.congestionPolicy(), state.adaptation.congestion.current) - 1,
+    ));
     while (
       this.queue.filter((item) => item.priority === "video_delta").length >= maxQueuedDeltas
     ) {
@@ -781,7 +667,10 @@ export class PublisherSendController {
           this.options.scheduleMetricsRender();
           continue;
         }
-        const maxAgeMs = this.congestionAction(state.adaptation.congestion.current).videoDeltaMaxAgeMs;
+        const maxAgeMs = congestionAction(
+          this.options.congestionPolicy(),
+          state.adaptation.congestion.current,
+        ).videoDeltaMaxAgeMs;
         if (
           priority === "video_delta" &&
           maxAgeMs !== undefined &&
@@ -827,29 +716,4 @@ export class PublisherSendController {
     }
   }
 
-  private congestionAction(congestionState: CongestionState): CongestionAction {
-    const policy = this.options.congestionPolicy();
-    switch (congestionState) {
-      case "normal":
-        return {
-          videoDeltaMaxAgeMs: policy.normal_delta_max_age_ms,
-          profileDownshiftSteps: 0,
-        };
-      case "guarded":
-        return {
-          videoDeltaMaxAgeMs: policy.guarded_delta_max_age_ms,
-          profileDownshiftSteps: policy.guarded_video_profile_downshift_steps,
-        };
-      case "congested":
-        return {
-          videoDeltaMaxAgeMs: policy.congested_delta_max_age_ms,
-          profileDownshiftSteps: policy.congested_video_profile_downshift_steps,
-        };
-      case "severe":
-        return {
-          videoDeltaMaxAgeMs: policy.severe_delta_max_age_ms,
-          profileDownshiftSteps: policy.severe_video_profile_downshift_steps,
-        };
-    }
-  }
 }
