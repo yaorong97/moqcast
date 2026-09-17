@@ -1,6 +1,6 @@
 # MoqCast 客户端开发计划
 
-最后更新：2026-09-02。
+最后更新：2026-09-17。
 
 本文定义 MoqCast 客户端主线。目标不是堆多个 demo，而是沉淀一套跨 Web、Linux、Android 和 iOS 可复用的实时媒体客户端能力。
 
@@ -11,7 +11,7 @@
 - Linux Client 先承担原生端协议互通、GStreamer 管线和嵌入式前置验证。
 - 移动端后续复用 `moqcast-client`，只替换平台采集、编码、渲染和音频输出。
 
-## 当前进度（2026-09-01）
+## 当前进度（2026-09-17）
 
 ### Web Client / SDK：核心收口完成，待真实环境验收
 
@@ -93,7 +93,7 @@
 - 弱网下 Linux 发布端能响应 Web Subscriber 的关键帧请求和降级建议。
 - `.deb` 包安装后不需要源码即可运行 watch/publish。
 
-## 第三阶段：客户端公共 SDK 收口（进行中）
+## 第三阶段：客户端公共 SDK 收口（Web 已完成，跨端对齐进行中）
 
 目标：把 Web 与 Linux 中已经验证的客户端语义下沉成稳定 API。
 
@@ -101,7 +101,7 @@
 
 - Web API 已明确：`openSession`、`connectSignaling`、`openPublisher`、`openSubscriber`、`publishTrack`、`subscribeTrack`、`fetchJoining`、`send`、`close`。
 - Web 端已统一 session / 信令 / WebTransport / MOQT request 错误；媒体采集与编解码错误仍由平台层报告。
-- Web 端已具备 track catalog、关键帧请求、QoE、adaptation request 的信令事件与媒体对象回调；下一步需让 Linux SDK 暴露对等事件接口。
+- Web SDK 与 Rust `moqcast-client` 已具备 track catalog、关键帧请求、QoE、adaptation request 的类型化事件接口；下一步是抽取跨端测试向量并继续收紧公开 API。
 - Web 端已经落地音频优先、关键帧优先、video delta stream-first / 可选 datagram-first 与 datagram 回退；需抽取跨端测试向量。
 - 建立协议互操作测试夹具，能和第三方 MoQ 实现做冒烟测试。
 
@@ -111,18 +111,19 @@
 - Web Client 与 Rust SDK 的协议编解码保持测试向量一致。
 - 新客户端接入时，不需要重新理解 Relay 内部实现。
 
-## 第四阶段：Android Client
+## 第四阶段：Android Client（首版完成，设备验收进行中）
 
-目标：做第一个移动端原生客户端，优先发布端。
+目标：完成第一个移动端原生客户端，并验证与 Web 的双向互操作。
 
-建议顺序：
+首版已覆盖：
 
-1. Kotlin 外壳 + Rust `moqcast-client` FFI。
-2. CameraX + MediaCodec H.264 编码。
-3. AudioRecord + Opus 或 AAC 策略确认。
-4. WebTransport / QUIC 连接与证书校验。
-5. 发布端 QoE / congestion feedback。
-6. 观看端 MediaCodec 解码 + Surface 渲染 + AudioTrack 播放。
+- Kotlin 外壳 + Rust `moqcast-client` FFI。
+- CameraX + MediaCodec H.264 和 AudioRecord + Opus 发布。
+- WebTransport / MOQT 连接、token 和证书 hash 参数传递。
+- MediaCodec + SurfaceView 视频观看和 AudioTrack 音频播放。
+- App 生命周期关闭和 `arm64-v8a` native 构建。
+
+待补：关键帧恢复、QoE/自动重连、后台/熄屏、网络切换和真机长稳记录。
 
 验收：
 

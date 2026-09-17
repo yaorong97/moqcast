@@ -1,5 +1,7 @@
 # Web MVP 执行清单
 
+最后更新：2026-09-17。
+
 Web MVP 的目标是用最小闭环验证 MoqCast 主链路：Web 发布端、Web 观看端、Rust 单节点 Relay、WebTransport 上承载 MOQT，以及 encoded frame per object 的对象模型。
 
 ## 范围
@@ -98,8 +100,8 @@ delta frame: 跟随当前 group
 14. 增加 `video.keyframe.request`，新观看者和解码错误可请求发布端立即出关键帧。已完成。
 15. 增加 subscriber QoE 周期上报和 MVP adaptation request。已完成。
 16. 增加 session 鉴权 token 和持久 room registry。已完成；`MOQCAST_REGISTRY_PATH` 仅恢复 room/track catalog，不恢复失效 session。
-17. 增加 Relay 直接输出 adaptation signal 到控制面。进行中，代码已接入，待继续阈值和失败路径验证。
-18. 增加视频 delta WebTransport datagram / partial reliability 通道。进行中，当前默认关闭，待继续公网弱网验证。
+17. 增加 Relay stats 驱动的 adaptation signal。已完成：Signaling 统一轮询、缓存和计算窗口差值，管理页与压力控制共享快照；公网阈值仍需校准。
+18. 增加视频 delta WebTransport datagram / partial reliability 通道。实现已完成，默认 stream-first，可开启 datagram-first 对照；待继续公网弱网验证。
 19. 增加共享屏幕发布源，支持屏幕画面 + 麦克风组合发布。已完成。
 20. 固化 Web 端端到端测试清单，覆盖摄像头、共享屏幕、观看、停止、错误诊断和 Docker 本地联调。下一步。
 21. 用标准化 MOQT 子集和第三方实现做 publish / subscribe / fetch 互操作冒烟测试。下一步。
@@ -115,7 +117,7 @@ delta frame: 跟随当前 group
 - Relay 已增加 per-subscriber live fanout 队列隔离：慢观看者队列超限时优先丢弃旧视频 delta；如果 10s 内累计 12 次 slow strike，会自动断开该观看者。
 - 应用 payload 当前固定为 v3（58 字节头），携带 Publisher→Relay、Relay 内部队列和 Relay→Subscriber 的逐帧 wall-clock 时间戳；v1/v2 客户端不兼容。
 - Relay 已增加 per-track / per-subscriber 明细 stats，Web Demo 可展示热点 track、慢观看者队列、丢弃和 slow strike。
-- Relay 已接入直接向 Signaling 控制面上报 adaptation signal 的路径。
+- Signaling 已接入 Relay stats 轮询、差值窗口和 adaptation signal；管理 API 与压力控制不会重复请求 Relay。
 - Web Demo 已展示发布端拥塞状态、写入耗时、待发送队列、delta 丢弃原因，以及 Relay 侧队列丢弃、慢观看者、慢观看断开和明细 stats。
 - Web Demo 已展示 datagram 发送、接收和 Relay datagram stats。
 - 观看端会在起播、等待关键帧、解码失败时通过信令发送 `video.keyframe.request`，发布端收到后强制下一帧关键帧；发布端本地保留 5s 的自然关键帧节奏，避免编码器过于频繁地产生关键帧。
@@ -128,8 +130,8 @@ delta frame: 跟随当前 group
 ## MVP 已知后续项
 
 - 音频播放优先使用带线性重采样的 AudioWorklet jitter buffer（40ms 起播、160ms 上限）；不支持 Worklet 的浏览器仍回退 AudioBufferSourceNode。
-- 观看端还没有独立 jitter buffer，目前依赖 WebCodecs 解码队列和关键帧等待。
-- 媒体外层已使用 MOQT PUBLISH/SUBSCRIBE 与 subgroup；标准 OBJECT_DATAGRAM、FETCH 和第三方互操作仍待完成。
+- 观看端已有音频 AudioWorklet jitter buffer，以及有界视频/音频 receive buffer；仍需用真实弱网样本继续校准等待窗口和 A/V 同步。
+- 媒体外层已实现 MOQT PUBLISH/SUBSCRIBE、subgroup、OBJECT_DATAGRAM 和 joining FETCH；第三方互操作验证仍待完成。
 - Web Demo 已支持共享屏幕发布，但仍需要把共享屏幕场景纳入固定端到端测试和公网测试记录。
 - 当前 Relay 为单节点、每 namespace 单活跃发布者模型；可并发承载多个 tenant / room / publisher namespace，尚未形成多节点 Relay mesh。
 - 拥塞控制仍缺少 FEC/NACK/repair 和完整公网压测；动态分辨率和 audio-only profile 本阶段暂不做。

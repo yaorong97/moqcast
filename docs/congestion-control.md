@@ -2,11 +2,11 @@
 
 本文记录 MoqCast MVP 的公网低延迟拥塞控制方案、当前代码已经实现的能力、尚未实现的能力和后续迭代顺序。
 
-最后更新：2026-08-25。
+最后更新：2026-09-17。
 
 ## 当前结论
 
-当前 MVP 仍使用 WebTransport 可靠 unidirectional stream 传输媒体 object。QUIC 自身会做连接级拥塞控制，但它不知道音频、视频关键帧、视频 delta 的业务优先级，也不知道过期视频帧可以丢弃。
+当前 MVP 使用 WebTransport reliable stream 与 datagram 的混合传输；视频 delta 默认仍是 stream-first，可切换到 datagram-first 做对照。QUIC 自身会做连接级拥塞控制，但它不知道音频、视频关键帧、视频 delta 的业务优先级，也不知道过期视频帧可以丢弃。
 
 因此 MoqCast 当前采用应用层媒体感知策略：
 
@@ -23,8 +23,8 @@
 `moqcast-core::MediaCongestionPolicy`，而不是分别硬编码在 Web、Linux 或
 未来移动端。Signaling 在 `POST /v1/session` 响应中下发
 `congestion_policy`；Native SDK 使用这个协商策略创建 sender controller，
-Web 客户端也优先使用它。旧版 Signaling 响应没有该字段时，客户端才使用与
-`moqcast-core` 默认值相同的兼容默认值。
+Web 客户端也使用它。该字段属于当前版本的必填协议，Web SDK 会在 JSON 边界校验；
+`DEFAULT_CONGESTION_POLICY` 只作为具名默认值和测试输入，不用于接受缺字段响应。
 
 策略统一定义：
 
@@ -49,7 +49,7 @@ Web 客户端也优先使用它。旧版 Signaling 响应没有该字段时，�
 迁移信息。Native SDK 以 `NativeCongestionTracker` 暴露该公共类型；Web 端因运行
 时语言不同，仍需把同一协商策略映射到本地状态机，但不得自行修改这些阈值。
 
-当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Native Publisher 还会读取 Quinn path 的 RTT/丢包统计并复用同一 tracker；Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE 和 Relay 队列压力摘要，Signaling 服务端会按 room/publisher/track 聚合最近样本并触发发布端保守降级。当前又往前补了：session 鉴权 token、持久 room registry 的 JSON 快照、服务端 profile 协商、Relay 直接向控制面上报压力摘要，以及 WebTransport datagram 传输能力。完整自适应传输和恢复/repair 机制仍待继续完善。
+当前已经做到了“可演示、可观察、可保护”的 MVP 级拥塞控制：发布端可以根据 WebTransport 写入压力降码率/降帧率并丢弃过期视频 delta，Native Publisher 还会读取 Quinn path 的 RTT/丢包统计并复用同一 tracker；Relay 可以隔离慢观看者并暴露聚合和明细 stats，观看端可以通过信令上报 QoE。Signaling 会统一轮询和缓存 Relay stats，把累计计数转换为窗口差值，再与 subscriber 当前队列压力一起输入 room/publisher/track 级 QoE 控制器。完整自适应传输和恢复/repair 机制仍待继续完善。
 
 Web 发布端的本地闭环已经补齐：传输丢包按采样窗口增量计算，估计发送速率按公共安全裕量参与 profile 目标选择，恢复判断同时检查队列、RTT、丢包和 PTO，并通过 publisher telemetry 把结果反馈给控制面。
 
@@ -78,9 +78,9 @@ Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口�
 | Subscriber | QoE 周期上报 | 已完成 | 观看端通过信令周期上报 receive/decode/paint/latency/error 和 Relay 队列压力摘要 |
 | Subscriber | 请求关键帧 | 已完成 | 新观看者、等待关键帧、解码失败时通过信令请求发布端立即出关键帧 |
 | Transport | WebTransport reliable stream | 已完成 | 音频、关键帧和回退 object 走可靠单向 stream |
-| Transport | WebTransport datagram | 进行中 | Web Demo 默认 `stream-first`，可配置开启视频 delta `datagram-first` 实验；native client 当前视频 delta 走 datagram-first；Relay 和 Web Demo 已展示 datagram 入站、下发、失败计数和 fallback 统计 |
+| Transport | WebTransport datagram | 进行中 | Web Demo 与 native client 默认 `stream-first`，可配置开启视频 delta `datagram-first` 实验；Relay 和 Web Demo 已展示 datagram 入站、下发、失败计数和 fallback 统计 |
 | Control | adaptation request | 已完成 | Signaling 服务端按 room/publisher/track 聚合 subscriber QoE、Relay 队列压力和 datagram 传输压力，并节流触发带 source/reason 的保守降级建议 |
-| Control | Relay direct adaptation signal | 已完成 | Relay 压力通过控制面轮询聚合为标准化 adaptation request |
+| Control | Relay stats adaptation signal | 已完成 | Signaling 单一后台服务轮询 Relay，缓存快照并以窗口差值生成 adaptation request |
 | Control | profile 协商 | 已完成 | 信令返回允许的 profile，发布端在建连前应用或校验 |
 | Control | session auth / registry persistence | 已完成 | token 鉴权已接入；`MOQCAST_REGISTRY_PATH` 原子持久化并恢复 room/track catalog，不恢复失效 session |
 
@@ -88,10 +88,14 @@ Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口�
 
 | 文件 | 已落地内容 |
 |---|---|
-| [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts) | 发布端拥塞指标、状态机、delta 丢弃、动态视频 profile、Relay stats 明细展示、关键帧请求 |
+| [apps/web-demo/src/publisher-send-controller.ts](../apps/web-demo/src/publisher-send-controller.ts) | 发布队列、写入指标、delta 丢弃和动态视频 profile |
+| [apps/web-demo/src/qoe-telemetry.ts](../apps/web-demo/src/qoe-telemetry.ts) | Subscriber QoE、Publisher telemetry 和远端 adaptation |
 | [crates/moqcast-client/src/lib.rs](../crates/moqcast-client/src/lib.rs) | native SDK sender controller，统一 stream-first / datagram-first 发送决策和 datagram 过大回退语义 |
-| [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs) | per-subscriber live queue、队列丢弃、slow subscriber 断开、聚合和明细 stats API、datagram/stream fanout 统计 |
-| [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs) | 房间级 WebSocket 广播，原子持久 room/track catalog，定向转发关键帧请求，按 room/publisher/track 聚合 Subscriber QoE 并定向生成 adaptation request |
+| [subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs) | per-subscriber live queue、delta 淘汰和 slow subscriber 断开 |
+| [stats.rs](../crates/moqcast-relay/src/bin/node/stats.rs) | 内部累计状态到聚合/track/subscriber stats DTO 的集中投影 |
+| [qoe_controller.rs](../crates/moqcast-signaling/src/bin/server/qoe_controller.rs) | room/publisher/track QoE 窗口、评分、确认和节流 |
+| [relay_stats_client.rs](../crates/moqcast-signaling/src/bin/server/relay_stats_client.rs) | Relay 轮询、共享缓存、过期判定和累计计数差值窗口 |
+| [relay_pressure.rs](../crates/moqcast-signaling/src/bin/server/relay_pressure.rs) | Relay 快照到 QoE pressure/adaptation request |
 | [crates/moqcast-relay/src/lib.rs](../crates/moqcast-relay/src/lib.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
 | [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | MOQT PUBLISH/SUBSCRIBE、subgroup 与 opaque application payload 映射 |
 
@@ -197,7 +201,7 @@ UI 已展示：
 
 ### 5. Relay Per-Subscriber 队列隔离
 
-位置：[crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs)
+位置：[subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs)
 
 已实现：
 
@@ -218,7 +222,7 @@ UI 已展示：
 
 ### 6. 慢观看者自动断开
 
-位置：[crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs)
+位置：[subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs)
 
 已实现：
 
@@ -237,7 +241,7 @@ UI 已展示：
 
 位置：
 
-- [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs)
+- [stats.rs](../crates/moqcast-relay/src/bin/node/stats.rs)
 - [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts)
 
 已增加字段：
@@ -257,7 +261,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 位置：
 
-- [crates/moqcast-relay/src/bin/node.rs](../crates/moqcast-relay/src/bin/node.rs)
+- [stats.rs](../crates/moqcast-relay/src/bin/node/stats.rs)
 - [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts)
 
 已实现：
@@ -272,7 +276,8 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 位置：
 
-- [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs)
+- [ws_connection.rs](../crates/moqcast-signaling/src/bin/server/ws_connection.rs)
+- [event_dispatch.rs](../crates/moqcast-signaling/src/bin/server/event_dispatch.rs)
 - [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts)
 
 已实现：
@@ -291,7 +296,9 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 位置：
 
 - [apps/web-demo/src/main.ts](../apps/web-demo/src/main.ts)
-- [crates/moqcast-signaling/src/bin/server.rs](../crates/moqcast-signaling/src/bin/server.rs)
+- [qoe_controller.rs](../crates/moqcast-signaling/src/bin/server/qoe_controller.rs)
+- [relay_stats_client.rs](../crates/moqcast-signaling/src/bin/server/relay_stats_client.rs)
+- [relay_pressure.rs](../crates/moqcast-signaling/src/bin/server/relay_pressure.rs)
 
 已实现：
 
@@ -310,7 +317,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 ### 11. 2026-08-16 公网样本
 
-来源：`/Users/yaorong/signaling.log`，从日志时间戳看约 37 分钟。
+来源：一次留存的 `signaling.log`，从日志时间戳看约 37 分钟。
 
 这次样本里，控制面闭环已经跑通：
 
@@ -369,6 +376,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 - 当前 QoE 已由 Signaling 服务端按 room/publisher/track 做 MVP 内存聚合，`publisher.adaptation.request` 已定向给目标 Publisher。
 - 当前 Relay 队列压力已经可以通过控制面轮询聚合成标准化 adaptation request。
+- 管理 API 和压力控制共享同一份 Relay 快照与差值窗口；管理请求不再直接访问 Relay，快照超过 6s 未更新时标记不可用。
 - Signaling 已接入 session 鉴权 token，并支持通过 `MOQCAST_REGISTRY_PATH` 原子持久并恢复 room registry 的 JSON 快照（仅 room/track catalog）。
 - 发布端只做保守降级，QoE 恢复后的升级依赖本地 healthy recovery score：要求 normal、write p95/queue/object age 健康，且 profile 窗口内没有新增 drop、连续播放 gap 或远端 adaptation。
 
@@ -380,7 +388,7 @@ SDK 分层评估：
 
 还要继续补：
 
-- 继续验证控制面直接信号的阈值、节流和房间隔离。
+- 继续用公网样本验证 Relay pressure 的阈值、连续窗口确认、节流和房间隔离。
 - QoE 已补 receive/decode/paint 阶段延迟，以及 AudioWorklet jitter buffer 的队列、underflow、丢帧指标；仍需补渲染掉帧明细与更完整的音视频同步观测。
 
 ### 4. 服务端允许 Profile 协商
@@ -431,8 +439,8 @@ SDK 分层评估：
 
 优先顺序：
 
-1. **收紧控制面语义**
-   把 `severe`、`congested`、`guarded` 的触发条件和冷却时间定死，减少单个坏样本带来的抖动。
+1. **校准已统一的控制面语义**
+   当前已经使用累计计数差值、连续坏窗口确认和 6s adaptation 冷却；下一步用公网样本校准阈值，而不是再增加一套判断路径。
 
 2. **把 datagram 实验跑成可比对样本**
    继续做 `stream-first` / `datagram-first` 对照，重点看首帧、连续播放、fallback 比例、候选态停留时间和 QoE 恢复速度。
@@ -454,14 +462,14 @@ SDK 分层评估：
 
 如果要进入更接近生产的公网环境，至少需要补齐：
 
-- Relay/控制面直接输出 adaptation signal 的公网阈值和失败路径验证。
+- Relay stats 到 adaptation request 的公网阈值、断连、过期和恢复路径验证。
 - 视频 delta datagram / partial reliability 通道的公网弱网验证。
 - 详见 [公网压测记录模板](public-test-record.md)。
 
 ## 验证状态
 
-最近一次本地验证：
+2026-09-17 后端重构后的验证：
 
-- `cargo fmt --check`：通过。
-- `cargo check`：通过。
-- `npm run build`：通过。
+- `cargo test --workspace`：通过，共 129 个测试。
+- `cargo clippy -p moqcast-core -p moqcast-signaling -p moqcast-relay --all-targets -- -D warnings`：通过。
+- HTTP session 和真实 TCP WebSocket 生命周期已纳入自动化；公网弱网和真实浏览器媒体链路仍需单独验收。

@@ -1,16 +1,19 @@
 # MoqCast Roadmap
 
-最后更新：2026-09-01。
+最后更新：2026-09-17。
 
 ## 当前进度
 
 - Web MVP 主链路已跑通：信令、Relay、WebTransport + MOQT、QoE 面板和关键帧请求已接上。
 - 已完成 Web MVP 第一阶段的 1-16 项任务。
 - 已完成 Relay 压力进入控制面的第一版闭环：Signaling 可轮询 Relay stats，把队列压力聚合成标准化 adaptation request。
+- 后端职责拆分已完成：Signaling 与 Relay 的入口文件只保留配置、组装和连接分派，session、WebSocket、registry、QoE、publisher、subscriber、queue 和 stats 已进入独立模块。
+- Relay stats 已收敛为 Signaling 内唯一后台服务；管理 API 与压力控制共享快照和累计计数差值窗口，避免重复请求和口径漂移。
+- 后端已增加真实 HTTP 路由与 TCP WebSocket 生命周期测试，并覆盖 Relay 快照首次无数据、过期、失败恢复和计数器重置。
 - 已补齐 Relay / Web Demo 的 datagram 与 reliable stream 传输统计。
 - 已把 Relay datagram 失败率和 stream 回退比纳入控制面自适应判断。
 - 管理后台已经能看到每个流的传输态分布和 datagram / stream 传输压力，首页也能看状态分布。
-- WebTransport datagram / partial reliability 已接入；Web Demo 默认 video delta stream-first，可配置 datagram-first 实验；native client 当前 video delta datagram-first，正在继续做公网弱网验证和阈值校准。
+- WebTransport datagram / partial reliability 已接入；Web Demo 与 native client 的 video delta 都默认 stream-first，可配置 datagram-first 实验，正在继续做公网弱网验证和阈值校准。
 - Web Demo 已增加摄像头 / 共享屏幕发布源切换，方便做会议、屏幕推流和端到端互测。
 - 客户端产品化已启动：Web SDK 提供可嵌入的 session、信令与 WebTransport/MOQT 连接生命周期和统一错误分类，Demo 仍保持兼容。
 - Web SDK 已补齐 `BrowserPublisher` / `BrowserSubscriber`、joining FETCH 和对象收发 API，并提供独立使用说明。
@@ -69,7 +72,7 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 
 ### 第五阶段：控制面和部署收口
 
-- 把鉴权、房间目录、token、registry persistence 和管理后台进一步收紧。
+- 结构重构、token、registry persistence、管理投影、统一 Relay stats 缓存和优雅关闭已完成；继续补结构化 API 错误、速率限制和生产鉴权集成。
 - 完善 Docker、GitHub Actions 和公网部署流程。
 - 明确健康检查、就绪检查、回滚和镜像版本策略。
 
@@ -97,6 +100,7 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 ## 参考文档
 
 - [架构规划](architecture/architecture-plan.md)
+- [后端架构](backend-architecture.md)
 - [Web MVP 执行清单](mvp/web-mvp.md)
 - [客户端开发计划](client-development-plan.md)
 - [公网拥塞控制方案](congestion-control.md)

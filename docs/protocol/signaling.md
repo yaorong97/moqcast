@@ -1,4 +1,6 @@
-# 信令协议草案
+# 信令协议
+
+最后更新：2026-09-17。
 
 MoqCast 主链路不使用 SDP。信令使用 JSON，负责会话、鉴权、端点发现、能力协商、房间事件和 track catalog。
 
@@ -12,6 +14,7 @@ POST /v1/session
 
 ```json
 {
+  "schema_version": 1,
   "role": "publisher",
   "tenant_id": "demo",
   "room_id": "live_123",
@@ -46,6 +49,7 @@ POST /v1/session
 
 ```json
 {
+  "schema_version": 1,
   "session_id": "00000000-0000-0000-0000-000000000000",
   "endpoint": "https://localhost:4443/moq",
   "namespace": {
@@ -54,16 +58,67 @@ POST /v1/session
     "publisher_id": "user_456"
   },
   "token": "mct1.***",
+  "congestion_policy": {
+    "write_sample_window": 64,
+    "guarded_write_p95_ms": 60,
+    "congested_write_p95_ms": 120,
+    "severe_write_p95_ms": 250,
+    "guarded_rtt_ms": 250,
+    "congested_rtt_ms": 500,
+    "severe_rtt_ms": 1000,
+    "guarded_loss_per_mille": 10,
+    "congested_loss_per_mille": 30,
+    "severe_loss_per_mille": 100,
+    "severe_pto_count": 3,
+    "send_rate_safety_margin_per_mille": 800,
+    "guarded_pending_objects": 4,
+    "congested_pending_objects": 6,
+    "severe_pending_objects": 8,
+    "guarded_object_age_ms": 300,
+    "congested_object_age_ms": 600,
+    "severe_object_age_ms": 1000,
+    "max_pending_objects": 8,
+    "guarded_pending_limit": 6,
+    "congested_pending_limit": 4,
+    "severe_pending_limit": 1,
+    "normal_delta_max_age_ms": 250,
+    "guarded_delta_max_age_ms": 180,
+    "congested_delta_max_age_ms": 120,
+    "severe_delta_max_age_ms": 80,
+    "guarded_video_profile_downshift_steps": 1,
+    "congested_video_profile_downshift_steps": 2,
+    "severe_video_profile_downshift_steps": 3,
+    "guarded_video_bitrate_scale_per_mille": 800,
+    "congested_video_bitrate_scale_per_mille": 600,
+    "severe_video_bitrate_scale_per_mille": 400,
+    "promote_hold_ms": 500,
+    "recovery_hold_ms": 15000,
+    "profile_min_switch_interval_ms": 1000,
+    "profile_downgrade_hold_ms": 500,
+    "profile_upgrade_hold_ms": 45000
+  },
   "selected": {
     "transport": "webtransport",
     "moq_draft": "draft-18",
     "object_format": "encoded-frame-v3",
     "media_protocol": "moqt",
     "video_codec": "avc1.4d0034",
-    "audio_codec": "opus"
+    "audio_codec": "opus",
+    "allowed_video_profiles": [
+      {
+        "codec": "avc1.4d0034",
+        "width": 1280,
+        "height": 720,
+        "fps": 30,
+        "bitrate_bps": 1500000
+      }
+    ]
   }
 }
 ```
+
+`congestion_policy` 的完整字段由 `schemas/protocol/v1/create-session-response.schema.json` 和
+`schemas/protocol/v1/congestion-policy.default.json` 定义。
 
 `selected.media_protocol` 是应用媒体映射的显式协商字段。当前唯一支持值为 `moqt`，对应 MOQT draft-18 的内部 PUBLISH/SUBSCRIBE/subgroup profile。
 
@@ -80,7 +135,7 @@ MVP 行为：
 - 如果被删除的是 Publisher session，服务端会清理该 publisher 的 track catalog。
 - 服务端向同房间广播对应的 `track.unpublished` 和 `session.closed`。
 - 如果 session 不存在，当前仍返回 `200 OK`，方便前端重复关闭时保持幂等。
-- 媒体连接的鉴权由下面的 `MOQCAST_MEDIA_TOKEN_SECRET` 控制；当前 MVP 的 REST/WebSocket 控制面尚未单独配置请求级鉴权中间件，应仅部署在可信 HTTPS 边界之后。
+- WebSocket 和 session 删除使用 session 媒体 token 鉴权；session 创建可通过 trusted gateway secret 绑定业务身份。未配置 gateway secret 时，`POST /v1/session` 属于本地开发兼容模式，应仅部署在可信 HTTPS 边界之后。
 
 ### 媒体 Token 验证
 
@@ -88,15 +143,61 @@ MVP 行为：
 
 ## WebSocket 事件
 
+下面是三条独立的 WebSocket 消息：
+
 ```json
-{ "type": "room.snapshot", "tracks": [] }
-{ "type": "track.published", "track": { "namespace": { "tenant_id": "demo", "room_id": "live_123", "publisher_id": "user_456" }, "track": "camera/main/video", "kind": "video", "codec": "vp8", "width": 1280, "height": 720, "fps": 30, "bitrate_bps": 1000000 } }
-{ "type": "track.unpublished", "track": { "namespace": { "tenant_id": "demo", "room_id": "live_123", "publisher_id": "user_456" }, "track": "camera/main/video", "kind": "video", "codec": "vp8" } }
-{ "type": "session.closed", "session_id": "00000000-0000-0000-0000-000000000000", "role": "publisher" }
-{ "type": "video.keyframe.request", "publisher_id": "user_456", "track": "camera/main/video", "reason": "decoder_error", "requested_by": "00000000-0000-0000-0000-000000000000" }
-{ "type": "subscriber.qoe.report", "session_id": "00000000-0000-0000-0000-000000000000", "publisher_id": "user_456", "track": "camera/main/video", "receive_kbps": 780.5, "decode_fps": 28.8, "paint_fps": 28.4, "latency_ms": 260, "receive_latency_ms": 260, "decode_latency_ms": 285, "paint_latency_ms": 302, "audio_playout_queue_ms": 45, "audio_playout_latency_ms": 305, "av_sync_skew_ms": -3, "av_sync_corrections": 0, "audio_jitter_underflow_frames": 0, "audio_jitter_dropped_frames": 0, "decode_errors": 0, "waiting_for_keyframe": false, "relay_track_dropped_delta": 0, "relay_track_slow_subscribers": 0, "relay_subscriber_queued_objects": 0, "relay_subscriber_queued_bytes": 0, "relay_subscriber_slow_strikes": 0 }
-{ "type": "publisher.adaptation.request", "publisher_id": "user_456", "track": "camera/main/video", "target_state": "congested", "reason": "subscriber_qoe_aggregate_congested", "sample_count": 3, "bad_sample_count": 2, "severe_sample_count": 0 }
+{
+  "schema_version": 1,
+  "type": "room.snapshot",
+  "payload": { "tracks": [] }
+}
 ```
+
+```json
+{
+  "schema_version": 1,
+  "type": "track.published",
+  "payload": {
+    "track": {
+      "namespace": {
+        "tenant_id": "demo",
+        "room_id": "live_123",
+        "publisher_id": "user_456"
+      },
+      "track": "camera/main/video",
+      "kind": "video",
+      "codec": "vp8",
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "bitrate_bps": 1000000
+    }
+  }
+}
+```
+
+```json
+{
+  "schema_version": 1,
+  "type": "publisher.adaptation.request",
+  "payload": {
+    "publisher_id": "user_456",
+    "track": "camera/main/video",
+    "target_state": "congested",
+    "source": "subscriber_qoe",
+    "reason": "paint_fps_low",
+    "sample_count": 3,
+    "bad_sample_count": 2,
+    "severe_sample_count": 0,
+    "max_score": 55,
+    "avg_score": 41
+  }
+}
+```
+
+所有 WebSocket 消息都使用 `{schema_version, type, payload}` envelope。完整 client/server
+事件结构以 `schemas/protocol/v1/client-signaling-message.schema.json` 和
+`server-signaling-message.schema.json` 为准；前端必须先通过生成 validator，再转换为领域事件。
 
 MVP 当前 WebSocket 行为：
 
@@ -113,7 +214,7 @@ MVP 当前 WebSocket 行为：
 - `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；`audio_playout_latency_ms` 以 `MOQT.capture_timestamp_us` 为起点估算音频进入输出队列时的总延迟；`av_sync_skew_ms` 为视频绘制延迟减音频输出延迟，正值表示视频较音频晚。underflow / dropped 字段为距上次报告的增量 PCM frame 数；`av_sync_corrections` 是客户端在音频明显落后时限频裁剪少量旧 PCM 的计数。视频较慢时客户端不做强制 seek，而由 jitter buffer 与关键帧恢复保持时钟连续。
 - Signaling 服务端按 `room + publisher_id + track` 保留最近 8s QoE 样本；严重问题立即触发 adaptation request，普通拥塞需要达到当前活跃样本的一半。
 - Signaling 服务端对每个 `room + publisher_id + track` 的 `publisher.adaptation.request` 做 6s 节流，并定向给目标 Publisher。
-- 当前已经接入 session 鉴权 token、持久 room registry 和 Relay direct adaptation control endpoint；仍属于 MVP 实现，后续需要继续验证公网部署和失败路径。
+- 当前已经接入 session 鉴权 token、持久 room registry，以及基于 Relay stats 快照的 adaptation 控制链路；仍需继续验证公网部署和阈值。
 
 `POST /v1/session` 目前接收的 tenant、room、user 等业务身份仍由调用方提供；生产环境需要在该入口前接入业务登录态、JWT/JWKS 或 API gateway，并据此生成请求字段，而不是直接信任浏览器提交值。
 
@@ -175,39 +276,24 @@ profile 的分辨率、帧率和码率。信令服务可用以下环境变量设
 聚合规则：
 
 - 最近样本窗口：8s。
-- Severe 样本数大于 0 时触发 `target_state = "severe"`。
-- 否则 Congested 及以上样本数达到活跃样本数的一半时触发 `target_state = "congested"`。
+- `decode_errors` 或 Relay severe queue 属于硬故障，可立即触发 `target_state = "severe"`。
+- 单观看者普通 Severe/Congested 需要连续两次坏报告；多观看者需要至少两条且达到活跃样本多数。
+- Relay pressure 同样需要连续窗口或多数样本确认，首个累计快照只建立差值基线。
 - 触发后该 track 进入 6s 冷却期。
 
 ## Relay 控制面信号
 
-Relay 可以直接向 Signaling 上报队列压力：
+当前没有 Relay 主动调用的 adaptation HTTP endpoint。Signaling 的
+`RelayStatsService` 每 2 秒读取 Relay `GET /stats`，把同一份快照用于：
 
-```http
-POST /v1/control/adaptation
-Authorization: Bearer ${MOQCAST_CONTROL_TOKEN}
-```
+- 管理 API 的 room/stream/queue 投影；
+- per-track 累计计数器差值窗口；
+- subscriber 当前队列压力；
+- `publisher.adaptation.request` 的 Relay pressure 输入。
 
-请求：
+设置 `MOQCAST_RELAY_PRESSURE_URL` 会启用压力控制，并把该 URL 作为共享统计源；只启用
+管理后台时使用 `MOQCAST_RELAY_STATS_URL`。管理请求本身不会访问 Relay。快照超过 6 秒
+未成功更新时，管理 API 将 `relay_available` 设为 `false`；成功轮询后自动恢复。
 
-```json
-{
-  "tenant_id": "demo",
-  "room_id": "live_123",
-  "publisher_id": "user_456",
-  "track": "camera/main/video",
-  "target_state": "congested",
-  "reason": "relay_queue_dropped_delta",
-  "queued_objects": 16,
-  "queued_bytes": 262144,
-  "dropped_delta": 1,
-  "slow_subscribers": 1,
-  "slow_strikes": 2
-}
-```
-
-MVP 行为：
-
-- Signaling 接收后转换为 `publisher.adaptation.request`，定向推给目标 Publisher。
-- 如果配置了 `MOQCAST_CONTROL_TOKEN`，Relay 必须使用 Bearer token。
-- Relay 侧对同一 `tenant + room + publisher + track` 做 6s 节流，避免连续压力事件刷屏。
+Relay 的累计 datagram/stream/slow 指标必须先转换为相邻快照差值，避免历史累计值在
+每次轮询时重复触发压力。队列 objects/bytes 和 slow strikes 是当前状态，直接参与判定。

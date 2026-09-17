@@ -24,6 +24,7 @@
 | 音频 | Opus 48kHz |
 | Relay stats 来源 | Web Demo / Admin Console / Signaling admin overview |
 | Web Demo Relay stats 配置 | 已配置 / 未配置 |
+| `MOQCAST_RELAY_STATS_URL` | URL / 未配置 |
 | `MOQCAST_RELAY_PRESSURE_URL` | 已配置 / 未配置 |
 | `MOQCAST_MEDIA_TOKEN_SECRET` | 已配置 / 未配置 |
 | `MOQCAST_REGISTRY_PATH` | 已配置 / 未配置 |
@@ -55,6 +56,7 @@
 | 指标 | 开始 | 1 min | 5 min | 异常时 |
 |---|---:|---:|---:|---:|
 | 活跃发布者 / 观看者 |  |  |  |  |
+| `relay_available` / 快照恢复 |  |  |  |  |
 | Ingest 对象 / 字节 |  |  |  |  |
 | Fanout 对象 / 字节 |  |  |  |  |
 | Datagram 上行 |  |  |  |  |

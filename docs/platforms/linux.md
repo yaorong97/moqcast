@@ -1,6 +1,6 @@
 # Linux 原生客户端
 
-最后更新：2026-07-31。
+最后更新：2026-09-17。
 
 本文定义 MoqCast 第一个 Linux 原生客户端落地。它不是把 Web Demo 包进桌面壳，而是验证 Rust 公共客户端层可由 Linux、Android 等原生端复用。
 
@@ -15,9 +15,9 @@
 - Docker `--platform`
 - 产物目录 `target/<triple>/<profile>`
 
-公共映射入口在 [scripts/release/linux-target.sh](/Users/yaorong/workspace/moqcast/scripts/release/linux-target.sh)。`LINUX_TARGET` 仍可作为本地构建参数，但 CI 与 Release 不处理非 amd64 目标。
+公共映射入口在 [scripts/release/linux-target.sh](../../scripts/release/linux-target.sh)。`LINUX_TARGET` 仍可作为本地构建参数，但 CI 与 Release 不处理非 amd64 目标。
 
-Linux 客户端统一构建入口在 [scripts/release/build-linux-client.sh](/Users/yaorong/workspace/moqcast/scripts/release/build-linux-client.sh:1)：
+Linux 客户端统一构建入口在 [scripts/release/build-linux-client.sh](../../scripts/release/build-linux-client.sh)：
 
 ```bash
 LINUX_TARGET=linux-x64 sh scripts/release/build-linux-client.sh
@@ -109,7 +109,7 @@ rustup toolchain install stable
 
 ## 本地运行
 
-观看端也改成了配置文件驱动。默认配置文件在 [apps/linux/config/watch.toml](/Users/yaorong/workspace/moqcast/apps/linux/config/watch.toml:1)。
+观看端也改成了配置文件驱动。默认配置文件在 [apps/linux/config/watch.toml](../../apps/linux/config/watch.toml)。
 
 最常改的字段：
 
@@ -130,7 +130,7 @@ cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
 
 ## 本地发布
 
-Linux 发布端现在优先通过配置文件描述媒体节点和编码参数。默认配置文件在 [apps/linux/config/publish.toml](/Users/yaorong/workspace/moqcast/apps/linux/config/publish.toml:1)。
+Linux 发布端现在优先通过配置文件描述媒体节点和编码参数。默认配置文件在 [apps/linux/config/publish.toml](../../apps/linux/config/publish.toml)。
 
 最常改的字段：
 

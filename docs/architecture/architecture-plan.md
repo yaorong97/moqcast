@@ -1,27 +1,28 @@
 # MoqCast：Media over QUIC 跨平台媒体方案规划
 
+最后更新：2026-09-17。
+
 项目名建议：**MoqCast**
-
-推荐工作区目录：
-
-```text
-/Users/yaorong/workspace/moqcast
-```
 
 MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体传输方案。整体设计把**信令**和**媒体传输**拆开：信令层负责会话、鉴权、房间、权限、能力协商和端点发现；媒体层专注于通过 MOQT 发布和订阅音视频对象。
 
 ## 当前工程状态
 
-当前已启动 Web MVP 工程骨架：
+当前已经形成可运行的单节点 MVP：
 
-- `crates/moqcast-core`：session、namespace、track、capability、object header 等公共类型。
-- `crates/moqcast-transport`：WebTransport/QUIC/MOQT 适配边界。
-- `crates/moqcast-signaling`：MVP 信令 session service 原型。
-- `crates/moqcast-relay`：MVP 单节点 Relay 的最近关键帧缓存原型。
-- `apps/web-demo`：Chrome-first Web MVP Demo，包含设备预览、发布/观看入口和 QoE 面板占位。
+- `crates/moqcast-core`：session、namespace、track、capability、拥塞策略和版本化协议 DTO。
+- `crates/moqcast-transport`：MOQT draft-18、WebTransport/QUIC 和媒体 object 映射。
+- `crates/moqcast-client`：原生客户端共用的 session、publish/subscribe/fetch 和发送策略。
+- `crates/moqcast-signaling`：session、WebSocket 房间事件、catalog、QoE 控制、管理 API 和 Relay stats 缓存。
+- `crates/moqcast-relay`：单节点 ingest/fanout、独立 subscriber queue、latest-group replay 和 stats。
+- `packages/web-sdk`：浏览器 session、信令、WebTransport/MOQT 和生成协议边界。
+- `apps/web-demo`：Chrome-first 发布/观看 Demo、媒体 pipeline 和 QoE/拥塞观测。
+- `apps/admin-console`：只读管理视图。
+- `apps/android`、`apps/linux`：原生客户端样板。
 - `docs/mvp/web-mvp.md`：Web MVP 执行清单。
 - `docs/roadmap.md`：整体路线、当前进度和后续规划。
-- `docs/protocol/signaling.md`：JSON 信令协议草案。
+- `docs/backend-architecture.md`：当前后端模块、数据流、生命周期和测试边界。
+- `docs/protocol/signaling.md`：当前 JSON 信令协议。
 - `docs/protocol/object-wire-format.md`：MVP object 二进制封装格式。
 
 本阶段主链路只考虑 WebTransport + WebCodecs + MOQT，不考虑降级到 WebRTC。
@@ -299,15 +300,13 @@ moqcast/
     moqcast-signaling/     # HTTPS + WebSocket 信令服务
     moqcast-recorder/      # 录制、CMAF/MP4/HLS 桥接
     moqcast-observability/ # 指标、日志、QoE 事件
-  sdks/
-    web/                   # TypeScript Web SDK
-    ios/                   # Swift SDK 外壳
-    android/               # Kotlin SDK 外壳
-    desktop/               # 桌面 SDK 或示例
+  packages/
+    web-sdk/               # TypeScript Web SDK
   apps/
     web-demo/              # Web 发布/观看 Demo
-    relay-node/            # 可部署的 Relay 节点入口
-    signaling-server/      # 信令服务入口
+    admin-console/         # 只读管理后台
+    android/               # Kotlin App + Rust FFI
+    linux/                 # Linux publish/watch
   docs/
     protocol/              # 信令协议、object 格式、namespace 规范
     architecture/          # 架构图和部署拓扑

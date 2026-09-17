@@ -4,7 +4,7 @@
 
 ## 镜像拆分
 
-MVP 拆成 3 个业务镜像：
+MVP 拆成 4 个业务镜像：
 
 | 镜像 | Dockerfile | 运行内容 | 暴露端口 |
 |---|---|---|---|
@@ -20,7 +20,9 @@ MVP 拆成 3 个业务镜像：
 - `443/tcp`：前端页面、管理后台、信令 REST、WebSocket。
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
 
-## 前端运行时配置
+## 运行时配置
+
+### 前端
 
 前端镜像启动时会生成 `/env.js`，因此同一个镜像可以用于本地和公网，不需要为了换域名重新构建。
 
@@ -30,8 +32,14 @@ MVP 拆成 3 个业务镜像：
 |---|---|---|
 | `MOQCAST_SIGNALING_BASE_URL` | `http://127.0.0.1:8080` | `https://moq.example.com` |
 | `MOQCAST_SIGNALING_WS_URL` | `ws://127.0.0.1:8080/v1/ws` | `wss://moq.example.com/v1/ws` |
-| `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | Signaling 的 Relay 统计源，启用管理后台时由后台任务轮询并缓存 |
-| `MOQCAST_RELAY_PRESSURE_URL` | `http://127.0.0.1:4444/stats` | 启用 Relay 压力自适应，并覆盖共享统计源 URL；管理页与压力控制读取同一缓存 |
+| `MOQCAST_RELAY_STATS_URL`（Web 容器） | `http://127.0.0.1:4444/stats` | 通常留空，公网使用 Admin Console 观测 |
+
+### Signaling 的 Relay 统计源
+
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `MOQCAST_RELAY_STATS_URL`（Signaling 容器） | `http://127.0.0.1:4444/stats` | 启用管理后台时由后台任务轮询并缓存 |
+| `MOQCAST_RELAY_PRESSURE_URL`（Signaling 容器） | 未设置 | 启用 Relay 压力自适应，并覆盖共享统计源 URL；管理页与压力控制读取同一缓存 |
 
 ## 本地 Docker Compose
 
@@ -116,7 +124,7 @@ python3 scripts/analyze_cc_logs.py logs/signaling.log.$(date -u +%F)
 
 管理后台独立于 Web Demo，避免观众/发布者页面携带管理权限。Docker 本地模式访问 `http://127.0.0.1:5174`；公网模式访问 `https://<domain>/admin/`。
 
-设置 `MOQCAST_ADMIN_SECRET` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。该接口由 Signaling 在容器网络内查询 Relay stats，再输出 room、流、观看人数、队列和慢观看者汇总；Relay `4444` 不需要对公网暴露。
+设置 `MOQCAST_ADMIN_SECRET` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。Signaling 后台任务在容器网络内每 2 秒查询并缓存 Relay stats；管理请求只读取缓存并输出 room、流、观看人数、队列和慢观看者汇总，不会同步等待 Relay。缓存超过 6 秒未更新时响应中的 `relay_available` 为 `false`；Relay `4444` 不需要对公网暴露。
 
 构建或推送镜像时还需包含管理后台：
 
