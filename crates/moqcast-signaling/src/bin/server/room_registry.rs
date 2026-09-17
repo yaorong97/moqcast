@@ -7,10 +7,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
+use tokio::{
+    sync::{watch, Mutex as AsyncMutex},
+    task::JoinHandle,
+};
 use tracing::{info, warn};
 
 const REGISTRY_SNAPSHOT_VERSION: u32 = 1;
+const PERSIST_RETRY_ATTEMPTS: u32 = 3;
+const PERSIST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub(super) struct RoomKey {
@@ -48,6 +53,9 @@ pub(super) struct RegistryStore {
 #[derive(Clone)]
 pub(super) struct RegistryPersistence {
     sender: watch::Sender<Option<RoomRegistry>>,
+    shutdown: watch::Sender<bool>,
+    worker: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
+    store: Arc<RegistryStore>,
 }
 
 impl RoomRegistry {
@@ -217,25 +225,36 @@ impl RegistryStore {
 impl RegistryPersistence {
     pub(super) fn start(store: Arc<RegistryStore>) -> Self {
         let (sender, mut receiver) = watch::channel::<Option<RoomRegistry>>(None);
-        tokio::spawn(async move {
-            while receiver.changed().await.is_ok() {
-                let Some(snapshot) = receiver.borrow_and_update().clone() else {
-                    continue;
-                };
-                let store = Arc::clone(&store);
-                let path = store.path.clone();
-                match tokio::task::spawn_blocking(move || store.persist(&snapshot)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        warn!(path = %path.display(), %error, "could not persist room registry snapshot");
+        let (shutdown, mut shutdown_receiver) = watch::channel(false);
+        let worker_store = Arc::clone(&store);
+        let worker = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    result = shutdown_receiver.changed() => {
+                        if result.is_err() || *shutdown_receiver.borrow() {
+                            break;
+                        }
                     }
-                    Err(error) => {
-                        warn!(%error, "room registry persistence task failed");
+                    result = receiver.changed() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        let Some(snapshot) = receiver.borrow_and_update().clone() else {
+                            continue;
+                        };
+                        if let Err(error) = persist_with_retry(Arc::clone(&worker_store), snapshot).await {
+                            warn!(path = %worker_store.path.display(), %error, "could not persist room registry snapshot");
+                        }
                     }
                 }
             }
         });
-        Self { sender }
+        Self {
+            sender,
+            shutdown,
+            worker: Arc::new(AsyncMutex::new(Some(worker))),
+            store,
+        }
     }
 
     pub(super) fn enqueue(&self, snapshot: RoomRegistry) {
@@ -243,6 +262,41 @@ impl RegistryPersistence {
             warn!("room registry persistence worker is unavailable");
         }
     }
+
+    pub(super) async fn shutdown_and_flush(&self, snapshot: RoomRegistry) -> anyhow::Result<()> {
+        self.shutdown.send_replace(true);
+        if let Some(worker) = self.worker.lock().await.take() {
+            worker.await.map_err(|error| {
+                anyhow::anyhow!("room registry persistence worker failed: {error}")
+            })?;
+        }
+        persist_with_retry(Arc::clone(&self.store), snapshot).await
+    }
+}
+
+async fn persist_with_retry(
+    store: Arc<RegistryStore>,
+    snapshot: RoomRegistry,
+) -> anyhow::Result<()> {
+    let mut last_error = None;
+    for attempt in 1..=PERSIST_RETRY_ATTEMPTS {
+        let attempt_store = Arc::clone(&store);
+        let attempt_snapshot = snapshot.clone();
+        match tokio::task::spawn_blocking(move || attempt_store.persist(&attempt_snapshot)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => last_error = Some(error),
+            Err(error) => last_error = Some(anyhow::anyhow!("persistence task failed: {error}")),
+        }
+        if attempt < PERSIST_RETRY_ATTEMPTS {
+            warn!(
+                path = %store.path.display(),
+                attempt,
+                "room registry persistence failed; retrying"
+            );
+            tokio::time::sleep(PERSIST_RETRY_DELAY).await;
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("room registry persistence failed")))
 }
 
 pub(super) fn persist_room_registry(state: &AppState) {

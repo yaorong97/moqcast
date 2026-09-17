@@ -13,8 +13,20 @@ pub(super) async fn poll_relay_pressure(state: AppState) {
         return;
     };
     let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut shutdown = state.shutdown.subscribe();
+    if *shutdown.borrow() {
+        return;
+    }
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
         let relay: RelayStatsSnapshot =
             match relay_pressure.client.get(&relay_pressure.url).send().await {
                 Ok(response) if response.status().is_success() => match response.json().await {

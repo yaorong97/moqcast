@@ -6,7 +6,8 @@ pub(super) async fn healthz() -> &'static str {
 }
 
 pub(super) async fn readyz(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
-    if state.sessions.lock().is_err()
+    if *state.shutdown.borrow()
+        || state.sessions.lock().is_err()
         || state.rooms.lock().is_err()
         || state.qoe_controller.lock().is_err()
     {

@@ -9,6 +9,7 @@ use super::{
 };
 use moqcast_signaling::SessionService;
 use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub(super) struct AppState {
@@ -21,4 +22,5 @@ pub(super) struct AppState {
     pub(super) session_creation_auth: Option<SessionCreationAuth>,
     pub(super) admin: Option<AdminConfig>,
     pub(super) relay_pressure: Option<RelayPressureConfig>,
+    pub(super) shutdown: watch::Sender<bool>,
 }

@@ -10,15 +10,53 @@ use super::{
 };
 use moqcast_core::SessionRole;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tracing::{info, warn};
 
 const STATE_JANITOR_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) async fn run_state_janitor(state: AppState) {
     let mut interval = tokio::time::interval(STATE_JANITOR_INTERVAL);
-    loop {
-        interval.tick().await;
-        prune_expired_state(&state);
+    let mut shutdown = state.shutdown.subscribe();
+    if *shutdown.borrow() {
+        return;
     }
+    loop {
+        tokio::select! {
+            _ = interval.tick() => prune_expired_state(&state),
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn shutdown_signal(shutdown: watch::Sender<bool>) {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(%error, "could not install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => warn!(%error, "could not install SIGTERM handler"),
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("received Ctrl+C; shutting down signaling server"),
+        _ = terminate => info!("received SIGTERM; shutting down signaling server"),
+    }
+    shutdown.send_replace(true);
 }
 
 fn prune_expired_state(state: &AppState) {

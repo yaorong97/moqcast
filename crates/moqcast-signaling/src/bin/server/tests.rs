@@ -6,6 +6,7 @@ use super::{
     },
     event_dispatch::{dispatch_client_event, parse_client_event, EventForwarding},
     event_hub::RoomEventHub,
+    lifecycle::run_state_janitor,
     observability::{metrics, readyz},
     qoe_controller::{QoeController, QoePressure, QOE_SAMPLE_TTL},
     relay_stats_client::{
@@ -1281,6 +1282,7 @@ fn metrics_expose_current_control_plane_counts() {
         session_creation_auth: None,
         admin: None,
         relay_pressure: None,
+        shutdown: tokio::sync::watch::channel(false).0,
     };
 
     let output = tokio::runtime::Runtime::new()
@@ -1311,12 +1313,50 @@ fn readyz_accepts_an_initialized_control_plane() {
         session_creation_auth: None,
         admin: None,
         relay_pressure: None,
+        shutdown: tokio::sync::watch::channel(false).0,
     };
 
-    let output = tokio::runtime::Runtime::new()
+    tokio::runtime::Runtime::new()
         .expect("test runtime")
-        .block_on(readyz(State(state)));
-    assert_eq!(output, Ok("ok"));
+        .block_on(async {
+            assert_eq!(readyz(State(state.clone())).await, Ok("ok"));
+            state.shutdown.send_replace(true);
+            assert_eq!(
+                readyz(State(state)).await,
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            );
+        });
+}
+
+#[tokio::test]
+async fn state_janitor_stops_on_shutdown() {
+    let state = AppState {
+        session_service: Arc::new(SessionService {
+            media_endpoint: "https://relay.example.test/moq".to_string(),
+            media_certificate_hash: None,
+            media_cert_pem: None,
+            token_secret: None,
+            token_ttl_seconds: 3600,
+            max_video_profile: VideoProfilePolicy::default(),
+        }),
+        sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+        events: Arc::new(RoomEventHub::new(1)),
+        rooms: Arc::new(Mutex::new(RoomRegistry::default())),
+        registry_persistence: None,
+        qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+        session_creation_auth: None,
+        admin: None,
+        relay_pressure: None,
+        shutdown: tokio::sync::watch::channel(false).0,
+    };
+    let task = tokio::spawn(run_state_janitor(state.clone()));
+    tokio::task::yield_now().await;
+    state.shutdown.send_replace(true);
+
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("janitor stops promptly")
+        .expect("janitor task completes");
 }
 
 #[test]
@@ -1578,21 +1618,16 @@ async fn registry_persistence_writes_latest_pending_snapshot() {
     latest.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
 
     persistence.enqueue(first);
-    persistence.enqueue(latest);
+    persistence
+        .shutdown_and_flush(latest)
+        .await
+        .expect("flush latest registry snapshot");
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let tracks = RegistryStore::load(&path).snapshot(&room("live_123"));
-            if tracks.as_ref().is_some_and(|tracks| {
-                tracks.len() == 1 && tracks[0].namespace.publisher_id == "publisher-2"
-            }) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("latest registry snapshot is persisted");
+    let tracks = RegistryStore::load(&path)
+        .snapshot(&room("live_123"))
+        .expect("latest registry snapshot is persisted");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
 
     fs::remove_file(path).expect("remove snapshot fixture");
 }

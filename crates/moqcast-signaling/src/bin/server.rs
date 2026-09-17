@@ -51,7 +51,7 @@ use admin_api::{admin_overview, AdminConfig};
 use auth::SessionCreationAuth;
 use config::{init_logging, Args};
 use event_hub::RoomEventHub;
-use lifecycle::run_state_janitor;
+use lifecycle::{run_state_janitor, shutdown_signal};
 use observability::{healthz, metrics, readyz};
 use qoe_controller::QoeController;
 use relay_pressure::poll_relay_pressure;
@@ -64,7 +64,10 @@ use ws_connection::ws_handler;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    init_logging("signaling", "moqcast_signaling=info,tower_http=info")?;
+    init_logging(
+        "signaling",
+        "moqcast_signaling=info,moqcast_signaling_server=info,tower_http=info",
+    )?;
     let args = Args::parse();
     let media_certificate_hash =
         load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)
@@ -104,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(RelayPressureConfig { url, client })
         })
         .transpose()?;
+    let (shutdown, _) = tokio::sync::watch::channel(false);
     let state = AppState {
         session_service: Arc::new(SessionService {
             media_endpoint: args.media_endpoint,
@@ -129,11 +133,8 @@ async fn main() -> anyhow::Result<()> {
             .map(|secret| SessionCreationAuth { secret }),
         admin,
         relay_pressure,
+        shutdown: shutdown.clone(),
     };
-    if state.relay_pressure.is_some() {
-        tokio::spawn(poll_relay_pressure(state.clone()));
-    }
-    tokio::spawn(run_state_janitor(state.clone()));
     let web_origin = args.web_origin.parse::<HeaderValue>()?;
     let admin_origin = args.admin_origin.parse::<HeaderValue>()?;
     let cors = CorsLayer::new()
@@ -151,10 +152,36 @@ async fn main() -> anyhow::Result<()> {
         .merge(admin_routes)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
-        .with_state(state);
+        .with_state(state.clone());
     let listener = TcpListener::bind(args.addr).await?;
+    let relay_pressure_task = state
+        .relay_pressure
+        .as_ref()
+        .map(|_| tokio::spawn(poll_relay_pressure(state.clone())));
+    let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
     info!("MoqCast signaling server listening on http://{}", args.addr);
-    axum::serve(listener, app).await?;
+    let server_result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(shutdown.clone()))
+        .await;
+    shutdown.send_replace(true);
+    if let Some(task) = relay_pressure_task {
+        if let Err(error) = task.await {
+            tracing::warn!(%error, "relay pressure task failed during shutdown");
+        }
+    }
+    if let Err(error) = janitor_task.await {
+        tracing::warn!(%error, "state janitor task failed during shutdown");
+    }
+    if let Some(persistence) = state.registry_persistence.as_ref() {
+        let snapshot = state
+            .rooms
+            .lock()
+            .map_err(|_| anyhow::anyhow!("room registry lock poisoned during shutdown"))?
+            .clone();
+        persistence.shutdown_and_flush(snapshot).await?;
+    }
+    server_result?;
+    info!("MoqCast signaling server stopped");
     Ok(())
 }
 

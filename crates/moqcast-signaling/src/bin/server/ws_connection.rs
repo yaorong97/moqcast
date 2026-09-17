@@ -71,6 +71,11 @@ pub(super) async fn ws_handler(
 async fn handle_socket(mut socket: WebSocket, state: AppState, connection: ConnectionInfo) {
     let events = Arc::clone(&state.events);
     let mut receiver = events.subscribe(&connection.room);
+    let mut shutdown = state.shutdown.subscribe();
+    if *shutdown.borrow() {
+        finalize_socket(&state, &connection);
+        return;
+    }
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
     let snapshot = room_snapshot_for(&state.rooms, &connection.room);
     if socket
@@ -86,6 +91,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
 
     loop {
         tokio::select! {
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             _ = ownership_check.tick() => {
                 if !connection_is_current(&state, &connection) {
                     break;
