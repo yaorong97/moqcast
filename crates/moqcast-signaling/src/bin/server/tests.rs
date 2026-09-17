@@ -10,8 +10,9 @@ use super::{
     observability::{metrics, readyz},
     qoe_controller::{QoeController, QoePressure, QOE_SAMPLE_TTL},
     relay_stats_client::{
-        relay_track_pressure, relay_transport_state, room_for_relay_namespace, RelayStatsSnapshot,
-        RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot,
+        relay_track_pressure, relay_transport_state, room_for_relay_namespace,
+        RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelaySubscriberStatsSnapshot,
+        RelayTrackPressureSample, RelayTrackStatsSnapshot,
     },
     room_registry::{RegistryPersistence, RegistrySnapshot, RegistryStore, RoomKey, RoomRegistry},
     session_api::{validate_session_request, MAX_VIDEO_WIDTH},
@@ -225,6 +226,24 @@ fn relay_track() -> RelayTrackStatsSnapshot {
         subscriber_queue_dropped_delta: 0,
         subscriber_queue_dropped_non_delta: 0,
     }
+}
+
+fn relay_pressure_after_zero_baseline(relay: &RelayStatsSnapshot) -> RelayPressureSnapshot {
+    let baseline = RelayStatsSnapshot {
+        track_stats: relay
+            .track_stats
+            .iter()
+            .map(|track| RelayTrackStatsSnapshot {
+                namespace: track.namespace.clone(),
+                track: track.track.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut window = RelayStatsWindow::default();
+    window.observe(&baseline);
+    window.observe(relay)
 }
 
 #[test]
@@ -451,6 +470,7 @@ fn relay_namespace_maps_to_room_and_publisher() {
 #[test]
 fn relay_track_pressure_uses_queue_and_slow_viewer_thresholds() {
     let track = relay_track();
+    let sample = RelayTrackPressureSample::default();
     let normal_subscriber = RelaySubscriberStatsSnapshot {
         namespace: track.namespace.clone(),
         track: track.track.clone(),
@@ -460,7 +480,7 @@ fn relay_track_pressure_uses_queue_and_slow_viewer_thresholds() {
         ..Default::default()
     };
     assert_eq!(
-        relay_track_pressure(&track, &[&normal_subscriber]),
+        relay_track_pressure(&sample, &[&normal_subscriber]),
         QoePressure::Normal
     );
 
@@ -469,7 +489,7 @@ fn relay_track_pressure_uses_queue_and_slow_viewer_thresholds() {
         ..normal_subscriber.clone()
     };
     assert_eq!(
-        relay_track_pressure(&track, &[&congested_subscriber]),
+        relay_track_pressure(&sample, &[&congested_subscriber]),
         QoePressure::Congested
     );
 
@@ -478,46 +498,162 @@ fn relay_track_pressure_uses_queue_and_slow_viewer_thresholds() {
         ..normal_subscriber
     };
     assert_eq!(
-        relay_track_pressure(&track, &[&severe_subscriber]),
+        relay_track_pressure(&sample, &[&severe_subscriber]),
         QoePressure::Severe
     );
 }
 
 #[test]
 fn relay_datagram_failures_count_as_transport_pressure() {
-    let track = RelayTrackStatsSnapshot {
+    let sample = RelayTrackPressureSample {
         fanout_datagram_objects: 80,
         fanout_datagram_send_failures: 30,
-        ..relay_track()
+        ..Default::default()
     };
 
-    assert_eq!(relay_track_pressure(&track, &[]), QoePressure::Severe);
+    assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Severe);
 }
 
 #[test]
 fn relay_transport_ratios_require_enough_samples() {
-    let track = RelayTrackStatsSnapshot {
+    let sample = RelayTrackPressureSample {
         fanout_datagram_send_failures: 4,
-        ..relay_track()
+        ..Default::default()
     };
 
     assert_eq!(
-        relay_transport_state(&track, &[]),
+        relay_transport_state(&sample, &[]),
         moqcast_core::MediaCongestionState::Normal
     );
-    assert_eq!(relay_track_pressure(&track, &[]), QoePressure::Normal);
+    assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Normal);
 }
 
 #[test]
 fn relay_stream_fallback_counts_as_transport_pressure() {
-    let track = RelayTrackStatsSnapshot {
+    let sample = RelayTrackPressureSample {
         ingested_datagram_objects: 80,
         fanout_datagram_objects: 40,
         fanout_stream_objects: 40,
-        ..relay_track()
+        ..Default::default()
     };
 
-    assert_eq!(relay_track_pressure(&track, &[]), QoePressure::Congested);
+    assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Congested);
+}
+
+#[test]
+fn relay_stats_window_uses_deltas_and_handles_counter_resets() {
+    let mut window = RelayStatsWindow::default();
+    let mut snapshot = RelayStatsSnapshot {
+        track_stats: vec![RelayTrackStatsSnapshot {
+            slow_subscribers: 20,
+            ingested_datagram_objects: 100,
+            fanout_datagram_objects: 80,
+            fanout_datagram_send_failures: 20,
+            fanout_stream_objects: 10,
+            ..relay_track()
+        }],
+        ..Default::default()
+    };
+
+    let baseline = window.observe(&snapshot);
+    assert_eq!(
+        baseline.track(
+            &snapshot.track_stats[0].namespace,
+            &snapshot.track_stats[0].track
+        ),
+        RelayTrackPressureSample::default()
+    );
+
+    let namespace = snapshot.track_stats[0].namespace.clone();
+    let track_name = snapshot.track_stats[0].track.clone();
+    snapshot.track_stats[0].slow_subscribers += 2;
+    snapshot.track_stats[0].ingested_datagram_objects += 40;
+    snapshot.track_stats[0].fanout_datagram_objects += 30;
+    snapshot.track_stats[0].fanout_datagram_send_failures += 10;
+    snapshot.track_stats[0].fanout_stream_objects += 5;
+    let delta = window.observe(&snapshot).track(&namespace, &track_name);
+    assert_eq!(delta.slow_subscribers, 2);
+    assert_eq!(delta.ingested_datagram_objects, 40);
+    assert_eq!(delta.fanout_datagram_objects, 30);
+    assert_eq!(delta.fanout_datagram_send_failures, 10);
+    assert_eq!(delta.fanout_stream_objects, 5);
+
+    snapshot.track_stats[0].slow_subscribers = 1;
+    snapshot.track_stats[0].ingested_datagram_objects = 5;
+    snapshot.track_stats[0].fanout_datagram_objects = 4;
+    snapshot.track_stats[0].fanout_datagram_send_failures = 1;
+    snapshot.track_stats[0].fanout_stream_objects = 2;
+    let reset = window.observe(&snapshot).track(&namespace, &track_name);
+    assert_eq!(reset.slow_subscribers, 1);
+    assert_eq!(reset.ingested_datagram_objects, 5);
+    assert_eq!(reset.fanout_datagram_objects, 4);
+    assert_eq!(reset.fanout_datagram_send_failures, 1);
+    assert_eq!(reset.fanout_stream_objects, 2);
+
+    snapshot.track_stats.clear();
+    window.observe(&snapshot);
+    snapshot.track_stats.push(RelayTrackStatsSnapshot {
+        slow_subscribers: 50,
+        ingested_datagram_objects: 50,
+        fanout_datagram_objects: 50,
+        fanout_datagram_send_failures: 50,
+        fanout_stream_objects: 50,
+        ..relay_track()
+    });
+    assert_eq!(
+        window.observe(&snapshot).track(&namespace, &track_name),
+        RelayTrackPressureSample::default()
+    );
+}
+
+#[test]
+fn relay_pressure_requires_two_consecutive_bad_windows() {
+    for pressure in [QoePressure::Congested, QoePressure::Severe] {
+        let mut controller = QoeController::default();
+        assert!(controller
+            .observe_relay_pressure(
+                room("live_123"),
+                "publisher-1".to_string(),
+                "camera/main/video".to_string(),
+                pressure,
+            )
+            .is_none());
+        let suggestion = controller
+            .observe_relay_pressure(
+                room("live_123"),
+                "publisher-1".to_string(),
+                "camera/main/video".to_string(),
+                pressure,
+            )
+            .expect("second consecutive Relay pressure window triggers");
+        assert_eq!(
+            suggestion.target_state,
+            match pressure {
+                QoePressure::Severe => "severe",
+                QoePressure::Congested => "congested",
+                QoePressure::Normal => unreachable!(),
+            }
+        );
+    }
+}
+
+#[test]
+fn healthy_relay_window_resets_consecutive_pressure() {
+    let mut controller = QoeController::default();
+    for pressure in [
+        QoePressure::Congested,
+        QoePressure::Normal,
+        QoePressure::Congested,
+    ] {
+        assert!(controller
+            .observe_relay_pressure(
+                room("live_123"),
+                "publisher-1".to_string(),
+                "camera/main/video".to_string(),
+                pressure,
+            )
+            .is_none());
+    }
 }
 
 #[test]
@@ -1424,7 +1560,8 @@ fn admin_overview_joins_catalog_with_relay_viewers() {
         ],
     };
 
-    let overview = build_admin_overview(&rooms, Some(&relay));
+    let pressure = relay_pressure_after_zero_baseline(&relay);
+    let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
     let stream = &overview.rooms[0].streams[0];
     assert!(overview.relay_available);
     assert_eq!(overview.active_subscribers, 2);
@@ -1504,7 +1641,8 @@ fn admin_overview_counts_transport_states() {
         subscriber_stats: Vec::new(),
     };
 
-    let overview = build_admin_overview(&rooms, Some(&relay));
+    let pressure = relay_pressure_after_zero_baseline(&relay);
+    let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
     assert_eq!(overview.transport_normal, 1);
     assert_eq!(overview.transport_guarded, 1);
     assert_eq!(overview.transport_congested, 0);
@@ -1527,10 +1665,34 @@ fn admin_overview_uses_live_subscriber_queue_pressure() {
         ..Default::default()
     };
 
-    let overview = build_admin_overview(&rooms, Some(&relay));
+    let pressure = relay_pressure_after_zero_baseline(&relay);
+    let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
     let stream = &overview.rooms[0].streams[0];
     assert_eq!(stream.transport_state, "severe");
     assert_eq!(overview.transport_severe, 1);
+}
+
+#[test]
+fn admin_overview_does_not_treat_baseline_counters_as_current_pressure() {
+    let mut rooms = RoomRegistry::default();
+    rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+    let relay = RelayStatsSnapshot {
+        schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+        track_stats: vec![RelayTrackStatsSnapshot {
+            slow_subscribers: 100,
+            ingested_datagram_objects: 1_000,
+            fanout_datagram_objects: 100,
+            fanout_datagram_send_failures: 900,
+            fanout_stream_objects: 900,
+            ..relay_track()
+        }],
+        ..Default::default()
+    };
+    let pressure = RelayStatsWindow::default().observe(&relay);
+
+    let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+    assert_eq!(overview.rooms[0].streams[0].transport_state, "normal");
+    assert_eq!(overview.transport_normal, 1);
 }
 
 fn registry_store_path(test_name: &str) -> PathBuf {

@@ -1,7 +1,8 @@
 use super::{
     event_dispatch::{adaptation_json, congestion_state},
-    qoe_controller::QoePressure,
-    relay_stats_client::{relay_track_pressure, room_for_relay_namespace, RelayStatsSnapshot},
+    relay_stats_client::{
+        relay_track_pressure, room_for_relay_namespace, RelayStatsSnapshot, RelayStatsWindow,
+    },
     state::AppState,
     ws_events::{AdaptationRequest, SignalingEnvelope},
 };
@@ -17,6 +18,7 @@ pub(super) async fn poll_relay_pressure(state: AppState) {
     if *shutdown.borrow() {
         return;
     }
+    let mut stats_window = RelayStatsWindow::default();
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -45,6 +47,7 @@ pub(super) async fn poll_relay_pressure(state: AppState) {
                     continue;
                 }
             };
+        let pressure_snapshot = stats_window.observe(&relay);
         let room_registry = match state.rooms.lock() {
             Ok(registry) => registry.clone(),
             Err(_) => {
@@ -79,10 +82,8 @@ pub(super) async fn poll_relay_pressure(state: AppState) {
                             && (subscriber.track == track.track || subscriber.track == "*")
                     })
                     .collect::<Vec<_>>();
-                let pressure = relay_track_pressure(track, &subscribers);
-                if pressure == QoePressure::Normal {
-                    continue;
-                }
+                let sample = pressure_snapshot.track(&track.namespace, &track.track);
+                let pressure = relay_track_pressure(&sample, &subscribers);
                 if let Some(suggestion) = controller.observe_relay_pressure(
                     room.clone(),
                     publisher_id.clone(),

@@ -55,7 +55,7 @@ use lifecycle::{run_state_janitor, shutdown_signal};
 use observability::{healthz, metrics, readyz};
 use qoe_controller::QoeController;
 use relay_pressure::poll_relay_pressure;
-use relay_stats_client::RelayPressureConfig;
+use relay_stats_client::{RelayPressureConfig, RelayStatsWindow};
 use room_registry::{RegistryPersistence, RegistryStore, RoomRegistry};
 use session_api::{create_session, delete_session, load_media_certificate_hash};
 use session_registry::SessionRegistry;
@@ -94,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
                 secret,
                 relay_stats_url: args.relay_stats_url,
                 client,
+                pressure_window: Arc::new(Mutex::new(RelayStatsWindow::default())),
             })
         })
         .transpose()?;

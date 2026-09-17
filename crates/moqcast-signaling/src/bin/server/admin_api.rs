@@ -1,6 +1,8 @@
 use super::{
     auth::bearer_token,
-    relay_stats_client::{relay_transport_state, RelayStatsSnapshot},
+    relay_stats_client::{
+        relay_transport_state, RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow,
+    },
     room_registry::RoomRegistry,
     state::AppState,
     ws_events::TrackCatalogEntry,
@@ -11,6 +13,7 @@ use axum::{
     Json,
 };
 use serde::Serialize;
+use std::sync::{Arc, Mutex};
 use tracing::warn;
 
 #[derive(Clone)]
@@ -18,6 +21,7 @@ pub(super) struct AdminConfig {
     pub(super) secret: String,
     pub(super) relay_stats_url: String,
     pub(super) client: reqwest::Client,
+    pub(super) pressure_window: Arc<Mutex<RelayStatsWindow>>,
 }
 
 #[derive(Serialize)]
@@ -76,27 +80,43 @@ pub(super) async fn admin_overview(
     if bearer_token(&headers) != Some(admin.secret.as_str()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let relay = match admin.client.get(&admin.relay_stats_url).send().await {
-        Ok(response) if response.status().is_success() => response.json().await.ok(),
-        Ok(response) => {
-            warn!(status = %response.status(), "relay stats request failed");
-            None
-        }
-        Err(error) => {
-            warn!(%error, "relay stats request unavailable");
-            None
-        }
+    let relay: Option<RelayStatsSnapshot> =
+        match admin.client.get(&admin.relay_stats_url).send().await {
+            Ok(response) if response.status().is_success() => response.json().await.ok(),
+            Ok(response) => {
+                warn!(status = %response.status(), "relay stats request failed");
+                None
+            }
+            Err(error) => {
+                warn!(%error, "relay stats request unavailable");
+                None
+            }
+        };
+    let pressure = match relay.as_ref() {
+        Some(snapshot) => Some(
+            admin
+                .pressure_window
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .observe(snapshot),
+        ),
+        None => None,
     };
     let rooms = state
         .rooms
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(build_admin_overview(&rooms, relay.as_ref())))
+    Ok(Json(build_admin_overview(
+        &rooms,
+        relay.as_ref(),
+        pressure.as_ref(),
+    )))
 }
 
 pub(super) fn build_admin_overview(
     rooms: &RoomRegistry,
     relay: Option<&RelayStatsSnapshot>,
+    pressure: Option<&RelayPressureSnapshot>,
 ) -> AdminOverview {
     let mut room_entries = rooms
         .rooms
@@ -105,7 +125,7 @@ pub(super) fn build_admin_overview(
             let mut streams = state
                 .tracks
                 .values()
-                .map(|track| admin_stream_overview(track, relay))
+                .map(|track| admin_stream_overview(track, relay, pressure))
                 .collect::<Vec<_>>();
             streams.sort_by(|left, right| {
                 (&left.publisher_id, &left.track).cmp(&(&right.publisher_id, &right.track))
@@ -183,6 +203,7 @@ pub(super) fn build_admin_overview(
 fn admin_stream_overview(
     track: &TrackCatalogEntry,
     relay: Option<&RelayStatsSnapshot>,
+    pressure: Option<&RelayPressureSnapshot>,
 ) -> AdminStreamOverview {
     let namespace = format!(
         "tenant/{}/room/{}/publisher/{}",
@@ -207,7 +228,13 @@ fn admin_stream_overview(
             .find(|candidate| candidate.track == track.track && candidate.namespace == namespace)
     });
     let transport_state = relay_track.map_or("normal", |stats| {
-        relay_transport_state(stats, &subscribers).as_str()
+        relay_transport_state(
+            &pressure
+                .map(|pressure| pressure.track(&stats.namespace, &stats.track))
+                .unwrap_or_default(),
+            &subscribers,
+        )
+        .as_str()
     });
     AdminStreamOverview {
         publisher_id: track.namespace.publisher_id.clone(),

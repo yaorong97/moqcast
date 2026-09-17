@@ -219,16 +219,37 @@ impl QoeController {
             track: track.clone(),
         };
         let window = self.tracks.entry(track_key).or_default();
+        let sample_key = format!("relay:{track}");
+        let previous = window
+            .samples
+            .get(&sample_key)
+            .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
+        let consecutive_bad_reports = if pressure >= QoePressure::Congested {
+            previous
+                .filter(|sample| sample.pressure >= QoePressure::Congested)
+                .map_or(1, |sample| sample.consecutive_bad_reports.saturating_add(1))
+        } else {
+            0
+        };
+        let consecutive_severe_reports = if pressure == QoePressure::Severe {
+            previous
+                .filter(|sample| sample.pressure == QoePressure::Severe)
+                .map_or(1, |sample| {
+                    sample.consecutive_severe_reports.saturating_add(1)
+                })
+        } else {
+            0
+        };
         window.samples.insert(
-            format!("relay:{track}"),
+            sample_key,
             QoeSample {
                 reported_at: now,
                 pressure,
                 source: "relay_pressure",
                 reason: relay_pressure_reason(pressure),
                 score: relay_pressure_score(pressure),
-                consecutive_bad_reports: 0,
-                consecutive_severe_reports: 0,
+                consecutive_bad_reports,
+                consecutive_severe_reports,
             },
         );
         window
@@ -272,14 +293,15 @@ impl QoeController {
                 reason: relay_pressure_reason(QoePressure::Congested),
                 score: relay_pressure_score(QoePressure::Congested),
             });
-        let (target_state, source, reason) =
-            if should_trigger_severe(window, sample_count, severe_sample_count) {
-                ("severe", dominant_signal.source, dominant_signal.reason)
-            } else if bad_sample_count >= bad_threshold {
-                ("congested", dominant_signal.source, dominant_signal.reason)
-            } else {
-                return None;
-            };
+        let (target_state, source, reason) = if consecutive_severe_reports >= 2
+            || should_trigger_severe(window, sample_count, severe_sample_count)
+        {
+            ("severe", dominant_signal.source, dominant_signal.reason)
+        } else if consecutive_bad_reports >= 2 || bad_sample_count >= bad_threshold {
+            ("congested", dominant_signal.source, dominant_signal.reason)
+        } else {
+            return None;
+        };
 
         window.last_adaptation_at = Some(now);
         Some(QoeSuggestion {
