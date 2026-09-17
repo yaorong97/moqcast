@@ -138,22 +138,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let web_origin = args.web_origin.parse::<HeaderValue>()?;
     let admin_origin = args.admin_origin.parse::<HeaderValue>()?;
-    let cors = CorsLayer::new()
-        .allow_origin([web_origin, admin_origin])
-        .allow_methods([Method::DELETE, Method::GET, Method::POST])
-        .allow_headers(tower_http::cors::Any);
-    let admin_routes = Router::new().route("/v1/admin/overview", get(admin_overview));
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics))
-        .route("/v1/session", post(create_session))
-        .route("/v1/session/:session_id", delete(delete_session))
-        .route("/v1/ws", get(ws_handler))
-        .merge(admin_routes)
-        .layer(TraceLayer::new_for_http())
-        .layer(cors)
-        .with_state(state.clone());
+    let app = build_router(state.clone(), web_origin, admin_origin);
     let listener = TcpListener::bind(args.addr).await?;
     let relay_pressure_task = state
         .relay_pressure
@@ -184,6 +169,26 @@ async fn main() -> anyhow::Result<()> {
     server_result?;
     info!("MoqCast signaling server stopped");
     Ok(())
+}
+
+fn build_router(state: AppState, web_origin: HeaderValue, admin_origin: HeaderValue) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin([web_origin, admin_origin])
+        .allow_methods([Method::DELETE, Method::GET, Method::POST])
+        .allow_headers(tower_http::cors::Any);
+    let admin_routes = Router::new().route("/v1/admin/overview", get(admin_overview));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/v1/session", post(create_session))
+        .route("/v1/session/:session_id", delete(delete_session))
+        .route("/v1/ws", get(ws_handler))
+        .merge(admin_routes)
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+        .with_state(state)
 }
 
 #[cfg(test)]

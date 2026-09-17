@@ -2,6 +2,7 @@ use super::{
     auth::bearer_token,
     relay_stats_client::{
         relay_transport_state, RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow,
+        RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot,
     },
     room_registry::RoomRegistry,
     state::AppState,
@@ -13,7 +14,10 @@ use axum::{
     Json,
 };
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tracing::warn;
 
 #[derive(Clone)]
@@ -118,6 +122,7 @@ pub(super) fn build_admin_overview(
     relay: Option<&RelayStatsSnapshot>,
     pressure: Option<&RelayPressureSnapshot>,
 ) -> AdminOverview {
+    let relay_index = RelayStatsIndex::new(relay);
     let mut room_entries = rooms
         .rooms
         .iter()
@@ -125,7 +130,7 @@ pub(super) fn build_admin_overview(
             let mut streams = state
                 .tracks
                 .values()
-                .map(|track| admin_stream_overview(track, relay, pressure))
+                .map(|track| admin_stream_overview(track, &relay_index, pressure))
                 .collect::<Vec<_>>();
             streams.sort_by(|left, right| {
                 (&left.publisher_id, &left.track).cmp(&(&right.publisher_id, &right.track))
@@ -200,33 +205,65 @@ pub(super) fn build_admin_overview(
     }
 }
 
+#[derive(Default)]
+struct RelayStatsIndex<'a> {
+    tracks: HashMap<(&'a str, &'a str), &'a RelayTrackStatsSnapshot>,
+    subscribers: HashMap<(&'a str, &'a str), Vec<&'a RelaySubscriberStatsSnapshot>>,
+}
+
+impl<'a> RelayStatsIndex<'a> {
+    fn new(relay: Option<&'a RelayStatsSnapshot>) -> Self {
+        let Some(relay) = relay else {
+            return Self::default();
+        };
+        let mut tracks = HashMap::new();
+        for track in &relay.track_stats {
+            tracks
+                .entry((track.namespace.as_str(), track.track.as_str()))
+                .or_insert(track);
+        }
+        let mut subscribers = HashMap::new();
+        for subscriber in &relay.subscriber_stats {
+            subscribers
+                .entry((subscriber.namespace.as_str(), subscriber.track.as_str()))
+                .or_insert_with(Vec::new)
+                .push(subscriber);
+        }
+        Self {
+            tracks,
+            subscribers,
+        }
+    }
+
+    fn track(&self, namespace: &str, track: &str) -> Option<&'a RelayTrackStatsSnapshot> {
+        self.tracks.get(&(namespace, track)).copied()
+    }
+
+    fn subscribers(&self, namespace: &str, track: &str) -> Vec<&'a RelaySubscriberStatsSnapshot> {
+        let exact = self.subscribers.get(&(namespace, track));
+        if track == "*" {
+            return exact.into_iter().flatten().copied().collect();
+        }
+        exact
+            .into_iter()
+            .chain(self.subscribers.get(&(namespace, "*")))
+            .flatten()
+            .copied()
+            .collect()
+    }
+}
+
 fn admin_stream_overview(
     track: &TrackCatalogEntry,
-    relay: Option<&RelayStatsSnapshot>,
+    relay: &RelayStatsIndex<'_>,
     pressure: Option<&RelayPressureSnapshot>,
 ) -> AdminStreamOverview {
     let namespace = format!(
         "tenant/{}/room/{}/publisher/{}",
         track.namespace.tenant_id, track.namespace.room_id, track.namespace.publisher_id
     );
-    let subscribers = relay
-        .map(|relay| {
-            relay
-                .subscriber_stats
-                .iter()
-                .filter(|subscriber| {
-                    subscriber.namespace == namespace
-                        && (subscriber.track == track.track || subscriber.track == "*")
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let relay_track = relay.and_then(|relay| {
-        relay
-            .track_stats
-            .iter()
-            .find(|candidate| candidate.track == track.track && candidate.namespace == namespace)
-    });
+    let subscribers = relay.subscribers(&namespace, &track.track);
+    let relay_track = relay.track(&namespace, &track.track);
     let transport_state = relay_track.map_or("normal", |stats| {
         relay_transport_state(
             &pressure

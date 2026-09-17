@@ -23,6 +23,11 @@ tracing-subscriber.workspace = true
 time.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
 [[bin]]
 name = "moqcast-signaling-server"
 path = "src/bin/server.rs"
