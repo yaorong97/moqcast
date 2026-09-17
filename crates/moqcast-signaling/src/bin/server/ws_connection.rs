@@ -1,8 +1,8 @@
 use super::{
     auth::authorized_session,
     event_dispatch::{
-        adaptation_json, adaptation_request_for, observe_room_event, publisher_telemetry_for_event,
-        server_event_json, subscriber_qoe_for_event, target_publisher_for_event,
+        adaptation_json, dispatch_client_event, parse_client_event, server_event_json,
+        EventForwarding,
     },
     lifecycle::finalize_socket,
     room_registry::{persist_room_registry, RoomKey, RoomRegistry},
@@ -48,18 +48,21 @@ pub(super) async fn ws_handler(
         .claim_connection(&authorized_record.session_id, connection_id)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let connection = ConnectionInfo {
-        connection_id: Some(connection_id),
+        connection_id,
         room: session_record.room.clone(),
-        role: Some(role_name(session_record.role).to_string()),
-        publisher_id: Some(session_record.publisher_id.clone()),
-        session_id: Some(session_record.session_id.to_string()),
+        role: session_record.role,
+        publisher_id: session_record.publisher_id.clone(),
+        session_id: session_record.session_id,
     };
     info!(
         tenant_id = %connection.room.tenant_id,
         room_id = %connection.room.room_id,
-        role = connection.role.as_deref().unwrap_or("unknown"),
-        publisher_id = connection.publisher_id.as_deref().unwrap_or("unknown"),
-        session_id = connection.session_id.as_deref().unwrap_or("unknown"),
+        role = match connection.role {
+            SessionRole::Publisher => "publisher",
+            SessionRole::Subscriber => "subscriber",
+        },
+        publisher_id = %connection.publisher_id,
+        session_id = %connection.session_id,
         "signaling websocket upgrade"
     );
     Ok(ws.on_upgrade(|socket| handle_socket(socket, state, connection)))
@@ -95,39 +98,37 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         info!(%text, "received signaling ws message");
-                        let adaptation = adaptation_request_for(
-                            &text,
+                        let Some(event) = parse_client_event(&text) else {
+                            continue;
+                        };
+                        let outcome = dispatch_client_event(
+                            &event,
                             &connection,
                             &state.rooms,
                             &state.qoe_controller,
                         );
-                        if let Some(report) =
-                            subscriber_qoe_for_event(&text, &connection, &state.rooms)
-                        {
-                            log_subscriber_qoe(&report);
+                        if let Some(report) = outcome.subscriber_qoe.as_ref() {
+                            log_subscriber_qoe(report);
                         }
-                        if let Some(telemetry) =
-                            publisher_telemetry_for_event(&text, &connection, &state.rooms)
-                        {
-                            log_publisher_telemetry(&telemetry);
+                        if let Some(telemetry) = outcome.publisher_telemetry.as_ref() {
+                            log_publisher_telemetry(telemetry);
                         }
-                        if observe_room_event(&text, &connection, &state.rooms) {
+                        if outcome.registry_changed {
                             persist_room_registry(&state);
+                        }
+                        let target = match outcome.forwarding {
+                            EventForwarding::None => None,
+                            EventForwarding::Room => Some(None),
+                            EventForwarding::Publisher(publisher_id) => Some(Some(publisher_id)),
+                        };
+                        if let Some(target_publisher_id) = target {
                             let _ = events.send(SignalingEnvelope {
                                 room: connection.room.clone(),
-                                target_publisher_id: None,
-                                text,
-                            });
-                        } else if let Some(target_publisher_id) =
-                            target_publisher_for_event(&text, &connection, &state.rooms)
-                        {
-                            let _ = events.send(SignalingEnvelope {
-                                room: connection.room.clone(),
-                                target_publisher_id: Some(target_publisher_id),
+                                target_publisher_id,
                                 text,
                             });
                         }
-                        if let Some(adaptation) = adaptation {
+                        if let Some(adaptation) = outcome.adaptation {
                             let _ = events.send(SignalingEnvelope {
                                 room: connection.room.clone(),
                                 target_publisher_id: Some(adaptation.publisher_id.clone()),
@@ -182,13 +183,6 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
     finalize_socket(&state, &connection);
 }
 
-fn role_name(role: SessionRole) -> &'static str {
-    match role {
-        SessionRole::Publisher => "publisher",
-        SessionRole::Subscriber => "subscriber",
-    }
-}
-
 fn room_snapshot_for(rooms: &Mutex<RoomRegistry>, room: &RoomKey) -> String {
     let tracks = rooms
         .lock()
@@ -199,20 +193,10 @@ fn room_snapshot_for(rooms: &Mutex<RoomRegistry>, room: &RoomKey) -> String {
 }
 
 fn connection_is_current(state: &AppState, connection: &ConnectionInfo) -> bool {
-    let Some(session_id) = connection
-        .session_id
-        .as_deref()
-        .and_then(|session_id| Uuid::parse_str(session_id).ok())
-    else {
-        return false;
-    };
-    let Some(connection_id) = connection.connection_id else {
-        return false;
-    };
     state
         .sessions
         .lock()
         .ok()
-        .and_then(|sessions| sessions.get(&session_id))
-        .is_some_and(|record| record.active_connection_id == Some(connection_id))
+        .and_then(|sessions| sessions.get(&connection.session_id))
+        .is_some_and(|record| record.active_connection_id == Some(connection.connection_id))
 }

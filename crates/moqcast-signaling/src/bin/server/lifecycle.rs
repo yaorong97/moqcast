@@ -10,7 +10,6 @@ use super::{
 };
 use moqcast_core::SessionRole;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 const STATE_JANITOR_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -83,16 +82,9 @@ fn remove_session_by_connection(
     state: &AppState,
     connection: &ConnectionInfo,
 ) -> Option<SessionRecord> {
-    let session_id = connection
-        .session_id
-        .as_deref()
-        .and_then(|session_id| Uuid::parse_str(session_id).ok())?;
-    let connection_id = connection.connection_id?;
-    state
-        .sessions
-        .lock()
-        .ok()
-        .and_then(|mut sessions| sessions.remove_if_connection(&session_id, connection_id))
+    state.sessions.lock().ok().and_then(|mut sessions| {
+        sessions.remove_if_connection(&connection.session_id, connection.connection_id)
+    })
 }
 
 pub(super) fn finalize_session_record(state: &AppState, record: &SessionRecord) {

@@ -1,4 +1,5 @@
 use super::room_registry::RoomKey;
+use moqcast_core::SessionRole;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -23,9 +24,9 @@ pub(super) struct WsQuery {
 
 #[derive(Clone, Debug)]
 pub(super) struct ConnectionInfo {
-    pub(super) connection_id: Option<Uuid>,
+    pub(super) connection_id: Uuid,
     pub(super) room: RoomKey,
-    pub(super) role: Option<String>,
-    pub(super) publisher_id: Option<String>,
-    pub(super) session_id: Option<String>,
+    pub(super) role: SessionRole,
+    pub(super) publisher_id: String,
+    pub(super) session_id: Uuid,
 }
