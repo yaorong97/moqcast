@@ -9,7 +9,7 @@ use super::{
     observability::{metrics, readyz},
     qoe_controller::{QoeController, QoePressure, QOE_SAMPLE_TTL},
     relay_stats_client::{
-        relay_track_pressure, room_for_relay_namespace, RelayStatsSnapshot,
+        relay_track_pressure, relay_transport_state, room_for_relay_namespace, RelayStatsSnapshot,
         RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot,
     },
     room_registry::{RegistryPersistence, RegistrySnapshot, RegistryStore, RoomKey, RoomRegistry},
@@ -491,6 +491,20 @@ fn relay_datagram_failures_count_as_transport_pressure() {
     };
 
     assert_eq!(relay_track_pressure(&track, &[]), QoePressure::Severe);
+}
+
+#[test]
+fn relay_transport_ratios_require_enough_samples() {
+    let track = RelayTrackStatsSnapshot {
+        fanout_datagram_send_failures: 4,
+        ..relay_track()
+    };
+
+    assert_eq!(
+        relay_transport_state(&track, &[]),
+        moqcast_core::MediaCongestionState::Normal
+    );
+    assert_eq!(relay_track_pressure(&track, &[]), QoePressure::Normal);
 }
 
 #[test]
@@ -1451,9 +1465,31 @@ fn admin_overview_counts_transport_states() {
     };
 
     let overview = build_admin_overview(&rooms, Some(&relay));
-    assert_eq!(overview.transport_normal, 0);
+    assert_eq!(overview.transport_normal, 1);
     assert_eq!(overview.transport_guarded, 1);
     assert_eq!(overview.transport_congested, 0);
+    assert_eq!(overview.transport_severe, 0);
+}
+
+#[test]
+fn admin_overview_uses_live_subscriber_queue_pressure() {
+    let mut rooms = RoomRegistry::default();
+    rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+    let relay = RelayStatsSnapshot {
+        schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+        track_stats: vec![relay_track()],
+        subscriber_stats: vec![RelaySubscriberStatsSnapshot {
+            namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+            track: "camera/main/video".to_string(),
+            queued_objects: 48,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let overview = build_admin_overview(&rooms, Some(&relay));
+    let stream = &overview.rooms[0].streams[0];
+    assert_eq!(stream.transport_state, "severe");
     assert_eq!(overview.transport_severe, 1);
 }
 

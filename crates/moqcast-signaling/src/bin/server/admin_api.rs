@@ -1,10 +1,6 @@
 use super::{
     auth::bearer_token,
-    relay_stats_client::{
-        ratio, RelayStatsSnapshot, RelayTrackStatsSnapshot, RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO,
-        RELAY_DATAGRAM_FAILURE_SEVERE_RATIO, RELAY_STREAM_FALLBACK_CONGESTED_RATIO,
-        RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST,
-    },
+    relay_stats_client::{relay_transport_state, RelayStatsSnapshot},
     room_registry::RoomRegistry,
     state::AppState,
     ws_events::TrackCatalogEntry,
@@ -210,7 +206,9 @@ fn admin_stream_overview(
             .iter()
             .find(|candidate| candidate.track == track.track && candidate.namespace == namespace)
     });
-    let transport_state = relay_track.map_or("normal", |stats| relay_transport_state(stats));
+    let transport_state = relay_track.map_or("normal", |stats| {
+        relay_transport_state(stats, &subscribers).as_str()
+    });
     AdminStreamOverview {
         publisher_id: track.namespace.publisher_id.clone(),
         track: track.track.clone(),
@@ -244,28 +242,4 @@ fn admin_stream_overview(
         fanout_stream_objects: relay_track.map_or(0, |stats| stats.fanout_stream_objects),
         transport_state,
     }
-}
-
-fn relay_transport_state(track: &RelayTrackStatsSnapshot) -> &'static str {
-    let datagram_attempts = track.fanout_datagram_objects + track.fanout_datagram_send_failures;
-    let datagram_failure_ratio = ratio(
-        track.fanout_datagram_send_failures,
-        datagram_attempts.max(1),
-    );
-    let fanout_delivery = track.fanout_datagram_objects + track.fanout_stream_objects;
-    let stream_fallback_ratio = ratio(track.fanout_stream_objects, fanout_delivery.max(1));
-    if track.slow_subscribers >= 8 || datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_SEVERE_RATIO
-    {
-        return "severe";
-    }
-    if track.slow_subscribers > 0
-        || datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO
-        || stream_fallback_ratio >= RELAY_STREAM_FALLBACK_CONGESTED_RATIO
-    {
-        return "congested";
-    }
-    if datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST {
-        return "guarded";
-    }
-    "normal"
 }

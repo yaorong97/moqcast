@@ -3,6 +3,7 @@ pub(super) use moqcast_core::protocol::{
     RelayStatsResponse as RelayStatsSnapshot, RelaySubscriberStats as RelaySubscriberStatsSnapshot,
     RelayTrackStats as RelayTrackStatsSnapshot,
 };
+use moqcast_core::MediaCongestionState;
 
 pub(super) const RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO: f64 = 0.10;
 pub(super) const RELAY_DATAGRAM_FAILURE_SEVERE_RATIO: f64 = 0.25;
@@ -36,6 +37,17 @@ pub(super) fn relay_track_pressure(
     track: &RelayTrackStatsSnapshot,
     subscribers: &[&RelaySubscriberStatsSnapshot],
 ) -> QoePressure {
+    match relay_transport_state(track, subscribers) {
+        MediaCongestionState::Normal | MediaCongestionState::Guarded => QoePressure::Normal,
+        MediaCongestionState::Congested => QoePressure::Congested,
+        MediaCongestionState::Severe => QoePressure::Severe,
+    }
+}
+
+pub(super) fn relay_transport_state(
+    track: &RelayTrackStatsSnapshot,
+    subscribers: &[&RelaySubscriberStatsSnapshot],
+) -> MediaCongestionState {
     let queued_objects = subscribers
         .iter()
         .map(|subscriber| subscriber.queued_objects)
@@ -62,7 +74,7 @@ pub(super) fn relay_track_pressure(
         || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
             && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_SEVERE_RATIO)
     {
-        return QoePressure::Severe;
+        return MediaCongestionState::Severe;
     }
     if track.slow_subscribers > 0
         || queued_objects >= 16
@@ -73,9 +85,14 @@ pub(super) fn relay_track_pressure(
         || (track.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
             && stream_fallback_ratio >= RELAY_STREAM_FALLBACK_CONGESTED_RATIO)
     {
-        return QoePressure::Congested;
+        return MediaCongestionState::Congested;
     }
-    QoePressure::Normal
+    if datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
+        || track.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
+    {
+        return MediaCongestionState::Guarded;
+    }
+    MediaCongestionState::Normal
 }
 
 pub(super) fn ratio(numerator: u64, denominator: u64) -> f64 {
