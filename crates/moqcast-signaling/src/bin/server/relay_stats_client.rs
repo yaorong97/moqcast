@@ -1,4 +1,4 @@
-use super::{QoePressure, RoomKey};
+use super::{qoe_controller::QoePressure, room_registry::RoomKey};
 pub(super) use moqcast_core::protocol::{
     RelayStatsResponse as RelayStatsSnapshot, RelaySubscriberStats as RelaySubscriberStatsSnapshot,
     RelayTrackStats as RelayTrackStatsSnapshot,

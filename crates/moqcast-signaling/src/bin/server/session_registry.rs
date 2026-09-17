@@ -1,4 +1,4 @@
-use super::RoomKey;
+use super::room_registry::RoomKey;
 use moqcast_core::{CreateSessionRequest, CreateSessionResponse, SessionRole};
 use std::{collections::HashMap, time::Instant};
 use uuid::Uuid;

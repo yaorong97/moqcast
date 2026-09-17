@@ -1,4 +1,4 @@
-use super::{AppState, TrackCatalogEntry};
+use super::{state::AppState, ws_events::TrackCatalogEntry};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,

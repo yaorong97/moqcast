@@ -1,4 +1,4 @@
-use super::{AppState, SessionRecord};
+use super::{session_registry::SessionRecord, state::AppState};
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use moqcast_core::{verify_media_token, CreateSessionRequest, MediaTokenClaims, SessionRole};
 use uuid::Uuid;

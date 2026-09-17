@@ -1,4 +1,4 @@
-use super::{RoomKey, SubscriberQoeReport};
+use super::{room_registry::RoomKey, ws_events::SubscriberQoeReport};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},

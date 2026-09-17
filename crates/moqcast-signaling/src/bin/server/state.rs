@@ -1,6 +1,11 @@
 use super::{
-    AdminConfig, QoeController, RegistryPersistence, RelayPressureConfig, RoomEventHub,
-    RoomRegistry, SessionCreationAuth, SessionRegistry,
+    admin_api::AdminConfig,
+    auth::SessionCreationAuth,
+    event_hub::RoomEventHub,
+    qoe_controller::QoeController,
+    relay_stats_client::RelayPressureConfig,
+    room_registry::{RegistryPersistence, RoomRegistry},
+    session_registry::SessionRegistry,
 };
 use moqcast_signaling::SessionService;
 use std::sync::{Arc, Mutex};

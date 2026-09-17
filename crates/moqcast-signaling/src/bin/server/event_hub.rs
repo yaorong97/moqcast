@@ -1,4 +1,4 @@
-use super::{RoomKey, SignalingEnvelope};
+use super::{room_registry::RoomKey, ws_events::SignalingEnvelope};
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::broadcast;
 

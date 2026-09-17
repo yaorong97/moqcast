@@ -1,6 +1,10 @@
 use super::{
-    apply_trusted_identity, bearer_token, claims_match_session_record, finalize_session_record,
-    trusted_identity_for_session_creation, verified_session_claims, AppState,
+    auth::{
+        apply_trusted_identity, bearer_token, claims_match_session_record,
+        trusted_identity_for_session_creation, verified_session_claims,
+    },
+    lifecycle::finalize_session_record,
+    state::AppState,
 };
 use axum::{
     extract::{Path, State},

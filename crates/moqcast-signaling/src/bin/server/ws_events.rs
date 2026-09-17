@@ -1,4 +1,4 @@
-use super::RoomKey;
+use super::room_registry::RoomKey;
 use serde::Deserialize;
 use uuid::Uuid;
 
