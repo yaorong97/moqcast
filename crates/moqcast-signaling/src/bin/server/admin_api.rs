@@ -1,7 +1,7 @@
 use super::{
     auth::bearer_token,
     relay_stats_client::{
-        relay_transport_state, RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow,
+        relay_transport_state, RelayPressureSnapshot, RelayStatsSnapshot,
         RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot,
     },
     room_registry::RoomRegistry,
@@ -14,18 +14,11 @@ use axum::{
     Json,
 };
 use serde::Serialize;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
-use tracing::warn;
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub(super) struct AdminConfig {
     pub(super) secret: String,
-    pub(super) relay_stats_url: String,
-    pub(super) client: reqwest::Client,
-    pub(super) pressure_window: Arc<Mutex<RelayStatsWindow>>,
 }
 
 #[derive(Serialize)]
@@ -84,37 +77,17 @@ pub(super) async fn admin_overview(
     if bearer_token(&headers) != Some(admin.secret.as_str()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let relay: Option<RelayStatsSnapshot> =
-        match admin.client.get(&admin.relay_stats_url).send().await {
-            Ok(response) if response.status().is_success() => response.json().await.ok(),
-            Ok(response) => {
-                warn!(status = %response.status(), "relay stats request failed");
-                None
-            }
-            Err(error) => {
-                warn!(%error, "relay stats request unavailable");
-                None
-            }
-        };
-    let pressure = match relay.as_ref() {
-        Some(snapshot) => Some(
-            admin
-                .pressure_window
-                .lock()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                .observe(snapshot),
-        ),
-        None => None,
-    };
+    let reading = state
+        .relay_stats
+        .as_ref()
+        .and_then(|relay_stats| relay_stats.latest());
+    let relay = reading.as_deref().map(|reading| &reading.snapshot);
+    let pressure = reading.as_deref().map(|reading| &reading.pressure);
     let rooms = state
         .rooms
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(build_admin_overview(
-        &rooms,
-        relay.as_ref(),
-        pressure.as_ref(),
-    )))
+    Ok(Json(build_admin_overview(&rooms, relay, pressure)))
 }
 
 pub(super) fn build_admin_overview(

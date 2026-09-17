@@ -55,9 +55,9 @@ pub(super) struct Args {
     )]
     pub(super) relay_stats_url: String,
 
-    /// Enables control-plane polling of Relay queue pressure. The poller
-    /// consumes the same read-only stats shape as the management API, but it
-    /// does not require the admin UI or admin secret to be enabled.
+    /// Enables Relay queue-pressure control and overrides the shared stats URL.
+    /// The management API and pressure controller consume the same cached
+    /// snapshots when both are enabled.
     #[arg(long, env = "MOQCAST_RELAY_PRESSURE_URL")]
     pub(super) relay_pressure_url: Option<String>,
 

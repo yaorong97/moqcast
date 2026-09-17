@@ -3,7 +3,7 @@ use super::{
     auth::SessionCreationAuth,
     event_hub::RoomEventHub,
     qoe_controller::QoeController,
-    relay_stats_client::RelayPressureConfig,
+    relay_stats_client::RelayStatsService,
     room_registry::{RegistryPersistence, RoomRegistry},
     session_registry::SessionRegistry,
 };
@@ -21,6 +21,7 @@ pub(super) struct AppState {
     pub(super) qoe_controller: Arc<Mutex<QoeController>>,
     pub(super) session_creation_auth: Option<SessionCreationAuth>,
     pub(super) admin: Option<AdminConfig>,
-    pub(super) relay_pressure: Option<RelayPressureConfig>,
+    pub(super) relay_stats: Option<RelayStatsService>,
+    pub(super) relay_pressure_enabled: bool,
     pub(super) shutdown: watch::Sender<bool>,
 }

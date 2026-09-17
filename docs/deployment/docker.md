@@ -30,8 +30,8 @@ MVP 拆成 3 个业务镜像：
 |---|---|---|
 | `MOQCAST_SIGNALING_BASE_URL` | `http://127.0.0.1:8080` | `https://moq.example.com` |
 | `MOQCAST_SIGNALING_WS_URL` | `ws://127.0.0.1:8080/v1/ws` | `wss://moq.example.com/v1/ws` |
-| `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | 本地 Web Demo 可选；公网留空，由 Signaling 在内网读取并供管理后台展示 |
-| `MOQCAST_RELAY_PRESSURE_URL` | `http://127.0.0.1:4444/stats` | Signaling 内网轮询 Relay 队列压力，用于触发发布端自适应降级 |
+| `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | Signaling 的 Relay 统计源，启用管理后台时由后台任务轮询并缓存 |
+| `MOQCAST_RELAY_PRESSURE_URL` | `http://127.0.0.1:4444/stats` | 启用 Relay 压力自适应，并覆盖共享统计源 URL；管理页与压力控制读取同一缓存 |
 
 ## 本地 Docker Compose
 
@@ -79,7 +79,7 @@ MoqCast relay certificate SHA-256 bytes: [...]
 
 信令服务提供 `GET /healthz`（进程存活）、`GET /readyz`（注册表完成恢复且控制面锁可用）和 Prometheus 文本格式的 `GET /metrics`（session、room、track 与 QoE 聚合窗口 gauge）。公网应仅通过受控的反向代理或内网暴露 metrics。
 
-设置 `MOQCAST_RELAY_PRESSURE_URL` 后，Signaling 会每 2s 从 Relay stats 读取 per-track / per-subscriber 队列压力，并把压力聚合成 `publisher.adaptation.request` 发给目标发布端。这个开关独立于 `MOQCAST_ADMIN_SECRET`，不需要启用管理后台。
+设置 `MOQCAST_RELAY_PRESSURE_URL` 后，Signaling 会每 2s 从 Relay stats 读取 per-track / per-subscriber 队列压力，并把压力聚合成 `publisher.adaptation.request` 发给目标发布端。这个开关独立于 `MOQCAST_ADMIN_SECRET`，不需要启用管理后台。管理后台同时启用时不会重复请求 Relay，而是读取同一份缓存和差值窗口；连续 6s 没有成功快照后，管理 API 会把 Relay 标记为不可用。
 
 ### 公网日志回收
 

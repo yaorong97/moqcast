@@ -54,8 +54,8 @@ use event_hub::RoomEventHub;
 use lifecycle::{run_state_janitor, shutdown_signal};
 use observability::{healthz, metrics, readyz};
 use qoe_controller::QoeController;
-use relay_pressure::poll_relay_pressure;
-use relay_stats_client::{RelayPressureConfig, RelayStatsWindow};
+use relay_pressure::run_relay_pressure_controller;
+use relay_stats_client::RelayStatsService;
 use room_registry::{RegistryPersistence, RegistryStore, RoomRegistry};
 use session_api::{create_session, delete_session, load_media_certificate_hash};
 use session_registry::SessionRegistry;
@@ -86,28 +86,20 @@ async fn main() -> anyhow::Result<()> {
     let admin = args
         .admin_secret
         .filter(|secret| !secret.trim().is_empty())
-        .map(|secret| -> anyhow::Result<AdminConfig> {
-            let client = reqwest::Client::builder()
+        .map(|secret| AdminConfig { secret });
+    let relay_pressure_url = args.relay_pressure_url.filter(|url| !url.trim().is_empty());
+    let relay_pressure_enabled = relay_pressure_url.is_some();
+    let relay_stats_url = relay_pressure_url.unwrap_or(args.relay_stats_url);
+    let relay_stats = if admin.is_some() || relay_pressure_enabled {
+        Some(RelayStatsService::new(
+            relay_stats_url,
+            reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
-                .build()?;
-            Ok(AdminConfig {
-                secret,
-                relay_stats_url: args.relay_stats_url,
-                client,
-                pressure_window: Arc::new(Mutex::new(RelayStatsWindow::default())),
-            })
-        })
-        .transpose()?;
-    let relay_pressure = args
-        .relay_pressure_url
-        .filter(|url| !url.trim().is_empty())
-        .map(|url| -> anyhow::Result<RelayPressureConfig> {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()?;
-            Ok(RelayPressureConfig { url, client })
-        })
-        .transpose()?;
+                .build()?,
+        ))
+    } else {
+        None
+    };
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let state = AppState {
         session_service: Arc::new(SessionService {
@@ -133,7 +125,8 @@ async fn main() -> anyhow::Result<()> {
             .filter(|secret| !secret.trim().is_empty())
             .map(|secret| SessionCreationAuth { secret }),
         admin,
-        relay_pressure,
+        relay_stats,
+        relay_pressure_enabled,
         shutdown: shutdown.clone(),
     };
     let web_origin = args.web_origin.parse::<HeaderValue>()?;
@@ -141,9 +134,12 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(state.clone(), web_origin, admin_origin);
     let listener = TcpListener::bind(args.addr).await?;
     let relay_pressure_task = state
-        .relay_pressure
-        .as_ref()
-        .map(|_| tokio::spawn(poll_relay_pressure(state.clone())));
+        .relay_pressure_enabled
+        .then(|| tokio::spawn(run_relay_pressure_controller(state.clone())));
+    let relay_stats_task = state.relay_stats.clone().map(|relay_stats| {
+        let shutdown = state.shutdown.subscribe();
+        tokio::spawn(async move { relay_stats.run(shutdown).await })
+    });
     let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
     info!("MoqCast signaling server listening on http://{}", args.addr);
     let server_result = axum::serve(listener, app)
@@ -153,6 +149,11 @@ async fn main() -> anyhow::Result<()> {
     if let Some(task) = relay_pressure_task {
         if let Err(error) = task.await {
             tracing::warn!(%error, "relay pressure task failed during shutdown");
+        }
+    }
+    if let Some(task) = relay_stats_task {
+        if let Err(error) = task.await {
+            tracing::warn!(%error, "relay stats task failed during shutdown");
         }
     }
     if let Err(error) = janitor_task.await {

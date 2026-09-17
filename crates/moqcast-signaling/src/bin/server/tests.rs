@@ -1367,7 +1367,8 @@ fn integration_state() -> AppState {
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: None,
         admin: None,
-        relay_pressure: None,
+        relay_stats: None,
+        relay_pressure_enabled: false,
         shutdown: tokio::sync::watch::channel(false).0,
     }
 }
@@ -1623,7 +1624,8 @@ fn metrics_expose_current_control_plane_counts() {
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: None,
         admin: None,
-        relay_pressure: None,
+        relay_stats: None,
+        relay_pressure_enabled: false,
         shutdown: tokio::sync::watch::channel(false).0,
     };
 
@@ -1654,7 +1656,8 @@ fn readyz_accepts_an_initialized_control_plane() {
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: None,
         admin: None,
-        relay_pressure: None,
+        relay_stats: None,
+        relay_pressure_enabled: false,
         shutdown: tokio::sync::watch::channel(false).0,
     };
 
@@ -1688,7 +1691,8 @@ async fn state_janitor_stops_on_shutdown() {
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: None,
         admin: None,
-        relay_pressure: None,
+        relay_stats: None,
+        relay_pressure_enabled: false,
         shutdown: tokio::sync::watch::channel(false).0,
     };
     let task = tokio::spawn(run_state_janitor(state.clone()));
