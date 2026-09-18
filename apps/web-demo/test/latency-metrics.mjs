@@ -25,10 +25,25 @@ function distribution(values) {
   };
 }
 
+function numericDistribution(values) {
+  return {
+    count: values.length,
+    p50: percentile(values, 0.50),
+    p95: percentile(values, 0.95),
+    p99: percentile(values, 0.99),
+    max: values.length === 0 ? null : Math.max(...values),
+  };
+}
+
 export function summarizeSamples(samples) {
   const optionalDistribution = (field) => distribution(
     samples.flatMap((sample) => Number.isFinite(sample[field]) ? [sample[field]] : []),
   );
+  const publisherValues = (field) => samples.flatMap((sample) => {
+    const value = sample[`publisher_${field}`] ?? sample[field];
+    return Number.isFinite(value) ? [value] : [];
+  });
+  const publisherCategory = (sample, field) => sample[`publisher_${field}`] ?? sample[field] ?? "unknown";
   return {
     paint_latency: distribution(samples.map((sample) => sample.paint_latency_ms)),
     capture_to_encode: optionalDistribution("capture_to_encode_ms"),
@@ -46,6 +61,14 @@ export function summarizeSamples(samples) {
     ),
     congestion_states: countBy(samples, congestionState),
     video_profiles: countBy(samples, videoProfile),
+    rate_control_modes: countBy(samples, (sample) => publisherCategory(sample, "rate_control_mode")),
+    rate_control_states: countBy(samples, (sample) => publisherCategory(sample, "rate_control_state")),
+    rate_control_confidence: countBy(samples, (sample) => publisherCategory(sample, "rate_control_confidence")),
+    rate_control_sources: countBy(samples, (sample) => publisherCategory(sample, "rate_control_source")),
+    rate_control_target_bps: numericDistribution(publisherValues("rate_control_target_bps")),
+    acknowledged_goodput_kbps: numericDistribution(publisherValues("acknowledged_goodput_kbps")),
+    quic_queue_delay_ms: numericDistribution(publisherValues("quic_queue_delay_ms")),
+    quic_loss_per_mille: numericDistribution(publisherValues("quic_loss_per_mille")),
     max_pending_objects: samples.length === 0
       ? 0
       : Math.max(...samples.map(pendingObjects)),

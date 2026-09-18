@@ -25,7 +25,7 @@ export type RemoteFrameTiming = {
 };
 
 export type VideoRendererState =
-  Pick<ClientAppState, "video" | "counters" | "publisherSend" | "codec" | "adaptation" | "telemetry">;
+  Pick<ClientAppState, "video" | "counters" | "publisherSend" | "codec" | "adaptation" | "telemetry" | "transport">;
 
 export type VideoRendererOptions = {
   maxPaintSamples: number;
@@ -100,6 +100,14 @@ function makePaintLatencySample(input: PaintLatencySampleInput): PaintLatencySam
     congestion_state: input.state.adaptation.congestion.current,
     pending_objects: input.state.publisherSend.pending.objects,
     video_profile: input.state.adaptation.profile.current,
+    rate_control_mode: input.state.adaptation.rateControl.mode,
+    rate_control_target_bps: input.state.adaptation.rateControl.estimate?.targetBitrateBps,
+    rate_control_state: input.state.adaptation.rateControl.estimate?.state,
+    rate_control_confidence: input.state.adaptation.rateControl.estimate?.confidence,
+    rate_control_source: input.state.adaptation.rateControl.estimate?.source,
+    acknowledged_goodput_kbps: input.state.transport.media.stats?.acknowledgedGoodputKbps,
+    quic_queue_delay_ms: input.state.transport.media.stats?.queueDelayMs,
+    quic_loss_per_mille: input.state.transport.media.stats?.packetLossPerMille,
     waiting_for_keyframe: input.state.codec.video.waitingForKeyframe,
   };
 }

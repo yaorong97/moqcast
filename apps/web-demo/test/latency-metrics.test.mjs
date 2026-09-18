@@ -35,6 +35,14 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
       pending_objects: 0,
       congestion_state: "normal",
       video_profile: "p720_low",
+      publisher_rate_control_mode: "shadow",
+      publisher_rate_control_target_bps: 700_000,
+      publisher_rate_control_state: "normal",
+      publisher_rate_control_confidence: "high",
+      publisher_rate_control_source: "quic_estimate",
+      publisher_acknowledged_goodput_kbps: 850,
+      publisher_quic_queue_delay_ms: 20,
+      publisher_quic_loss_per_mille: 2,
       waiting_for_keyframe: false,
     },
     {
@@ -49,6 +57,14 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
       pending_objects: 1,
       congestion_state: "normal",
       video_profile: "p720_low",
+      publisher_rate_control_mode: "shadow",
+      publisher_rate_control_target_bps: 500_000,
+      publisher_rate_control_state: "guarded",
+      publisher_rate_control_confidence: "medium",
+      publisher_rate_control_source: "acknowledged_goodput",
+      publisher_acknowledged_goodput_kbps: 600,
+      publisher_quic_queue_delay_ms: 80,
+      publisher_quic_loss_per_mille: 15,
       waiting_for_keyframe: false,
     },
   ];
@@ -58,6 +74,13 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
   assert.equal(summary.send_to_receive.p95_ms, 98);
   assert.equal(summary.receive_to_decode.p95_ms, 6);
   assert.equal(summary.decode_to_paint.p95_ms, 3);
+  assert.deepEqual(summary.rate_control_modes, { shadow: 2 });
+  assert.deepEqual(summary.rate_control_states, { normal: 1, guarded: 1 });
+  assert.equal(summary.rate_control_target_bps.p50, 500_000);
+  assert.equal(summary.rate_control_target_bps.p95, 700_000);
+  assert.equal(summary.acknowledged_goodput_kbps.p95, 850);
+  assert.equal(summary.quic_queue_delay_ms.p95, 80);
+  assert.equal(summary.quic_loss_per_mille.p95, 15);
 });
 
 test("finds stable latency and queue recovery", () => {

@@ -1,3 +1,4 @@
+import type { MediaRateConfidence, MediaRateSource, MediaRateState, WebMediaRateControlMode } from "@moqcast/web-sdk";
 import type { ConnectionConfig } from "./client-config";
 import { formatLogEntry } from "./client-logs";
 import type { ClientAppState } from "./client-state";
@@ -45,6 +46,14 @@ export type PaintLatencySample = {
   congestion_state: "normal" | "guarded" | "congested" | "severe";
   pending_objects: number;
   video_profile: VideoProfileId;
+  rate_control_mode?: WebMediaRateControlMode;
+  rate_control_target_bps?: number;
+  rate_control_state?: MediaRateState;
+  rate_control_confidence?: MediaRateConfidence;
+  rate_control_source?: MediaRateSource;
+  acknowledged_goodput_kbps?: number;
+  quic_queue_delay_ms?: number;
+  quic_loss_per_mille?: number;
   waiting_for_keyframe: boolean;
 };
 
@@ -70,6 +79,14 @@ export type MoqCastTestSnapshot = {
   pending_objects: number;
   congestion_state: "normal" | "guarded" | "congested" | "severe";
   video_profile: VideoProfileId;
+  rate_control_mode: WebMediaRateControlMode;
+  rate_control_target_bps?: number;
+  rate_control_state?: MediaRateState;
+  rate_control_confidence?: MediaRateConfidence;
+  rate_control_source?: MediaRateSource;
+  acknowledged_goodput_kbps?: number;
+  quic_queue_delay_ms?: number;
+  quic_loss_per_mille?: number;
   waiting_for_keyframe: boolean;
   dropped_objects: number;
   dropped_video_delta_objects: number;
@@ -105,6 +122,14 @@ export function makeMoqCastTestSnapshot(state: ClientAppState): MoqCastTestSnaps
     pending_objects: state.publisherSend.pending.objects,
     congestion_state: state.adaptation.congestion.current,
     video_profile: state.adaptation.profile.current,
+    rate_control_mode: state.adaptation.rateControl.mode,
+    rate_control_target_bps: state.adaptation.rateControl.estimate?.targetBitrateBps,
+    rate_control_state: state.adaptation.rateControl.estimate?.state,
+    rate_control_confidence: state.adaptation.rateControl.estimate?.confidence,
+    rate_control_source: state.adaptation.rateControl.estimate?.source,
+    acknowledged_goodput_kbps: state.transport.media.stats?.acknowledgedGoodputKbps,
+    quic_queue_delay_ms: state.transport.media.stats?.queueDelayMs,
+    quic_loss_per_mille: state.transport.media.stats?.packetLossPerMille,
     waiting_for_keyframe: state.codec.video.waitingForKeyframe,
     dropped_objects: state.publisherSend.drops.objects,
     dropped_video_delta_objects: state.publisherSend.drops.videoDeltaObjects,

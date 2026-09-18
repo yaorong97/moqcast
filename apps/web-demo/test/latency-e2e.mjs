@@ -31,6 +31,9 @@ const weakClearCommand = process.env.MOQCAST_WEAK_CLEAR_COMMAND?.trim();
 const videoMode = process.env.MOQCAST_VIDEO_DELTA_MODE === "datagram_first"
   ? "datagram_first"
   : "stream_first";
+const rateControlMode = ["off", "shadow", "enforced"].includes(process.env.MOQCAST_RATE_CONTROL_MODE)
+  ? process.env.MOQCAST_RATE_CONTROL_MODE
+  : "shadow";
 const publisherId = process.env.MOQCAST_E2E_PUBLISHER_ID ?? "latency-publisher";
 const roomId = process.env.MOQCAST_E2E_ROOM_ID ?? `latency-${Date.now()}`;
 
@@ -70,6 +73,7 @@ try {
     targetPublisherId: publisherId,
     publishSource: "camera",
     videoDeltaTransportMode: videoMode,
+    rateControlMode,
   });
   await publisher.evaluate(() => window.MOQCAST_TEST.publish());
   await publisher.waitForFunction(
@@ -146,7 +150,7 @@ try {
   }
   if (subscriberSnapshot.client_state !== "subscribing") throw new Error(`观看状态异常：${subscriberSnapshot.client_state}`);
   const report = {
-    version: 2,
+    version: 3,
     protocol: "encoded-frame-v3",
     generated_at: new Date().toISOString(),
     config: {
@@ -154,6 +158,7 @@ try {
       room_id: roomId,
       publisher_id: publisherId,
       video_delta_mode: videoMode,
+      rate_control_mode: rateControlMode,
       target_samples: targetSamples,
       warmup_samples: warmupSamples,
       weak_samples: weakSamples,
@@ -332,6 +337,14 @@ async function collectPhase(phase, count, keep) {
       publisher_pending_objects: publisherSnapshot.pending_objects,
       publisher_congestion_state: publisherSnapshot.congestion_state,
       publisher_video_profile: publisherSnapshot.video_profile,
+      publisher_rate_control_mode: publisherSnapshot.rate_control_mode,
+      publisher_rate_control_target_bps: publisherSnapshot.rate_control_target_bps,
+      publisher_rate_control_state: publisherSnapshot.rate_control_state,
+      publisher_rate_control_confidence: publisherSnapshot.rate_control_confidence,
+      publisher_rate_control_source: publisherSnapshot.rate_control_source,
+      publisher_acknowledged_goodput_kbps: publisherSnapshot.acknowledged_goodput_kbps,
+      publisher_quic_queue_delay_ms: publisherSnapshot.quic_queue_delay_ms,
+      publisher_quic_loss_per_mille: publisherSnapshot.quic_loss_per_mille,
       publisher_dropped_objects: publisherSnapshot.dropped_objects,
       publisher_dropped_video_delta_objects: publisherSnapshot.dropped_video_delta_objects,
     })));
@@ -362,6 +375,7 @@ function markdownReport(report) {
     "",
     `- 生成时间：${report.generated_at}`,
     `- 模式：${report.config.video_delta_mode}`,
+    `- 速率控制：${report.config.rate_control_mode}`,
     `- Web：${report.config.web_url}`,
     "",
     "| 阶段 | 样本 | P50 | P95 | P99 | >300ms | >500ms | Gap P95 | Gap P99 |",
@@ -372,6 +386,18 @@ function markdownReport(report) {
     const gap = summary.paint_gap;
     lines.push(
       `| ${phase} | ${latency.count} | ${ms(latency.p50_ms)} | ${ms(latency.p95_ms)} | ${ms(latency.p99_ms)} | ${percent(latency.over_300_ms_ratio)} (${latency.over_300_ms_count}) | ${percent(latency.over_500_ms_ratio)} (${latency.over_500_ms_count}) | ${ms(gap.p95_ms)} | ${ms(gap.p99_ms)} |`,
+    );
+  }
+  lines.push(
+    "",
+    "## QUIC 媒体速率控制",
+    "",
+    "| 阶段 | 建议码率 P50/P95/P99 | ACK Goodput P50/P95/P99 | Queue Delay P50/P95/P99 | Loss P50/P95/P99 | 状态 | 信号来源 |",
+    "|---|---:|---:|---:|---:|---|---|",
+  );
+  for (const [phase, summary] of Object.entries(report.phases)) {
+    lines.push(
+      `| ${phase} | ${numericTriplet(summary.rate_control_target_bps, "bps")} | ${numericTriplet(summary.acknowledged_goodput_kbps, "kbps")} | ${numericTriplet(summary.quic_queue_delay_ms, "ms")} | ${numericTriplet(summary.quic_loss_per_mille, "‰")} | ${JSON.stringify(summary.rate_control_states)} | ${JSON.stringify(summary.rate_control_sources)} |`,
     );
   }
   lines.push(
@@ -411,6 +437,12 @@ function triplet(distribution, suffix = "ms", separator = "/") {
   if (!distribution || distribution.count === 0) return "--";
   const format = (value) => value === null || value === undefined ? "--" : `${Math.round(value)}${suffix}`;
   return [format(distribution.p50_ms), format(distribution.p95_ms), format(distribution.p99_ms)].join(separator);
+}
+
+function numericTriplet(distribution, suffix = "", separator = "/") {
+  if (!distribution || distribution.count === 0) return "--";
+  const format = (value) => value === null || value === undefined ? "--" : `${Math.round(value)}${suffix}`;
+  return [format(distribution.p50), format(distribution.p95), format(distribution.p99)].join(separator);
 }
 
 function ms(value) {
