@@ -2,6 +2,7 @@ export * from "./client";
 export * from "./media-protocol";
 export * from "./media-utils";
 export * from "./moqt";
+export * from "./quic-media-rate-controller";
 export * from "./relay-stats";
 export {
   validateCreateSessionRequest,

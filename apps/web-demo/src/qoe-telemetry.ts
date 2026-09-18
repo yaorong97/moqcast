@@ -312,6 +312,17 @@ export class QoeTelemetryController {
       `cc summary mode=${state.adaptation.video.deltaTransportMode}` +
       ` state=${state.adaptation.congestion.current}` +
       ` profile=${state.adaptation.profile.current}` +
+      ` rate_control=${state.adaptation.rateControl.mode}` +
+      ` target=${state.adaptation.rateControl.estimate
+        ? `${Math.round(state.adaptation.rateControl.estimate.targetBitrateBps / 1_000)}kbps`
+        : "none"}` +
+      ` signal=${state.adaptation.rateControl.estimate?.source ?? "none"}` +
+      ` confidence=${state.adaptation.rateControl.estimate?.confidence ?? "none"}` +
+      ` rate_state=${state.adaptation.rateControl.estimate?.state ?? "none"}` +
+      ` rate_reason=${state.adaptation.rateControl.estimate?.reasons.join(",") ?? "none"}` +
+      ` acked=${state.transport.media.stats?.acknowledgedGoodputKbps?.toFixed(0) ?? "none"}kbps` +
+      ` queue_delay=${state.transport.media.stats?.queueDelayMs?.toFixed(1) ?? "none"}ms` +
+      ` loss=${state.transport.media.stats?.packetLossPerMille?.toFixed(1) ?? "none"}permille` +
       ` send=${state.view.derived.sendKbps.toFixed(0)}kbps` +
       ` pending=${state.publisherSend.pending.objects}/${formatBytes(state.publisherSend.pending.bytes)}` +
       ` write_p95=${state.publisherSend.write.p95Ms.toFixed(1)}ms` +

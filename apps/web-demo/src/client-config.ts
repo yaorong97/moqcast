@@ -1,9 +1,11 @@
 import {
   firstConfiguredValue,
   isPublishSource,
+  isWebMediaRateControlMode,
   signalingWebSocketUrl,
   trimTrailingSlash,
   type PublishSource,
+  type WebMediaRateControlMode,
 } from "@moqcast/web-sdk";
 import {
   defaultVideoProfileId,
@@ -31,6 +33,7 @@ export type ConnectionConfig = {
   videoHeight: number;
   videoFps: number;
   videoBitrateKbps: number;
+  rateControlMode: WebMediaRateControlMode;
 };
 
 export const CLIENT_CONFIG_STORAGE_KEY = "moqcast.web.client-config";
@@ -101,5 +104,6 @@ export function loadConnectionConfig(): ConnectionConfig {
     videoHeight: saneNumber(stored.videoHeight, VIDEO_HEIGHT),
     videoFps: saneNumber(stored.videoFps, 30),
     videoBitrateKbps: saneNumber(stored.videoBitrateKbps, isPublicDeployment() ? 700 : 1000),
+    rateControlMode: isWebMediaRateControlMode(stored.rateControlMode) ? stored.rateControlMode : "shadow",
   };
 }

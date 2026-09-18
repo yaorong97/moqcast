@@ -1,6 +1,7 @@
 import {
   MoqCastBrowserClient,
   isPublishSource,
+  isWebMediaRateControlMode,
   trimTrailingSlash,
   type PublishSource,
 } from "@moqcast/web-sdk";
@@ -59,6 +60,7 @@ export class ClientConfigStore {
     if (relayStatsUrl) new URL(relayStatsUrl);
     const publishSource = document.querySelector<HTMLSelectElement>("#publishSource")?.value;
     const videoDeltaTransportMode = document.querySelector<HTMLSelectElement>("#videoDeltaTransportMode")?.value;
+    const rateControlMode = document.querySelector<HTMLSelectElement>("#rateControlMode")?.value;
     const videoProfile = VIDEO_PROFILES.some((profile) => profile.id === this.value.videoProfile)
       ? this.value.videoProfile
       : defaultVideoProfileId();
@@ -80,6 +82,9 @@ export class ClientConfigStore {
       videoHeight: requiredPositiveInteger("#videoHeight", "视频分辨率高度", 120, 2160),
       videoFps: requiredPositiveInteger("#videoFps", "视频帧率", 1, 60),
       videoBitrateKbps: requiredPositiveInteger("#videoBitrateKbps", "视频码率", 100, 20_000),
+      rateControlMode: isWebMediaRateControlMode(rateControlMode)
+        ? rateControlMode
+        : this.value.rateControlMode,
     });
     return this.value;
   }

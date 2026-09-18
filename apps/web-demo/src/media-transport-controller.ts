@@ -1,5 +1,6 @@
 import {
   browserConnectionInfo,
+  deriveWebTransportStats,
   latencySinceCaptureMs,
   readWebTransportStats,
   type BrowserConnectionInfo,
@@ -57,6 +58,7 @@ type MediaTransportControllerOptions = {
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
   markPublisherTracksReady: () => void;
+  onStatsUpdated?: (stats: WebTransportStatsSnapshot) => void;
   subscriberReconnectDelayMs: number;
 };
 
@@ -135,26 +137,11 @@ export class MediaTransportController {
         return;
       }
       const currentState = this.options.state();
-      const previousPacketsSent = currentState.transport.media.stats?.packetsSent;
-      const previousPacketsLost = currentState.transport.media.stats?.packetsLost;
-      if (snapshot && snapshot.packetsSent !== undefined && previousPacketsSent !== undefined) {
-        snapshot.packetsSentDelta = Math.max(0, snapshot.packetsSent - previousPacketsSent);
-        snapshot.packetsLostDelta = previousPacketsLost === undefined || snapshot.packetsLost === undefined
-          ? undefined
-          : Math.max(0, snapshot.packetsLost - previousPacketsLost);
-      } else if (snapshot) {
-        // Packet counters are cumulative; establish a baseline before using loss.
-        snapshot.packetsSentDelta = 0;
-        snapshot.packetsLostDelta = 0;
-      }
-      const previousPtoCount = currentState.transport.media.stats?.ptoCount;
-      if (snapshot && snapshot.ptoCount !== undefined && previousPtoCount !== undefined) {
-        snapshot.ptoCountDelta = Math.max(0, snapshot.ptoCount - previousPtoCount);
-      } else if (snapshot && snapshot.ptoCount !== undefined) {
-        // PTO is cumulative in browser stats; do not treat the baseline as a new event.
-        snapshot.ptoCountDelta = 0;
-      }
-      currentState.transport.media.stats = snapshot;
+      const derived = snapshot
+        ? deriveWebTransportStats(snapshot, currentState.transport.media.stats)
+        : undefined;
+      currentState.transport.media.stats = derived;
+      if (derived) this.options.onStatsUpdated?.(derived);
       this.options.scheduleMetricsRender();
     });
   }

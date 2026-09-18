@@ -38,7 +38,7 @@ export type ClientAppState = {
 };
 
 export function createClientAppState(
-  config: Pick<ConnectionConfig, "videoProfile" | "videoDeltaTransportMode">,
+  config: Pick<ConnectionConfig, "videoProfile" | "videoDeltaTransportMode" | "rateControlMode">,
 ): ClientAppState {
   const now = performance.now();
   return {

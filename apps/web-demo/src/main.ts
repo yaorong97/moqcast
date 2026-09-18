@@ -200,6 +200,7 @@ mediaTransport = new MediaTransportController({
   scheduleMetricsRender,
   log,
   markPublisherTracksReady: () => sessionSignaling.markPublisherTracksReady(),
+  onStatsUpdated: (stats) => publisherSendController.observeTransportStats(stats),
   subscriberReconnectDelayMs: 1_000,
 });
 
@@ -411,6 +412,7 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
       state.adaptation.profile.current = config.videoProfile;
       state.adaptation.profile.useConfiguredSettings = true;
       state.adaptation.video.deltaTransportMode = config.videoDeltaTransportMode;
+      state.adaptation.rateControl.mode = config.rateControlMode;
     }
     if (!options.silent) {
       log("推流 / 拉流配置已保存。");

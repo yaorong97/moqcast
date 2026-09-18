@@ -100,9 +100,11 @@ export function calculateCongestionState(
   policy: CongestionPolicy,
 ): CongestionState {
   const transport = measurements.transport;
-  const packetLossPerMille = transport?.packetsSentDelta && transport.packetsLostDelta !== undefined
-    ? Math.min(1000, Math.round((transport.packetsLostDelta / Math.max(1, transport.packetsSentDelta)) * 1000))
-    : undefined;
+  const packetLossPerMille = transport?.packetLossPerMille ?? (
+    transport?.packetsSentDelta && transport.packetsLostDelta !== undefined
+      ? Math.min(1000, Math.round((transport.packetsLostDelta / Math.max(1, transport.packetsSentDelta)) * 1000))
+      : undefined
+  );
   if (
     (transport?.smoothedRttMs ?? 0) >= policy.severe_rtt_ms ||
     (packetLossPerMille ?? 0) >= policy.severe_loss_per_mille ||

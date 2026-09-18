@@ -19,16 +19,29 @@ export type WebTransportStatsSnapshot = {
   rttMs?: number;
   smoothedRttMs?: number;
   minRttMs?: number;
+  rttVariationMs?: number;
   datagramsSent?: number;
   datagramsReceived?: number;
   bytesSent?: number;
+  bytesSentOverhead?: number;
+  bytesAcknowledged?: number;
   bytesReceived?: number;
   bytesLost?: number;
   packetsSent?: number;
   packetsReceived?: number;
   packetsLost?: number;
+  sampleDurationMs?: number;
+  bytesSentDelta?: number;
+  bytesAcknowledgedDelta?: number;
+  bytesLostDelta?: number;
   packetsSentDelta?: number;
   packetsLostDelta?: number;
+  sendRateKbps?: number;
+  acknowledgedGoodputKbps?: number;
+  packetLossPerMille?: number;
+  byteLossPerMille?: number;
+  queueDelayMs?: number;
+  deliveryEfficiency?: number;
   estimatedSendRateKbps?: number;
   atSendCapacity?: boolean;
   datagramsDroppedIncoming?: number;
@@ -149,7 +162,18 @@ export function extractWebTransportStatsReport(report: unknown): WebTransportSta
   snapshot.smoothedRttMs = number(stat.smoothedRtt);
   snapshot.rttMs = snapshot.smoothedRttMs;
   snapshot.minRttMs = number(stat.minRtt);
-  for (const key of ["bytesSent", "bytesReceived", "bytesLost", "packetsSent", "packetsReceived", "packetsLost", "ptoCount"] as const) {
+  snapshot.rttVariationMs = number(stat.rttVariation);
+  for (const key of [
+    "bytesSent",
+    "bytesSentOverhead",
+    "bytesAcknowledged",
+    "bytesReceived",
+    "bytesLost",
+    "packetsSent",
+    "packetsReceived",
+    "packetsLost",
+    "ptoCount",
+  ] as const) {
     snapshot[key] = number(stat[key]);
   }
   const sendRate = number(stat.estimatedSendRate);
@@ -157,11 +181,66 @@ export function extractWebTransportStatsReport(report: unknown): WebTransportSta
   if (typeof stat.atSendCapacity === "boolean") snapshot.atSendCapacity = stat.atSendCapacity;
   if (stat.datagrams && typeof stat.datagrams === "object") {
     const datagrams = stat.datagrams as Record<string, unknown>;
+    snapshot.datagramsSent = number(datagrams.sent);
+    snapshot.datagramsReceived = number(datagrams.received);
     snapshot.datagramsDroppedIncoming = number(datagrams.droppedIncoming);
     snapshot.datagramsExpiredIncoming = number(datagrams.expiredIncoming);
     snapshot.datagramsExpiredOutgoing = number(datagrams.expiredOutgoing);
     snapshot.datagramsLostOutgoing = number(datagrams.lostOutgoing);
   }
   if (!Object.entries(snapshot).some(([key, value]) => key !== "timestamp" && value !== undefined)) return undefined;
+  return snapshot;
+}
+
+function counterDelta(current: number | undefined, previous: number | undefined) {
+  if (current === undefined || previous === undefined || current < previous) return undefined;
+  return current - previous;
+}
+
+/** Adds interval metrics to a cumulative WebTransport statistics snapshot. */
+export function deriveWebTransportStats(
+  current: WebTransportStatsSnapshot,
+  previous?: WebTransportStatsSnapshot,
+): WebTransportStatsSnapshot {
+  const snapshot = { ...current };
+  const sampleDurationMs = previous ? current.timestamp - previous.timestamp : undefined;
+  if (sampleDurationMs !== undefined && sampleDurationMs > 0 && sampleDurationMs <= 30_000) {
+    snapshot.sampleDurationMs = sampleDurationMs;
+    snapshot.bytesSentDelta = counterDelta(current.bytesSent, previous?.bytesSent);
+    snapshot.bytesAcknowledgedDelta = counterDelta(current.bytesAcknowledged, previous?.bytesAcknowledged);
+    snapshot.bytesLostDelta = counterDelta(current.bytesLost, previous?.bytesLost);
+    snapshot.packetsSentDelta = counterDelta(current.packetsSent, previous?.packetsSent);
+    snapshot.packetsLostDelta = counterDelta(current.packetsLost, previous?.packetsLost);
+    snapshot.ptoCountDelta = counterDelta(current.ptoCount, previous?.ptoCount);
+
+    const seconds = sampleDurationMs / 1_000;
+    if (snapshot.bytesSentDelta !== undefined) {
+      snapshot.sendRateKbps = (snapshot.bytesSentDelta * 8) / seconds / 1_000;
+    }
+    if (snapshot.bytesAcknowledgedDelta !== undefined) {
+      snapshot.acknowledgedGoodputKbps = (snapshot.bytesAcknowledgedDelta * 8) / seconds / 1_000;
+    }
+    if (snapshot.packetsSentDelta && snapshot.packetsLostDelta !== undefined) {
+      snapshot.packetLossPerMille = Math.min(
+        1_000,
+        (snapshot.packetsLostDelta / snapshot.packetsSentDelta) * 1_000,
+      );
+    }
+    if (snapshot.bytesSentDelta && snapshot.bytesLostDelta !== undefined) {
+      snapshot.byteLossPerMille = Math.min(
+        1_000,
+        (snapshot.bytesLostDelta / snapshot.bytesSentDelta) * 1_000,
+      );
+    }
+    if (snapshot.bytesSentDelta && snapshot.bytesAcknowledgedDelta !== undefined) {
+      snapshot.deliveryEfficiency = Math.min(
+        1,
+        snapshot.bytesAcknowledgedDelta / snapshot.bytesSentDelta,
+      );
+    }
+  }
+  if (current.smoothedRttMs !== undefined && current.minRttMs !== undefined) {
+    snapshot.queueDelayMs = Math.max(0, current.smoothedRttMs - current.minRttMs);
+  }
   return snapshot;
 }

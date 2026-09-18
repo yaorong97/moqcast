@@ -130,6 +130,18 @@ export class UiRenderer {
         : `${state.transport.media.stats.estimatedSendRateKbps.toFixed(1)} kbps`,
     );
     this.updateText(
+      "#mediaTransportGoodput",
+      state.transport.media.stats?.acknowledgedGoodputKbps === undefined
+        ? "-- kbps"
+        : `${state.transport.media.stats.acknowledgedGoodputKbps.toFixed(1)} kbps`,
+    );
+    this.updateText(
+      "#mediaTransportQueueDelay",
+      state.transport.media.stats?.queueDelayMs === undefined
+        ? "-- ms"
+        : `${state.transport.media.stats.queueDelayMs.toFixed(1)} ms`,
+    );
+    this.updateText(
       "#mediaTransportDatagrams",
       `${state.transport.media.stats?.datagramsSent ?? "--"} / ${state.transport.media.stats?.datagramsReceived ?? "--"}`,
     );
@@ -166,6 +178,18 @@ export class UiRenderer {
     this.updateText("#lastObjectAgeMs", state.adaptation.congestion.lastObjectAgeMs === undefined ? "-- ms" : `${state.adaptation.congestion.lastObjectAgeMs.toFixed(1)} ms`);
     this.updateText("#congestionState", this.options.congestionLabel(state.adaptation.congestion.current));
     this.updateText("#congestionStateAge", `${((performance.now() - state.adaptation.congestion.since) / 1000).toFixed(1)}s`);
+    const rateEstimate = state.adaptation.rateControl.estimate;
+    this.updateText("#rateControlModeStatus", state.adaptation.rateControl.mode);
+    this.updateText(
+      "#rateControlTarget",
+      rateEstimate ? `${Math.round(rateEstimate.targetBitrateBps / 1_000)} kbps` : "-- kbps",
+    );
+    this.updateText(
+      "#rateControlSignal",
+      rateEstimate
+        ? `${rateEstimate.state} / ${rateEstimate.confidence} / ${rateEstimate.source}`
+        : "--",
+    );
     this.updateText("#droppedObjects", String(state.publisherSend.drops.objects));
     this.updateText("#droppedVideoDeltaObjects", String(state.publisherSend.drops.videoDeltaObjects));
     this.updateText("#keyframeRequestsSent", String(state.telemetry.keyframe.sent));
@@ -285,6 +309,14 @@ export class UiRenderer {
               <option value="datagram_first">Datagram-first 实验</option>
             </select>
           </label>
+          <label class="field">
+            <span>QUIC 媒体速率控制</span>
+            <select id="rateControlMode">
+              <option value="off">关闭新策略</option>
+              <option value="shadow">Shadow 验证</option>
+              <option value="enforced">启用控制</option>
+            </select>
+          </label>
           <label class="field"><span>视频分辨率宽度</span><input id="videoWidth" type="number" min="160" max="3840" step="2" required></label>
           <label class="field"><span>视频分辨率高度</span><input id="videoHeight" type="number" min="120" max="2160" step="2" required></label>
           <label class="field"><span>视频帧率</span><input id="videoFps" type="number" min="1" max="60" step="1" required></label>
@@ -303,6 +335,8 @@ export class UiRenderer {
           <div><span>浏览器下行</span><strong id="browserNetworkDownlink">-- Mbps</strong></div>
           <div><span>WT RTT</span><strong id="mediaTransportRtt">-- ms</strong></div>
           <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
+          <div><span>WT ACK Goodput</span><strong id="mediaTransportGoodput">-- kbps</strong></div>
+          <div><span>WT 排队延迟</span><strong id="mediaTransportQueueDelay">-- ms</strong></div>
           <div><span>WT Datagram</span><strong id="mediaTransportDatagrams">-- / --</strong></div>
           <div><span>WT 丢包</span><strong id="mediaTransportLoss">--</strong></div>
         </div>
@@ -345,6 +379,9 @@ export class UiRenderer {
         <div class="metrics">
           <div><span>拥塞状态</span><strong id="congestionState">Normal</strong></div>
           <div><span>状态持续</span><strong id="congestionStateAge">0s</strong></div>
+          <div><span>速率控制</span><strong id="rateControlModeStatus">shadow</strong></div>
+          <div><span>建议码率</span><strong id="rateControlTarget">-- kbps</strong></div>
+          <div><span>控制信号</span><strong id="rateControlSignal">--</strong></div>
           <div><span>待发送</span><strong id="pendingObjects">0</strong></div>
           <div><span>待发送字节</span><strong id="pendingBytes">0 KB</strong></div>
           <div><span>写入 P95</span><strong id="writeP95Ms">0 ms</strong></div>
@@ -517,6 +554,7 @@ export class UiRenderer {
       ["#targetPublisherId", config.targetPublisherId],
       ["#publishSource", config.publishSource],
       ["#videoDeltaTransportMode", config.videoDeltaTransportMode],
+      ["#rateControlMode", config.rateControlMode],
       ["#videoWidth", String(config.videoWidth)],
       ["#videoHeight", String(config.videoHeight)],
       ["#videoFps", String(config.videoFps)],

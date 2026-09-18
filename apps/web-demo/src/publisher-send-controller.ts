@@ -3,6 +3,10 @@ import {
   type BrowserPublisher,
   type EncodedObjectHeader,
   type ObjectPriority,
+  WebMediaRateController,
+  type WebMediaRateControlMode,
+  type WebMediaRateEstimate,
+  type WebTransportStatsSnapshot,
 } from "@moqcast/web-sdk";
 import {
   videoProfileIndex,
@@ -102,6 +106,10 @@ export type ClientAdaptationState = {
     healthySince?: number;
     healthyScore: number;
   };
+  rateControl: {
+    mode: WebMediaRateControlMode;
+    estimate?: WebMediaRateEstimate;
+  };
   video: {
     forceNextKeyframe: boolean;
     dropDeltasUntilKeyframe: boolean;
@@ -146,7 +154,7 @@ export function createPublisherSendState(): ClientPublisherSendState {
 }
 
 export function createPublisherAdaptationState(
-  config: Pick<ConnectionConfig, "videoProfile" | "videoDeltaTransportMode">,
+  config: Pick<ConnectionConfig, "videoProfile" | "videoDeltaTransportMode" | "rateControlMode">,
   now: number,
 ): ClientAdaptationState {
   return {
@@ -168,6 +176,9 @@ export function createPublisherAdaptationState(
     },
     recovery: {
       healthyScore: 0,
+    },
+    rateControl: {
+      mode: config.rateControlMode ?? "shadow",
     },
     video: {
       forceNextKeyframe: false,
@@ -202,6 +213,7 @@ export class PublisherSendController {
   private readonly activeLanes = new Set<"audio" | "video">();
   private queue: PendingMediaSend[] = [];
   private writeSamples: number[] = [];
+  private readonly rateController = new WebMediaRateController();
   constructor(private readonly options: PublisherSendControllerOptions) {}
 
   async waitForIdle() {
@@ -216,6 +228,27 @@ export class PublisherSendController {
     const state = this.options.state();
     state.publisherSend.pending.objects = 0;
     state.publisherSend.pending.bytes = 0;
+    state.adaptation.rateControl.estimate = undefined;
+    this.rateController.reset();
+  }
+
+  observeTransportStats(stats: WebTransportStatsSnapshot) {
+    const state = this.options.state();
+    if (state.adaptation.rateControl.mode === "off") {
+      state.adaptation.rateControl.estimate = undefined;
+      return;
+    }
+    state.adaptation.rateControl.estimate = this.rateController.observe({
+      now: stats.timestamp,
+      currentBitrateBps: this.options.currentVideoProfile().bitrateBps,
+      stats,
+      pendingObjects: state.publisherSend.pending.objects,
+      writeP95Ms: state.publisherSend.write.p95Ms,
+      objectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
+    });
+    this.updateCongestionState();
+    if (state.adaptation.rateControl.mode === "enforced") this.maybeAdaptVideoProfile();
+    this.options.scheduleMetricsRender();
   }
 
   recordDrop(priority: ObjectPriority, reason: DropReason) {
@@ -299,7 +332,19 @@ export class PublisherSendController {
 
   desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
     const state = this.options.state();
-    return desiredVideoProfile(congestionState, state.transport.media.stats, this.options.congestionPolicy());
+    const useRateController = state.adaptation.rateControl.mode === "enforced" &&
+      state.adaptation.rateControl.estimate !== undefined;
+    const baseline = desiredVideoProfile(
+      congestionState,
+      useRateController ? undefined : state.transport.media.stats,
+      this.options.congestionPolicy(),
+    );
+    if (!useRateController) return baseline;
+    const targetBitrate = state.adaptation.rateControl.estimate!.targetBitrateBps;
+    const capacityIndex = VIDEO_PROFILES.findIndex((profile) => profile.bitrateBps <= targetBitrate);
+    const rateIndex = capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex;
+    const baselineIndex = videoProfileIndex(baseline);
+    return VIDEO_PROFILES[Math.max(baselineIndex, rateIndex)]?.id ?? baseline;
   }
 
   applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
@@ -488,7 +533,7 @@ export class PublisherSendController {
     const healthy =
       state.adaptation.congestion.current === "normal" &&
       (state.transport.media.stats?.smoothedRttMs ?? 0) < policy.guarded_rtt_ms &&
-      (state.transport.media.stats?.packetsLostDelta ?? 0) < policy.guarded_loss_per_mille &&
+      (state.transport.media.stats?.packetLossPerMille ?? 0) < policy.guarded_loss_per_mille &&
       (state.transport.media.stats?.ptoCountDelta ?? 0) === 0 &&
       state.publisherSend.write.p95Ms < policy.guarded_write_p95_ms * 0.6 &&
       state.publisherSend.pending.objects === 0 &&
@@ -525,7 +570,11 @@ export class PublisherSendController {
     if (state.session.clientState !== "publishing" || !this.options.hasVideoEncoder()) {
       return;
     }
-    if (state.adaptation.profile.useConfiguredSettings && state.adaptation.congestion.current === "normal") {
+    if (
+      state.adaptation.profile.useConfiguredSettings &&
+      state.adaptation.congestion.current === "normal" &&
+      state.adaptation.rateControl.mode !== "enforced"
+    ) {
       return;
     }
     const now = performance.now();
