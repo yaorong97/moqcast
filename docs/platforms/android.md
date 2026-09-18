@@ -13,6 +13,10 @@ Android 平台工程位于 `apps/android`：
 它仍处于设备验收阶段，尚未完成 MediaProjection、后台服务、网络切换 UI、自动
 重连、关键帧恢复和完整 QoE 上报。
 
+发布 SDK 还提供 `mediaRateTargetBps()` 读取共享 Native 策略的最新建议，以及
+`reportAppliedVideoBitrateBps()` 回报实际写入 MediaCodec 的码率。默认仍是 shadow：
+应用决定何时把建议应用到编码器，再将实际目标回写 SDK。
+
 ## 工具链
 
 - JDK 17；

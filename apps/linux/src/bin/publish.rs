@@ -17,20 +17,21 @@ mod linux {
         ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
         ensure_supported_video_codec as sdk_ensure_supported_video_codec, media_object,
         normalize_codec_name, AudioPayloadConfig, NativeAudioProfile, NativeClient,
-        NativeClientConfig, NativeObjectTransport, NativePublishOutcome,
+        NativeClientConfig, NativeObjectTransport, NativePendingMedia, NativePublishOutcome,
         NativePublisherControlEvent, NativePublisherSession, NativePublisherSessionConfig,
         NativePublisherTelemetryReport, NativeReconnectPolicy, NativeSenderControllerConfig,
         NativeVideoProfile, VideoDeltaTransportMode,
     };
     use moqcast_core::{
-        MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
+        MediaCongestionDecision, MediaCongestionState, MediaRateControlMode, MediaRateEstimate,
+        ObjectPriority, PayloadKind,
     };
     use serde::Deserialize;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
     use std::thread;
@@ -57,6 +58,8 @@ mod linux {
         session: SessionConfig,
         #[serde(default)]
         transport: TransportConfig,
+        #[serde(default)]
+        rate_control: RateControlConfig,
         video: VideoPublishConfig,
         #[serde(default)]
         audio: Option<AudioPublishConfig>,
@@ -66,6 +69,20 @@ mod linux {
     struct TransportConfig {
         #[serde(default)]
         video_delta_mode: VideoDeltaTransportModeConfig,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct RateControlConfig {
+        #[serde(default)]
+        mode: MediaRateControlMode,
+    }
+
+    impl Default for RateControlConfig {
+        fn default() -> Self {
+            Self {
+                mode: MediaRateControlMode::Shadow,
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -173,21 +190,28 @@ mod linux {
 
         let (video_sender, video_receiver) = mpsc::channel(VIDEO_CAPTURE_QUEUE_CAPACITY);
         let (audio_sender, audio_receiver) = mpsc::channel(AUDIO_CAPTURE_QUEUE_CAPACITY);
-        let mut video_capture = VideoCapture::start(&config, video_sender)?;
+        let queued_capture_bytes = Arc::new(AtomicUsize::new(0));
+        let mut video_capture =
+            VideoCapture::start(&config, video_sender, Arc::clone(&queued_capture_bytes))?;
         let mut audio_capture = if audio_enabled(&config) {
-            Some(AudioCapture::start(&config, audio_sender)?)
+            Some(AudioCapture::start(
+                &config,
+                audio_sender,
+                Arc::clone(&queued_capture_bytes),
+            )?)
         } else {
             None
         };
 
         println!(
-            "publishing video source={} codec={} {}x{}@{}fps bitrate={}bps{}",
+            "publishing video source={} codec={} {}x{}@{}fps bitrate={}bps rate_control={}{}",
             config.video.source.factory,
             normalized_video_codec(&config.video.encoding),
             config.video.encoding.width,
             config.video.encoding.height,
             config.video.encoding.fps,
             config.video.encoding.bitrate_bps,
+            config.rate_control.mode.as_str(),
             if audio_enabled(&config) {
                 format!(
                     " + audio {} {}Hz/{}ch",
@@ -210,6 +234,7 @@ mod linux {
             {
                 Ok(mut publisher_session) => {
                     attempt = 0;
+                    publisher_session.set_media_rate_control_mode(config.rate_control.mode);
                     println!(
                         "publisher session connected publisher_id={}; endpoint={}; viewers can subscribe to {}",
                         publisher_session.publisher_id(),
@@ -222,6 +247,7 @@ mod linux {
                         &mut publisher_session,
                         &mut video_capture,
                         &config,
+                        Arc::clone(&queued_capture_bytes),
                     )
                     .await;
                     let finish_result = publisher_session.finish().await;
@@ -304,6 +330,7 @@ mod linux {
         publisher_session: &mut NativePublisherSession,
         video_capture: &mut VideoCapture,
         config: &PublishConfig,
+        queued_capture_bytes: Arc<AtomicUsize>,
     ) -> Result<()> {
         let mut group_id = 0_u64;
         let mut video_object_id = 0_u64;
@@ -344,8 +371,18 @@ mod linux {
                     );
                 }
                 frame = video_samples.recv() => {
+                    publisher_session.set_pending_media(NativePendingMedia {
+                        objects: video_samples.len().saturating_add(audio_samples.len()),
+                        bytes: queued_capture_bytes.load(Ordering::Relaxed),
+                        oldest_age_ms: 0,
+                    });
                     match frame.ok_or_else(|| anyhow!("GStreamer video capture pipeline stopped"))? {
                         CapturedFrame::Video { payload, is_keyframe, duration_us } => {
+                            let _ = queued_capture_bytes.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |current| Some(current.saturating_sub(payload.len())),
+                            );
                             if is_keyframe {
                                 group_id = group_id.saturating_add(1);
                                 video_object_id = 0;
@@ -385,10 +422,13 @@ mod linux {
                                 object_age_ms(object.header.timing.capture_timestamp_us),
                                 write_started_at.elapsed().as_millis() as u64,
                             );
-                            video_capture.apply_congestion_decision(
+                            let applied_bitrate_bps = video_capture.apply_rate_control(
                                 outcome_congestion_decision(outcome),
+                                publisher_session.media_rate_estimate(),
+                                config.rate_control.mode,
                                 config.video.encoding.bitrate_bps,
                             );
+                            publisher_session.set_current_video_bitrate_bps(applied_bitrate_bps);
                             video_object_id = video_object_id.saturating_add(1);
                             video_sequence = video_sequence.saturating_add(1);
                         }
@@ -396,8 +436,18 @@ mod linux {
                     }
                 }
                 frame = audio_samples.recv() => {
+                    publisher_session.set_pending_media(NativePendingMedia {
+                        objects: video_samples.len().saturating_add(audio_samples.len()),
+                        bytes: queued_capture_bytes.load(Ordering::Relaxed),
+                        oldest_age_ms: 0,
+                    });
                     match frame.ok_or_else(|| anyhow!("GStreamer audio capture pipeline stopped"))? {
                         CapturedFrame::Audio { packet, duration_us } => {
+                            let _ = queued_capture_bytes.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |current| Some(current.saturating_sub(packet.len())),
+                            );
                             let audio = enabled_audio(config)?
                                 .ok_or_else(|| anyhow!("audio frame received while audio is disabled"))?;
                             let encoding = audio.encoding.as_ref().expect("validated");
@@ -443,6 +493,20 @@ mod linux {
                     }
                 }
                 _ = telemetry_tick.tick() => {
+                    let pending = publisher_session.pending_media();
+                    metrics.observe_pending(pending.objects);
+                    if let Some(rate) = publisher_session.media_rate_estimate() {
+                        println!(
+                            "native rate_control mode={} state={} target={}bps capacity={} confidence={} source={} reasons={}",
+                            config.rate_control.mode.as_str(),
+                            rate.state.as_str(),
+                            rate.target_bitrate_bps,
+                            rate.capacity_bps.map_or_else(|| "unavailable".to_string(), |value| value.to_string()),
+                            rate.confidence.as_str(),
+                            rate.source.as_str(),
+                            rate.reasons.join(","),
+                        );
+                    }
                     let report = metrics.telemetry_report(
                         config.video.track.clone(),
                         match config.transport.video_delta_mode {
@@ -464,6 +528,7 @@ mod linux {
                             config.video.encoding.bitrate_bps,
                         ),
                         started_at,
+                        pending,
                     );
                     publisher_session.send_telemetry(&report).await?;
                     metrics.last_report_at = Some(Instant::now());
@@ -483,6 +548,7 @@ mod linux {
         stream_sent_objects: u64,
         write_samples_ms: Vec<u64>,
         max_object_age_ms: u64,
+        max_pending_objects: usize,
         last_object_age_ms: Option<u64>,
         adaptation_requests_received: u64,
         last_report_at: Option<Instant>,
@@ -528,6 +594,10 @@ mod linux {
             }
         }
 
+        fn observe_pending(&mut self, objects: usize) {
+            self.max_pending_objects = self.max_pending_objects.max(objects);
+        }
+
         fn telemetry_report(
             &self,
             track: String,
@@ -535,6 +605,7 @@ mod linux {
             congestion_state: String,
             video_profile: String,
             started_at: Instant,
+            pending: NativePendingMedia,
         ) -> NativePublisherTelemetryReport {
             let elapsed_seconds = started_at.elapsed().as_secs_f64().max(0.001);
             let mut samples = self.write_samples_ms.clone();
@@ -554,9 +625,9 @@ mod linux {
                 congestion_state,
                 video_profile,
                 send_kbps: (self.sent_bytes as f64 * 8.0 / 1_000.0) / elapsed_seconds,
-                pending_objects: 0,
-                pending_bytes: 0,
-                max_pending_objects: 0,
+                pending_objects: pending.objects,
+                pending_bytes: pending.bytes,
+                max_pending_objects: self.max_pending_objects,
                 last_write_ms: self.write_samples_ms.last().map(|value| *value as f64),
                 write_p50_ms: percentile(0.50),
                 write_p95_ms: percentile(0.95),
@@ -748,15 +819,30 @@ mod linux {
 
     struct VideoCapture {
         pipeline: gst::Pipeline,
+        video_rate: gst::Element,
         encoder: gst::Element,
         codec: String,
         encoder_factory: String,
+        capabilities: VideoEncoderCapabilities,
         applied_bitrate_bps: u32,
+        nominal_fps: u32,
+        applied_fps: u32,
         remote_decision: Option<(MediaCongestionDecision, Instant)>,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct VideoEncoderCapabilities {
+        bitrate: bool,
+        fps: bool,
+        profile: bool,
+    }
+
     impl VideoCapture {
-        fn start(config: &PublishConfig, sender: mpsc::Sender<CapturedFrame>) -> Result<Self> {
+        fn start(
+            config: &PublishConfig,
+            sender: mpsc::Sender<CapturedFrame>,
+            queued_capture_bytes: Arc<AtomicUsize>,
+        ) -> Result<Self> {
             gst::init().context("initialize GStreamer")?;
 
             let pipeline = gst::Pipeline::new();
@@ -765,6 +851,8 @@ mod linux {
             caps.set_property("caps", video_source_caps(config));
             let decoder = element("decodebin", "moqcast_video_decoder")?;
             let convert = element("videoconvert", "moqcast_video_convert")?;
+            let video_rate = element("videorate", "moqcast_video_rate")?;
+            video_rate.set_property("max-rate", config.video.encoding.fps as i32);
             let encoder = build_video_encoder(&config.video.encoding)?;
             let parser = build_video_parser(&config.video.encoding)?;
             let sink = element("appsink", "moqcast_video_sink")?
@@ -780,23 +868,31 @@ mod linux {
                     &caps,
                     &decoder,
                     &convert,
+                    &video_rate,
                     &encoder,
                     parser,
                     sink.upcast_ref(),
                 ])?;
                 gst::Element::link_many([&source, &caps, &decoder])?;
-                gst::Element::link_many([&convert, &encoder, parser, sink.upcast_ref()])?;
+                gst::Element::link_many([
+                    &convert,
+                    &video_rate,
+                    &encoder,
+                    parser,
+                    sink.upcast_ref(),
+                ])?;
             } else {
                 pipeline.add_many([
                     &source,
                     &caps,
                     &decoder,
                     &convert,
+                    &video_rate,
                     &encoder,
                     sink.upcast_ref(),
                 ])?;
                 gst::Element::link_many([&source, &caps, &decoder])?;
-                gst::Element::link_many([&convert, &encoder, sink.upcast_ref()])?;
+                gst::Element::link_many([&convert, &video_rate, &encoder, sink.upcast_ref()])?;
             }
             link_decodebin_to(&decoder, &convert, "video");
             let _bus_logger = spawn_bus_logger(&pipeline, "video")?;
@@ -812,6 +908,7 @@ mod linux {
                         }
                         let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                        let frame_bytes = map.as_slice().len();
                         let frame = CapturedFrame::Video {
                             payload: map.as_slice().to_vec(),
                             is_keyframe: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
@@ -820,7 +917,9 @@ mod linux {
                                 .map(|duration| duration.useconds())
                                 .filter(|duration| *duration > 0),
                         };
-                        let _ = sender.try_send(frame);
+                        if sender.try_send(frame).is_ok() {
+                            queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
+                        }
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .build(),
@@ -832,12 +931,24 @@ mod linux {
                 .factory()
                 .map(|factory| factory.name().to_string())
                 .unwrap_or_default();
+            let capabilities = video_encoder_capabilities(
+                &encoder_factory,
+                &normalized_video_codec(&config.video.encoding),
+            );
+            println!(
+                "video encoder capabilities factory={} bitrate={} fps={} profile={}",
+                encoder_factory, capabilities.bitrate, capabilities.fps, capabilities.profile,
+            );
             Ok(Self {
                 pipeline,
+                video_rate,
                 encoder,
                 codec: normalized_video_codec(&config.video.encoding),
                 encoder_factory,
+                capabilities,
                 applied_bitrate_bps: config.video.encoding.bitrate_bps,
+                nominal_fps: config.video.encoding.fps,
+                applied_fps: config.video.encoding.fps,
                 remote_decision: None,
             })
         }
@@ -855,9 +966,33 @@ mod linux {
 
         fn apply_congestion_decision(
             &mut self,
-            mut decision: MediaCongestionDecision,
+            decision: MediaCongestionDecision,
             nominal_bitrate_bps: u32,
-        ) {
+        ) -> u32 {
+            let decision = self.effective_congestion_decision(decision);
+            self.apply_fps_limit(decision, self.nominal_fps);
+            self.apply_bitrate_limit(decision, None, nominal_bitrate_bps)
+        }
+
+        fn apply_rate_control(
+            &mut self,
+            decision: MediaCongestionDecision,
+            rate: Option<&MediaRateEstimate>,
+            mode: MediaRateControlMode,
+            nominal_bitrate_bps: u32,
+        ) -> u32 {
+            let rate_limit_bps = (mode == MediaRateControlMode::Enforced)
+                .then(|| rate.map(|estimate| estimate.target_bitrate_bps))
+                .flatten();
+            let decision = self.effective_congestion_decision(decision);
+            self.apply_fps_limit(decision, self.nominal_fps);
+            self.apply_bitrate_limit(decision, rate_limit_bps, nominal_bitrate_bps)
+        }
+
+        fn effective_congestion_decision(
+            &mut self,
+            mut decision: MediaCongestionDecision,
+        ) -> MediaCongestionDecision {
             if let Some((remote_decision, expires_at)) = self.remote_decision {
                 if Instant::now() >= expires_at {
                     self.remote_decision = None;
@@ -865,11 +1000,44 @@ mod linux {
                     decision = remote_decision;
                 }
             }
+            decision
+        }
+
+        fn apply_fps_limit(&mut self, decision: MediaCongestionDecision, nominal_fps: u32) {
+            if !self.capabilities.fps {
+                return;
+            }
+            let target_fps = nominal_fps
+                .saturating_mul(decision.video_fps_scale_per_mille as u32)
+                .saturating_div(1_000)
+                .max(1);
+            if target_fps == self.applied_fps {
+                return;
+            }
+            self.video_rate.set_property("max-rate", target_fps as i32);
+            self.applied_fps = target_fps;
+            println!(
+                "native congestion state={} fps={} scale={}permille",
+                decision.state.as_str(),
+                target_fps,
+                decision.video_fps_scale_per_mille,
+            );
+        }
+
+        fn apply_bitrate_limit(
+            &mut self,
+            decision: MediaCongestionDecision,
+            rate_limit_bps: Option<u32>,
+            nominal_bitrate_bps: u32,
+        ) -> u32 {
             let target_bitrate_bps = nominal_bitrate_bps
                 .saturating_mul(decision.video_bitrate_scale_per_mille as u32)
                 / 1_000;
+            let target_bitrate_bps = rate_limit_bps
+                .map(|limit| target_bitrate_bps.min(limit))
+                .unwrap_or(target_bitrate_bps);
             if target_bitrate_bps == self.applied_bitrate_bps {
-                return;
+                return self.applied_bitrate_bps;
             }
             let updated = match (self.codec.as_str(), self.encoder_factory.as_str()) {
                 ("vp8", "vp8enc") => {
@@ -887,12 +1055,14 @@ mod linux {
             if updated {
                 self.applied_bitrate_bps = target_bitrate_bps;
                 println!(
-                    "native congestion state={} bitrate={}bps scale={}permille",
+                    "native congestion state={} bitrate={}bps scale={}permille rate_limit_bps={}",
                     decision.state.as_str(),
                     target_bitrate_bps,
                     decision.video_bitrate_scale_per_mille,
+                    rate_limit_bps.map_or_else(|| "none".to_string(), |value| value.to_string()),
                 );
             }
+            self.applied_bitrate_bps
         }
 
         fn request_keyframe(&self) {
@@ -919,6 +1089,25 @@ mod linux {
         }
     }
 
+    fn video_encoder_capabilities(factory: &str, codec: &str) -> VideoEncoderCapabilities {
+        match (codec, factory) {
+            ("vp8", "vp8enc") | ("h264", "x264enc") => VideoEncoderCapabilities {
+                bitrate: true,
+                // `videorate` sits in front of the encoder, so this is a live
+                // output-rate limit rather than an encoder-specific property.
+                fps: true,
+                // Profile changes require caps renegotiation. The live pipeline
+                // intentionally advertises this as unsupported.
+                profile: false,
+            },
+            _ => VideoEncoderCapabilities {
+                bitrate: false,
+                fps: false,
+                profile: false,
+            },
+        }
+    }
+
     impl Drop for VideoCapture {
         fn drop(&mut self) {
             self.shutdown();
@@ -930,7 +1119,11 @@ mod linux {
     }
 
     impl AudioCapture {
-        fn start(config: &PublishConfig, sender: mpsc::Sender<CapturedFrame>) -> Result<Self> {
+        fn start(
+            config: &PublishConfig,
+            sender: mpsc::Sender<CapturedFrame>,
+            queued_capture_bytes: Arc<AtomicUsize>,
+        ) -> Result<Self> {
             let audio = enabled_audio(config)?
                 .ok_or_else(|| anyhow!("audio pipeline requested while audio is disabled"))?;
             let source_cfg = audio
@@ -981,6 +1174,7 @@ mod linux {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                        let frame_bytes = map.as_slice().len();
                         let frame = CapturedFrame::Audio {
                             packet: map.as_slice().to_vec(),
                             duration_us: buffer
@@ -988,7 +1182,9 @@ mod linux {
                                 .map(|duration| duration.useconds())
                                 .filter(|duration| *duration > 0),
                         };
-                        let _ = sender.try_send(frame);
+                        if sender.try_send(frame).is_ok() {
+                            queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
+                        }
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .build(),

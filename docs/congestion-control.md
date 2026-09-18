@@ -33,7 +33,8 @@ Web 客户端也使用它。该字段属于当前版本的必填协议，Web SDK
 - 每个状态的 video delta deadline 与 pending limit；
 - video profile 升降级的最小间隔和保持时间；
 - 相对 nominal profile 的下调级数；
-- RTT、丢包千分比和 PTO 的传输层压力边界。
+- RTT、min-RTT 排队延迟、丢包千分比和 PTO 的传输层压力边界。
+- 拥塞状态下的视频 FPS 和 bitrate 缩放比例。
 - 估计发送速率用于 profile 选择时的安全裕量。
 
 客户端仍然负责采样本平台可见的信号、执行编码器重配和渲染 UI；不得另行定义
@@ -53,12 +54,16 @@ Web 客户端也使用它。该字段属于当前版本的必填协议，Web SDK
 
 Web 发布端的本地闭环已经补齐：传输丢包按采样窗口增量计算，估计发送速率按公共安全裕量参与 profile 目标选择，恢复判断同时检查队列、RTT、丢包和 PTO，并通过 publisher telemetry 把结果反馈给控制面。
 
-Web 端还提供实验性的 QUIC 媒体速率估算器。它从 WebTransport 累计统计中计算
+Web 和 Native SDK 共用同一套实验性媒体速率估算语义。核心状态机位于
+`moqcast-core::MediaRateController`；Web 的 TypeScript 实现保留浏览器统计适配，
+Linux/Android 等 Native shell 通过 `moqcast-client` 直接消费估算结果。它从可用的
+WebTransport 或 QUIC 累计统计中计算
 ACK goodput、实际发送速率、窗口丢包和 `smoothedRtt - minRtt` 排队延迟；只有
 `atSendCapacity=true` 时才把 `estimatedSendRate` 当作容量上限。默认模式是
 `shadow`，只记录建议码率、信号来源、置信度和原因；选择 `enforced` 后才会把建议
-码率映射到现有 Web 视频 profile。该实验参数暂不进入公共协议，也不要求 Android
-或 Linux 客户端实现。
+码率映射到现有视频 profile 或 Native encoder。容量估计的调参仍是 SDK 本地配置；
+压力阈值以及 FPS/bitrate 动作已经进入公共 `congestion_policy`，由 Web 和 Native
+共同消费，避免同一 session 使用两套判定标准。
 
 浏览器不一定暴露实验性的 `WebTransport.getStats()`。Web UI 和 E2E 报告会明确记录
 `available` 或 `unavailable`；不可用时不会伪造 RTT、丢包或链路容量，控制器仅以
@@ -70,7 +75,16 @@ stats 可用时仍优先使用其高置信度数据。容量反馈 10 秒未再�
 慢速探测恢复，避免弱网解除后永久停留在旧容量上限。探测目标会保持到编码 profile
 实际追上；Subscriber QoE、播放 gap 或新增丢弃仍可否决升级。
 
-Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口丢包、实际写入 p95 和 object age；公共决策的码率比例会动态应用到 `vp8enc` 或 `x264enc`，服务端 adaptation request 会在公共恢复窗口内作为保守上限保留。
+Linux Native 发布端同样复用公共 tracker 和 rate controller。它采集 Quinn RTT、min-RTT 排队延迟、窗口丢包、cwnd、congestion events、实际写入 p95、pending objects/bytes 和 object age；Quinn 当前没有暴露 ACK goodput、pacing 或 PTO，SDK 会明确标记为 unavailable。公共决策的码率比例会动态应用到 `vp8enc` 或 `x264enc`，FPS 比例通过 `videorate` 应用，`enforced` 还会取 SDK 建议码率与公共/远端保守上限中的较小值。profile 热重协商暂不宣称支持。
+
+Rate controller 使用固定约 1 秒的采样 cadence。Native 仍可按每个 object 执行拥塞
+状态和过期 delta 保护，但不会按每个 object 推进容量估计、EWMA 或健康探测；Web 的
+transport/Relay stats 回调也会先经过同样的 1 秒节流。这样
+`healthy_samples_before_increase` 和容量有效期在两个平台上具有相同的时间含义。
+
+跨语言行为 fixture 位于 `tests/fixtures/media-rate-controller.json`，Rust core
+测试和 Web media 测试共同读取它，覆盖 application-limited goodput、压力下的 ACK
+goodput 以及可信容量下降场景。
 
 ## 实现范围
 
@@ -84,7 +98,8 @@ Relay pressure、关键帧请求以及 stream/datagram 混合发送。动态分�
 | 文件 | 已落地内容 |
 |---|---|
 | [apps/web-demo/src/publisher-send-controller.ts](../apps/web-demo/src/publisher-send-controller.ts) | 发布队列、写入指标、delta 丢弃和动态视频 profile |
-| [packages/web-sdk/src/quic-media-rate-controller.ts](../packages/web-sdk/src/quic-media-rate-controller.ts) | Web-only QUIC 容量估算、快速下降和慢速恢复 |
+| [crates/moqcast-core/src/lib.rs](../crates/moqcast-core/src/lib.rs) | 跨平台 `MediaRateController`、容量估算、快速下降和慢速恢复 |
+| [packages/web-sdk/src/quic-media-rate-controller.ts](../packages/web-sdk/src/quic-media-rate-controller.ts) | WebTransport/Relay ingress 统计适配和同一速率控制语义 |
 | [apps/web-demo/src/qoe-telemetry.ts](../apps/web-demo/src/qoe-telemetry.ts) | Subscriber QoE、Publisher telemetry 和远端 adaptation |
 | [crates/moqcast-client/src/lib.rs](../crates/moqcast-client/src/lib.rs) | native SDK sender controller，统一 stream-first / datagram-first 发送决策和 datagram 过大回退语义 |
 | [subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs) | per-subscriber live queue、delta 淘汰和 slow subscriber 断开 |

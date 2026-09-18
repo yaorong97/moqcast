@@ -29,12 +29,23 @@
           "minimum": 0,
           "type": "integer"
         },
+        "congested_queue_delay_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "congested_rtt_ms": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "congested_video_bitrate_scale_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "congested_video_fps_scale_per_mille": {
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
@@ -77,12 +88,24 @@
           "minimum": 0,
           "type": "integer"
         },
+        "guarded_queue_delay_ms": {
+          "description": "Queueing delay thresholds used by the media rate controller. These are\nseparate from RTT thresholds because min-RTT subtraction is optional.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "guarded_rtt_ms": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "guarded_video_bitrate_scale_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarded_video_fps_scale_per_mille": {
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
@@ -129,6 +152,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "rate_congested_pto_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_severe_pto_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "recovery_hold_ms": {
           "format": "uint64",
           "minimum": 0,
@@ -171,12 +204,23 @@
           "minimum": 0,
           "type": "integer"
         },
+        "severe_queue_delay_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "severe_rtt_ms": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "severe_video_bitrate_scale_per_mille": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severe_video_fps_scale_per_mille": {
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
@@ -211,6 +255,11 @@
         "congested_loss_per_mille",
         "severe_loss_per_mille",
         "severe_pto_count",
+        "guarded_queue_delay_ms",
+        "congested_queue_delay_ms",
+        "severe_queue_delay_ms",
+        "rate_congested_pto_count",
+        "rate_severe_pto_count",
         "send_rate_safety_margin_per_mille",
         "guarded_pending_objects",
         "congested_pending_objects",
@@ -229,6 +278,9 @@
         "guarded_video_profile_downshift_steps",
         "congested_video_profile_downshift_steps",
         "severe_video_profile_downshift_steps",
+        "guarded_video_fps_scale_per_mille",
+        "congested_video_fps_scale_per_mille",
+        "severe_video_fps_scale_per_mille",
         "guarded_video_bitrate_scale_per_mille",
         "congested_video_bitrate_scale_per_mille",
         "severe_video_bitrate_scale_per_mille",

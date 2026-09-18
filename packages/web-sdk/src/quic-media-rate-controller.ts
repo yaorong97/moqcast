@@ -1,4 +1,5 @@
 import type { WebTransportStatsSnapshot } from "./media-utils";
+import type { CongestionPolicy } from "./client";
 
 export type WebMediaRateControlMode = "off" | "shadow" | "enforced";
 export type MediaRateState = "normal" | "guarded" | "congested" | "severe";
@@ -40,6 +41,23 @@ export type WebMediaRatePolicy = {
   healthySamplesBeforeIncrease: number;
   increaseFactor: number;
   capacityValidityMs: number;
+  guardedQueueDelayMs: number;
+  congestedQueueDelayMs: number;
+  severeQueueDelayMs: number;
+  congestedPtoCount: number;
+  severePtoCount: number;
+  guardedLossPerMille: number;
+  congestedLossPerMille: number;
+  severeLossPerMille: number;
+  guardedPendingObjects: number;
+  congestedPendingObjects: number;
+  severePendingObjects: number;
+  guardedWriteP95Ms: number;
+  congestedWriteP95Ms: number;
+  severeWriteP95Ms: number;
+  guardedObjectAgeMs: number;
+  congestedObjectAgeMs: number;
+  severeObjectAgeMs: number;
 };
 
 export const DEFAULT_WEB_MEDIA_RATE_POLICY: WebMediaRatePolicy = {
@@ -54,10 +72,62 @@ export const DEFAULT_WEB_MEDIA_RATE_POLICY: WebMediaRatePolicy = {
   healthySamplesBeforeIncrease: 10,
   increaseFactor: 1.08,
   capacityValidityMs: 10_000,
+  guardedQueueDelayMs: 50,
+  congestedQueueDelayMs: 100,
+  severeQueueDelayMs: 200,
+  congestedPtoCount: 1,
+  severePtoCount: 2,
+  guardedLossPerMille: 10,
+  congestedLossPerMille: 30,
+  severeLossPerMille: 100,
+  guardedPendingObjects: 4,
+  congestedPendingObjects: 6,
+  severePendingObjects: 8,
+  guardedWriteP95Ms: 60,
+  congestedWriteP95Ms: 120,
+  severeWriteP95Ms: 250,
+  guardedObjectAgeMs: 300,
+  congestedObjectAgeMs: 600,
+  severeObjectAgeMs: 1_000,
 };
 
 export function isWebMediaRateControlMode(value: unknown): value is WebMediaRateControlMode {
   return value === "off" || value === "shadow" || value === "enforced";
+}
+
+/** Maps the negotiated cross-platform pressure thresholds into the Web-only
+ * transport statistics adapter without changing its capacity-tuning constants. */
+export function withCongestionPressurePolicy(
+  policy: WebMediaRatePolicy,
+  congestion: Pick<CongestionPolicy,
+    "guarded_queue_delay_ms" | "congested_queue_delay_ms" | "severe_queue_delay_ms" |
+    "rate_congested_pto_count" | "rate_severe_pto_count" |
+    "guarded_loss_per_mille" | "congested_loss_per_mille" | "severe_loss_per_mille" |
+    "guarded_pending_objects" | "congested_pending_objects" | "severe_pending_objects" |
+    "guarded_write_p95_ms" | "congested_write_p95_ms" | "severe_write_p95_ms" |
+    "guarded_object_age_ms" | "congested_object_age_ms" | "severe_object_age_ms"
+  >,
+): WebMediaRatePolicy {
+  return {
+    ...policy,
+    guardedQueueDelayMs: congestion.guarded_queue_delay_ms,
+    congestedQueueDelayMs: congestion.congested_queue_delay_ms,
+    severeQueueDelayMs: congestion.severe_queue_delay_ms,
+    congestedPtoCount: congestion.rate_congested_pto_count,
+    severePtoCount: congestion.rate_severe_pto_count,
+    guardedLossPerMille: congestion.guarded_loss_per_mille,
+    congestedLossPerMille: congestion.congested_loss_per_mille,
+    severeLossPerMille: congestion.severe_loss_per_mille,
+    guardedPendingObjects: congestion.guarded_pending_objects,
+    congestedPendingObjects: congestion.congested_pending_objects,
+    severePendingObjects: congestion.severe_pending_objects,
+    guardedWriteP95Ms: congestion.guarded_write_p95_ms,
+    congestedWriteP95Ms: congestion.congested_write_p95_ms,
+    severeWriteP95Ms: congestion.severe_write_p95_ms,
+    guardedObjectAgeMs: congestion.guarded_object_age_ms,
+    congestedObjectAgeMs: congestion.congested_object_age_ms,
+    severeObjectAgeMs: congestion.severe_object_age_ms,
+  };
 }
 
 const STATE_RANK: Record<MediaRateState, number> = {
@@ -71,7 +141,7 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
 
-function classifyPressure(observation: WebMediaRateObservation) {
+function classifyPressure(observation: WebMediaRateObservation, policy: WebMediaRatePolicy) {
   const stats = observation.stats;
   const reasons: string[] = [];
   let rank = 0;
@@ -82,28 +152,28 @@ function classifyPressure(observation: WebMediaRateObservation) {
 
   const loss = stats?.packetLossPerMille;
   const queueDelay = stats?.queueDelayMs;
-  if ((loss ?? 0) >= 100) promote("severe", `loss=${loss?.toFixed(1)}permille`);
-  else if ((loss ?? 0) >= 30) promote("congested", `loss=${loss?.toFixed(1)}permille`);
-  else if ((loss ?? 0) >= 10) promote("guarded", `loss=${loss?.toFixed(1)}permille`);
+  if ((loss ?? 0) >= policy.severeLossPerMille) promote("severe", `loss=${loss?.toFixed(1)}permille`);
+  else if ((loss ?? 0) >= policy.congestedLossPerMille) promote("congested", `loss=${loss?.toFixed(1)}permille`);
+  else if ((loss ?? 0) >= policy.guardedLossPerMille) promote("guarded", `loss=${loss?.toFixed(1)}permille`);
 
-  if ((queueDelay ?? 0) >= 200) promote("severe", `queue_delay=${queueDelay?.toFixed(1)}ms`);
-  else if ((queueDelay ?? 0) >= 100) promote("congested", `queue_delay=${queueDelay?.toFixed(1)}ms`);
-  else if ((queueDelay ?? 0) >= 50) promote("guarded", `queue_delay=${queueDelay?.toFixed(1)}ms`);
+  if ((queueDelay ?? 0) >= policy.severeQueueDelayMs) promote("severe", `queue_delay=${queueDelay?.toFixed(1)}ms`);
+  else if ((queueDelay ?? 0) >= policy.congestedQueueDelayMs) promote("congested", `queue_delay=${queueDelay?.toFixed(1)}ms`);
+  else if ((queueDelay ?? 0) >= policy.guardedQueueDelayMs) promote("guarded", `queue_delay=${queueDelay?.toFixed(1)}ms`);
 
-  if ((stats?.ptoCountDelta ?? 0) >= 2) promote("severe", `pto=${stats?.ptoCountDelta}`);
-  else if ((stats?.ptoCountDelta ?? 0) >= 1) promote("congested", `pto=${stats?.ptoCountDelta}`);
+  if ((stats?.ptoCountDelta ?? 0) >= policy.severePtoCount) promote("severe", `pto=${stats?.ptoCountDelta}`);
+  else if ((stats?.ptoCountDelta ?? 0) >= policy.congestedPtoCount) promote("congested", `pto=${stats?.ptoCountDelta}`);
 
-  if (observation.pendingObjects >= 8) promote("severe", `pending=${observation.pendingObjects}`);
-  else if (observation.pendingObjects >= 6) promote("congested", `pending=${observation.pendingObjects}`);
-  else if (observation.pendingObjects >= 4) promote("guarded", `pending=${observation.pendingObjects}`);
+  if (observation.pendingObjects >= policy.severePendingObjects) promote("severe", `pending=${observation.pendingObjects}`);
+  else if (observation.pendingObjects >= policy.congestedPendingObjects) promote("congested", `pending=${observation.pendingObjects}`);
+  else if (observation.pendingObjects >= policy.guardedPendingObjects) promote("guarded", `pending=${observation.pendingObjects}`);
 
-  if (observation.writeP95Ms >= 250) promote("severe", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
-  else if (observation.writeP95Ms >= 120) promote("congested", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
-  else if (observation.writeP95Ms >= 60) promote("guarded", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
+  if (observation.writeP95Ms >= policy.severeWriteP95Ms) promote("severe", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
+  else if (observation.writeP95Ms >= policy.congestedWriteP95Ms) promote("congested", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
+  else if (observation.writeP95Ms >= policy.guardedWriteP95Ms) promote("guarded", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
 
-  if ((observation.objectAgeMs ?? 0) >= 1_000) promote("severe", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
-  else if ((observation.objectAgeMs ?? 0) >= 600) promote("congested", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
-  else if ((observation.objectAgeMs ?? 0) >= 300) promote("guarded", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
+  if ((observation.objectAgeMs ?? 0) >= policy.severeObjectAgeMs) promote("severe", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
+  else if ((observation.objectAgeMs ?? 0) >= policy.congestedObjectAgeMs) promote("congested", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
+  else if ((observation.objectAgeMs ?? 0) >= policy.guardedObjectAgeMs) promote("guarded", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
 
   return {
     state: (["normal", "guarded", "congested", "severe"] as const)[rank] ?? "severe",
@@ -118,7 +188,18 @@ export class WebMediaRateController {
   private targetBitrateBps?: number;
   private healthySamples = 0;
 
-  constructor(private readonly policy: WebMediaRatePolicy = DEFAULT_WEB_MEDIA_RATE_POLICY) {}
+  constructor(private policy: WebMediaRatePolicy = DEFAULT_WEB_MEDIA_RATE_POLICY) {}
+
+  setCongestionPressurePolicy(congestion: Pick<CongestionPolicy,
+    "guarded_queue_delay_ms" | "congested_queue_delay_ms" | "severe_queue_delay_ms" |
+    "rate_congested_pto_count" | "rate_severe_pto_count" |
+    "guarded_loss_per_mille" | "congested_loss_per_mille" | "severe_loss_per_mille" |
+    "guarded_pending_objects" | "congested_pending_objects" | "severe_pending_objects" |
+    "guarded_write_p95_ms" | "congested_write_p95_ms" | "severe_write_p95_ms" |
+    "guarded_object_age_ms" | "congested_object_age_ms" | "severe_object_age_ms"
+  >) {
+    this.policy = withCongestionPressurePolicy(this.policy, congestion);
+  }
 
   reset() {
     this.smoothedCapacityBps = undefined;
@@ -129,7 +210,7 @@ export class WebMediaRateController {
   }
 
   observe(observation: WebMediaRateObservation): WebMediaRateEstimate {
-    const { state, reasons } = classifyPressure(observation);
+    const { state, reasons } = classifyPressure(observation, this.policy);
     const stats = observation.stats;
     let capacityBps: number | undefined;
     let confidence: MediaRateConfidence = "low";

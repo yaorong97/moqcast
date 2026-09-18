@@ -85,6 +85,7 @@ flowchart LR
 - `apps/linux`：`moqcast-linux-watch`，接收 VP8/H.264 视频和 Opus 音频 object，以 GStreamer `appsrc` 保留 object/编码帧边界并播放。
 - Opus payload 会解析当前私有 `MCA1` 小头，按每个 object 的 sample rate/channel 配置 `audio/x-opus` caps；音频 pipeline 的队列上限为 80ms，超出时丢弃旧数据以保护实时性。
 - `moqcast-linux-publish`：由 TOML 配置文件驱动发布端。配置文件可定义视频采集节点、音频采集节点、编码类型、编码器节点、分辨率、帧率和码率；默认视频链路是 `v4l2src -> decodebin -> videoconvert -> vp8enc -> appsink`，默认音频链路是 `pulsesrc -> audioconvert -> audioresample -> opusenc -> appsink`。每个 encoded frame / packet 会映射成一个 MoqCast object。发布端读取 SDK 的公共拥塞决策，并对 `vp8enc`/`x264enc` 动态调整码率。
+- Linux 发布端将采集队列中的真实 pending objects/bytes 上报给 SDK telemetry；VP8/H.264 软件链路支持通过 `videorate` 动态限制 FPS，并动态调整编码码率。profile 热重协商需要 caps 重协商，当前能力声明为 unsupported。
 - TLS 默认使用 Ubuntu 系统根证书；`--insecure` 仅供本地自签名 Relay 调试，公网禁止使用。
 
 当前能力与限制：
@@ -168,7 +169,7 @@ sh scripts/test/linux-web-smoke.sh publish-web
 
 可用 `WATCH_CONFIG=/path/watch.toml` 或 `PUBLISH_CONFIG=/path/publish.toml` 替换配置。弱网测试前使用现有 `scripts/test/netem.sh` 建立受控网络条件，并记录 QoE / telemetry 输出、关键帧请求和重连次数。
 
-进程会输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会结束 stream、撤销 track catalog 并关闭媒体连接。发布端会通过 SDK 解析 `video.keyframe.request` 与 `publisher.adaptation.request`，并向 GStreamer encoder 发送 force-key-unit 事件。本地 QUIC RTT、窗口丢包、写入 p95 和 object age 会进入公共策略；服务端 adaptation request 会按公共 `recovery_hold_ms` 保留为保守码率上限。当前软件 `vp8enc`/`x264enc` 会动态调整码率，硬件 encoder 因属性不统一暂不写入未知属性；跨 encoder 的帧率/profile 重配仍待补齐。
+进程会输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会结束 stream、撤销 track catalog 并关闭媒体连接。发布端会通过 SDK 解析 `video.keyframe.request` 与 `publisher.adaptation.request`，并向 GStreamer encoder 发送 force-key-unit 事件。本地 QUIC RTT、窗口丢包、cwnd、congestion event、写入 p95 和 object age 会进入公共策略；Quinn 未公开 ACK goodput、pacing/PTO 时 SDK 保持字段 unavailable。`rate_control.mode = "shadow"` 只输出 SDK 速率建议，`"enforced"` 会在公共策略与服务端 adaptation request 的保守上限之外，再应用建议码率上限。当前软件 `vp8enc`/`x264enc` 会动态调整码率，硬件 encoder 因属性不统一暂不写入未知属性；跨 encoder 的帧率/profile 重配仍待补齐。
 
 仅发布视频时，把配置文件里的 `audio.enabled` 改为 `false`。音频输入节点、设备选择、回声消除和 PipeWire portal 接入会在产品化阶段继续补齐。
 

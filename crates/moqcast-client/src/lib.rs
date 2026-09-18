@@ -9,9 +9,11 @@ use futures_util::{SinkExt, StreamExt};
 use moqcast_core::{
     AudioCodecCapability, ClientCapabilities, CreateSessionRequest, CreateSessionResponse,
     MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
-    MediaCongestionTracker, MediaObjectHeader, MediaObjectTiming, MediaTransportSignals, Namespace,
-    ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName, UserId, VideoCodecCapability,
-    CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+    MediaCongestionTracker, MediaObjectHeader, MediaObjectTiming, MediaRateControlMode,
+    MediaRateController, MediaRateEstimate, MediaRateObservation, MediaRatePolicy,
+    MediaRateTransportSignals, MediaTransportSignals, Namespace, ObjectPriority, PayloadKind,
+    RoomId, SessionRole, TrackName, UserId, VideoCodecCapability, CURRENT_MEDIA_PROTOCOL,
+    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
 use moqcast_transport::{moqt, MediaObject};
 use reqwest::Url;
@@ -550,6 +552,69 @@ pub enum NativeObjectTransport {
     Stream { datagram_fallback: bool },
 }
 
+/// Native QUIC metrics normalized for platform shells. Quinn 0.11 exposes
+/// RTT, cwnd, congestion events and sent/lost packet counters. It does not
+/// expose ACK goodput, pacing rate or PTO counters, so those are intentionally
+/// absent from this SDK surface rather than reported as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NativeTransportMetrics {
+    pub smoothed_rtt_ms: Option<u64>,
+    pub min_rtt_ms: Option<u64>,
+    pub queue_delay_ms: Option<u64>,
+    pub packet_loss_per_mille: Option<u16>,
+    pub congestion_window_bytes: Option<u64>,
+    pub congestion_events: Option<u64>,
+    /// Estimated bytes sent per second from Quinn UDP counters. This is a
+    /// throughput observation, not a capacity estimate or ACK goodput.
+    pub send_rate_kbps: Option<u32>,
+    pub acknowledged_goodput_kbps: Option<u32>,
+    pub at_send_capacity: Option<bool>,
+    pub pto_count: Option<u32>,
+}
+
+impl NativeTransportMetrics {
+    fn congestion_signals(self) -> MediaTransportSignals {
+        MediaTransportSignals {
+            smoothed_rtt_ms: self.smoothed_rtt_ms,
+            packet_loss_per_mille: self.packet_loss_per_mille,
+            estimated_send_rate_kbps: None,
+            pto_count: self.pto_count.unwrap_or_default(),
+        }
+    }
+
+    fn rate_signals(self) -> MediaRateTransportSignals {
+        MediaRateTransportSignals {
+            packet_loss_per_mille: self.packet_loss_per_mille,
+            queue_delay_ms: self.queue_delay_ms,
+            pto_count: self.pto_count,
+            acknowledged_goodput_kbps: self.acknowledged_goodput_kbps,
+            at_send_capacity: self.at_send_capacity,
+            estimated_send_rate_kbps: self
+                .at_send_capacity
+                .is_some_and(|at_capacity| at_capacity)
+                .then_some(self.send_rate_kbps)
+                .flatten(),
+            congestion_window_bytes: self.congestion_window_bytes,
+            congestion_events: self.congestion_events,
+            ..MediaRateTransportSignals::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NativeTransportFeedback {
+    pub acknowledged_goodput_kbps: Option<u32>,
+    pub at_send_capacity: Option<bool>,
+    pub pto_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NativePendingMedia {
+    pub objects: usize,
+    pub bytes: usize,
+    pub oldest_age_ms: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 enum PublisherControlEventWire {
@@ -863,9 +928,16 @@ impl NativeClient {
                 );
             }
         }
-        let publisher = self
+        let mut publisher = self
             .connect_publisher_with_controller(&session, sender_controller)
             .await?;
+        let nominal_bitrate_bps = config
+            .video_profiles
+            .iter()
+            .map(|profile| profile.bitrate_bps)
+            .max()
+            .unwrap_or(1);
+        publisher.set_media_rate_policy(MediaRatePolicy::for_nominal_bitrate(nominal_bitrate_bps));
         let mut signaling = self.connect_signaling(&session).await?;
         let tracks = track_catalog_entries(
             &session.namespace,
@@ -1105,6 +1177,37 @@ impl NativePublisherSession {
         self.publisher.congestion_policy()
     }
 
+    /// Returns the latest shared media rate recommendation, sampled as part of
+    /// object publication. Shells decide whether to only record it (`shadow`)
+    /// or apply it to an encoder (`enforced`).
+    pub fn media_rate_estimate(&self) -> Option<&MediaRateEstimate> {
+        self.publisher.media_rate_estimate()
+    }
+
+    pub fn set_current_video_bitrate_bps(&mut self, bitrate_bps: u32) {
+        self.publisher.set_current_video_bitrate_bps(bitrate_bps);
+    }
+
+    pub fn set_pending_media(&mut self, pending: NativePendingMedia) {
+        self.publisher.set_pending_media(pending);
+    }
+
+    pub fn pending_media(&self) -> NativePendingMedia {
+        self.publisher.pending_media()
+    }
+
+    pub fn set_transport_feedback(&mut self, feedback: NativeTransportFeedback) {
+        self.publisher.set_transport_feedback(feedback);
+    }
+
+    pub fn set_media_rate_control_mode(&mut self, mode: MediaRateControlMode) {
+        self.publisher.set_media_rate_control_mode(mode);
+    }
+
+    pub fn set_media_rate_policy(&mut self, policy: MediaRatePolicy) {
+        self.publisher.set_media_rate_policy(policy);
+    }
+
     pub async fn finish(mut self) -> Result<()> {
         let publish_result = self.publisher.finish().await;
         let unannounce_result = self.unannounce_tracks().await;
@@ -1296,6 +1399,7 @@ impl NativeConnection {
         namespace: Namespace,
         controller: NativeSenderController,
     ) -> Result<Publisher> {
+        let congestion_policy = controller.policy();
         Ok(Publisher {
             connection: self.connection,
             endpoint: self.endpoint,
@@ -1308,7 +1412,21 @@ impl NativeConnection {
             congestion_tracker: MediaCongestionTracker::new(0),
             congestion_clock: Instant::now(),
             transport_baseline: None,
+            transport_min_rtt_ms: None,
+            transport_rate_baseline: None,
+            transport_metrics_sample_at: None,
+            latest_transport_metrics: NativeTransportMetrics::default(),
+            transport_feedback: NativeTransportFeedback::default(),
             write_samples_ms: Vec::new(),
+            media_rate_controller: MediaRateController::new(
+                MediaRatePolicy::default(),
+                congestion_policy,
+            ),
+            media_rate_control_mode: MediaRateControlMode::Shadow,
+            current_video_bitrate_bps: MediaRatePolicy::default().max_bitrate_bps,
+            pending_media: NativePendingMedia::default(),
+            latest_media_rate_estimate: None,
+            last_media_rate_observation_at: None,
             _control_streams: self.control_streams,
         })
     }
@@ -1370,26 +1488,115 @@ pub struct Publisher {
     congestion_tracker: MediaCongestionTracker,
     congestion_clock: Instant,
     transport_baseline: Option<(u64, u64)>,
+    transport_min_rtt_ms: Option<u64>,
+    transport_rate_baseline: Option<(Instant, u64)>,
+    transport_metrics_sample_at: Option<Instant>,
+    latest_transport_metrics: NativeTransportMetrics,
+    transport_feedback: NativeTransportFeedback,
     write_samples_ms: Vec<u64>,
+    media_rate_controller: MediaRateController,
+    media_rate_control_mode: MediaRateControlMode,
+    current_video_bitrate_bps: u32,
+    latest_media_rate_estimate: Option<MediaRateEstimate>,
+    last_media_rate_observation_at: Option<Instant>,
+    pending_media: NativePendingMedia,
     _control_streams: MoqtControlStreams,
 }
 
 impl Publisher {
-    /// Returns the latest QUIC path signals available from wtransport/quinn.
-    /// Loss is calculated over the interval since the previous sample. PTO is
-    /// not exposed by the current dependency and therefore remains zero.
-    pub fn transport_signals(&mut self) -> MediaTransportSignals {
+    /// Returns normalized QUIC path metrics available from wtransport/quinn.
+    /// Packet loss is calculated over the interval since the previous sample.
+    pub fn transport_metrics(&mut self) -> NativeTransportMetrics {
+        let now = Instant::now();
+        if self
+            .transport_metrics_sample_at
+            .is_some_and(|sampled_at| now.duration_since(sampled_at) < Duration::from_secs(1))
+        {
+            return self.latest_transport_metrics;
+        }
         let stats = self.connection.quic_connection().stats();
         let sent = stats.path.sent_packets;
         let lost = stats.path.lost_packets;
         let packet_loss_per_mille = packet_loss_per_mille(self.transport_baseline, sent, lost);
         self.transport_baseline = Some((sent, lost));
-        MediaTransportSignals {
-            smoothed_rtt_ms: Some(stats.path.rtt.as_millis() as u64),
+        let rtt_ms = stats.path.rtt.as_millis() as u64;
+        self.transport_min_rtt_ms = Some(
+            self.transport_min_rtt_ms
+                .map_or(rtt_ms, |min| min.min(rtt_ms)),
+        );
+        let send_rate_kbps =
+            self.transport_rate_baseline
+                .and_then(|(previous_at, previous_bytes)| {
+                    let elapsed_ms = now.duration_since(previous_at).as_millis() as u64;
+                    let delta_bytes = stats.udp_tx.bytes.saturating_sub(previous_bytes);
+                    (elapsed_ms > 0)
+                        .then(|| ((delta_bytes.saturating_mul(8_000)) / elapsed_ms / 1_000) as u32)
+                });
+        self.transport_rate_baseline = Some((now, stats.udp_tx.bytes));
+        let metrics = NativeTransportMetrics {
+            smoothed_rtt_ms: Some(rtt_ms),
+            min_rtt_ms: self.transport_min_rtt_ms,
+            queue_delay_ms: self
+                .transport_min_rtt_ms
+                .map(|min| rtt_ms.saturating_sub(min)),
             packet_loss_per_mille,
-            estimated_send_rate_kbps: None,
-            pto_count: 0,
+            congestion_window_bytes: Some(stats.path.cwnd),
+            congestion_events: Some(stats.path.congestion_events),
+            send_rate_kbps,
+            acknowledged_goodput_kbps: self.transport_feedback.acknowledged_goodput_kbps,
+            at_send_capacity: self.transport_feedback.at_send_capacity,
+            pto_count: self.transport_feedback.pto_count,
+        };
+        self.transport_metrics_sample_at = Some(now);
+        self.latest_transport_metrics = metrics;
+        metrics
+    }
+
+    /// Compatibility view used by the shared congestion tracker. PTO and a
+    /// sender bandwidth estimate are unavailable from the current Quinn API.
+    pub fn transport_signals(&mut self) -> MediaTransportSignals {
+        self.transport_metrics().congestion_signals()
+    }
+
+    /// Supplies the active encoder bitrate before the next media observation.
+    /// This keeps a native rate controller from probing above a shell's actual
+    /// encoder target after an enforced adaptation.
+    pub fn set_current_video_bitrate_bps(&mut self, bitrate_bps: u32) {
+        self.current_video_bitrate_bps = bitrate_bps.max(1);
+    }
+
+    pub fn set_pending_media(&mut self, pending: NativePendingMedia) {
+        self.pending_media = pending;
+    }
+
+    pub fn pending_media(&self) -> NativePendingMedia {
+        self.pending_media
+    }
+
+    pub fn set_transport_feedback(&mut self, feedback: NativeTransportFeedback) {
+        self.transport_feedback = feedback;
+        self.transport_metrics_sample_at = None;
+    }
+
+    pub fn set_media_rate_control_mode(&mut self, mode: MediaRateControlMode) {
+        self.media_rate_control_mode = mode;
+        if mode == MediaRateControlMode::Off {
+            self.latest_media_rate_estimate = None;
+            self.last_media_rate_observation_at = None;
         }
+    }
+
+    pub fn set_media_rate_policy(&mut self, policy: MediaRatePolicy) {
+        self.current_video_bitrate_bps = self
+            .current_video_bitrate_bps
+            .clamp(policy.min_bitrate_bps, policy.max_bitrate_bps);
+        self.media_rate_controller = MediaRateController::new(policy, self.controller.policy());
+        self.latest_media_rate_estimate = None;
+        self.last_media_rate_observation_at = None;
+    }
+
+    pub fn media_rate_estimate(&self) -> Option<&MediaRateEstimate> {
+        self.latest_media_rate_estimate.as_ref()
     }
 
     pub fn congestion_state(&self) -> MediaCongestionState {
@@ -1430,17 +1637,39 @@ impl Publisher {
             self.aliases.insert(track.clone(), alias);
             alias
         };
-        let transport_signals = self.transport_signals();
+        let transport_metrics = self.transport_metrics();
+        let transport_signals = transport_metrics.congestion_signals();
+        let congestion_signals = MediaCongestionSignals {
+            write_p95_ms: percentile_ms(&self.write_samples_ms, 0.95),
+            pending_objects: self.pending_media.objects,
+            oldest_object_age_ms: self
+                .pending_media
+                .oldest_age_ms
+                .max(object_age_ms(object.header.timing.capture_timestamp_us)),
+        };
         let update = self.controller.observe_congestion(
             &mut self.congestion_tracker,
             self.congestion_clock.elapsed().as_millis() as u64,
-            MediaCongestionSignals {
-                write_p95_ms: percentile_ms(&self.write_samples_ms, 0.95),
-                pending_objects: 0,
-                oldest_object_age_ms: object_age_ms(object.header.timing.capture_timestamp_us),
-            },
+            congestion_signals,
             transport_signals,
         );
+        let now = Instant::now();
+        let rate_sample_due = self.media_rate_control_mode != MediaRateControlMode::Off
+            && self
+                .last_media_rate_observation_at
+                .map_or(true, |previous| {
+                    now.duration_since(previous) >= Duration::from_secs(1)
+                });
+        if rate_sample_due {
+            self.last_media_rate_observation_at = Some(now);
+            self.latest_media_rate_estimate =
+                Some(self.media_rate_controller.observe(MediaRateObservation {
+                    now_ms: self.congestion_clock.elapsed().as_millis() as u64,
+                    current_bitrate_bps: self.current_video_bitrate_bps,
+                    congestion: congestion_signals,
+                    transport: transport_metrics.rate_signals(),
+                }));
+        }
         let age_ms = object_age_ms(object.header.timing.capture_timestamp_us);
         if object.header.priority == ObjectPriority::VideoDelta
             && update

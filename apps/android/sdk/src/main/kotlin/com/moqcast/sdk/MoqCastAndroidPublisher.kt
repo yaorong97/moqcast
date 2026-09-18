@@ -41,6 +41,21 @@ class MoqCastAndroidPublisher private constructor(private var handle: Long) : Au
         }
     }
 
+    /** Latest shared SDK bitrate recommendation; null before media is sent. */
+    @Synchronized
+    fun mediaRateTargetBps(): Int? {
+        check(handle != 0L) { "publisher is closed" }
+        return nativeMediaRateTargetBps(handle).takeIf { it > 0 }
+    }
+
+    /** Report the bitrate actually applied to MediaCodec after an adaptation. */
+    @Synchronized
+    fun reportAppliedVideoBitrateBps(bitrateBps: Int) {
+        check(handle != 0L) { "publisher is closed" }
+        require(bitrateBps > 0) { "bitrateBps must be greater than zero" }
+        nativeSetAppliedVideoBitrateBps(handle, bitrateBps)
+    }
+
     @Synchronized
     override fun close() {
         if (handle != 0L) {
@@ -51,6 +66,8 @@ class MoqCastAndroidPublisher private constructor(private var handle: Long) : Au
 
     private external fun nativeSendVideo(handle: Long, payload: ByteArray, timestampUs: Long, durationUs: Long, keyframe: Boolean, error: NativeError): Boolean
     private external fun nativeSendAudio(handle: Long, payload: ByteArray, timestampUs: Long, durationUs: Long, error: NativeError): Boolean
+    private external fun nativeMediaRateTargetBps(handle: Long): Int
+    private external fun nativeSetAppliedVideoBitrateBps(handle: Long, bitrateBps: Int)
     private external fun nativeFinish(handle: Long)
 }
 

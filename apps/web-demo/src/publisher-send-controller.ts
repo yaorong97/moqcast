@@ -214,6 +214,7 @@ export type PublisherSendControllerOptions = {
 };
 
 export class PublisherSendController {
+  private static readonly RATE_CONTROL_SAMPLE_INTERVAL_MS = 1_000;
   private readonly activeLanes = new Set<"audio" | "video">();
   private queue: PendingMediaSend[] = [];
   private writeSamples: number[] = [];
@@ -221,6 +222,7 @@ export class PublisherSendController {
   private transportStats?: WebTransportStatsSnapshot;
   private relayIngressStats?: WebTransportStatsSnapshot;
   private relayIngressSample?: RelayPublisherIngressSample;
+  private lastRateControlObservationAt?: number;
   constructor(private readonly options: PublisherSendControllerOptions) {}
 
   async waitForIdle() {
@@ -240,6 +242,7 @@ export class PublisherSendController {
     this.transportStats = undefined;
     this.relayIngressStats = undefined;
     this.relayIngressSample = undefined;
+    this.lastRateControlObservationAt = undefined;
   }
 
   observeTransportStats(stats?: WebTransportStatsSnapshot) {
@@ -287,12 +290,22 @@ export class PublisherSendController {
 
   private observeRateControl(stats?: WebTransportStatsSnapshot) {
     const state = this.options.state();
+    this.rateController.setCongestionPressurePolicy(this.options.congestionPolicy());
     if (state.adaptation.rateControl.mode === "off") {
       state.adaptation.rateControl.estimate = undefined;
       return;
     }
+    const now = stats?.timestamp ?? performance.now();
+    if (
+      this.lastRateControlObservationAt !== undefined &&
+      now >= this.lastRateControlObservationAt &&
+      now - this.lastRateControlObservationAt < PublisherSendController.RATE_CONTROL_SAMPLE_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.lastRateControlObservationAt = now;
     state.adaptation.rateControl.estimate = this.rateController.observe({
-      now: stats?.timestamp ?? performance.now(),
+      now,
       currentBitrateBps: this.options.currentVideoProfile().bitrateBps,
       stats,
       pendingObjects: state.publisherSend.pending.objects,

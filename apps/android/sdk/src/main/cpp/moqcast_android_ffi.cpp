@@ -12,6 +12,8 @@ int32_t moqcast_android_publisher_send_video(
 int32_t moqcast_android_publisher_send_audio(
     void* publisher, const uint8_t* payload, size_t payload_len,
     uint64_t timestamp_us, uint64_t duration_us, char** error_out);
+uint32_t moqcast_android_publisher_media_rate_target_bps(const void* publisher);
+void moqcast_android_publisher_set_video_bitrate_bps(void* publisher, uint32_t bitrate_bps);
 void moqcast_android_publisher_finish(void* publisher);
 void* moqcast_android_subscriber_create(const char* config_json, char** error_out);
 struct AndroidMediaObject {
@@ -97,6 +99,21 @@ JNIEXPORT jboolean JNICALL Java_com_moqcast_sdk_MoqCastAndroidPublisher_nativeSe
     env->ReleaseByteArrayElements(payload, bytes, JNI_ABORT);
     if (message) { set_error(env, error, message); moqcast_android_free_string(message); }
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL Java_com_moqcast_sdk_MoqCastAndroidPublisher_nativeMediaRateTargetBps(
+    JNIEnv*, jobject, jlong handle) {
+    if (!handle) return 0;
+    return static_cast<jint>(moqcast_android_publisher_media_rate_target_bps(
+        reinterpret_cast<const void*>(handle)));
+}
+
+JNIEXPORT void JNICALL Java_com_moqcast_sdk_MoqCastAndroidPublisher_nativeSetAppliedVideoBitrateBps(
+    JNIEnv*, jobject, jlong handle, jint bitrate_bps) {
+    if (handle && bitrate_bps > 0) {
+        moqcast_android_publisher_set_video_bitrate_bps(
+            reinterpret_cast<void*>(handle), static_cast<uint32_t>(bitrate_bps));
+    }
 }
 
 JNIEXPORT void JNICALL Java_com_moqcast_sdk_MoqCastAndroidPublisher_nativeFinish(

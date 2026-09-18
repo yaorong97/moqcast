@@ -240,10 +240,11 @@ idle -> signaling -> connecting_media -> publishing/subscribing
 - 严重拥塞时清理 delta、重置可靠 writer 并要求新关键帧；
 - 最终调用 `MediaTransportController.send()`。
 
-`packages/web-sdk/src/quic-media-rate-controller.ts` 是 Web-only 的实验估算器。它不修改
+`packages/web-sdk/src/quic-media-rate-controller.ts` 是 WebTransport 统计适配下的实验估算器；
+Native SDK 的对应纯状态机位于 `moqcast-core::MediaRateController`。两者都不修改
 QUIC 的拥塞窗口或 pacing，只输出目标媒体码率、状态、置信度和原因。Demo 支持
 `off`、`shadow`、`enforced` 三种模式，默认 `shadow`；实验结果稳定前不扩展公共
-`congestion_policy`，也不要求 Native 客户端实现。
+`congestion_policy`，而以 SDK 本地配置提供给平台 shell。
 
 策略参数来自服务端 session response 中的完整 `congestion_policy`。
 

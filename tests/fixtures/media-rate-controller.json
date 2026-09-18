@@ -1,0 +1,93 @@
+[
+  {
+    "name": "application_limited_goodput_is_ignored",
+    "observations": [
+      {
+        "now_ms": 1000,
+        "current_bitrate_bps": 1000000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {
+          "acknowledged_goodput_kbps": 120,
+          "at_send_capacity": false
+        }
+      }
+    ],
+    "expected": [
+      {
+        "state": "normal",
+        "target_bitrate_bps": 1000000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      }
+    ]
+  },
+  {
+    "name": "congested_goodput_is_used_during_pressure",
+    "observations": [
+      {
+        "now_ms": 1000,
+        "current_bitrate_bps": 1000000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {
+          "packet_loss_per_mille": 40,
+          "queue_delay_ms": 120,
+          "acknowledged_goodput_kbps": 500,
+          "at_send_capacity": false
+        }
+      }
+    ],
+    "expected": [
+      {
+        "state": "congested",
+        "target_bitrate_bps": 336000,
+        "source": "acknowledged_goodput",
+        "confidence": "medium"
+      }
+    ]
+  },
+  {
+    "name": "trusted_capacity_drop_is_followed_immediately",
+    "observations": [
+      {
+        "now_ms": 1000,
+        "current_bitrate_bps": 1000000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {
+          "estimated_send_rate_kbps": 2000,
+          "at_send_capacity": true
+        }
+      },
+      {
+        "now_ms": 2000,
+        "current_bitrate_bps": 1000000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {
+          "estimated_send_rate_kbps": 600,
+          "at_send_capacity": true
+        }
+      }
+    ],
+    "expected": [
+      {
+        "state": "normal",
+        "target_bitrate_bps": 1000000,
+        "source": "quic_estimate",
+        "confidence": "high"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 416000,
+        "source": "quic_estimate",
+        "confidence": "high"
+      }
+    ]
+  }
+]

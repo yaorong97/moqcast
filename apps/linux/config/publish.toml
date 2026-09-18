@@ -11,6 +11,12 @@ insecure = false
 # experiments; oversized objects automatically fall back to subgroup streams.
 video_delta_mode = "stream_first"
 
+[rate_control]
+# `shadow` computes and logs a shared SDK recommendation without changing the
+# encoder. Use `enforced` only for controlled weak-network tests; `off` skips
+# rate estimation. QUIC's own congestion control remains enabled in all modes.
+mode = "shadow"
+
 [video]
 track = "camera/main/video"
 

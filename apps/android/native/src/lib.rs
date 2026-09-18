@@ -302,6 +302,34 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_video(
     }
 }
 
+/// Returns the shared SDK's latest recommended video bitrate, or zero before
+/// the first media-rate observation. Android owns whether to apply this to
+/// MediaCodec, so the default behavior remains shadow-only.
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_publisher_media_rate_target_bps(
+    publisher: *const AndroidPublisher,
+) -> u32 {
+    publisher
+        .as_ref()
+        .and_then(|publisher| publisher.session.media_rate_estimate())
+        .map(|estimate| estimate.target_bitrate_bps)
+        .unwrap_or_default()
+}
+
+/// Updates the SDK with the bitrate Android actually applied to MediaCodec.
+/// This keeps later capacity probes relative to the encoder's real target.
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_publisher_set_video_bitrate_bps(
+    publisher: *mut AndroidPublisher,
+    bitrate_bps: u32,
+) {
+    if let Some(publisher) = publisher.as_mut() {
+        publisher
+            .session
+            .set_current_video_bitrate_bps(bitrate_bps.max(1));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_publisher_finish(publisher: *mut AndroidPublisher) {
     if publisher.is_null() {

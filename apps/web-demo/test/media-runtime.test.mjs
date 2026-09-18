@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { VideoReceiveBuffer } from "../src/video-receive-buffer.ts";
@@ -28,6 +30,11 @@ import {
   WebMediaRateController,
 } from "../../../packages/web-sdk/src/quic-media-rate-controller.ts";
 import { encodeMoqtSubgroup } from "../../../packages/web-sdk/src/moqt.ts";
+
+const sharedRateFixtures = JSON.parse(readFileSync(
+  path.join(process.env.MOQCAST_WORKSPACE_ROOT, "tests/fixtures/media-rate-controller.json"),
+  "utf8",
+));
 
 const object = (sequence, keyframe = false, groupId = 1n) => ({
   trackAlias: 0, groupId, objectId: BigInt(sequence), sequence,
@@ -213,6 +220,34 @@ test("QUIC media rate controller ignores application-limited goodput without pre
   assert.equal(estimate.targetBitrateBps, 1_000_000);
   assert.equal(estimate.source, "current_bitrate");
   assert.equal(estimate.confidence, "low");
+});
+
+test("shared media rate fixtures match the Web controller", () => {
+  for (const fixture of sharedRateFixtures) {
+    const controller = new WebMediaRateController();
+    const estimates = fixture.observations.map((observation) => controller.observe({
+      now: observation.now_ms,
+      currentBitrateBps: observation.current_bitrate_bps,
+      pendingObjects: observation.pending_objects,
+      writeP95Ms: observation.write_p95_ms,
+      objectAgeMs: observation.oldest_object_age_ms,
+      stats: {
+        packetLossPerMille: observation.transport.packet_loss_per_mille,
+        queueDelayMs: observation.transport.queue_delay_ms,
+        ptoCountDelta: observation.transport.pto_count,
+        estimatedSendRateKbps: observation.transport.estimated_send_rate_kbps,
+        acknowledgedGoodputKbps: observation.transport.acknowledged_goodput_kbps,
+        atSendCapacity: observation.transport.at_send_capacity,
+      },
+    }));
+    assert.equal(estimates.length, fixture.expected.length, fixture.name);
+    for (const [estimate, expected] of estimates.map((value, index) => [value, fixture.expected[index]])) {
+      assert.equal(estimate.state, expected.state, fixture.name);
+      assert.equal(estimate.targetBitrateBps, expected.target_bitrate_bps, fixture.name);
+      assert.equal(estimate.source, expected.source, fixture.name);
+      assert.equal(estimate.confidence, expected.confidence, fixture.name);
+    }
+  }
 });
 
 test("QUIC media rate controller uses sender backpressure when transport stats are unavailable", () => {
