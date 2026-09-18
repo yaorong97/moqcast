@@ -221,6 +221,7 @@ idle -> signaling -> connecting_media -> publishing/subscribing
 - 持有 `BrowserPublisher`、视频 `BrowserSubscriber` 和独立音频 subscriber；
 - 处理 track 切换、joining FETCH 和音频订阅更新；
 - 采集 WebTransport stats 和 signaling health；
+- 把累计 QUIC 计数转换为发送速率、ACK goodput、窗口丢包和排队延迟；
 - 使用 generation 防止旧 reader/reconnect 任务污染新连接；
 - 通过 `MediaWatchdog` 检测视频接收或绘制停滞；
 - 管理 subscriber reconnect timer 和 transport teardown。
@@ -238,6 +239,11 @@ idle -> signaling -> connecting_media -> publishing/subscribing
 - 降低/恢复视频 profile；
 - 严重拥塞时清理 delta、重置可靠 writer 并要求新关键帧；
 - 最终调用 `MediaTransportController.send()`。
+
+`packages/web-sdk/src/quic-media-rate-controller.ts` 是 Web-only 的实验估算器。它不修改
+QUIC 的拥塞窗口或 pacing，只输出目标媒体码率、状态、置信度和原因。Demo 支持
+`off`、`shadow`、`enforced` 三种模式，默认 `shadow`；实验结果稳定前不扩展公共
+`congestion_policy`，也不要求 Native 客户端实现。
 
 策略参数来自服务端 session response 中的完整 `congestion_policy`。
 

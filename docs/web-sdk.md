@@ -9,7 +9,7 @@ SDK 负责：
 - 建立 WebTransport 和 MOQT control session；
 - 发布、订阅和 joining FETCH；
 - 编解码 MoqCast 使用的 MOQT object；
-- 提供媒体 payload、延迟、WebTransport stats 和 Relay stats helper。
+- 提供媒体 payload、延迟、WebTransport stats、Web-only QUIC 媒体速率估算和 Relay stats helper。
 
 SDK 不负责设备采集、WebCodecs 生命周期、播放渲染、页面状态、自动重连或完整的拥塞队列策略。这些职责当前由 `apps/web-demo` 承担。
 
@@ -27,6 +27,7 @@ SDK 目前是私有源码包，没有独立的 `dist` 发布产物。Web Demo �
 - `media-protocol.ts`；
 - `media-utils.ts`；
 - `moqt.ts`；
+- `quic-media-rate-controller.ts`；
 - `relay-stats.ts`；
 - 生成的协议 validators 和 `Protocol*` 类型。
 

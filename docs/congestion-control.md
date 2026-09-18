@@ -53,6 +53,13 @@ Web 客户端也使用它。该字段属于当前版本的必填协议，Web SDK
 
 Web 发布端的本地闭环已经补齐：传输丢包按采样窗口增量计算，估计发送速率按公共安全裕量参与 profile 目标选择，恢复判断同时检查队列、RTT、丢包和 PTO，并通过 publisher telemetry 把结果反馈给控制面。
 
+Web 端还提供实验性的 QUIC 媒体速率估算器。它从 WebTransport 累计统计中计算
+ACK goodput、实际发送速率、窗口丢包和 `smoothedRtt - minRtt` 排队延迟；只有
+`atSendCapacity=true` 时才把 `estimatedSendRate` 当作容量上限。默认模式是
+`shadow`，只记录建议码率、信号来源、置信度和原因；选择 `enforced` 后才会把建议
+码率映射到现有 Web 视频 profile。该实验参数暂不进入公共协议，也不要求 Android
+或 Linux 客户端实现。
+
 Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口丢包、实际写入 p95 和 object age；公共决策的码率比例会动态应用到 `vp8enc` 或 `x264enc`，服务端 adaptation request 会在公共恢复窗口内作为保守上限保留。
 
 ## 实现范围
@@ -67,6 +74,7 @@ Relay pressure、关键帧请求以及 stream/datagram 混合发送。动态分�
 | 文件 | 已落地内容 |
 |---|---|
 | [apps/web-demo/src/publisher-send-controller.ts](../apps/web-demo/src/publisher-send-controller.ts) | 发布队列、写入指标、delta 丢弃和动态视频 profile |
+| [packages/web-sdk/src/quic-media-rate-controller.ts](../packages/web-sdk/src/quic-media-rate-controller.ts) | Web-only QUIC 容量估算、快速下降和慢速恢复 |
 | [apps/web-demo/src/qoe-telemetry.ts](../apps/web-demo/src/qoe-telemetry.ts) | Subscriber QoE、Publisher telemetry 和远端 adaptation |
 | [crates/moqcast-client/src/lib.rs](../crates/moqcast-client/src/lib.rs) | native SDK sender controller，统一 stream-first / datagram-first 发送决策和 datagram 过大回退语义 |
 | [subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs) | per-subscriber live queue、delta 淘汰和 slow subscriber 断开 |
@@ -340,7 +348,9 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 ### 4. 更完整的拥塞控制算法
 
 - 当前不是 GCC、SCReAM、BBR-like 或完整带宽估计算法。
+- Web 实验策略不会替换 QUIC 拥塞控制器，只调整媒体 profile 和现有丢帧动作。
 - 公共策略已接收 RTT、丢包千分比和采样窗口内 PTO；浏览器是否暴露这些 WebTransport stats 取决于运行时。
+- Web SDK 可选读取 `bytesAcknowledged`、`bytesSentOverhead`、`rttVariation`、`estimatedSendRate` 和 datagram 统计；字段不可用时保持缺失，不用发送速率伪装链路容量。
 - 仍没有统一的 cwnd、pacing 和完整带宽估计接口。
 - 没有 FEC/NACK/repair。
 
@@ -351,6 +361,8 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 ## 后续验证
 
+- 先用 `shadow` 保存基线，再在相同 netem 阶段切到 `enforced`；
+- 分别验证应用受限、容量骤降、恢复、计数器重置和统计字段缺失；
 - 用公网样本校准累计计数差值、连续坏窗口和 6s adaptation 冷却；
 - 固定网络模型，对比 stream-first/datagram-first 的首帧、gap、fallback 和恢复时间；
 - 让日志分析结果可以直接进入标准测试记录；
@@ -363,7 +375,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - 单节点内每 namespace 单发布者、多观看者；多个 tenant / room / publisher namespace 可并发，尚未实现跨节点 Relay mesh。
 - 低延迟优先，允许牺牲部分视频 delta。
 - 弱网时目标是防止延迟无限堆积，而不是保证画面完整性。
-- 依赖浏览器可观察指标；当前使用可见的 RTT/loss/PTO，暂不直接读取 QUIC cwnd、pacing 或实现完整带宽估计。
+- 依赖浏览器可观察指标；Web 发布端可以使用 RTT/loss/PTO、ACK goodput 和有置信条件的估算发送速率，暂不直接读取 QUIC cwnd 或 pacing。
 
 如果要进入更接近生产的公网环境，至少需要补齐：
 

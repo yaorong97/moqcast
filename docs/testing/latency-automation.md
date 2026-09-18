@@ -24,6 +24,8 @@
 - `object_sequence`、`object_priority`、`decoder_queue_size_at_input`：定位关键帧、delta 丢弃和 decoder 排队。
 - `paint_gap_ms`：本帧与上一帧的实际绘制间隔。
 - Publisher 的 pending objects、拥塞状态、视频 profile 和累计丢弃数。
+- Publisher 的速率控制模式、建议码率、状态、置信度和信号来源。
+- 发布路径的 ACK goodput、QUIC 排队延迟和窗口丢包千分比（浏览器提供时）。
 - Subscriber 是否正在等待关键帧。
 
 每个阶段自动计算：
@@ -35,6 +37,7 @@
 - capture→encode、encode→send、Publisher→Relay、Relay queue、Relay→Receive、send→receive、receive→decode、decode、decode→paint 各自的 P50/P95/P99、最大值和阈值比例。
 - decoder queue 的分布、object priority 分布和 decoder queue drop 摘要。
 - 最大 pending、拥塞状态/profile 的样本分布、等待关键帧样本数。
+- 速率控制状态/来源分布，以及建议码率、ACK goodput、QUIC 排队延迟和丢包的 P50/P95/P99。
 
 弱网解除后另外计算：
 
@@ -71,6 +74,13 @@ MOQCAST_WEB_URL=https://your-web-demo.example.com \
   sh scripts/test/latency-e2e.sh
 ```
 
+速率控制默认使用 `shadow`。A/B 时分别运行：
+
+```bash
+MOQCAST_RATE_CONTROL_MODE=shadow MOQCAST_WEB_URL=https://your-web-demo.example.com sh scripts/test/latency-e2e.sh
+MOQCAST_RATE_CONTROL_MODE=enforced MOQCAST_WEB_URL=https://your-web-demo.example.com sh scripts/test/latency-e2e.sh
+```
+
 可调整样本数和超时：
 
 ```bash
@@ -87,6 +97,11 @@ MOQCAST_WEB_URL=https://your-web-demo.example.com \
 
 - `MOQCAST_WEAK_APPLY_COMMAND`：应用弱网。
 - `MOQCAST_WEAK_CLEAR_COMMAND`：解除弱网。
+
+测试前在 Web 配置中选择 `Shadow 验证` 保存基线；使用同一组网络阶段再次选择
+`启用控制`，比较 profile 分布、建议码率、pending、恢复时间和 paint gap。当前这些
+QUIC 指标描述 Publisher 到 Relay 的 WebTransport 路径，不代表 Relay 到 Subscriber
+的下行容量。
 
 在 Linux 专用 veth/network namespace 中可以使用仓库的安全 netem 工具：
 
