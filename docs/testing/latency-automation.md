@@ -55,6 +55,17 @@
 export MOQCAST_WEB_URL=https://your-web-demo.example.com
 ```
 
+如果页面地址与被测后端不是同一套部署，可以单独覆盖 E2E 页面使用的端点：
+
+```bash
+export MOQCAST_E2E_SIGNALING_BASE_URL=http://127.0.0.1:18080
+export MOQCAST_E2E_SIGNALING_WS_URL=ws://127.0.0.1:18080/v1/ws
+export MOQCAST_E2E_RELAY_STATS_URL=http://127.0.0.1:14444/stats
+```
+
+这些值只通过测试桥更新当前浏览器页面，不改变 Web Demo 的构建配置。未设置时继续使用
+页面自身的运行时配置。
+
 Playwright 是可选的测试依赖，不进入生产前端包：
 
 ```bash

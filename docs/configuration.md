@@ -69,7 +69,11 @@ Vite 本地开发还接受 `VITE_SIGNALING_BASE_URL`、`VITE_SIGNALING_WS_URL` �
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `MOQCAST_WEB_URL` | `http://127.0.0.1:5173` | 被测 Web Demo |
+| `MOQCAST_E2E_SIGNALING_BASE_URL` | 页面运行时配置 | 覆盖 E2E 使用的 Signaling HTTP 地址 |
+| `MOQCAST_E2E_SIGNALING_WS_URL` | 页面运行时配置 | 覆盖 E2E 使用的 Signaling WebSocket 地址 |
+| `MOQCAST_E2E_RELAY_STATS_URL` | 页面运行时配置 | 覆盖 E2E 使用的 Relay stats 地址；可设为空字符串关闭 |
 | `MOQCAST_VIDEO_DELTA_MODE` | `stream_first` | `stream_first` 或 `datagram_first` |
+| `MOQCAST_RATE_CONTROL_MODE` | `shadow` | `off`、`shadow` 或 `enforced` |
 | `MOQCAST_LATENCY_OUTPUT_DIR` | `artifacts/test/latency-e2e` | 测试输出目录 |
 | `MOQCAST_LATENCY_SAMPLES` | `1000` | 健康阶段有效样本数 |
 | `MOQCAST_LATENCY_WARMUP_SAMPLES` | `150` | 预热样本数 |

@@ -16,6 +16,9 @@ try {
 }
 
 const baseUrl = process.env.MOQCAST_WEB_URL ?? "http://127.0.0.1:5173";
+const signalingBaseUrl = process.env.MOQCAST_E2E_SIGNALING_BASE_URL?.trim();
+const signalingWsUrl = process.env.MOQCAST_E2E_SIGNALING_WS_URL?.trim();
+const relayStatsUrl = process.env.MOQCAST_E2E_RELAY_STATS_URL?.trim();
 const outputDir = path.resolve(
   process.env.MOQCAST_LATENCY_OUTPUT_DIR ?? "artifacts/test/latency-e2e",
 );
@@ -36,6 +39,11 @@ const rateControlMode = ["off", "shadow", "enforced"].includes(process.env.MOQCA
   : "shadow";
 const publisherId = process.env.MOQCAST_E2E_PUBLISHER_ID ?? "latency-publisher";
 const roomId = process.env.MOQCAST_E2E_ROOM_ID ?? `latency-${Date.now()}`;
+const endpointConfig = {
+  ...(signalingBaseUrl ? { signalingBaseUrl } : {}),
+  ...(signalingWsUrl ? { signalingWsUrl } : {}),
+  ...(relayStatsUrl !== undefined ? { relayStatsUrl } : {}),
+};
 
 await fs.mkdir(outputDir, { recursive: true });
 const browser = await chromium.launch({
@@ -67,6 +75,7 @@ subscriber.on("pageerror", (error) => pageDiagnostics.subscriber_errors.push(Str
 
 try {
   await configurePage(publisher, {
+    ...endpointConfig,
     tenantId: "e2e",
     roomId,
     userId: publisherId,
@@ -86,6 +95,7 @@ try {
   );
 
   await configurePage(subscriber, {
+    ...endpointConfig,
     tenantId: "e2e",
     roomId,
     userId: "latency-subscriber",
@@ -155,6 +165,9 @@ try {
     generated_at: new Date().toISOString(),
     config: {
       web_url: baseUrl,
+      signaling_base_url: signalingBaseUrl ?? null,
+      signaling_ws_url: signalingWsUrl ?? null,
+      relay_stats_url: relayStatsUrl ?? null,
       room_id: roomId,
       publisher_id: publisherId,
       video_delta_mode: videoMode,
