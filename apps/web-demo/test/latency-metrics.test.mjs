@@ -37,6 +37,7 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
       video_profile: "p720_low",
       publisher_rate_control_mode: "shadow",
       publisher_rate_control_target_bps: 700_000,
+      publisher_rate_control_capacity_bps: 900_000,
       publisher_rate_control_state: "normal",
       publisher_rate_control_confidence: "high",
       publisher_rate_control_source: "quic_estimate",
@@ -60,6 +61,7 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
       video_profile: "p720_low",
       publisher_rate_control_mode: "shadow",
       publisher_rate_control_target_bps: 500_000,
+      publisher_rate_control_capacity_bps: 650_000,
       publisher_rate_control_state: "guarded",
       publisher_rate_control_confidence: "medium",
       publisher_rate_control_source: "acknowledged_goodput",
@@ -81,6 +83,7 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
   assert.deepEqual(summary.transport_stats_support, { available: 2 });
   assert.equal(summary.rate_control_target_bps.p50, 500_000);
   assert.equal(summary.rate_control_target_bps.p95, 700_000);
+  assert.equal(summary.rate_control_capacity_bps.p95, 900_000);
   assert.equal(summary.acknowledged_goodput_kbps.p95, 850);
   assert.equal(summary.quic_queue_delay_ms.p95, 80);
   assert.equal(summary.quic_loss_per_mille.p95, 15);

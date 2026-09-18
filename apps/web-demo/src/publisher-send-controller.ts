@@ -3,6 +3,10 @@ import {
   type BrowserPublisher,
   type EncodedObjectHeader,
   type ObjectPriority,
+  deriveRelayPublisherIngressRate,
+  relayPublisherIngestedBytes,
+  type RelayPublisherIngressSample,
+  type RelayStatsResponse,
   WebMediaRateController,
   type WebMediaRateControlMode,
   type WebMediaRateEstimate,
@@ -214,6 +218,9 @@ export class PublisherSendController {
   private queue: PendingMediaSend[] = [];
   private writeSamples: number[] = [];
   private readonly rateController = new WebMediaRateController();
+  private transportStats?: WebTransportStatsSnapshot;
+  private relayIngressStats?: WebTransportStatsSnapshot;
+  private relayIngressSample?: RelayPublisherIngressSample;
   constructor(private readonly options: PublisherSendControllerOptions) {}
 
   async waitForIdle() {
@@ -230,9 +237,55 @@ export class PublisherSendController {
     state.publisherSend.pending.bytes = 0;
     state.adaptation.rateControl.estimate = undefined;
     this.rateController.reset();
+    this.transportStats = undefined;
+    this.relayIngressStats = undefined;
+    this.relayIngressSample = undefined;
   }
 
   observeTransportStats(stats?: WebTransportStatsSnapshot) {
+    this.transportStats = stats;
+    this.observeRateControl(this.preferredRateControlStats());
+  }
+
+  observeRelayStats(stats: RelayStatsResponse, now = performance.now()) {
+    const state = this.options.state();
+    if (state.session.role !== "publisher") return;
+    const relayIngestedBytes = relayPublisherIngestedBytes(stats, state.session.response?.namespace);
+    if (relayIngestedBytes === undefined) return;
+    const sample = {
+      timestamp: now,
+      senderBytes: state.publisherSend.sent.bytes,
+      relayIngestedBytes,
+    };
+    const rate = deriveRelayPublisherIngressRate(sample, this.relayIngressSample);
+    this.relayIngressSample = sample;
+    if (!rate) return;
+    this.relayIngressStats = {
+      timestamp: rate.timestamp,
+      measurementSource: "relay_ingress",
+      sampleDurationMs: rate.sampleDurationMs,
+      bytesSentDelta: rate.senderBytesDelta,
+      bytesAcknowledgedDelta: rate.relayIngestedBytesDelta,
+      sendRateKbps: rate.sendRateKbps,
+      acknowledgedGoodputKbps: rate.acknowledgedGoodputKbps,
+      estimatedSendRateKbps: rate.atSendCapacity ? rate.acknowledgedGoodputKbps : undefined,
+      atSendCapacity: rate.atSendCapacity,
+    };
+    this.observeRateControl(this.preferredRateControlStats());
+  }
+
+  private preferredRateControlStats() {
+    if (
+      this.transportStats?.atSendCapacity === true &&
+      this.transportStats.estimatedSendRateKbps !== undefined
+    ) return this.transportStats;
+    if (this.relayIngressStats?.atSendCapacity) {
+      return { ...this.transportStats, ...this.relayIngressStats };
+    }
+    return this.transportStats ?? this.relayIngressStats;
+  }
+
+  private observeRateControl(stats?: WebTransportStatsSnapshot) {
     const state = this.options.state();
     if (state.adaptation.rateControl.mode === "off") {
       state.adaptation.rateControl.estimate = undefined;

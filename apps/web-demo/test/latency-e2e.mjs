@@ -352,6 +352,7 @@ async function collectPhase(phase, count, keep) {
       publisher_video_profile: publisherSnapshot.video_profile,
       publisher_rate_control_mode: publisherSnapshot.rate_control_mode,
       publisher_rate_control_target_bps: publisherSnapshot.rate_control_target_bps,
+      publisher_rate_control_capacity_bps: publisherSnapshot.rate_control_capacity_bps,
       publisher_rate_control_state: publisherSnapshot.rate_control_state,
       publisher_rate_control_confidence: publisherSnapshot.rate_control_confidence,
       publisher_rate_control_source: publisherSnapshot.rate_control_source,
@@ -406,12 +407,12 @@ function markdownReport(report) {
     "",
     "## QUIC 媒体速率控制",
     "",
-    "| 阶段 | 建议码率 P50/P95/P99 | ACK Goodput P50/P95/P99 | Queue Delay P50/P95/P99 | Loss P50/P95/P99 | 状态 | 信号来源 |",
-    "|---|---:|---:|---:|---:|---|---|",
+    "| 阶段 | 建议码率 P50/P95/P99 | 估算容量 P50/P95/P99 | ACK Goodput P50/P95/P99 | Queue Delay P50/P95/P99 | Loss P50/P95/P99 | 状态 | 信号来源 |",
+    "|---|---:|---:|---:|---:|---:|---|---|",
   );
   for (const [phase, summary] of Object.entries(report.phases)) {
     lines.push(
-      `| ${phase} | ${numericTriplet(summary.rate_control_target_bps, "bps")} | ${numericTriplet(summary.acknowledged_goodput_kbps, "kbps")} | ${numericTriplet(summary.quic_queue_delay_ms, "ms")} | ${numericTriplet(summary.quic_loss_per_mille, "‰")} | ${JSON.stringify(summary.rate_control_states)} | ${JSON.stringify(summary.rate_control_sources)} |`,
+      `| ${phase} | ${numericTriplet(summary.rate_control_target_bps, "bps")} | ${numericTriplet(summary.rate_control_capacity_bps, "bps")} | ${numericTriplet(summary.acknowledged_goodput_kbps, "kbps")} | ${numericTriplet(summary.quic_queue_delay_ms, "ms")} | ${numericTriplet(summary.quic_loss_per_mille, "‰")} | ${JSON.stringify(summary.rate_control_states)} | ${JSON.stringify(summary.rate_control_sources)} |`,
     );
   }
   lines.push(

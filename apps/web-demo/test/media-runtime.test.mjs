@@ -20,6 +20,10 @@ import {
   readWebTransportStats,
 } from "../../../packages/web-sdk/src/media-utils.ts";
 import {
+  deriveRelayPublisherIngressRate,
+  relayPublisherIngestedBytes,
+} from "../../../packages/web-sdk/src/relay-stats.ts";
+import {
   DEFAULT_WEB_MEDIA_RATE_POLICY,
   WebMediaRateController,
 } from "../../../packages/web-sdk/src/quic-media-rate-controller.ts";
@@ -240,6 +244,45 @@ test("media transport reports unavailable stats and still emits an observation",
   assert.deepEqual(observations, [undefined]);
 });
 
+test("Relay ingress estimates publisher goodput from monotonic track counters", () => {
+  const namespace = { tenant_id: "demo", room_id: "room", publisher_id: "publisher" };
+  const stats = {
+    track_stats: [
+      { namespace: "tenant/demo/room/room/publisher/publisher", track: "camera/main/video", ingested_bytes: 8_000 },
+      { namespace: "tenant/demo/room/room/publisher/publisher", track: "microphone/main/audio", ingested_bytes: 2_000 },
+    ],
+  };
+  assert.equal(relayPublisherIngestedBytes(stats, namespace), 10_000);
+  const rate = deriveRelayPublisherIngressRate(
+    { timestamp: 2_000, senderBytes: 110_000, relayIngestedBytes: 88_000 },
+    { timestamp: 1_000, senderBytes: 10_000, relayIngestedBytes: 10_000 },
+  );
+  assert.equal(rate?.sendRateKbps, 800);
+  assert.equal(rate?.acknowledgedGoodputKbps, 624);
+  assert.equal(rate?.atSendCapacity, true);
+  assert.equal(rate?.deliveryDeficitBytes, 22_000);
+});
+
+test("QUIC media rate controller treats Relay ingress capacity as medium confidence", () => {
+  const controller = new WebMediaRateController();
+  const estimate = controller.observe({
+    now: 2_000,
+    currentBitrateBps: 1_000_000,
+    stats: {
+      timestamp: 2_000,
+      measurementSource: "relay_ingress",
+      atSendCapacity: true,
+      estimatedSendRateKbps: 650,
+      acknowledgedGoodputKbps: 650,
+    },
+    pendingObjects: 0,
+    writeP95Ms: 0,
+  });
+  assert.equal(estimate.source, "relay_ingress_goodput");
+  assert.equal(estimate.confidence, "medium");
+  assert.equal(estimate.targetBitrateBps, 456_000);
+});
+
 test("QUIC media rate controller quickly follows a trusted capacity drop", () => {
   const controller = new WebMediaRateController();
   controller.observe({
@@ -317,6 +360,60 @@ test("QUIC media rate controller increases slowly after healthy samples", () => 
   assert.equal(firstHealthy.targetBitrateBps, 416_000);
   assert.equal(secondHealthy.targetBitrateBps, 449_280);
   assert.match(secondHealthy.reasons.join(" "), /healthy_capacity_probe/);
+});
+
+test("QUIC media rate controller expires a stale capacity limit before probing upward", () => {
+  const controller = new WebMediaRateController({
+    ...DEFAULT_WEB_MEDIA_RATE_POLICY,
+    healthySamplesBeforeIncrease: 1,
+    capacityValidityMs: 1_000,
+  });
+  controller.observe({
+    now: 1_000,
+    currentBitrateBps: 1_000_000,
+    stats: { timestamp: 1_000, atSendCapacity: true, estimatedSendRateKbps: 600 },
+    pendingObjects: 0,
+    writeP95Ms: 0,
+  });
+  const estimate = controller.observe({
+    now: 2_000,
+    currentBitrateBps: 400_000,
+    pendingObjects: 0,
+    writeP95Ms: 0,
+  });
+  assert.equal(estimate.capacityBps, undefined);
+  assert.equal(estimate.targetBitrateBps, 449_280);
+  assert.match(estimate.reasons.join(" "), /capacity_estimate_expired/);
+});
+
+test("QUIC media rate controller holds a recovered target until the encoder catches up", () => {
+  const controller = new WebMediaRateController({
+    ...DEFAULT_WEB_MEDIA_RATE_POLICY,
+    healthySamplesBeforeIncrease: 1,
+    increaseFactor: 4,
+    capacityValidityMs: 1_000,
+  });
+  controller.observe({
+    now: 1_000,
+    currentBitrateBps: 1_000_000,
+    stats: { timestamp: 1_000, atSendCapacity: true, estimatedSendRateKbps: 600 },
+    pendingObjects: 0,
+    writeP95Ms: 0,
+  });
+  const recovered = controller.observe({
+    now: 2_000,
+    currentBitrateBps: 400_000,
+    pendingObjects: 0,
+    writeP95Ms: 0,
+  });
+  assert.equal(recovered.targetBitrateBps, 1_200_000);
+  const held = controller.observe({
+    now: 3_000,
+    currentBitrateBps: 400_000,
+    pendingObjects: 0,
+    writeP95Ms: 0,
+  });
+  assert.equal(held.targetBitrateBps, 1_200_000);
 });
 
 test("optional/invalid stats never become fabricated bandwidth or RTT", async () => {

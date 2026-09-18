@@ -67,6 +67,7 @@ export function summarizeSamples(samples) {
     rate_control_sources: countBy(samples, (sample) => publisherCategory(sample, "rate_control_source")),
     transport_stats_support: countBy(samples, (sample) => publisherCategory(sample, "transport_stats_support")),
     rate_control_target_bps: numericDistribution(publisherValues("rate_control_target_bps")),
+    rate_control_capacity_bps: numericDistribution(publisherValues("rate_control_capacity_bps")),
     acknowledged_goodput_kbps: numericDistribution(publisherValues("acknowledged_goodput_kbps")),
     quic_queue_delay_ms: numericDistribution(publisherValues("quic_queue_delay_ms")),
     quic_loss_per_mille: numericDistribution(publisherValues("quic_loss_per_mille")),

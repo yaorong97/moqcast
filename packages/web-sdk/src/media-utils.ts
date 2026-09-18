@@ -16,6 +16,7 @@ export type BrowserConnectionInfo = {
 
 export type WebTransportStatsSnapshot = {
   timestamp: number;
+  measurementSource?: "webtransport" | "relay_ingress";
   rttMs?: number;
   smoothedRttMs?: number;
   minRttMs?: number;
@@ -158,7 +159,10 @@ export function extractWebTransportStatsReport(report: unknown): WebTransportSta
   const stat = report as Record<string, unknown>;
   const number = (value: unknown) =>
     typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-  const snapshot: WebTransportStatsSnapshot = { timestamp: performance.now() };
+  const snapshot: WebTransportStatsSnapshot = {
+    timestamp: performance.now(),
+    measurementSource: "webtransport",
+  };
   snapshot.smoothedRttMs = number(stat.smoothedRtt);
   snapshot.rttMs = snapshot.smoothedRttMs;
   snapshot.minRttMs = number(stat.minRtt);
@@ -188,7 +192,9 @@ export function extractWebTransportStatsReport(report: unknown): WebTransportSta
     snapshot.datagramsExpiredOutgoing = number(datagrams.expiredOutgoing);
     snapshot.datagramsLostOutgoing = number(datagrams.lostOutgoing);
   }
-  if (!Object.entries(snapshot).some(([key, value]) => key !== "timestamp" && value !== undefined)) return undefined;
+  if (!Object.entries(snapshot).some(
+    ([key, value]) => key !== "timestamp" && key !== "measurementSource" && value !== undefined,
+  )) return undefined;
   return snapshot;
 }
 

@@ -165,6 +165,7 @@ sessionSignaling = new SessionSignalingController({
   render,
   scheduleMetricsRender,
   updateRelayStats,
+  onRelayStatsUpdated: (stats) => publisherSendController.observeRelayStats(stats),
   log,
   onAudioTracksChanged: () => { void mediaTransport.updateAudioSubscription(); },
   keyframeRequestHoldMs: KEYFRAME_REQUEST_HOLD_MS,

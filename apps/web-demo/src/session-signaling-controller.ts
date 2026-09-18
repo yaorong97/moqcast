@@ -75,6 +75,7 @@ type SessionSignalingControllerOptions = {
   render: () => void;
   scheduleMetricsRender: () => void;
   updateRelayStats: () => void;
+  onRelayStatsUpdated?: (stats: RelayStatsResponse) => void;
   log: (message: string) => void;
   onAudioTracksChanged: () => void;
   keyframeRequestHoldMs: number;
@@ -122,6 +123,7 @@ export class SessionSignalingController {
       const stats = raw as RelayStatsResponse;
       state.catalog.relayStats = stats;
       state.catalog.relayStatsError = undefined;
+      this.options.onRelayStatsUpdated?.(stats);
     } catch (error) {
       state.catalog.relayStatsError = String(error);
     }

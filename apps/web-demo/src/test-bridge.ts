@@ -48,6 +48,7 @@ export type PaintLatencySample = {
   video_profile: VideoProfileId;
   rate_control_mode?: WebMediaRateControlMode;
   rate_control_target_bps?: number;
+  rate_control_capacity_bps?: number;
   rate_control_state?: MediaRateState;
   rate_control_confidence?: MediaRateConfidence;
   rate_control_source?: MediaRateSource;
@@ -81,6 +82,7 @@ export type MoqCastTestSnapshot = {
   video_profile: VideoProfileId;
   rate_control_mode: WebMediaRateControlMode;
   rate_control_target_bps?: number;
+  rate_control_capacity_bps?: number;
   rate_control_state?: MediaRateState;
   rate_control_confidence?: MediaRateConfidence;
   rate_control_source?: MediaRateSource;
@@ -125,6 +127,7 @@ export function makeMoqCastTestSnapshot(state: ClientAppState): MoqCastTestSnaps
     video_profile: state.adaptation.profile.current,
     rate_control_mode: state.adaptation.rateControl.mode,
     rate_control_target_bps: state.adaptation.rateControl.estimate?.targetBitrateBps,
+    rate_control_capacity_bps: state.adaptation.rateControl.estimate?.capacityBps,
     rate_control_state: state.adaptation.rateControl.estimate?.state,
     rate_control_confidence: state.adaptation.rateControl.estimate?.confidence,
     rate_control_source: state.adaptation.rateControl.estimate?.source,

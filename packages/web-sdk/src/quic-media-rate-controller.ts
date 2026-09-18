@@ -3,7 +3,11 @@ import type { WebTransportStatsSnapshot } from "./media-utils";
 export type WebMediaRateControlMode = "off" | "shadow" | "enforced";
 export type MediaRateState = "normal" | "guarded" | "congested" | "severe";
 export type MediaRateConfidence = "low" | "medium" | "high";
-export type MediaRateSource = "quic_estimate" | "acknowledged_goodput" | "current_bitrate";
+export type MediaRateSource =
+  | "quic_estimate"
+  | "acknowledged_goodput"
+  | "relay_ingress_goodput"
+  | "current_bitrate";
 
 export type WebMediaRateObservation = {
   now: number;
@@ -35,6 +39,7 @@ export type WebMediaRatePolicy = {
   severeDecreaseFactor: number;
   healthySamplesBeforeIncrease: number;
   increaseFactor: number;
+  capacityValidityMs: number;
 };
 
 export const DEFAULT_WEB_MEDIA_RATE_POLICY: WebMediaRatePolicy = {
@@ -48,6 +53,7 @@ export const DEFAULT_WEB_MEDIA_RATE_POLICY: WebMediaRatePolicy = {
   severeDecreaseFactor: 0.62,
   healthySamplesBeforeIncrease: 10,
   increaseFactor: 1.08,
+  capacityValidityMs: 10_000,
 };
 
 export function isWebMediaRateControlMode(value: unknown): value is WebMediaRateControlMode {
@@ -107,6 +113,8 @@ function classifyPressure(observation: WebMediaRateObservation) {
 
 export class WebMediaRateController {
   private smoothedCapacityBps?: number;
+  private capacityObservedAt?: number;
+  private recoveringFromCapacity = false;
   private targetBitrateBps?: number;
   private healthySamples = 0;
 
@@ -114,6 +122,8 @@ export class WebMediaRateController {
 
   reset() {
     this.smoothedCapacityBps = undefined;
+    this.capacityObservedAt = undefined;
+    this.recoveringFromCapacity = false;
     this.targetBitrateBps = undefined;
     this.healthySamples = 0;
   }
@@ -127,20 +137,33 @@ export class WebMediaRateController {
 
     if (stats?.atSendCapacity === true && (stats.estimatedSendRateKbps ?? 0) > 0) {
       capacityBps = stats.estimatedSendRateKbps! * 1_000;
-      confidence = "high";
-      source = "quic_estimate";
+      confidence = stats.measurementSource === "relay_ingress" ? "medium" : "high";
+      source = stats.measurementSource === "relay_ingress"
+        ? "relay_ingress_goodput"
+        : "quic_estimate";
     } else if (state !== "normal" && (stats?.acknowledgedGoodputKbps ?? 0) > 0) {
       capacityBps = stats!.acknowledgedGoodputKbps! * 1_000;
       confidence = "medium";
-      source = "acknowledged_goodput";
+      source = stats?.measurementSource === "relay_ingress"
+        ? "relay_ingress_goodput"
+        : "acknowledged_goodput";
     }
 
     if (capacityBps !== undefined) {
+      this.capacityObservedAt = observation.now;
+      this.recoveringFromCapacity = true;
       this.smoothedCapacityBps = this.smoothedCapacityBps === undefined
         ? capacityBps
         : capacityBps < this.smoothedCapacityBps
           ? capacityBps
           : this.policy.ewmaAlpha * capacityBps + (1 - this.policy.ewmaAlpha) * this.smoothedCapacityBps;
+    } else if (
+      this.capacityObservedAt !== undefined &&
+      observation.now - this.capacityObservedAt >= this.policy.capacityValidityMs
+    ) {
+      this.smoothedCapacityBps = undefined;
+      this.capacityObservedAt = undefined;
+      reasons.push("capacity_estimate_expired");
     }
 
     const capacityBudget = this.smoothedCapacityBps === undefined
@@ -167,7 +190,9 @@ export class WebMediaRateController {
         reasons.push("quic_capacity_below_current_profile");
       } else if (this.healthySamples >= this.policy.healthySamplesBeforeIncrease) {
         const probe = Math.max(target, observation.currentBitrateBps) * this.policy.increaseFactor;
-        target = capacityBudget === undefined ? observation.currentBitrateBps : Math.min(probe, capacityBudget);
+        target = capacityBudget === undefined
+          ? this.recoveringFromCapacity ? probe : observation.currentBitrateBps
+          : Math.min(probe, capacityBudget);
         this.healthySamples = 0;
         if (target > observation.currentBitrateBps) reasons.push("healthy_capacity_probe");
       } else {
@@ -176,6 +201,13 @@ export class WebMediaRateController {
     }
 
     target = clamp(Math.round(target), this.policy.minBitrateBps, this.policy.maxBitrateBps);
+    if (
+      this.recoveringFromCapacity &&
+      target >= this.policy.maxBitrateBps &&
+      observation.currentBitrateBps >= this.policy.maxBitrateBps
+    ) {
+      this.recoveringFromCapacity = false;
+    }
     this.targetBitrateBps = target;
     return {
       observedAt: observation.now,
