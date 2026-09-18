@@ -123,6 +123,7 @@ export class UiRenderer {
         : `${state.transport.media.networkProbe.browser.downlinkMbps.toFixed(1)} Mbps`,
     );
     this.updateText("#mediaTransportRtt", formatOptionalNumber(state.transport.media.stats?.rttMs, " ms"));
+    this.updateText("#mediaTransportStatsSupport", state.transport.media.statsSupport);
     this.updateText(
       "#mediaTransportSendRate",
       state.transport.media.stats?.estimatedSendRateKbps === undefined
@@ -333,6 +334,7 @@ export class UiRenderer {
           <div><span>信令 RTT</span><strong id="signalHealthMs">-- ms</strong></div>
           <div><span>浏览器网络</span><strong id="browserNetworkType">--</strong></div>
           <div><span>浏览器下行</span><strong id="browserNetworkDownlink">-- Mbps</strong></div>
+          <div><span>QUIC Stats</span><strong id="mediaTransportStatsSupport">unknown</strong></div>
           <div><span>WT RTT</span><strong id="mediaTransportRtt">-- ms</strong></div>
           <div><span>WT 估算发送</span><strong id="mediaTransportSendRate">-- kbps</strong></div>
           <div><span>WT ACK Goodput</span><strong id="mediaTransportGoodput">-- kbps</strong></div>

@@ -232,14 +232,14 @@ export class PublisherSendController {
     this.rateController.reset();
   }
 
-  observeTransportStats(stats: WebTransportStatsSnapshot) {
+  observeTransportStats(stats?: WebTransportStatsSnapshot) {
     const state = this.options.state();
     if (state.adaptation.rateControl.mode === "off") {
       state.adaptation.rateControl.estimate = undefined;
       return;
     }
     state.adaptation.rateControl.estimate = this.rateController.observe({
-      now: stats.timestamp,
+      now: stats?.timestamp ?? performance.now(),
       currentBitrateBps: this.options.currentVideoProfile().bitrateBps,
       stats,
       pendingObjects: state.publisherSend.pending.objects,

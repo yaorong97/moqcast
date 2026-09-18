@@ -84,6 +84,7 @@ export type MoqCastTestSnapshot = {
   rate_control_state?: MediaRateState;
   rate_control_confidence?: MediaRateConfidence;
   rate_control_source?: MediaRateSource;
+  transport_stats_support: "unknown" | "available" | "unavailable";
   acknowledged_goodput_kbps?: number;
   quic_queue_delay_ms?: number;
   quic_loss_per_mille?: number;
@@ -127,6 +128,7 @@ export function makeMoqCastTestSnapshot(state: ClientAppState): MoqCastTestSnaps
     rate_control_state: state.adaptation.rateControl.estimate?.state,
     rate_control_confidence: state.adaptation.rateControl.estimate?.confidence,
     rate_control_source: state.adaptation.rateControl.estimate?.source,
+    transport_stats_support: state.transport.media.statsSupport,
     acknowledged_goodput_kbps: state.transport.media.stats?.acknowledgedGoodputKbps,
     quic_queue_delay_ms: state.transport.media.stats?.queueDelayMs,
     quic_loss_per_mille: state.transport.media.stats?.packetLossPerMille,

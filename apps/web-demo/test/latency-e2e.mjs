@@ -355,6 +355,7 @@ async function collectPhase(phase, count, keep) {
       publisher_rate_control_state: publisherSnapshot.rate_control_state,
       publisher_rate_control_confidence: publisherSnapshot.rate_control_confidence,
       publisher_rate_control_source: publisherSnapshot.rate_control_source,
+      publisher_transport_stats_support: publisherSnapshot.transport_stats_support,
       publisher_acknowledged_goodput_kbps: publisherSnapshot.acknowledged_goodput_kbps,
       publisher_quic_queue_delay_ms: publisherSnapshot.quic_queue_delay_ms,
       publisher_quic_loss_per_mille: publisherSnapshot.quic_loss_per_mille,

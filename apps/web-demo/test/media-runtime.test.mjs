@@ -5,6 +5,7 @@ import { VideoReceiveBuffer } from "../src/video-receive-buffer.ts";
 import { VideoFramePacer } from "../src/video-frame-pacer.ts";
 import { MediaCodecsController } from "../src/media-codecs.ts";
 import { PublisherSendController } from "../src/publisher-send-controller.ts";
+import { MediaTransportController } from "../src/media-transport-controller.ts";
 import {
   calculateCongestionState,
   desiredVideoProfile,
@@ -208,6 +209,35 @@ test("QUIC media rate controller ignores application-limited goodput without pre
   assert.equal(estimate.targetBitrateBps, 1_000_000);
   assert.equal(estimate.source, "current_bitrate");
   assert.equal(estimate.confidence, "low");
+});
+
+test("QUIC media rate controller uses sender backpressure when transport stats are unavailable", () => {
+  const controller = new WebMediaRateController();
+  const estimate = controller.observe({
+    now: 1_000,
+    currentBitrateBps: 1_000_000,
+    pendingObjects: 6,
+    writeP95Ms: 130,
+  });
+  assert.equal(estimate.state, "congested");
+  assert.equal(estimate.source, "current_bitrate");
+  assert.equal(estimate.confidence, "low");
+  assert.equal(estimate.targetBitrateBps, 780_000);
+  assert.match(estimate.reasons.join(" "), /pending=6/);
+});
+
+test("media transport reports unavailable stats and still emits an observation", () => {
+  const state = { transport: { media: { statsSupport: "unknown" } } };
+  const observations = [];
+  const controller = new MediaTransportController({
+    state: () => state,
+    onStatsUpdated: (stats) => observations.push(stats),
+    scheduleMetricsRender: () => {},
+  });
+  controller.connection = {};
+  controller.updateStats();
+  assert.equal(state.transport.media.statsSupport, "unavailable");
+  assert.deepEqual(observations, [undefined]);
 });
 
 test("QUIC media rate controller quickly follows a trusted capacity drop", () => {

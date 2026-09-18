@@ -40,6 +40,7 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
       publisher_rate_control_state: "normal",
       publisher_rate_control_confidence: "high",
       publisher_rate_control_source: "quic_estimate",
+      publisher_transport_stats_support: "available",
       publisher_acknowledged_goodput_kbps: 850,
       publisher_quic_queue_delay_ms: 20,
       publisher_quic_loss_per_mille: 2,
@@ -62,6 +63,7 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
       publisher_rate_control_state: "guarded",
       publisher_rate_control_confidence: "medium",
       publisher_rate_control_source: "acknowledged_goodput",
+      publisher_transport_stats_support: "available",
       publisher_acknowledged_goodput_kbps: 600,
       publisher_quic_queue_delay_ms: 80,
       publisher_quic_loss_per_mille: 15,
@@ -76,6 +78,7 @@ test("summarizes capture, send, receive, decode and paint stages", () => {
   assert.equal(summary.decode_to_paint.p95_ms, 3);
   assert.deepEqual(summary.rate_control_modes, { shadow: 2 });
   assert.deepEqual(summary.rate_control_states, { normal: 1, guarded: 1 });
+  assert.deepEqual(summary.transport_stats_support, { available: 2 });
   assert.equal(summary.rate_control_target_bps.p50, 500_000);
   assert.equal(summary.rate_control_target_bps.p95, 700_000);
   assert.equal(summary.acknowledged_goodput_kbps.p95, 850);

@@ -23,6 +23,7 @@ export type NetworkProbeSnapshot = {
 export type ClientTransportState = {
   media: {
     stats?: WebTransportStatsSnapshot;
+    statsSupport: "unknown" | "available" | "unavailable";
     networkProbe?: NetworkProbeSnapshot;
   };
   sendPath: {
@@ -37,7 +38,7 @@ type MediaTransportState =
 
 export function createMediaTransportState(): ClientTransportState {
   return {
-    media: {},
+    media: { statsSupport: "unknown" },
     sendPath: {
       datagramPreferredObjects: 0,
       datagramFallbackObjects: 0,
@@ -58,7 +59,7 @@ type MediaTransportControllerOptions = {
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
   markPublisherTracksReady: () => void;
-  onStatsUpdated?: (stats: WebTransportStatsSnapshot) => void;
+  onStatsUpdated?: (stats?: WebTransportStatsSnapshot) => void;
   subscriberReconnectDelayMs: number;
 };
 
@@ -130,9 +131,18 @@ export class MediaTransportController {
     const transport = this.connection;
     if (!transport) {
       state.transport.media.stats = undefined;
+      state.transport.media.statsSupport = "unknown";
       return;
     }
-    void readWebTransportStats(transport)?.then((snapshot) => {
+    const statsRequest = readWebTransportStats(transport);
+    if (!statsRequest) {
+      state.transport.media.stats = undefined;
+      state.transport.media.statsSupport = "unavailable";
+      this.options.onStatsUpdated?.();
+      this.options.scheduleMetricsRender();
+      return;
+    }
+    void statsRequest.then((snapshot) => {
       if (this.connection !== transport) {
         return;
       }
@@ -141,7 +151,8 @@ export class MediaTransportController {
         ? deriveWebTransportStats(snapshot, currentState.transport.media.stats)
         : undefined;
       currentState.transport.media.stats = derived;
-      if (derived) this.options.onStatsUpdated?.(derived);
+      currentState.transport.media.statsSupport = derived ? "available" : "unavailable";
+      this.options.onStatsUpdated?.(derived);
       this.options.scheduleMetricsRender();
     });
   }
@@ -201,6 +212,7 @@ export class MediaTransportController {
     const generation = ++this.subscriberGeneration;
     this.options.resetVideoReception();
     state.transport.media.stats = undefined;
+    state.transport.media.statsSupport = "unknown";
     // Detach before closing: the old connection's asynchronous close callback
     // must not schedule another reconnect while its replacement is opening.
     const previousTransport = this.connection;
@@ -283,6 +295,7 @@ export class MediaTransportController {
     this.connection?.close({ closeCode: 0, reason });
     this.connection = undefined;
     this.options.state().transport.media.stats = undefined;
+    this.options.state().transport.media.statsSupport = "unknown";
   }
 
   closeOnPageExit() {
@@ -292,6 +305,7 @@ export class MediaTransportController {
     this.connection?.close({ closeCode: 0, reason: "page exit" });
     this.connection = undefined;
     this.options.state().transport.media.stats = undefined;
+    this.options.state().transport.media.statsSupport = "unknown";
   }
 
   private stopAudioSubscription() {
@@ -419,6 +433,7 @@ export class MediaTransportController {
     }
     this.connection = undefined;
     state.transport.media.stats = undefined;
+    state.transport.media.statsSupport = "unknown";
     if (state.session.clientState === "reconnecting") {
       return;
     }

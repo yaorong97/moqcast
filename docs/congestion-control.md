@@ -60,6 +60,11 @@ ACK goodput、实际发送速率、窗口丢包和 `smoothedRtt - minRtt` 排队
 码率映射到现有 Web 视频 profile。该实验参数暂不进入公共协议，也不要求 Android
 或 Linux 客户端实现。
 
+浏览器不一定暴露实验性的 `WebTransport.getStats()`。Web UI 和 E2E 报告会明确记录
+`available` 或 `unavailable`；不可用时不会伪造 RTT、丢包或链路容量，控制器仅以
+`current_bitrate/low` 置信度结合真实的写入耗时、pending object 和 object age 做
+保守回退。原生 QUIC stats 可用时，才启用 ACK goodput 和容量估算分支。
+
 Linux Native 发布端同样复用公共 tracker。它采集 Quinn RTT、窗口丢包、实际写入 p95 和 object age；公共决策的码率比例会动态应用到 `vp8enc` 或 `x264enc`，服务端 adaptation request 会在公共恢复窗口内作为保守上限保留。
 
 ## 实现范围
