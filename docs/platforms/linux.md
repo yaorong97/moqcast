@@ -85,6 +85,7 @@ flowchart LR
 - `apps/linux`：`moqcast-linux-watch`，接收 VP8/H.264 视频和 Opus 音频 object，以 GStreamer `appsrc` 保留 object/编码帧边界并播放。
 - Opus payload 会解析当前私有 `MCA1` 小头，按每个 object 的 sample rate/channel 配置 `audio/x-opus` caps；音频 pipeline 的队列上限为 80ms，超出时丢弃旧数据以保护实时性。
 - `moqcast-linux-publish`：由 TOML 配置文件驱动发布端。配置文件可定义视频采集节点、音频采集节点、编码类型、编码器节点、分辨率、帧率和码率；默认视频链路是 `v4l2src -> decodebin -> videoconvert -> vp8enc -> appsink`，默认音频链路是 `pulsesrc -> audioconvert -> audioresample -> opusenc -> appsink`。每个 encoded frame / packet 会映射成一个 MoqCast object。发布端读取 SDK 的公共拥塞决策，并对 `vp8enc`/`x264enc` 动态调整码率。
+- Publisher 的配置解析、GStreamer capture/encoder 和 telemetry 聚合分别位于 `apps/linux/src/bin/publish/{config,capture,metrics}.rs`；Watcher 的配置和 QoE 聚合对应位于 `apps/linux/src/bin/watch/{config,metrics}.rs`。两个入口保留连接生命周期与媒体发送/接收编排，平台管线仍属于 Linux shell，不下沉到传输 SDK。
 - Linux 发布端将采集队列中的真实 pending objects/bytes 上报给 SDK telemetry；VP8/H.264 软件链路支持通过 `videorate` 动态限制 FPS，并动态调整编码码率。profile 热重协商需要 caps 重协商，当前能力声明为 unsupported。
 - TLS 默认使用 Ubuntu 系统根证书；`--insecure` 仅供本地自签名 Relay 调试，公网禁止使用。
 

@@ -6,176 +6,51 @@
 //! rewriting the publishing loop.
 
 #[cfg(target_os = "linux")]
-mod linux {
+#[path = "publish/capture.rs"]
+mod publish_capture;
+#[cfg(target_os = "linux")]
+#[path = "publish/config.rs"]
+mod publish_config;
+#[cfg(target_os = "linux")]
+#[path = "publish/metrics.rs"]
+mod publish_metrics;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux {
+
     use anyhow::{anyhow, bail, Context, Result};
     use clap::Parser;
     use gstreamer as gst;
     use gstreamer::prelude::*;
-    use gstreamer_app as gst_app;
     use moqcast_client::{
-        encode_mca1_audio_payload,
-        ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
-        ensure_supported_video_codec as sdk_ensure_supported_video_codec, media_object,
-        normalize_codec_name, AudioPayloadConfig, NativeAudioProfile, NativeClient,
-        NativeClientConfig, NativeObjectTransport, NativePendingMedia, NativePublishOutcome,
-        NativePublisherControlEvent, NativePublisherSession, NativePublisherSessionConfig,
-        NativePublisherTelemetryReport, NativeReconnectPolicy, NativeSenderControllerConfig,
-        NativeVideoProfile, VideoDeltaTransportMode,
+        encode_mca1_audio_payload, media_object, normalize_codec_name, AudioPayloadConfig,
+        NativeAudioProfile, NativeClient, NativeClientConfig, NativeObjectTransport,
+        NativePendingMedia, NativePublishOutcome, NativePublisherControlEvent,
+        NativePublisherSession, NativePublisherSessionConfig, NativeReconnectPolicy,
+        NativeSenderControllerConfig, NativeVideoProfile,
     };
     use moqcast_core::{
-        MediaCongestionDecision, MediaCongestionState, MediaRateControlMode, MediaRateEstimate,
-        ObjectPriority, PayloadKind,
+        MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
     };
-    use serde::Deserialize;
     use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::{Path, PathBuf};
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc,
     };
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::sync::mpsc;
 
-    const DEFAULT_CONFIG_PATH: &str = "apps/linux/config/publish.toml";
-    const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
-    const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 128;
+    use super::publish_capture::{AudioCapture, CapturedFrame, VideoCapture};
+    use super::publish_config::*;
+    use super::publish_metrics::PublisherMetrics;
+
+    pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
+    pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 128;
     const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
     const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
     const DEBUG_PREFIX_LEN: usize = 12;
     const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
-
-    #[derive(Debug, Parser)]
-    #[command(name = "moqcast-linux-publish")]
-    struct Args {
-        #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
-        config: PathBuf,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct PublishConfig {
-        session: SessionConfig,
-        #[serde(default)]
-        transport: TransportConfig,
-        #[serde(default)]
-        rate_control: RateControlConfig,
-        video: VideoPublishConfig,
-        #[serde(default)]
-        audio: Option<AudioPublishConfig>,
-    }
-
-    #[derive(Debug, Default, Deserialize)]
-    struct TransportConfig {
-        #[serde(default)]
-        video_delta_mode: VideoDeltaTransportModeConfig,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct RateControlConfig {
-        #[serde(default)]
-        mode: MediaRateControlMode,
-    }
-
-    impl Default for RateControlConfig {
-        fn default() -> Self {
-            Self {
-                mode: MediaRateControlMode::Shadow,
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Default, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum VideoDeltaTransportModeConfig {
-        #[default]
-        StreamFirst,
-        DatagramFirst,
-    }
-
-    impl From<VideoDeltaTransportModeConfig> for VideoDeltaTransportMode {
-        fn from(value: VideoDeltaTransportModeConfig) -> Self {
-            match value {
-                VideoDeltaTransportModeConfig::StreamFirst => VideoDeltaTransportMode::StreamFirst,
-                VideoDeltaTransportModeConfig::DatagramFirst => {
-                    VideoDeltaTransportMode::DatagramFirst
-                }
-            }
-        }
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct SessionConfig {
-        signaling_url: String,
-        tenant_id: String,
-        room_id: String,
-        user_id: String,
-        #[serde(default)]
-        insecure: bool,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct VideoPublishConfig {
-        #[serde(default = "default_video_track")]
-        track: String,
-        source: ElementNodeConfig,
-        encoding: VideoEncodingConfig,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct AudioPublishConfig {
-        #[serde(default = "default_audio_enabled")]
-        enabled: bool,
-        #[serde(default = "default_audio_track")]
-        track: String,
-        source: Option<ElementNodeConfig>,
-        encoding: Option<AudioEncodingConfig>,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct ElementNodeConfig {
-        factory: String,
-        #[serde(default)]
-        properties: BTreeMap<String, toml::Value>,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct VideoEncodingConfig {
-        codec: String,
-        width: u32,
-        height: u32,
-        fps: u32,
-        bitrate_bps: u32,
-        #[serde(default)]
-        encoder_factory: Option<String>,
-        #[serde(default)]
-        encoder_properties: BTreeMap<String, toml::Value>,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct AudioEncodingConfig {
-        codec: String,
-        sample_rate: u32,
-        channels: u8,
-        bitrate_bps: u32,
-        frame_duration_ms: u32,
-        #[serde(default)]
-        encoder_factory: Option<String>,
-        #[serde(default)]
-        encoder_properties: BTreeMap<String, toml::Value>,
-    }
-
-    fn default_video_track() -> String {
-        "camera/main/video".to_string()
-    }
-
-    fn default_audio_track() -> String {
-        "microphone/main/audio".to_string()
-    }
-
-    fn default_audio_enabled() -> bool {
-        true
-    }
 
     #[tokio::main]
     pub async fn run() -> Result<()> {
@@ -274,56 +149,6 @@ mod linux {
         result
     }
 
-    fn load_config(path: &Path) -> Result<PublishConfig> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("read publish config {}", path.display()))?;
-        let config: PublishConfig =
-            toml::from_str(&raw).with_context(|| format!("parse TOML {}", path.display()))?;
-        validate_config(&config)?;
-        Ok(config)
-    }
-
-    fn validate_config(config: &PublishConfig) -> Result<()> {
-        if config.video.track.trim().is_empty() {
-            bail!("video.track must not be empty");
-        }
-        if config.video.encoding.width == 0 || config.video.encoding.height == 0 {
-            bail!("video.encoding width and height must be greater than zero");
-        }
-        if config.video.encoding.fps == 0 {
-            bail!("video.encoding.fps must be greater than zero");
-        }
-        if config.video.encoding.bitrate_bps == 0 {
-            bail!("video.encoding.bitrate_bps must be greater than zero");
-        }
-        ensure_supported_video_codec(&config.video.encoding)?;
-
-        if let Some(audio) = enabled_audio(config)? {
-            if audio.track.trim().is_empty() {
-                bail!("audio.track must not be empty");
-            }
-            let encoding = audio
-                .encoding
-                .as_ref()
-                .ok_or_else(|| anyhow!("audio.encoding is required when audio is enabled"))?;
-            if encoding.sample_rate == 0 {
-                bail!("audio.encoding.sample_rate must be greater than zero");
-            }
-            if encoding.channels == 0 {
-                bail!("audio.encoding.channels must be greater than zero");
-            }
-            if encoding.frame_duration_ms == 0 {
-                bail!("audio.encoding.frame_duration_ms must be greater than zero");
-            }
-            if encoding.sample_rate > u16::MAX as u32 {
-                bail!("audio.encoding.sample_rate must fit into 16 bits for MCA1");
-            }
-            ensure_supported_audio_codec(encoding)?;
-        }
-
-        Ok(())
-    }
-
     async fn send_capture(
         video_samples: &mut mpsc::Receiver<CapturedFrame>,
         audio_samples: &mut mpsc::Receiver<CapturedFrame>,
@@ -360,7 +185,7 @@ mod linux {
                         return Err(anyhow!("signaling websocket closed"));
                     };
                     if matches!(event, NativePublisherControlEvent::AdaptationRequest(_)) {
-                        metrics.adaptation_requests_received = metrics.adaptation_requests_received.saturating_add(1);
+                        metrics.record_adaptation_request();
                     }
                     handle_publisher_control_event(
                         event,
@@ -537,119 +362,6 @@ mod linux {
         }
     }
 
-    #[derive(Default)]
-    struct PublisherMetrics {
-        sent_bytes: u64,
-        sent_objects: u64,
-        dropped_objects: u64,
-        dropped_video_delta_objects: u64,
-        datagram_preferred_objects: u64,
-        datagram_fallback_objects: u64,
-        stream_sent_objects: u64,
-        write_samples_ms: Vec<u64>,
-        max_object_age_ms: u64,
-        max_pending_objects: usize,
-        last_object_age_ms: Option<u64>,
-        adaptation_requests_received: u64,
-        last_report_at: Option<Instant>,
-    }
-
-    impl PublisherMetrics {
-        fn record(&mut self, outcome: NativePublishOutcome, object_age_ms: u64, write_ms: u64) {
-            self.last_object_age_ms = Some(object_age_ms);
-            self.max_object_age_ms = self.max_object_age_ms.max(object_age_ms);
-            match outcome {
-                NativePublishOutcome::Sent {
-                    transport,
-                    wire_bytes,
-                    ..
-                } => {
-                    self.sent_objects = self.sent_objects.saturating_add(1);
-                    self.sent_bytes = self.sent_bytes.saturating_add(wire_bytes as u64);
-                    self.write_samples_ms.push(write_ms);
-                    if self.write_samples_ms.len() > 64 {
-                        self.write_samples_ms.remove(0);
-                    }
-                    match transport {
-                        NativeObjectTransport::Datagram => {
-                            self.datagram_preferred_objects =
-                                self.datagram_preferred_objects.saturating_add(1);
-                        }
-                        NativeObjectTransport::Stream { datagram_fallback } => {
-                            self.stream_sent_objects = self.stream_sent_objects.saturating_add(1);
-                            if datagram_fallback {
-                                self.datagram_preferred_objects =
-                                    self.datagram_preferred_objects.saturating_add(1);
-                                self.datagram_fallback_objects =
-                                    self.datagram_fallback_objects.saturating_add(1);
-                            }
-                        }
-                    }
-                }
-                NativePublishOutcome::DroppedVideoDelta { .. } => {
-                    self.dropped_objects = self.dropped_objects.saturating_add(1);
-                    self.dropped_video_delta_objects =
-                        self.dropped_video_delta_objects.saturating_add(1);
-                }
-            }
-        }
-
-        fn observe_pending(&mut self, objects: usize) {
-            self.max_pending_objects = self.max_pending_objects.max(objects);
-        }
-
-        fn telemetry_report(
-            &self,
-            track: String,
-            video_delta_transport_mode: String,
-            congestion_state: String,
-            video_profile: String,
-            started_at: Instant,
-            pending: NativePendingMedia,
-        ) -> NativePublisherTelemetryReport {
-            let elapsed_seconds = started_at.elapsed().as_secs_f64().max(0.001);
-            let mut samples = self.write_samples_ms.clone();
-            samples.sort_unstable();
-            let percentile = |quantile: f64| -> f64 {
-                if samples.is_empty() {
-                    return 0.0;
-                }
-                let index = ((samples.len() as f64 * quantile).ceil() as usize)
-                    .saturating_sub(1)
-                    .min(samples.len() - 1);
-                samples[index] as f64
-            };
-            NativePublisherTelemetryReport {
-                track,
-                video_delta_transport_mode,
-                congestion_state,
-                video_profile,
-                send_kbps: (self.sent_bytes as f64 * 8.0 / 1_000.0) / elapsed_seconds,
-                pending_objects: pending.objects,
-                pending_bytes: pending.bytes,
-                max_pending_objects: self.max_pending_objects,
-                last_write_ms: self.write_samples_ms.last().map(|value| *value as f64),
-                write_p50_ms: percentile(0.50),
-                write_p95_ms: percentile(0.95),
-                max_write_ms: samples.last().copied().unwrap_or_default() as f64,
-                last_object_age_ms: self.last_object_age_ms.map(|value| value as f64),
-                max_object_age_ms: self.max_object_age_ms as f64,
-                dropped_objects: self.dropped_objects,
-                dropped_video_delta_objects: self.dropped_video_delta_objects,
-                drop_reason_writer_missing: 0,
-                drop_reason_pending_limit: 0,
-                drop_reason_object_age: self.dropped_video_delta_objects,
-                drop_reason_writer_slow: 0,
-                datagram_preferred_objects: self.datagram_preferred_objects,
-                datagram_fallback_objects: self.datagram_fallback_objects,
-                stream_sent_objects: self.stream_sent_objects,
-                qoe_reports_sent: 0,
-                qoe_reports_received: 0,
-                qoe_adaptation_requests_received: self.adaptation_requests_received,
-            }
-        }
-    }
-
     fn handle_publisher_control_event(
         event: NativePublisherControlEvent,
         publisher_session: &NativePublisherSession,
@@ -805,408 +517,7 @@ mod linux {
             .collect())
     }
 
-    enum CapturedFrame {
-        Video {
-            payload: Vec<u8>,
-            is_keyframe: bool,
-            duration_us: Option<u64>,
-        },
-        Audio {
-            packet: Vec<u8>,
-            duration_us: Option<u64>,
-        },
-    }
-
-    struct VideoCapture {
-        pipeline: gst::Pipeline,
-        video_rate: gst::Element,
-        encoder: gst::Element,
-        codec: String,
-        encoder_factory: String,
-        capabilities: VideoEncoderCapabilities,
-        applied_bitrate_bps: u32,
-        nominal_fps: u32,
-        applied_fps: u32,
-        remote_decision: Option<(MediaCongestionDecision, Instant)>,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct VideoEncoderCapabilities {
-        bitrate: bool,
-        fps: bool,
-        profile: bool,
-    }
-
-    impl VideoCapture {
-        fn start(
-            config: &PublishConfig,
-            sender: mpsc::Sender<CapturedFrame>,
-            queued_capture_bytes: Arc<AtomicUsize>,
-        ) -> Result<Self> {
-            gst::init().context("initialize GStreamer")?;
-
-            let pipeline = gst::Pipeline::new();
-            let source = build_node_element(&config.video.source, "moqcast_video_source")?;
-            let caps = element("capsfilter", "moqcast_video_caps")?;
-            caps.set_property("caps", video_source_caps(config));
-            let decoder = element("decodebin", "moqcast_video_decoder")?;
-            let convert = element("videoconvert", "moqcast_video_convert")?;
-            let video_rate = element("videorate", "moqcast_video_rate")?;
-            video_rate.set_property("max-rate", config.video.encoding.fps as i32);
-            let encoder = build_video_encoder(&config.video.encoding)?;
-            let parser = build_video_parser(&config.video.encoding)?;
-            let sink = element("appsink", "moqcast_video_sink")?
-                .downcast::<gst_app::AppSink>()
-                .map_err(|_| anyhow!("GStreamer appsink element has an unexpected type"))?;
-            sink.set_property("sync", false);
-            sink.set_property("max-buffers", VIDEO_CAPTURE_QUEUE_CAPACITY as u32);
-            sink.set_property("drop", true);
-
-            if let Some(parser) = parser.as_ref() {
-                pipeline.add_many([
-                    &source,
-                    &caps,
-                    &decoder,
-                    &convert,
-                    &video_rate,
-                    &encoder,
-                    parser,
-                    sink.upcast_ref(),
-                ])?;
-                gst::Element::link_many([&source, &caps, &decoder])?;
-                gst::Element::link_many([
-                    &convert,
-                    &video_rate,
-                    &encoder,
-                    parser,
-                    sink.upcast_ref(),
-                ])?;
-            } else {
-                pipeline.add_many([
-                    &source,
-                    &caps,
-                    &decoder,
-                    &convert,
-                    &video_rate,
-                    &encoder,
-                    sink.upcast_ref(),
-                ])?;
-                gst::Element::link_many([&source, &caps, &decoder])?;
-                gst::Element::link_many([&convert, &video_rate, &encoder, sink.upcast_ref()])?;
-            }
-            link_decodebin_to(&decoder, &convert, "video");
-            let _bus_logger = spawn_bus_logger(&pipeline, "video")?;
-            let saw_first_sample = Arc::new(AtomicBool::new(false));
-            let saw_first_sample_for_callback = Arc::clone(&saw_first_sample);
-
-            sink.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        if !saw_first_sample_for_callback.swap(true, Ordering::Relaxed) {
-                            println!("video appsink produced first sample");
-                        }
-                        let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                        let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                        let frame_bytes = map.as_slice().len();
-                        let frame = CapturedFrame::Video {
-                            payload: map.as_slice().to_vec(),
-                            is_keyframe: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
-                            duration_us: buffer
-                                .duration()
-                                .map(|duration| duration.useconds())
-                                .filter(|duration| *duration > 0),
-                        };
-                        if sender.try_send(frame).is_ok() {
-                            queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
-                        }
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
-            pipeline
-                .set_state(gst::State::Playing)
-                .context("start video capture pipeline")?;
-            let encoder_factory = encoder
-                .factory()
-                .map(|factory| factory.name().to_string())
-                .unwrap_or_default();
-            let capabilities = video_encoder_capabilities(
-                &encoder_factory,
-                &normalized_video_codec(&config.video.encoding),
-            );
-            println!(
-                "video encoder capabilities factory={} bitrate={} fps={} profile={}",
-                encoder_factory, capabilities.bitrate, capabilities.fps, capabilities.profile,
-            );
-            Ok(Self {
-                pipeline,
-                video_rate,
-                encoder,
-                codec: normalized_video_codec(&config.video.encoding),
-                encoder_factory,
-                capabilities,
-                applied_bitrate_bps: config.video.encoding.bitrate_bps,
-                nominal_fps: config.video.encoding.fps,
-                applied_fps: config.video.encoding.fps,
-                remote_decision: None,
-            })
-        }
-
-        fn set_remote_congestion_decision(
-            &mut self,
-            decision: MediaCongestionDecision,
-            recovery_hold_ms: u64,
-        ) {
-            self.remote_decision = Some((
-                decision,
-                Instant::now() + Duration::from_millis(recovery_hold_ms),
-            ));
-        }
-
-        fn apply_congestion_decision(
-            &mut self,
-            decision: MediaCongestionDecision,
-            nominal_bitrate_bps: u32,
-        ) -> u32 {
-            let decision = self.effective_congestion_decision(decision);
-            self.apply_fps_limit(decision, self.nominal_fps);
-            self.apply_bitrate_limit(decision, None, nominal_bitrate_bps)
-        }
-
-        fn apply_rate_control(
-            &mut self,
-            decision: MediaCongestionDecision,
-            rate: Option<&MediaRateEstimate>,
-            mode: MediaRateControlMode,
-            nominal_bitrate_bps: u32,
-        ) -> u32 {
-            let rate_limit_bps = (mode == MediaRateControlMode::Enforced)
-                .then(|| rate.map(|estimate| estimate.target_bitrate_bps))
-                .flatten();
-            let decision = self.effective_congestion_decision(decision);
-            self.apply_fps_limit(decision, self.nominal_fps);
-            self.apply_bitrate_limit(decision, rate_limit_bps, nominal_bitrate_bps)
-        }
-
-        fn effective_congestion_decision(
-            &mut self,
-            mut decision: MediaCongestionDecision,
-        ) -> MediaCongestionDecision {
-            if let Some((remote_decision, expires_at)) = self.remote_decision {
-                if Instant::now() >= expires_at {
-                    self.remote_decision = None;
-                } else if remote_decision.state.rank() > decision.state.rank() {
-                    decision = remote_decision;
-                }
-            }
-            decision
-        }
-
-        fn apply_fps_limit(&mut self, decision: MediaCongestionDecision, nominal_fps: u32) {
-            if !self.capabilities.fps {
-                return;
-            }
-            let target_fps = nominal_fps
-                .saturating_mul(decision.video_fps_scale_per_mille as u32)
-                .saturating_div(1_000)
-                .max(1);
-            if target_fps == self.applied_fps {
-                return;
-            }
-            self.video_rate.set_property("max-rate", target_fps as i32);
-            self.applied_fps = target_fps;
-            println!(
-                "native congestion state={} fps={} scale={}permille",
-                decision.state.as_str(),
-                target_fps,
-                decision.video_fps_scale_per_mille,
-            );
-        }
-
-        fn apply_bitrate_limit(
-            &mut self,
-            decision: MediaCongestionDecision,
-            rate_limit_bps: Option<u32>,
-            nominal_bitrate_bps: u32,
-        ) -> u32 {
-            let target_bitrate_bps = nominal_bitrate_bps
-                .saturating_mul(decision.video_bitrate_scale_per_mille as u32)
-                / 1_000;
-            let target_bitrate_bps = rate_limit_bps
-                .map(|limit| target_bitrate_bps.min(limit))
-                .unwrap_or(target_bitrate_bps);
-            if target_bitrate_bps == self.applied_bitrate_bps {
-                return self.applied_bitrate_bps;
-            }
-            let updated = match (self.codec.as_str(), self.encoder_factory.as_str()) {
-                ("vp8", "vp8enc") => {
-                    self.encoder
-                        .set_property("target-bitrate", target_bitrate_bps as i32);
-                    true
-                }
-                ("h264", "x264enc") => {
-                    self.encoder
-                        .set_property("bitrate", target_bitrate_bps / 1_000);
-                    true
-                }
-                _ => false,
-            };
-            if updated {
-                self.applied_bitrate_bps = target_bitrate_bps;
-                println!(
-                    "native congestion state={} bitrate={}bps scale={}permille rate_limit_bps={}",
-                    decision.state.as_str(),
-                    target_bitrate_bps,
-                    decision.video_bitrate_scale_per_mille,
-                    rate_limit_bps.map_or_else(|| "none".to_string(), |value| value.to_string()),
-                );
-            }
-            self.applied_bitrate_bps
-        }
-
-        fn request_keyframe(&self) {
-            let structure = gst::Structure::builder("GstForceKeyUnit")
-                .field("all-headers", true)
-                .field("count", 0_u32)
-                .build();
-            let event = gst::event::CustomUpstream::new(structure);
-            if self.encoder.send_event(event) {
-                println!(
-                    "requested GStreamer force-key-unit on {}",
-                    self.encoder_factory
-                );
-            } else {
-                eprintln!(
-                    "GStreamer encoder {} rejected force-key-unit request",
-                    self.encoder_factory
-                );
-            }
-        }
-
-        fn shutdown(&mut self) {
-            let _ = self.pipeline.set_state(gst::State::Null);
-        }
-    }
-
-    fn video_encoder_capabilities(factory: &str, codec: &str) -> VideoEncoderCapabilities {
-        match (codec, factory) {
-            ("vp8", "vp8enc") | ("h264", "x264enc") => VideoEncoderCapabilities {
-                bitrate: true,
-                // `videorate` sits in front of the encoder, so this is a live
-                // output-rate limit rather than an encoder-specific property.
-                fps: true,
-                // Profile changes require caps renegotiation. The live pipeline
-                // intentionally advertises this as unsupported.
-                profile: false,
-            },
-            _ => VideoEncoderCapabilities {
-                bitrate: false,
-                fps: false,
-                profile: false,
-            },
-        }
-    }
-
-    impl Drop for VideoCapture {
-        fn drop(&mut self) {
-            self.shutdown();
-        }
-    }
-
-    struct AudioCapture {
-        pipeline: gst::Pipeline,
-    }
-
-    impl AudioCapture {
-        fn start(
-            config: &PublishConfig,
-            sender: mpsc::Sender<CapturedFrame>,
-            queued_capture_bytes: Arc<AtomicUsize>,
-        ) -> Result<Self> {
-            let audio = enabled_audio(config)?
-                .ok_or_else(|| anyhow!("audio pipeline requested while audio is disabled"))?;
-            let source_cfg = audio
-                .source
-                .as_ref()
-                .ok_or_else(|| anyhow!("audio.source is required when audio is enabled"))?;
-            let encoding = audio.encoding.as_ref().expect("validated");
-            let pipeline = gst::Pipeline::new();
-            let source = build_node_element(source_cfg, "moqcast_audio_source")?;
-            let convert = element("audioconvert", "moqcast_audio_convert")?;
-            let resample = element("audioresample", "moqcast_audio_resample")?;
-            let caps = element("capsfilter", "moqcast_audio_caps")?;
-            caps.set_property(
-                "caps",
-                gst::Caps::builder("audio/x-raw")
-                    .field("rate", encoding.sample_rate as i32)
-                    .field("channels", encoding.channels as i32)
-                    .build(),
-            );
-            let encoder = build_audio_encoder(encoding)?;
-            let sink = element("appsink", "moqcast_audio_sink")?
-                .downcast::<gst_app::AppSink>()
-                .map_err(|_| anyhow!("GStreamer appsink element has an unexpected type"))?;
-            sink.set_property("sync", false);
-            sink.set_property("max-buffers", AUDIO_CAPTURE_QUEUE_CAPACITY as u32);
-            sink.set_property("drop", true);
-
-            pipeline.add_many([
-                &source,
-                &convert,
-                &resample,
-                &caps,
-                &encoder,
-                sink.upcast_ref(),
-            ])?;
-            gst::Element::link_many([
-                &source,
-                &convert,
-                &resample,
-                &caps,
-                &encoder,
-                sink.upcast_ref(),
-            ])?;
-            let _bus_logger = spawn_bus_logger(&pipeline, "audio")?;
-            sink.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                        let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                        let frame_bytes = map.as_slice().len();
-                        let frame = CapturedFrame::Audio {
-                            packet: map.as_slice().to_vec(),
-                            duration_us: buffer
-                                .duration()
-                                .map(|duration| duration.useconds())
-                                .filter(|duration| *duration > 0),
-                        };
-                        if sender.try_send(frame).is_ok() {
-                            queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
-                        }
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
-            pipeline
-                .set_state(gst::State::Playing)
-                .context("start audio capture pipeline")?;
-            Ok(Self { pipeline })
-        }
-
-        fn shutdown(&mut self) {
-            let _ = self.pipeline.set_state(gst::State::Null);
-        }
-    }
-
-    impl Drop for AudioCapture {
-        fn drop(&mut self) {
-            self.shutdown();
-        }
-    }
-
-    fn enabled_audio(config: &PublishConfig) -> Result<Option<&AudioPublishConfig>> {
+    pub(crate) fn enabled_audio(config: &PublishConfig) -> Result<Option<&AudioPublishConfig>> {
         match config.audio.as_ref() {
             Some(audio) if audio.enabled => {
                 if audio.source.is_none() {
@@ -1231,20 +542,12 @@ mod linux {
             .ok_or_else(|| anyhow!("audio encoding is not configured"))
     }
 
-    fn normalized_video_codec(encoding: &VideoEncodingConfig) -> String {
+    pub(crate) fn normalized_video_codec(encoding: &VideoEncodingConfig) -> String {
         normalize_codec_name(&encoding.codec)
     }
 
     fn normalized_audio_codec(encoding: &AudioEncodingConfig) -> String {
         normalize_codec_name(&encoding.codec)
-    }
-
-    fn ensure_supported_video_codec(encoding: &VideoEncodingConfig) -> Result<()> {
-        sdk_ensure_supported_video_codec(&encoding.codec).map(|_| ())
-    }
-
-    fn ensure_supported_audio_codec(encoding: &AudioEncodingConfig) -> Result<()> {
-        sdk_ensure_supported_audio_codec(&encoding.codec).map(|_| ())
     }
 
     fn default_video_encoder_candidates(codec: &str) -> Result<&'static [&'static str]> {
@@ -1285,7 +588,7 @@ mod linux {
         }
     }
 
-    fn build_video_encoder(encoding: &VideoEncodingConfig) -> Result<gst::Element> {
+    pub(crate) fn build_video_encoder(encoding: &VideoEncodingConfig) -> Result<gst::Element> {
         let codec = normalized_video_codec(encoding);
         let factory = encoding
             .encoder_factory
@@ -1322,7 +625,9 @@ mod linux {
         Ok(encoder)
     }
 
-    fn build_video_parser(encoding: &VideoEncodingConfig) -> Result<Option<gst::Element>> {
+    pub(crate) fn build_video_parser(
+        encoding: &VideoEncodingConfig,
+    ) -> Result<Option<gst::Element>> {
         match normalized_video_codec(encoding).as_str() {
             "vp8" => Ok(None),
             "h264" => {
@@ -1334,7 +639,7 @@ mod linux {
         }
     }
 
-    fn build_audio_encoder(encoding: &AudioEncodingConfig) -> Result<gst::Element> {
+    pub(crate) fn build_audio_encoder(encoding: &AudioEncodingConfig) -> Result<gst::Element> {
         let codec = normalized_audio_codec(encoding);
         let factory = encoding
             .encoder_factory
@@ -1359,7 +664,10 @@ mod linux {
         Ok(encoder)
     }
 
-    fn build_node_element(config: &ElementNodeConfig, name: &str) -> Result<gst::Element> {
+    pub(crate) fn build_node_element(
+        config: &ElementNodeConfig,
+        name: &str,
+    ) -> Result<gst::Element> {
         let element = element(&config.factory, name)?;
         apply_element_properties(&element, &config.properties)
             .with_context(|| format!("apply properties to {}", config.factory))?;
@@ -1402,7 +710,7 @@ mod linux {
         }
     }
 
-    fn video_source_caps(config: &PublishConfig) -> gst::Caps {
+    pub(crate) fn video_source_caps(config: &PublishConfig) -> gst::Caps {
         let raw = gst::Structure::builder("video/x-raw")
             .field("width", config.video.encoding.width as i32)
             .field("height", config.video.encoding.height as i32)
@@ -1429,7 +737,11 @@ mod linux {
         caps
     }
 
-    fn link_decodebin_to(decoder: &gst::Element, downstream: &gst::Element, label: &'static str) {
+    pub(crate) fn link_decodebin_to(
+        decoder: &gst::Element,
+        downstream: &gst::Element,
+        label: &'static str,
+    ) {
         let downstream = downstream.downgrade();
         decoder.connect_pad_added(move |_decoder, src_pad| {
             let Some(downstream) = downstream.upgrade() else {
@@ -1453,7 +765,7 @@ mod linux {
         });
     }
 
-    fn spawn_bus_logger(
+    pub(crate) fn spawn_bus_logger(
         pipeline: &gst::Pipeline,
         label: &'static str,
     ) -> Result<thread::JoinHandle<()>> {
@@ -1503,7 +815,7 @@ mod linux {
         }))
     }
 
-    fn element(factory: &str, name: &str) -> Result<gst::Element> {
+    pub(crate) fn element(factory: &str, name: &str) -> Result<gst::Element> {
         gst::ElementFactory::make(factory)
             .name(name)
             .build()

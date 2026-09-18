@@ -6,29 +6,31 @@
 //! decoder selection, and playout sinks.
 
 #[cfg(target_os = "linux")]
+#[path = "watch/config.rs"]
+mod watch_config;
+#[cfg(target_os = "linux")]
+#[path = "watch/metrics.rs"]
+mod watch_metrics;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use super::watch_config::*;
+    use super::watch_metrics::WatchMetrics;
     use anyhow::{anyhow, bail, Context, Result};
     use clap::Parser;
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
     use moqcast_client::{
-        decode_mca1_audio_payload,
-        ensure_supported_audio_codec as sdk_ensure_supported_audio_codec,
-        ensure_supported_video_codec as sdk_ensure_supported_video_codec, normalize_codec_name,
-        AudioPayloadConfig, NativeAudioProfile, NativeClient, NativeClientConfig,
-        NativeMediaJitterBuffer, NativeReconnectPolicy, NativeSubscriberQoeReport,
+        decode_mca1_audio_payload, normalize_codec_name, AudioPayloadConfig, NativeAudioProfile,
+        NativeClient, NativeClientConfig, NativeMediaJitterBuffer, NativeReconnectPolicy,
         NativeSubscriberSession, NativeSubscriberSessionConfig, NativeVideoProfile,
         ReceivedMediaObject,
     };
     use moqcast_core::{MediaObjectHeader, PayloadKind};
-    use serde::Deserialize;
     use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    const DEFAULT_CONFIG_PATH: &str = "apps/linux/config/watch.toml";
     const PLAYOUT_MAX_QUEUE_US: u64 = 80_000;
     const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
     const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
@@ -36,130 +38,6 @@ mod linux {
     const QOE_REPORT_INTERVAL: Duration = Duration::from_secs(2);
     const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(800);
     const MEDIA_REORDER_WINDOW: usize = 3;
-
-    #[derive(Debug, Parser)]
-    #[command(name = "moqcast-linux-watch")]
-    struct Args {
-        #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
-        config: PathBuf,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct WatchConfig {
-        session: SessionConfig,
-        video: VideoWatchConfig,
-        #[serde(default)]
-        audio: Option<AudioWatchConfig>,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct SessionConfig {
-        signaling_url: String,
-        tenant_id: String,
-        room_id: String,
-        user_id: String,
-        publisher_id: String,
-        #[serde(default)]
-        insecure: bool,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct VideoWatchConfig {
-        #[serde(default = "default_video_enabled")]
-        enabled: bool,
-        #[serde(default = "default_video_track")]
-        track: String,
-        #[serde(default = "default_video_codec")]
-        codec: String,
-        #[serde(default = "default_video_width")]
-        width: u32,
-        #[serde(default = "default_video_height")]
-        height: u32,
-        #[serde(default = "default_video_fps")]
-        fps: u32,
-        #[serde(default = "default_video_bitrate_bps")]
-        bitrate_bps: u32,
-        #[serde(default)]
-        decoder_factory: Option<String>,
-        #[serde(default)]
-        decoder_properties: BTreeMap<String, toml::Value>,
-        #[serde(default = "default_video_sink")]
-        sink: ElementNodeConfig,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct AudioWatchConfig {
-        #[serde(default = "default_audio_enabled")]
-        enabled: bool,
-        #[serde(default = "default_audio_track")]
-        track: String,
-        #[serde(default = "default_audio_codec")]
-        codec: String,
-        #[serde(default)]
-        decoder_factory: Option<String>,
-        #[serde(default)]
-        decoder_properties: BTreeMap<String, toml::Value>,
-        #[serde(default = "default_audio_sink")]
-        sink: ElementNodeConfig,
-    }
-
-    #[derive(Clone, Debug, Deserialize)]
-    struct ElementNodeConfig {
-        factory: String,
-        #[serde(default)]
-        properties: BTreeMap<String, toml::Value>,
-    }
-
-    fn default_video_enabled() -> bool {
-        true
-    }
-
-    fn default_audio_enabled() -> bool {
-        true
-    }
-
-    fn default_video_track() -> String {
-        "camera/main/video".to_string()
-    }
-
-    fn default_audio_track() -> String {
-        "microphone/main/audio".to_string()
-    }
-
-    fn default_video_codec() -> String {
-        "vp8".to_string()
-    }
-
-    fn default_video_width() -> u32 {
-        1280
-    }
-    fn default_video_height() -> u32 {
-        720
-    }
-    fn default_video_fps() -> u32 {
-        30
-    }
-    fn default_video_bitrate_bps() -> u32 {
-        1_000_000
-    }
-
-    fn default_audio_codec() -> String {
-        "opus".to_string()
-    }
-
-    fn default_video_sink() -> ElementNodeConfig {
-        ElementNodeConfig {
-            factory: "autovideosink".to_string(),
-            properties: BTreeMap::new(),
-        }
-    }
-
-    fn default_audio_sink() -> ElementNodeConfig {
-        ElementNodeConfig {
-            factory: "autoaudiosink".to_string(),
-            properties: BTreeMap::new(),
-        }
-    }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct AudioConfig {
@@ -232,37 +110,6 @@ mod linux {
         }
     }
 
-    fn load_config(path: &Path) -> Result<WatchConfig> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("read watch config {}", path.display()))?;
-        let config: WatchConfig =
-            toml::from_str(&raw).with_context(|| format!("parse TOML {}", path.display()))?;
-        validate_config(&config)?;
-        Ok(config)
-    }
-
-    fn validate_config(config: &WatchConfig) -> Result<()> {
-        if config.session.publisher_id.trim().is_empty() {
-            bail!("session.publisher_id must not be empty");
-        }
-        if !config.video.enabled {
-            bail!("video.enabled must be true");
-        }
-        if config.video.track.trim().is_empty() {
-            bail!("video.track must not be empty");
-        }
-        ensure_supported_video_codec(&config.video)?;
-
-        if let Some(audio) = config.audio.as_ref().filter(|audio| audio.enabled) {
-            if audio.track.trim().is_empty() {
-                bail!("audio.track must not be empty");
-            }
-            ensure_supported_audio_codec(audio)?;
-        }
-
-        Ok(())
-    }
-
     async fn run_media(
         subscriber_session: &mut NativeSubscriberSession,
         player: &mut MediaPlayer,
@@ -289,7 +136,10 @@ mod linux {
                     let report = metrics.qoe_report(
                         config.video.track.clone(),
                         started_at,
-                        player,
+                        player.audio_queue_ms(),
+                        player.audio_latency_ms(),
+                        player.av_sync_skew_ms(),
+                        player.av_sync_corrections,
                         video_jitter_stats.dropped_gap_objects,
                         audio_jitter_stats.dropped_late_objects + audio_jitter_stats.dropped_gap_objects,
                     );
@@ -393,75 +243,6 @@ mod linux {
             })
             .into_iter()
             .collect()
-    }
-
-    #[derive(Default)]
-    struct WatchMetrics {
-        received_bytes: u64,
-        received_objects: u64,
-        video_frames: u64,
-        audio_frames: u64,
-        decode_errors: u64,
-        video_decode_gap_count: u64,
-        waiting_for_keyframe: bool,
-        first_frame_at: Option<Instant>,
-        last_capture_timestamp_us: Option<u64>,
-        last_report_at: Option<Instant>,
-    }
-
-    impl WatchMetrics {
-        fn record_receive(&mut self, header: &MediaObjectHeader, payload_len: usize) {
-            self.received_objects = self.received_objects.saturating_add(1);
-            self.received_bytes = self.received_bytes.saturating_add(payload_len as u64);
-            self.last_capture_timestamp_us = Some(header.timing.capture_timestamp_us);
-        }
-
-        fn qoe_report(
-            &self,
-            track: String,
-            started_at: Instant,
-            player: &MediaPlayer,
-            video_gap_drops: u64,
-            audio_jitter_drops: u64,
-        ) -> NativeSubscriberQoeReport {
-            let elapsed_seconds = started_at.elapsed().as_secs_f64().max(0.001);
-            let latency_ms = self.last_capture_timestamp_us.map(capture_latency_ms);
-            let av_sync_skew_ms = player.av_sync_skew_ms();
-            NativeSubscriberQoeReport {
-                track,
-                first_frame_ms: self
-                    .first_frame_at
-                    .map(|at| at.duration_since(started_at).as_millis() as u64),
-                receive_kbps: (self.received_bytes as f64 * 8.0 / 1_000.0) / elapsed_seconds,
-                // appsrc hands one encoded MoqCast object to the decoder per
-                // successful push. GStreamer does not expose an accurate
-                // cross-plugin decoded-frame count, so this is intentionally
-                // a conservative ingest/paint approximation.
-                decode_fps: self.video_frames as f64 / elapsed_seconds,
-                paint_fps: self.video_frames as f64 / elapsed_seconds,
-                latency_ms,
-                receive_latency_ms: latency_ms,
-                decode_latency_ms: None,
-                paint_latency_ms: latency_ms,
-                audio_playout_queue_ms: player.audio_queue_ms(),
-                audio_playout_latency_ms: player.audio_latency_ms(),
-                av_sync_skew_ms,
-                av_sync_corrections: Some(player.av_sync_corrections),
-                audio_jitter_underflow_frames: Some(0),
-                audio_jitter_dropped_frames: Some(audio_jitter_drops),
-                video_decode_gap_count: Some(
-                    self.video_decode_gap_count.saturating_add(video_gap_drops),
-                ),
-                video_decode_max_gap_ms: None,
-                decode_errors: self.decode_errors,
-                waiting_for_keyframe: self.waiting_for_keyframe,
-                relay_track_dropped_delta: None,
-                relay_track_slow_subscribers: None,
-                relay_subscriber_queued_objects: None,
-                relay_subscriber_queued_bytes: None,
-                relay_subscriber_slow_strikes: None,
-            }
-        }
     }
 
     fn capture_latency_ms(capture_timestamp_us: u64) -> u64 {
@@ -735,14 +516,6 @@ mod linux {
 
     fn normalized_audio_codec(config: &AudioWatchConfig) -> String {
         normalize_codec_name(&config.codec)
-    }
-
-    fn ensure_supported_video_codec(config: &VideoWatchConfig) -> Result<()> {
-        sdk_ensure_supported_video_codec(&config.codec).map(|_| ())
-    }
-
-    fn ensure_supported_audio_codec(config: &AudioWatchConfig) -> Result<()> {
-        sdk_ensure_supported_audio_codec(&config.codec).map(|_| ())
     }
 
     fn build_video_decoder(config: &VideoWatchConfig) -> Result<gst::Element> {
