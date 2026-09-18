@@ -62,6 +62,11 @@ export type SessionResponse = {
     congested_loss_per_mille: number;
     severe_loss_per_mille: number;
     severe_pto_count: number;
+    guarded_queue_delay_ms: number;
+    congested_queue_delay_ms: number;
+    severe_queue_delay_ms: number;
+    rate_congested_pto_count: number;
+    rate_severe_pto_count: number;
     send_rate_safety_margin_per_mille: number;
     guarded_pending_objects: number;
     congested_pending_objects: number;
@@ -79,6 +84,9 @@ export type SessionResponse = {
     guarded_video_profile_downshift_steps: number;
     congested_video_profile_downshift_steps: number;
     severe_video_profile_downshift_steps: number;
+    guarded_video_fps_scale_per_mille: number;
+    congested_video_fps_scale_per_mille: number;
+    severe_video_fps_scale_per_mille: number;
     guarded_video_bitrate_scale_per_mille: number;
     congested_video_bitrate_scale_per_mille: number;
     severe_video_bitrate_scale_per_mille: number;
