@@ -1,7 +1,5 @@
 # MoqCast
 
-端到端逐帧延迟自动化测试见 [docs/testing/latency-automation.md](docs/testing/latency-automation.md)。
-
 MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体方案，把信令和媒体传输分开：信令负责会话、鉴权、房间、权限和能力协商，媒体通过 MOQT 发布和订阅音视频对象。
 
 ## 功能
@@ -12,9 +10,27 @@ MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体方案，把�
 - Relay 转发、最近关键帧缓存和 QoE 可观测性。
 - 管理后台用于查看房间、流、观看人数和队列状态。
 
-## 部署
+## 快速开始
 
-### Web 协议代码生成
+```bash
+docker compose up --build
+```
+
+Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
+`http://127.0.0.1:5174`。
+
+## 文档
+
+- [文档总入口](docs/README.md)
+- [开发指南](docs/development.md)
+- [配置参考](docs/configuration.md)
+- [目标架构](docs/architecture/architecture-plan.md)
+- [后端架构](docs/backend-architecture.md)
+- [Web SDK](docs/web-sdk.md)
+- [Docker 部署](docs/deployment/docker.md)
+- [Roadmap](docs/roadmap.md)
+
+## 协议代码生成
 
 Rust 是 Web 协议的唯一代码源。生成过程需要 Node.js 20 或更高版本。首次生成前执行：
 
@@ -31,19 +47,7 @@ npm --prefix packages/web-sdk ci
 该命令先更新 `schemas/protocol/v1`，再生成 `packages/web-sdk/src/generated`。JSON Schema
 作为协议制品纳入版本管理；`src/generated` 是构建产物，已被 Git 忽略，不需要提交。
 
-### 本地 Docker Compose
-
-启动：
-
-```bash
-docker compose up --build
-```
-
-访问：
-
-```text
-http://127.0.0.1:5173
-```
+## 发布
 
 ### 公网 Docker Compose
 
@@ -53,8 +57,10 @@ http://127.0.0.1:5173
 docker compose -f docker-compose.public.yml up -d
 ```
 
-公网部署与镜像发布细节见 [docs/deployment/docker.md](docs/deployment/docker.md)。
+公网部署细节见 [Docker 部署](docs/deployment/docker.md)，镜像和 `.deb` 版本流程见
+[发布与制品](docs/deployment/release.md)。
 
 ### Ubuntu 客户端
 
-Ubuntu 原生客户端的 `.deb` 发版与安装见 [docs/deployment/host-and-deb.md](docs/deployment/host-and-deb.md)。
+Ubuntu 原生客户端的 `.deb` 发版与安装也在 [发布与制品](docs/deployment/release.md)
+中说明。

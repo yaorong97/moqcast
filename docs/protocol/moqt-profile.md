@@ -1,4 +1,6 @@
-# MoqCast MOQT 子集规范
+# MoqCast MOQT Profile
+
+最后更新：2026-09-18。
 
 本文是 MoqCast 当前唯一的 MOQT 协议契约。它定义的是一个稳定、受限的 draft-18 子集，不是对 MOQT 的泛泛介绍。
 
@@ -43,24 +45,12 @@ WebCodecs encoded chunk
 - `track` 仍是应用层字符串，不再从 URL query 选择。
 - Relay 必须把 Track Alias 视为 session-local 值。
 
-## 应用 payload v3
+## 应用 payload
 
-固定头长度为 58 字节。本版本不兼容 v1/v2 payload。布局如下：
-
-| Offset | 字段 | 长度 |
-|---:|---|---:|
-| 0 | `version` | 1 |
-| 1 | `payload_kind` | 1 |
-| 2 | `sequence` | 8 |
-| 10 | `capture_timestamp_us` | 8 |
-| 18 | `encode_timestamp_us` | 8 |
-| 26 | `send_timestamp_us` | 8 |
-| 34 | `relay_ingest_timestamp_us` | 8 |
-| 42 | `relay_fanout_timestamp_us` | 8 |
-| 50 | `duration_us` | 8 |
-| 58 | `payload` | 剩余 |
-
-`duration_us = u64::MAX` 表示未知。
+应用 payload 固定使用 `encoded-frame-v3`，头长度为 58 字节且不兼容 v1/v2。
+字段布局、时间戳语义和 codec payload 约定见
+[媒体对象格式](object-wire-format.md)，机器可读 registry 见
+[media-object-v3.schema.json](media-object-v3.schema.json)。
 
 ## 明确不支持
 

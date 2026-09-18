@@ -1,5 +1,7 @@
 # Docker 部署方案
 
+最后更新：2026-09-18。
+
 本文记录 MoqCast MVP 的 Docker 化方案，分为本地 Docker Compose 测试和公网 Docker Compose 部署。
 
 ## 镜像拆分
@@ -21,6 +23,9 @@ MVP 拆成 4 个业务镜像：
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
 
 ## 运行时配置
+
+完整环境变量、默认值、作用域和敏感性见 [配置参考](../configuration.md)。本节只列出
+Docker 部署时最常调整的连接配置。
 
 ### 前端
 
@@ -126,13 +131,6 @@ python3 scripts/analyze_cc_logs.py logs/signaling.log.$(date -u +%F)
 
 设置 `MOQCAST_ADMIN_SECRET` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。Signaling 后台任务在容器网络内每 2 秒查询并缓存 Relay stats；管理请求只读取缓存并输出 room、流、观看人数、队列和慢观看者汇总，不会同步等待 Relay。缓存超过 6 秒未更新时响应中的 `relay_available` 为 `false`；Relay `4444` 不需要对公网暴露。
 
-构建或推送镜像时还需包含管理后台：
-
-```bash
-docker build -f apps/admin-console/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG .
-docker push $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG
-```
-
 编辑 [docker-compose.public.yml](../../docker-compose.public.yml)，把 `moq.example.com`、`ghcr.io/your-org`、`latest` 和 `change-me-media-token-secret` 改成实际公网域名、镜像仓库、镜像 tag 和共享媒体密钥。
 
 准备证书：
@@ -163,7 +161,7 @@ https://moq.example.com
 GitHub Container Registry 适合这个项目的默认托管方案：
 
 - 代码在 GitHub 时，GitHub Actions 构建和推送最自然。
-- 可以使用 `ghcr.io/<owner>/moqcast-web`、`ghcr.io/<owner>/moqcast-signaling`、`ghcr.io/<owner>/moqcast-relay`。
+- 可以使用 `ghcr.io/<owner>/moqcast-web`、`ghcr.io/<owner>/moqcast-admin`、`ghcr.io/<owner>/moqcast-signaling`、`ghcr.io/<owner>/moqcast-relay`。
 - 支持 public/private package，适合 demo 和后续私有测试。
 
 公网 compose 默认也按 GHCR 写：
@@ -215,10 +213,12 @@ export MOQCAST_IMAGE_REGISTRY=ghcr.io/your-org
 export MOQCAST_IMAGE_TAG=latest
 
 docker build -f apps/web-demo/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG .
+docker build -f apps/admin-console/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG .
 docker build -f crates/moqcast-signaling/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG .
 docker build -f crates/moqcast-relay/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG .
 
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG
+docker push $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 ```
@@ -232,18 +232,10 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 
 手动发版 workflow 需要仓库 Secrets 中配置 `RELEASE_TAG_TOKEN`，使用具备 `contents:write` 权限的 fine-grained PAT。只使用默认 `GITHUB_TOKEN` 推送 tag 时，GitHub 通常不会继续触发镜像和 `.deb` 发布 workflow。
 
-首次部署前，在 GitHub 的 **Settings → Environments → production** 中配置以下 Secrets：
-
-| Secret | 用途 |
-|---|---|
-| `DEPLOY_HOST` | Ubuntu 服务器地址 |
-| `DEPLOY_PORT` | SSH 端口；未设置时使用 `22` |
-| `DEPLOY_USER` | 用于部署的 SSH 用户 |
-| `DEPLOY_SSH_KEY` | 该用户的私钥 |
-| `DEPLOY_PATH` | 服务器上的 Compose 目录，例如 `/opt/moqcast` |
-| `GHCR_READ_TOKEN` | 服务器拉取私有 GHCR 包所需、只具 `read:packages` 权限的 token；公开镜像仍可填一个最小权限 token |
-
-服务器需预装 Docker Engine 和 Docker Compose plugin，并事先准备 `${DEPLOY_PATH}/deploy/certs/fullchain.pem` 与 `privkey.pem`。
+当前 workflow 不执行 SSH 或自动部署。服务器需要预装 Docker Engine 和 Docker Compose
+plugin，并由运维人员准备 Compose 文件、证书和运行时 secret 后执行 `pull` / `up`。
+如果 GHCR package 是私有的，服务器还需使用具备 `read:packages` 权限的 token 执行
+`docker login ghcr.io`；公开 package 不需要读取 token。
 
 ## Docker 平台选择
 
@@ -263,4 +255,6 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 - 公网 compose 假设 `443/tcp` 和 `443/udp` 可以同时绑定在同一台机器上。
 - Nginx 当前使用已有证书文件，没有自动申请证书。
 - Relay stats 保持内网；管理后台通过受 `MOQCAST_ADMIN_SECRET` 保护的 Signaling 聚合接口读取。生产环境仍建议再以 SSO、VPN 或反向代理 ACL 保护 `/admin/`。
-- 当前媒体仍走可靠 WebTransport stream，弱网下仍可能受队头阻塞影响。
+- 当前媒体采用 stream/datagram 混合传输：音频优先 datagram，视频关键帧走可靠
+  stream，视频 delta 默认 stream-first，并可切换 datagram-first 做弱网对照。可靠
+  stream 路径仍可能受队头阻塞影响。

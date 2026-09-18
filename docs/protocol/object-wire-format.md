@@ -1,5 +1,7 @@
 # MoqCast MOQT 媒体映射
 
+最后更新：2026-09-18。
+
 MoqCast 的媒体传输使用 IETF MOQT `draft-18` 语义，不再使用私有 object framing 或固定长度前缀。
 
 ## Track 与请求
@@ -24,11 +26,14 @@ SUBGROUP_HEADER(track_alias, group_id, subgroup_id=0, publisher_priority)
   Opaque Application Payload
 ```
 
-音频和视频关键帧优先级更高。视频 delta 优先走标准 `OBJECT_DATAGRAM` 路径，datagram 不可用或过大时回退到 subgroup；不存在自定义 datagram 格式。
+音频优先走标准 `OBJECT_DATAGRAM`，视频关键帧走可靠 subgroup stream。视频 delta
+默认使用 stream-first；客户端可切换为 datagram-first 做对照，datagram 不可用或
+过大时回退到 subgroup。不存在自定义 datagram 格式。
 
 ## Opaque Application Payload v3
 
-MOQT 定义 delivery metadata，而 codec payload、WebCodecs 生命周期时间与 payload kind 属于应用层。MoqCast 的 opaque payload 是：
+MOQT 定义 delivery metadata，而 codec payload、平台编码生命周期时间与 payload kind
+属于应用层。MoqCast 的 opaque payload 是：
 
 | Offset | 字段 | 长度 | 说明 |
 |---:|---|---:|---|
@@ -41,8 +46,12 @@ MOQT 定义 delivery metadata，而 codec payload、WebCodecs 生命周期时间
 | 34 | `relay_ingest_timestamp_us` | 8 | Relay 完成接收/解码 object 的时间 |
 | 42 | `relay_fanout_timestamp_us` | 8 | Relay 开始向 Subscriber 入队广播的时间 |
 | 50 | `duration_us` | 8 | `u64::MAX` 表示未知 |
-| 58 | payload | 剩余 | WebCodecs 编码字节 |
+| 58 | payload | 剩余 | 协商 codec 的编码字节 |
 
-视频 payload 是 VP8 `EncodedVideoChunk` 字节；音频 payload 是 `MCA1` codec config header 加 Opus chunk。Relay 将 payload 视为 opaque，不拆分或修改它。
+视频 payload 是会话协商后的编码帧字节，当前 Web 使用 VP8，原生客户端也可使用
+H.264；音频 payload 是 `MCA1` codec config header 加单个 Opus chunk。Relay 将
+payload 视为 opaque，不拆分或修改它。
 
-字段 registry 见 [media-object-v3.schema.json](media-object-v3.schema.json)。实施边界、缺失的 `FETCH` 和标准 datagram 计划见 [moqt-migration.md](moqt-migration.md)。v3 是当前唯一支持的应用 payload 版本；v1/v2 客户端不再兼容。
+字段 registry 见 [media-object-v3.schema.json](media-object-v3.schema.json)。MOQT 请求、
+subgroup、FETCH 和 datagram 的实现边界见 [MOQT profile](moqt-profile.md)。v3 是当前
+唯一支持的应用 payload 版本；v1/v2 客户端不再兼容。

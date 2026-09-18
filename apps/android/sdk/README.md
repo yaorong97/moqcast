@@ -25,4 +25,4 @@ Kotlin 层必须在编码器输出线程或专用协程调用 `sendVideo`，不�
 cargo build -p moqcast-android-ffi --target aarch64-linux-android
 ```
 
-将生成的 `libmoqcast_android_ffi.so` 放入 SDK 的 `src/main/jniLibs/<abi>/`。应用工程位于仓库根目录的 `apps/android`，通过 Gradle project dependency 引用本 SDK。Android 专属绑定与应用放在同一平台目录，公共 Rust 能力仍由 `crates/moqcast-client` 提供。完整 CameraX/MediaCodec 管线将在真实 Android 设备接入阶段补齐；本目录先固定跨端 API 和 JNI 命名，避免平台层重新实现 MoQ 协议。
+将生成的 `libmoqcast_android_ffi.so` 放入 SDK 的 `src/main/jniLibs/<abi>/`。应用工程位于仓库根目录的 `apps/android`，通过 Gradle project dependency 引用本 SDK。Android 专属绑定与应用放在同一平台目录，公共 Rust 能力仍由 `crates/moqcast-client` 提供。CameraX/MediaCodec 发布和 MediaCodec/AudioTrack 观看管线已接入示例 App，真实设备互操作与长稳仍待验收。构建工具链和验收边界见 [Android 客户端文档](../../../docs/platforms/android.md)。
