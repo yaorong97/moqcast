@@ -3,21 +3,13 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, ServerConfig};
 
-#[path = "node/config.rs"]
 mod config;
-#[path = "node/fanout.rs"]
 mod fanout;
-#[path = "node/moqt_session.rs"]
 mod moqt_session;
-#[path = "node/publisher.rs"]
 mod publisher;
-#[path = "node/state.rs"]
 mod state;
-#[path = "node/stats.rs"]
 mod stats;
-#[path = "node/subscriber.rs"]
 mod subscriber;
-#[path = "node/subscriber_queue.rs"]
 mod subscriber_queue;
 
 use config::{init_logging, load_or_generate_identity, Args};
@@ -124,5 +116,4 @@ async fn handle_connection(
 }
 
 #[cfg(test)]
-#[path = "node/tests.rs"]
 mod tests;
