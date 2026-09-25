@@ -6,6 +6,80 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::warn;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        state::{RelayState, SubscriberHandle},
+        subscriber_queue::SubscriberQueue,
+    };
+    use moqcast_core::{Namespace, ObjectPriority, TrackName};
+    use moqcast_transport::MediaObject;
+    use std::{sync::Arc, time::Instant};
+
+    fn namespace(room_id: &str, publisher_id: &str) -> Namespace {
+        Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: moqcast_core::RoomId(room_id.to_string()),
+            publisher_id: moqcast_core::UserId(publisher_id.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_is_isolated_by_namespace() {
+        let state = Arc::new(RelayState::default());
+        let first_namespace = namespace("room-a", "publisher-a");
+        let other_namespace = namespace("room-b", "publisher-b");
+        let track = TrackName("camera/main/video".to_string());
+        let first_queue = Arc::new(SubscriberQueue::new());
+        let other_queue = Arc::new(SubscriberQueue::new());
+        {
+            let mut subscribers = state.subscribers.lock().await;
+            subscribers.insert(
+                1,
+                SubscriberHandle {
+                    queue: Arc::clone(&first_queue),
+                    namespace: first_namespace.clone(),
+                    track: track.clone(),
+                    track_alias: 1,
+                    connected_at: Instant::now(),
+                },
+            );
+            subscribers.insert(
+                2,
+                SubscriberHandle {
+                    queue: Arc::clone(&other_queue),
+                    namespace: other_namespace,
+                    track: track.clone(),
+                    track_alias: 1,
+                    connected_at: Instant::now(),
+                },
+            );
+        }
+
+        broadcast_object(
+            &state,
+            &first_namespace,
+            MediaObject {
+                header: moqcast_core::MediaObjectHeader {
+                    track,
+                    group_id: 1,
+                    object_id: 0,
+                    sequence: 1,
+                    timing: moqcast_core::MediaObjectTiming::legacy(1),
+                    duration_us: None,
+                    priority: ObjectPriority::VideoDelta,
+                    payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
+                },
+                payload: vec![1, 2, 3],
+            },
+        )
+        .await;
+
+        assert!(first_queue.try_pop().await.is_some());
+        assert!(other_queue.try_pop().await.is_none());
+    }
+}
 
 pub(super) fn wall_clock_timestamp_us() -> u64 {
     SystemTime::now()

@@ -14,6 +14,33 @@ use std::{
 };
 use tokio::{sync::Mutex, time::timeout};
 use tracing::{info, warn};
+#[cfg(test)]
+mod tests {
+    use moqcast_core::{ObjectPriority, TrackName};
+    use moqcast_transport::MediaObject;
+
+    #[test]
+    fn video_delta_uses_reliable_stream_delivery() {
+        let object = MediaObject {
+            header: moqcast_core::MediaObjectHeader {
+                track: TrackName("camera/main/video".to_string()),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timing: moqcast_core::MediaObjectTiming::legacy(1),
+                duration_us: None,
+                priority: ObjectPriority::VideoDelta,
+                payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1, 2, 3],
+        };
+
+        assert_eq!(
+            object.header.priority.delivery(),
+            moqcast_core::ObjectDelivery::ReliableStream
+        );
+    }
+}
 
 const SUBSCRIBER_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SUBSCRIBER_STREAM_RESET_CODE: u32 = 0x4d43;

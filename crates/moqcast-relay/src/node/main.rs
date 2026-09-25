@@ -114,6 +114,3 @@ async fn handle_connection(
 
     handle_publisher(connection, state, session.token.namespace, control_streams).await
 }
-
-#[cfg(test)]
-mod tests;

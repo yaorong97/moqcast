@@ -8,6 +8,34 @@ use moqcast_transport::{moqt, MediaObject};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::RelayState;
+    use moqcast_core::Namespace;
+
+    fn namespace(room_id: &str, publisher_id: &str) -> Namespace {
+        Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: moqcast_core::RoomId(room_id.to_string()),
+            publisher_id: moqcast_core::UserId(publisher_id.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn publisher_lock_is_scoped_to_namespace() {
+        let state = RelayState::default();
+        let first = namespace("room-a", "publisher-a");
+        let other_room = namespace("room-b", "publisher-a");
+        let duplicate = namespace("room-a", "publisher-a");
+
+        assert!(try_acquire_publisher(&state, &first).await);
+        assert!(try_acquire_publisher(&state, &other_room).await);
+        assert!(!try_acquire_publisher(&state, &duplicate).await);
+        release_publisher(&state, &first).await;
+        assert!(try_acquire_publisher(&state, &duplicate).await);
+    }
+}
 
 pub(super) async fn try_acquire_publisher(state: &RelayState, namespace: &Namespace) -> bool {
     state
