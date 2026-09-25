@@ -30,4 +30,4 @@ tower = { version = "0.5", features = ["util"] }
 
 [[bin]]
 name = "moqcast-signaling-server"
-path = "src/bin/server.rs"
+path = "src/server/main.rs"

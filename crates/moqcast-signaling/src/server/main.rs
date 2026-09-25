@@ -12,39 +12,22 @@ use tokio::net::TcpListener;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::info;
 
-#[path = "server/admin_api.rs"]
 mod admin_api;
-#[path = "server/auth.rs"]
 mod auth;
-#[path = "server/config.rs"]
 mod config;
-#[path = "server/event_dispatch.rs"]
 mod event_dispatch;
-#[path = "server/event_hub.rs"]
 mod event_hub;
-#[path = "server/lifecycle.rs"]
 mod lifecycle;
-#[path = "server/observability.rs"]
 mod observability;
-#[path = "server/qoe_controller.rs"]
 mod qoe_controller;
-#[path = "server/relay_pressure.rs"]
 mod relay_pressure;
-#[path = "server/relay_stats_client.rs"]
 mod relay_stats_client;
-#[path = "server/room_registry.rs"]
 mod room_registry;
-#[path = "server/session_api.rs"]
 mod session_api;
-#[path = "server/session_registry.rs"]
 mod session_registry;
-#[path = "server/state.rs"]
 mod state;
-#[path = "server/telemetry.rs"]
 mod telemetry;
-#[path = "server/ws_connection.rs"]
 mod ws_connection;
-#[path = "server/ws_events.rs"]
 mod ws_events;
 
 use admin_api::{admin_overview, AdminConfig};
@@ -193,5 +176,4 @@ fn build_router(state: AppState, web_origin: HeaderValue, admin_origin: HeaderVa
 }
 
 #[cfg(test)]
-#[path = "server/tests.rs"]
 mod tests;
