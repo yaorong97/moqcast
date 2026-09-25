@@ -12,7 +12,8 @@ mod stats;
 mod subscriber;
 mod subscriber_queue;
 
-use config::{init_logging, load_or_generate_identity, Args};
+use config::{load_or_generate_identity, Args};
+use moqcast_observability::init_logging;
 use moqt_session::{establish_moqt_session, SessionParams};
 use publisher::handle_publisher;
 use state::RelayState;

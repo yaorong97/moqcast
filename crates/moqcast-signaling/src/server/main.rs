@@ -32,9 +32,10 @@ mod ws_events;
 
 use admin_api::{admin_overview, AdminConfig};
 use auth::SessionCreationAuth;
-use config::{init_logging, Args};
+use config::Args;
 use event_hub::RoomEventHub;
 use lifecycle::{run_state_janitor, shutdown_signal};
+use moqcast_observability::init_logging;
 use observability::{healthz, metrics, readyz};
 use qoe_controller::QoeController;
 use relay_pressure::run_relay_pressure_controller;

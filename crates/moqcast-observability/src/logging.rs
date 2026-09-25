@@ -1,0 +1,101 @@
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+use tracing_subscriber::fmt::writer::MakeWriter;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+#[derive(Clone)]
+struct DailyLogMakeWriter {
+    dir: PathBuf,
+    service: String,
+}
+
+struct DailyLogWriter {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl DailyLogMakeWriter {
+    fn new(dir: PathBuf, service: &str) -> Self {
+        Self {
+            dir,
+            service: service.to_owned(),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for DailyLogMakeWriter {
+    type Writer = DailyLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let date = time::OffsetDateTime::now_utc().date();
+        let file_name = format!(
+            "{}.log.{:04}-{:02}-{:02}",
+            self.service,
+            date.year(),
+            u8::from(date.month()),
+            date.day()
+        );
+        DailyLogWriter {
+            path: self.dir.join(file_name),
+            file: None,
+        }
+    }
+}
+
+impl DailyLogWriter {
+    fn file(&mut self) -> io::Result<&mut fs::File> {
+        if self.file.is_none() {
+            self.file = Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        Ok(self.file.as_mut().expect("daily log file is initialized"))
+    }
+}
+
+impl Write for DailyLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file()?.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file()?.flush()
+    }
+}
+
+/// Initializes stdout logging and optional UTC-daily file logging.
+///
+/// Set `MOQCAST_LOG_DIR` to also write `{service}.log.YYYY-MM-DD` files.
+/// `RUST_LOG` overrides `default_filter` when present.
+pub fn init_logging(service: &str, default_filter: &str) -> io::Result<()> {
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let stdout_layer = tracing_subscriber::fmt::layer();
+
+    if let Some(log_dir) = env::var_os("MOQCAST_LOG_DIR") {
+        fs::create_dir_all(&log_dir)?;
+        let file_writer = DailyLogMakeWriter::new(PathBuf::from(log_dir), service);
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(file_writer);
+
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(stdout_layer)
+            .with(file_layer)
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(stdout_layer)
+            .init();
+    }
+
+    Ok(())
+}

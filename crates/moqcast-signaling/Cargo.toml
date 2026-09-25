@@ -11,6 +11,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
+moqcast-observability = { path = "../moqcast-observability" }
 reqwest.workspace = true
 rustls-pemfile = "2"
 sha2.workspace = true
@@ -19,8 +20,6 @@ serde_json.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-time.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

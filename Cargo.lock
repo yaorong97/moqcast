@@ -1192,6 +1192,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moqcast-observability"
+version = "0.2.14"
+dependencies = [
+ "time",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "moqcast-protocol-schema"
 version = "0.2.14"
 dependencies = [
@@ -1209,15 +1217,14 @@ dependencies = [
  "axum",
  "clap",
  "moqcast-core",
+ "moqcast-observability",
  "moqcast-transport",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
- "time",
  "tokio",
  "tower-http",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "wtransport",
  "x509-parser",
@@ -1232,18 +1239,17 @@ dependencies = [
  "clap",
  "futures-util",
  "moqcast-core",
+ "moqcast-observability",
  "reqwest",
  "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "time",
  "tokio",
  "tokio-tungstenite",
  "tower",
  "tower-http",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

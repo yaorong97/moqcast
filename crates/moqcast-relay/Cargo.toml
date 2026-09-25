@@ -11,14 +11,13 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
+moqcast-observability = { path = "../moqcast-observability" }
 moqcast-transport = { path = "../moqcast-transport" }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-time.workspace = true
 uuid.workspace = true
 wtransport.workspace = true
 x509-parser.workspace = true
