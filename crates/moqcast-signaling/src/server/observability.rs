@@ -61,11 +61,14 @@ mod tests {
     use super::*;
     use crate::tests::{room, session_record, track};
     use crate::{
-        event_hub::RoomEventHub, qoe_controller::QoeController, room_registry::RoomRegistry,
-        session_registry::SessionRegistry, state::AppState,
+        event_hub::RoomEventHub,
+        qoe_controller::QoeController,
+        room_registry::RoomRegistry,
+        session_registry::SessionRegistry,
+        session_service::{SessionService, VideoProfilePolicy},
+        state::AppState,
     };
     use moqcast_core::SessionRole;
-    use moqcast_signaling::{SessionService, VideoProfilePolicy};
     use std::sync::{Arc, Mutex};
     use uuid::Uuid;
 

@@ -10,6 +10,7 @@ use super::{
     },
     room_registry::{RoomKey, RoomRegistry},
     session_registry::{SessionRecord, SessionRegistry},
+    session_service::{SessionService, VideoProfilePolicy},
     state::AppState,
     ws_events::{ConnectionInfo, SignalingClientEvent, SubscriberQoeReport, TrackCatalogEntry},
 };
@@ -29,7 +30,6 @@ use moqcast_core::{
     CreateSessionRequest, CreateSessionResponse, SessionRole, ENCODED_FRAME_OBJECT_FORMAT,
     MOQ_DRAFT_VERSION,
 };
-use moqcast_signaling::{SessionService, VideoProfilePolicy};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},

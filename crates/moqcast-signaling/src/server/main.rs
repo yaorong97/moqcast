@@ -3,7 +3,6 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use moqcast_signaling::{SessionService, VideoProfilePolicy};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -25,6 +24,7 @@ mod relay_stats_client;
 mod room_registry;
 mod session_api;
 mod session_registry;
+mod session_service;
 mod state;
 mod telemetry;
 mod ws_connection;
@@ -43,6 +43,7 @@ use relay_stats_client::RelayStatsService;
 use room_registry::{RegistryPersistence, RegistryStore, RoomRegistry};
 use session_api::{create_session, delete_session, load_media_certificate_hash};
 use session_registry::SessionRegistry;
+use session_service::{SessionService, VideoProfilePolicy};
 use state::AppState;
 use ws_connection::ws_handler;
 

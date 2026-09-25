@@ -6,8 +6,8 @@ use super::{
     relay_stats_client::RelayStatsService,
     room_registry::{RegistryPersistence, RoomRegistry},
     session_registry::SessionRegistry,
+    session_service::SessionService,
 };
-use moqcast_signaling::SessionService;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 

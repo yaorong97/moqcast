@@ -1,5 +1,3 @@
-//! Minimal signaling domain service for the Web MVP.
-
 use moqcast_core::{
     dev_media_token, sign_media_token, CreateSessionRequest, CreateSessionResponse,
     MediaCongestionPolicy, MediaProtocolVersion, MediaTokenClaims, MediaTokenError, Namespace,
@@ -12,23 +10,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io::Cursor, path::PathBuf};
 use uuid::Uuid;
 
-pub struct SessionService {
-    pub media_endpoint: String,
-    pub media_certificate_hash: Option<Vec<u8>>,
-    pub media_cert_pem: Option<PathBuf>,
-    pub token_secret: Option<String>,
-    pub token_ttl_seconds: u64,
+pub(super) struct SessionService {
+    pub(super) media_endpoint: String,
+    pub(super) media_certificate_hash: Option<Vec<u8>>,
+    pub(super) media_cert_pem: Option<PathBuf>,
+    pub(super) token_secret: Option<String>,
+    pub(super) token_ttl_seconds: u64,
     /// Optional control-plane ceiling applied to every publisher capability.
     /// Omitted fields leave that dimension unrestricted.
-    pub max_video_profile: VideoProfilePolicy,
+    pub(super) max_video_profile: VideoProfilePolicy,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VideoProfilePolicy {
-    pub max_width: Option<u32>,
-    pub max_height: Option<u32>,
-    pub max_fps: Option<u32>,
-    pub max_bitrate_bps: Option<u32>,
+pub(super) struct VideoProfilePolicy {
+    pub(super) max_width: Option<u32>,
+    pub(super) max_height: Option<u32>,
+    pub(super) max_fps: Option<u32>,
+    pub(super) max_bitrate_bps: Option<u32>,
 }
 
 impl VideoProfilePolicy {
@@ -43,7 +41,7 @@ impl VideoProfilePolicy {
 }
 
 impl SessionService {
-    pub fn create_session(&self, request: CreateSessionRequest) -> CreateSessionResponse {
+    pub(super) fn create_session(&self, request: CreateSessionRequest) -> CreateSessionResponse {
         let session_id = Uuid::new_v4();
         let namespace = Namespace {
             tenant_id: request.tenant_id,
