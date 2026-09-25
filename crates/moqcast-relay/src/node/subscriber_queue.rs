@@ -5,57 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, Notify};
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use moqcast_core::ObjectPriority;
-    use std::{sync::Arc, time::Duration};
-
-    #[tokio::test]
-    async fn keyframe_evicts_queued_deltas_from_previous_gop() {
-        let queue = SubscriberQueue::new();
-        let delta: Arc<[u8]> = Arc::from(vec![1_u8]);
-        let audio: Arc<[u8]> = Arc::from(vec![2_u8]);
-        let keyframe: Arc<[u8]> = Arc::from(vec![3_u8]);
-
-        assert!(
-            queue
-                .push(delta, ObjectPriority::VideoDelta, false)
-                .await
-                .queued
-        );
-        assert!(queue.push(audio, ObjectPriority::Audio, true).await.queued);
-        let result = queue
-            .push(keyframe, ObjectPriority::VideoKeyframe, false)
-            .await;
-
-        assert!(result.queued);
-        assert_eq!(result.dropped_delta, 1);
-        assert_eq!(
-            queue.try_pop().await.unwrap().priority,
-            ObjectPriority::Audio
-        );
-        let queued_keyframe = queue.try_pop().await.unwrap();
-        assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
-        assert!(queue.try_pop().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn closing_subscriber_queue_wakes_waiting_consumer() {
-        let queue = Arc::new(SubscriberQueue::new());
-        let waiting_queue = Arc::clone(&queue);
-        let waiter = tokio::spawn(async move { waiting_queue.pop().await });
-        tokio::task::yield_now().await;
-
-        queue.close().await;
-
-        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .expect("queue waiter should wake")
-            .expect("queue waiter should not panic");
-        assert!(result.is_none());
-    }
-}
 
 const SUBSCRIBER_QUEUE_MAX_OBJECTS: usize = 16;
 const SUBSCRIBER_QUEUE_MAX_BYTES: usize = 1024 * 1024;
@@ -348,4 +297,56 @@ fn record_slow_strike(inner: &mut SubscriberQueueInner) -> bool {
         }
     }
     inner.slow_strikes >= SUBSCRIBER_SLOW_STRIKE_LIMIT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moqcast_core::ObjectPriority;
+    use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn keyframe_evicts_queued_deltas_from_previous_gop() {
+        let queue = SubscriberQueue::new();
+        let delta: Arc<[u8]> = Arc::from(vec![1_u8]);
+        let audio: Arc<[u8]> = Arc::from(vec![2_u8]);
+        let keyframe: Arc<[u8]> = Arc::from(vec![3_u8]);
+
+        assert!(
+            queue
+                .push(delta, ObjectPriority::VideoDelta, false)
+                .await
+                .queued
+        );
+        assert!(queue.push(audio, ObjectPriority::Audio, true).await.queued);
+        let result = queue
+            .push(keyframe, ObjectPriority::VideoKeyframe, false)
+            .await;
+
+        assert!(result.queued);
+        assert_eq!(result.dropped_delta, 1);
+        assert_eq!(
+            queue.try_pop().await.unwrap().priority,
+            ObjectPriority::Audio
+        );
+        let queued_keyframe = queue.try_pop().await.unwrap();
+        assert_eq!(queued_keyframe.priority, ObjectPriority::VideoKeyframe);
+        assert!(queue.try_pop().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_subscriber_queue_wakes_waiting_consumer() {
+        let queue = Arc::new(SubscriberQueue::new());
+        let waiting_queue = Arc::clone(&queue);
+        let waiter = tokio::spawn(async move { waiting_queue.pop().await });
+        tokio::task::yield_now().await;
+
+        queue.close().await;
+
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("queue waiter should wake")
+            .expect("queue waiter should not panic");
+        assert!(result.is_none());
+    }
 }

@@ -7,44 +7,6 @@ use std::{
     time::Instant,
 };
 use tokio::sync::Mutex;
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::subscriber_queue::SubscriberQueue;
-    use moqcast_core::{Namespace, TrackName};
-    use std::{sync::Arc, time::Instant};
-
-    fn namespace(room_id: &str, publisher_id: &str) -> Namespace {
-        Namespace {
-            tenant_id: "demo".to_string(),
-            room_id: moqcast_core::RoomId(room_id.to_string()),
-            publisher_id: moqcast_core::UserId(publisher_id.to_string()),
-        }
-    }
-
-    #[test]
-    fn subscriber_registry_removes_track_index_with_last_subscriber() {
-        let namespace = namespace("room-a", "publisher-a");
-        let track = TrackName("camera/main/video".to_string());
-        let mut subscribers = SubscriberRegistry::default();
-        subscribers.insert(
-            1,
-            SubscriberHandle {
-                queue: Arc::new(SubscriberQueue::new()),
-                namespace: namespace.clone(),
-                track: track.clone(),
-                track_alias: 1,
-                connected_at: Instant::now(),
-            },
-        );
-
-        assert_eq!(subscribers.len(), 1);
-        assert_eq!(subscribers.for_track(&namespace, &track).len(), 1);
-        assert!(subscribers.remove(&1).is_some());
-        assert_eq!(subscribers.len(), 0);
-        assert!(subscribers.for_track(&namespace, &track).is_empty());
-    }
-}
 
 #[derive(Default)]
 pub(super) struct RelayState {
@@ -131,4 +93,43 @@ impl SubscriberRegistry {
 
 fn subscriber_key(namespace: &Namespace, track: &TrackName) -> (String, String) {
     (namespace.as_moq_path(), track.0.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subscriber_queue::SubscriberQueue;
+    use moqcast_core::{Namespace, TrackName};
+    use std::{sync::Arc, time::Instant};
+
+    fn namespace(room_id: &str, publisher_id: &str) -> Namespace {
+        Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: moqcast_core::RoomId(room_id.to_string()),
+            publisher_id: moqcast_core::UserId(publisher_id.to_string()),
+        }
+    }
+
+    #[test]
+    fn subscriber_registry_removes_track_index_with_last_subscriber() {
+        let namespace = namespace("room-a", "publisher-a");
+        let track = TrackName("camera/main/video".to_string());
+        let mut subscribers = SubscriberRegistry::default();
+        subscribers.insert(
+            1,
+            SubscriberHandle {
+                queue: Arc::new(SubscriberQueue::new()),
+                namespace: namespace.clone(),
+                track: track.clone(),
+                track_alias: 1,
+                connected_at: Instant::now(),
+            },
+        );
+
+        assert_eq!(subscribers.len(), 1);
+        assert_eq!(subscribers.for_track(&namespace, &track).len(), 1);
+        assert!(subscribers.remove(&1).is_some());
+        assert_eq!(subscribers.len(), 0);
+        assert!(subscribers.for_track(&namespace, &track).is_empty());
+    }
 }
