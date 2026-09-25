@@ -1,4 +1,4 @@
-use super::RelayState;
+use super::{catalog::ReplayGroupStats, RelayState};
 use axum::{
     extract::State,
     http::{HeaderValue, Method},
@@ -41,7 +41,7 @@ pub(super) struct RelayStats {
 impl RelayStats {
     fn into_response(
         self,
-        replay_groups: Vec<moqcast_relay::ReplayGroupStats>,
+        replay_groups: Vec<ReplayGroupStats>,
         subscriber_stats: Vec<RelaySubscriberStats>,
     ) -> RelayStatsResponse {
         let mut track_stats = self.tracks.values().cloned().collect::<Vec<_>>();

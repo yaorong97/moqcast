@@ -107,7 +107,7 @@ Relay pressure、关键帧请求以及 stream/datagram 混合发送。动态分�
 | [qoe_controller.rs](../crates/moqcast-signaling/src/bin/server/qoe_controller.rs) | room/publisher/track QoE 窗口、评分、确认和节流 |
 | [relay_stats_client.rs](../crates/moqcast-signaling/src/bin/server/relay_stats_client.rs) | Relay 轮询、共享缓存、过期判定和累计计数差值窗口 |
 | [relay_pressure.rs](../crates/moqcast-signaling/src/bin/server/relay_pressure.rs) | Relay 快照到 QoE pressure/adaptation request |
-| [crates/moqcast-relay/src/lib.rs](../crates/moqcast-relay/src/lib.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
+| [catalog.rs](../crates/moqcast-relay/src/node/catalog.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
 | [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | MOQT PUBLISH/SUBSCRIBE、subgroup 与 opaque application payload 映射 |
 
 ## 当前机制

@@ -1,5 +1,3 @@
-//! In-memory relay primitives for the Web MVP.
-
 use moqcast_core::{Namespace, ObjectPriority, TrackName};
 use moqcast_transport::MediaObject;
 use std::collections::HashMap;
@@ -8,7 +6,7 @@ const MAX_REPLAY_OBJECTS_PER_TRACK: usize = 180;
 const MAX_REPLAY_BYTES_PER_TRACK: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Default)]
-pub struct RelayCatalog {
+pub(super) struct RelayCatalog {
     latest_groups: HashMap<(String, TrackName), ReplayGroup>,
     cached_objects: HashMap<(String, TrackName), Vec<MediaObject>>,
     object_counts: HashMap<(String, TrackName), u64>,
@@ -22,16 +20,16 @@ struct ReplayGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ReplayGroupStats {
-    pub namespace: String,
-    pub track: String,
-    pub group_id: u64,
-    pub objects: usize,
-    pub payload_bytes: usize,
+pub(super) struct ReplayGroupStats {
+    pub(super) namespace: String,
+    pub(super) track: String,
+    pub(super) group_id: u64,
+    pub(super) objects: usize,
+    pub(super) payload_bytes: usize,
 }
 
 impl RelayCatalog {
-    pub fn ingest_object(&mut self, namespace: &Namespace, object: MediaObject) {
+    pub(super) fn ingest_object(&mut self, namespace: &Namespace, object: MediaObject) {
         let key = (namespace.as_moq_path(), object.header.track.clone());
         *self.object_counts.entry(key.clone()).or_default() += 1;
 
@@ -60,7 +58,7 @@ impl RelayCatalog {
         }
     }
 
-    pub fn latest_keyframe(
+    pub(super) fn latest_keyframe(
         &self,
         namespace: &Namespace,
         track: &TrackName,
@@ -70,14 +68,18 @@ impl RelayCatalog {
             .and_then(|group| group.objects.first())
     }
 
-    pub fn latest_group(&self, namespace: &Namespace, track: &TrackName) -> Vec<MediaObject> {
+    pub(super) fn latest_group(
+        &self,
+        namespace: &Namespace,
+        track: &TrackName,
+    ) -> Vec<MediaObject> {
         self.latest_groups
             .get(&(namespace.as_moq_path(), track.clone()))
             .map(|group| group.objects.clone())
             .unwrap_or_default()
     }
 
-    pub fn object_count(&self, namespace: &Namespace, track: &TrackName) -> u64 {
+    pub(super) fn object_count(&self, namespace: &Namespace, track: &TrackName) -> u64 {
         self.object_counts
             .get(&(namespace.as_moq_path(), track.clone()))
             .copied()
@@ -87,7 +89,7 @@ impl RelayCatalog {
     /// Returns locally cached objects in the draft-18 half-open Location
     /// interval `[start, end)`.  `end.object_id == 0` means through the end
     /// of `end.group_id`, as specified for FETCH ranges.
-    pub fn fetch_range(
+    pub(super) fn fetch_range(
         &self,
         namespace: &Namespace,
         track: &TrackName,
@@ -116,7 +118,11 @@ impl RelayCatalog {
             .unwrap_or_default()
     }
 
-    pub fn largest_location(&self, namespace: &Namespace, track: &TrackName) -> Option<(u64, u64)> {
+    pub(super) fn largest_location(
+        &self,
+        namespace: &Namespace,
+        track: &TrackName,
+    ) -> Option<(u64, u64)> {
         self.cached_objects
             .get(&(namespace.as_moq_path(), track.clone()))
             .and_then(|objects| {
@@ -127,7 +133,7 @@ impl RelayCatalog {
             })
     }
 
-    pub fn replay_group_stats(&self) -> Vec<ReplayGroupStats> {
+    pub(super) fn replay_group_stats(&self) -> Vec<ReplayGroupStats> {
         let mut stats = self
             .latest_groups
             .iter()
@@ -147,7 +153,7 @@ impl RelayCatalog {
         stats
     }
 
-    pub fn clear_namespace(&mut self, namespace: &Namespace) -> usize {
+    pub(super) fn clear_namespace(&mut self, namespace: &Namespace) -> usize {
         let namespace_path = namespace.as_moq_path();
         let before = self.latest_groups.len();
         self.latest_groups

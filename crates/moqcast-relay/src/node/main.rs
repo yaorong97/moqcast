@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, ServerConfig};
 
+mod catalog;
 mod config;
 mod fanout;
 mod moqt_session;

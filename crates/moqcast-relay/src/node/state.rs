@@ -1,6 +1,5 @@
-use super::{stats::RelayStats, subscriber_queue::SubscriberQueue};
+use super::{catalog::RelayCatalog, stats::RelayStats, subscriber_queue::SubscriberQueue};
 use moqcast_core::{Namespace, TrackName};
-use moqcast_relay::RelayCatalog;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
