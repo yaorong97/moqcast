@@ -322,3 +322,166 @@ fn track_key(track: &TrackCatalogEntry) -> String {
         track.track
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{room, track};
+
+    #[test]
+    fn room_registry_snapshots_are_isolated() {
+        let mut registry = RoomRegistry::default();
+        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+
+        assert_eq!(registry.snapshot(&room("live_123")).unwrap().len(), 1);
+        assert!(registry.snapshot(&room("other_room")).is_none());
+    }
+
+    #[test]
+    fn removing_publisher_tracks_keeps_other_publishers() {
+        let mut registry = RoomRegistry::default();
+        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        registry.publish_track(&room("live_123"), track("publisher-1", "screen/main/video"));
+        registry.publish_track(&room("live_123"), track("publisher-2", "camera/main/video"));
+
+        let removed = registry.remove_publisher_tracks(&room("live_123"), "publisher-1");
+        let remaining = registry.snapshot(&room("live_123")).unwrap();
+
+        assert_eq!(removed.len(), 2);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].namespace.publisher_id, "publisher-2");
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use crate::tests::{room, track};
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn registry_store_path(test_name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "moqcast-signaling-{test_name}-{}.json",
+            Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn registry_snapshot_round_trip_preserves_room_catalog() {
+        let mut registry = RoomRegistry::default();
+        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        registry.publish_track(
+            &room("other_room"),
+            track("publisher-2", "screen/main/video"),
+        );
+
+        let encoded = serde_json::to_string(&RegistrySnapshot::from_registry(&registry))
+            .expect("snapshot serializes");
+        let restored = serde_json::from_str::<RegistrySnapshot>(&encoded)
+            .expect("snapshot deserializes")
+            .into_registry()
+            .expect("snapshot version is supported");
+
+        assert_eq!(restored.snapshot(&room("live_123")).unwrap().len(), 1);
+        assert_eq!(restored.snapshot(&room("other_room")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_registry_snapshot_starts_empty() {
+        let path = registry_store_path("missing");
+        let registry = RegistryStore::load(&path);
+
+        assert!(registry.rooms.is_empty());
+    }
+
+    #[test]
+    fn corrupt_registry_snapshot_starts_empty() {
+        let path = registry_store_path("corrupt");
+        fs::write(&path, b"not json").expect("write corrupt fixture");
+
+        let registry = RegistryStore::load(&path);
+        assert!(registry.rooms.is_empty());
+
+        fs::remove_file(path).expect("remove corrupt fixture");
+    }
+
+    #[test]
+    fn registry_store_atomically_replaces_previous_snapshot() {
+        let path = registry_store_path("atomic-replace");
+        let store = RegistryStore {
+            path: path.clone(),
+            write_lock: Mutex::new(()),
+        };
+        let mut first = RoomRegistry::default();
+        first.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        store.persist(&first).expect("persist first registry");
+
+        let mut second = RoomRegistry::default();
+        second.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        store
+            .persist(&second)
+            .expect("persist replacement registry");
+
+        let restored = RegistryStore::load(&path);
+        let tracks = restored.snapshot(&room("live_123")).expect("room restored");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        fs::remove_file(path).expect("remove snapshot fixture");
+    }
+
+    #[tokio::test]
+    async fn registry_persistence_writes_latest_pending_snapshot() {
+        let path = registry_store_path("async-latest");
+        let persistence = RegistryPersistence::start(Arc::new(RegistryStore {
+            path: path.clone(),
+            write_lock: Mutex::new(()),
+        }));
+        let mut first = RoomRegistry::default();
+        first.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let mut latest = RoomRegistry::default();
+        latest.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+
+        persistence.enqueue(first);
+        persistence
+            .shutdown_and_flush(latest)
+            .await
+            .expect("flush latest registry snapshot");
+
+        let tracks = RegistryStore::load(&path)
+            .snapshot(&room("live_123"))
+            .expect("latest registry snapshot is persisted");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+
+        fs::remove_file(path).expect("remove snapshot fixture");
+    }
+
+    #[test]
+    fn unpublishing_publisher_tracks_is_reflected_in_persisted_snapshot() {
+        let path = registry_store_path("publisher-cleanup");
+        let store = RegistryStore {
+            path: path.clone(),
+            write_lock: Mutex::new(()),
+        };
+        let mut registry = RoomRegistry::default();
+        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        registry.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        store
+            .persist(&registry)
+            .expect("persist populated registry");
+
+        registry.remove_publisher_tracks(&room("live_123"), "publisher-1");
+        store.persist(&registry).expect("persist publisher cleanup");
+
+        let tracks = RegistryStore::load(&path)
+            .snapshot(&room("live_123"))
+            .expect("room still exists");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+
+        fs::remove_file(path).expect("remove snapshot fixture");
+    }
+}

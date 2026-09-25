@@ -89,3 +89,68 @@ impl SessionRegistry {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::session_record;
+
+    #[test]
+    fn session_registry_removes_session_once() {
+        let session_id = Uuid::new_v4();
+        let mut registry = SessionRegistry::default();
+        registry.sessions.insert(
+            session_id,
+            session_record(session_id, SessionRole::Publisher, "publisher-1"),
+        );
+
+        assert!(registry.remove(&session_id).is_some());
+        assert!(registry.remove(&session_id).is_none());
+    }
+
+    #[test]
+    fn superseded_connection_cannot_remove_session() {
+        let session_id = Uuid::new_v4();
+        let first_connection = Uuid::new_v4();
+        let current_connection = Uuid::new_v4();
+        let mut registry = SessionRegistry::default();
+        registry.sessions.insert(
+            session_id,
+            session_record(session_id, SessionRole::Publisher, "publisher-1"),
+        );
+
+        registry
+            .claim_connection(&session_id, first_connection)
+            .expect("claim first connection");
+        registry
+            .claim_connection(&session_id, current_connection)
+            .expect("replace active connection");
+
+        assert!(registry
+            .remove_if_connection(&session_id, first_connection)
+            .is_none());
+        assert_eq!(
+            registry
+                .get(&session_id)
+                .and_then(|record| record.active_connection_id),
+            Some(current_connection)
+        );
+        assert!(registry
+            .remove_if_connection(&session_id, current_connection)
+            .is_some());
+    }
+
+    #[test]
+    fn session_registry_drains_expired_sessions() {
+        let session_id = Uuid::new_v4();
+        let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
+        record.expires_at = Instant::now();
+        let mut registry = SessionRegistry::default();
+        registry.sessions.insert(session_id, record);
+
+        assert!(registry.get(&session_id).is_none());
+        let expired = registry.drain_expired(Instant::now());
+        assert_eq!(expired.len(), 1);
+        assert!(registry.sessions.is_empty());
+    }
+}

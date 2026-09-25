@@ -280,3 +280,210 @@ fn admin_stream_overview(
         transport_state,
     }
 }
+#[cfg(test)]
+mod tests {
+    use crate::relay_stats_client::RelayStatsWindow;
+    use crate::tests::{relay_pressure_after_zero_baseline, relay_track, room, track};
+
+    use super::*;
+
+    #[test]
+    fn admin_overview_joins_catalog_with_relay_viewers() {
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let relay = RelayStatsSnapshot {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            publisher_connections: 0,
+            subscriber_connections: 0,
+            replay_objects: 0,
+            replay_bytes: 0,
+            dropped_subscribers: 0,
+            queued_fanout_objects: 0,
+            subscriber_queue_dropped_delta: 0,
+            subscriber_queue_dropped_non_delta: 0,
+            active_publishers: 1,
+            active_subscribers: 2,
+            ingested_objects: 100,
+            ingested_bytes: 1_000,
+            fanout_objects: 200,
+            fanout_bytes: 2_000,
+            slow_subscribers: 1,
+            slow_subscriber_disconnects: 0,
+            ingested_datagram_objects: 0,
+            ingested_datagram_bytes: 0,
+            fanout_datagram_objects: 0,
+            fanout_datagram_send_failures: 0,
+            fanout_stream_objects: 0,
+            replay_groups: Vec::new(),
+            track_stats: vec![RelayTrackStatsSnapshot {
+                namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                track: "camera/main/video".to_string(),
+                ingested_objects: 100,
+                ingested_bytes: 1_000,
+                fanout_objects: 200,
+                fanout_bytes: 2_000,
+                slow_subscribers: 1,
+                ingested_datagram_objects: 0,
+                ingested_datagram_bytes: 0,
+                fanout_datagram_objects: 0,
+                fanout_datagram_send_failures: 0,
+                fanout_stream_objects: 0,
+                queued_fanout_objects: 0,
+                subscriber_queue_dropped_delta: 0,
+                subscriber_queue_dropped_non_delta: 0,
+            }],
+            subscriber_stats: vec![
+                RelaySubscriberStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                    track: "camera/main/video".to_string(),
+                    queued_objects: 3,
+                    queued_bytes: 300,
+                    slow_strikes: 1,
+                    ..Default::default()
+                },
+                RelaySubscriberStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                    track: "*".to_string(),
+                    queued_objects: 2,
+                    queued_bytes: 200,
+                    slow_strikes: 0,
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let pressure = relay_pressure_after_zero_baseline(&relay);
+        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        let stream = &overview.rooms[0].streams[0];
+        assert!(overview.relay_available);
+        assert_eq!(overview.active_subscribers, 2);
+        assert_eq!(stream.viewers, 2);
+        assert_eq!(stream.queued_objects, 5);
+        assert_eq!(stream.queued_bytes, 500);
+        assert_eq!(stream.slow_viewers, 1);
+        assert_eq!(stream.fanout_objects, 200);
+        assert_eq!(stream.transport_state, "congested");
+    }
+
+    #[test]
+    fn admin_overview_counts_transport_states() {
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        rooms.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        let relay = RelayStatsSnapshot {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            publisher_connections: 0,
+            subscriber_connections: 0,
+            replay_objects: 0,
+            replay_bytes: 0,
+            dropped_subscribers: 0,
+            queued_fanout_objects: 0,
+            subscriber_queue_dropped_delta: 0,
+            subscriber_queue_dropped_non_delta: 0,
+            active_publishers: 2,
+            active_subscribers: 0,
+            ingested_objects: 0,
+            ingested_bytes: 0,
+            fanout_objects: 0,
+            fanout_bytes: 0,
+            slow_subscribers: 0,
+            slow_subscriber_disconnects: 0,
+            ingested_datagram_objects: 0,
+            ingested_datagram_bytes: 0,
+            fanout_datagram_objects: 0,
+            fanout_datagram_send_failures: 0,
+            fanout_stream_objects: 0,
+            replay_groups: Vec::new(),
+            track_stats: vec![
+                RelayTrackStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                    track: "camera/main/video".to_string(),
+                    ingested_objects: 0,
+                    ingested_bytes: 0,
+                    fanout_objects: 0,
+                    fanout_bytes: 0,
+                    slow_subscribers: 0,
+                    ingested_datagram_objects: 30,
+                    ingested_datagram_bytes: 30,
+                    fanout_datagram_objects: 30,
+                    fanout_datagram_send_failures: 0,
+                    fanout_stream_objects: 0,
+                    queued_fanout_objects: 0,
+                    subscriber_queue_dropped_delta: 0,
+                    subscriber_queue_dropped_non_delta: 0,
+                },
+                RelayTrackStatsSnapshot {
+                    namespace: "tenant/demo/room/live_123/publisher/publisher-2".to_string(),
+                    track: "screen/main/video".to_string(),
+                    ingested_objects: 0,
+                    ingested_bytes: 0,
+                    fanout_objects: 0,
+                    fanout_bytes: 0,
+                    slow_subscribers: 0,
+                    ingested_datagram_objects: 0,
+                    ingested_datagram_bytes: 0,
+                    fanout_datagram_objects: 0,
+                    fanout_datagram_send_failures: 4,
+                    fanout_stream_objects: 0,
+                    queued_fanout_objects: 0,
+                    subscriber_queue_dropped_delta: 0,
+                    subscriber_queue_dropped_non_delta: 0,
+                },
+            ],
+            subscriber_stats: Vec::new(),
+        };
+
+        let pressure = relay_pressure_after_zero_baseline(&relay);
+        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        assert_eq!(overview.transport_normal, 1);
+        assert_eq!(overview.transport_guarded, 1);
+        assert_eq!(overview.transport_congested, 0);
+        assert_eq!(overview.transport_severe, 0);
+    }
+
+    #[test]
+    fn admin_overview_uses_live_subscriber_queue_pressure() {
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let relay = RelayStatsSnapshot {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            track_stats: vec![relay_track()],
+            subscriber_stats: vec![RelaySubscriberStatsSnapshot {
+                namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                track: "camera/main/video".to_string(),
+                queued_objects: 48,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let pressure = relay_pressure_after_zero_baseline(&relay);
+        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        let stream = &overview.rooms[0].streams[0];
+        assert_eq!(stream.transport_state, "severe");
+        assert_eq!(overview.transport_severe, 1);
+    }
+
+    #[test]
+    fn admin_overview_does_not_treat_baseline_counters_as_current_pressure() {
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let relay = RelayStatsSnapshot {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            track_stats: vec![RelayTrackStatsSnapshot {
+                slow_subscribers: 100,
+                ingested_datagram_objects: 1_000,
+                fanout_datagram_objects: 100,
+                fanout_datagram_send_failures: 900,
+                fanout_stream_objects: 900,
+                ..relay_track()
+            }],
+            ..Default::default()
+        };
+        let pressure = RelayStatsWindow::default().observe(&relay);
+
+        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        assert_eq!(overview.rooms[0].streams[0].transport_state, "normal");
+        assert_eq!(overview.transport_normal, 1);
+    }
+}

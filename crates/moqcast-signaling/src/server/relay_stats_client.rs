@@ -512,3 +512,160 @@ mod service_tests {
         let _ = server.await;
     }
 }
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use crate::tests::relay_track;
+
+    #[test]
+    fn relay_namespace_maps_to_room_and_publisher() {
+        let (room, publisher_id) =
+            room_for_relay_namespace("tenant/demo/room/live_123/publisher/publisher-1")
+                .expect("valid relay namespace");
+
+        assert_eq!(room.tenant_id, "demo");
+        assert_eq!(room.room_id, "live_123");
+        assert_eq!(publisher_id, "publisher-1");
+        assert!(room_for_relay_namespace("tenant/demo/invalid").is_none());
+    }
+
+    #[test]
+    fn relay_track_pressure_uses_queue_and_slow_viewer_thresholds() {
+        let track = relay_track();
+        let sample = RelayTrackPressureSample::default();
+        let normal_subscriber = RelaySubscriberStatsSnapshot {
+            namespace: track.namespace.clone(),
+            track: track.track.clone(),
+            queued_objects: 4,
+            queued_bytes: 4096,
+            slow_strikes: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            relay_track_pressure(&sample, &[&normal_subscriber]),
+            QoePressure::Normal
+        );
+
+        let congested_subscriber = RelaySubscriberStatsSnapshot {
+            queued_objects: 16,
+            ..normal_subscriber.clone()
+        };
+        assert_eq!(
+            relay_track_pressure(&sample, &[&congested_subscriber]),
+            QoePressure::Congested
+        );
+
+        let severe_subscriber = RelaySubscriberStatsSnapshot {
+            slow_strikes: 8,
+            ..normal_subscriber
+        };
+        assert_eq!(
+            relay_track_pressure(&sample, &[&severe_subscriber]),
+            QoePressure::Severe
+        );
+    }
+
+    #[test]
+    fn relay_datagram_failures_count_as_transport_pressure() {
+        let sample = RelayTrackPressureSample {
+            fanout_datagram_objects: 80,
+            fanout_datagram_send_failures: 30,
+            ..Default::default()
+        };
+
+        assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Severe);
+    }
+
+    #[test]
+    fn relay_transport_ratios_require_enough_samples() {
+        let sample = RelayTrackPressureSample {
+            fanout_datagram_send_failures: 4,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            relay_transport_state(&sample, &[]),
+            moqcast_core::MediaCongestionState::Normal
+        );
+        assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Normal);
+    }
+
+    #[test]
+    fn relay_stream_fallback_counts_as_transport_pressure() {
+        let sample = RelayTrackPressureSample {
+            ingested_datagram_objects: 80,
+            fanout_datagram_objects: 40,
+            fanout_stream_objects: 40,
+            ..Default::default()
+        };
+
+        assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Congested);
+    }
+
+    #[test]
+    fn relay_stats_window_uses_deltas_and_handles_counter_resets() {
+        let mut window = RelayStatsWindow::default();
+        let mut snapshot = RelayStatsSnapshot {
+            track_stats: vec![RelayTrackStatsSnapshot {
+                slow_subscribers: 20,
+                ingested_datagram_objects: 100,
+                fanout_datagram_objects: 80,
+                fanout_datagram_send_failures: 20,
+                fanout_stream_objects: 10,
+                ..relay_track()
+            }],
+            ..Default::default()
+        };
+
+        let baseline = window.observe(&snapshot);
+        assert_eq!(
+            baseline.track(
+                &snapshot.track_stats[0].namespace,
+                &snapshot.track_stats[0].track
+            ),
+            RelayTrackPressureSample::default()
+        );
+
+        let namespace = snapshot.track_stats[0].namespace.clone();
+        let track_name = snapshot.track_stats[0].track.clone();
+        snapshot.track_stats[0].slow_subscribers += 2;
+        snapshot.track_stats[0].ingested_datagram_objects += 40;
+        snapshot.track_stats[0].fanout_datagram_objects += 30;
+        snapshot.track_stats[0].fanout_datagram_send_failures += 10;
+        snapshot.track_stats[0].fanout_stream_objects += 5;
+        let delta = window.observe(&snapshot).track(&namespace, &track_name);
+        assert_eq!(delta.slow_subscribers, 2);
+        assert_eq!(delta.ingested_datagram_objects, 40);
+        assert_eq!(delta.fanout_datagram_objects, 30);
+        assert_eq!(delta.fanout_datagram_send_failures, 10);
+        assert_eq!(delta.fanout_stream_objects, 5);
+
+        snapshot.track_stats[0].slow_subscribers = 1;
+        snapshot.track_stats[0].ingested_datagram_objects = 5;
+        snapshot.track_stats[0].fanout_datagram_objects = 4;
+        snapshot.track_stats[0].fanout_datagram_send_failures = 1;
+        snapshot.track_stats[0].fanout_stream_objects = 2;
+        let reset = window.observe(&snapshot).track(&namespace, &track_name);
+        assert_eq!(reset.slow_subscribers, 1);
+        assert_eq!(reset.ingested_datagram_objects, 5);
+        assert_eq!(reset.fanout_datagram_objects, 4);
+        assert_eq!(reset.fanout_datagram_send_failures, 1);
+        assert_eq!(reset.fanout_stream_objects, 2);
+
+        snapshot.track_stats.clear();
+        window.observe(&snapshot);
+        snapshot.track_stats.push(RelayTrackStatsSnapshot {
+            slow_subscribers: 50,
+            ingested_datagram_objects: 50,
+            fanout_datagram_objects: 50,
+            fanout_datagram_send_failures: 50,
+            fanout_stream_objects: 50,
+            ..relay_track()
+        });
+        assert_eq!(
+            window.observe(&snapshot).track(&namespace, &track_name),
+            RelayTrackPressureSample::default()
+        );
+    }
+}

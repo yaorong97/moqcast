@@ -238,3 +238,59 @@ pub(super) async fn delete_session(
     }
     Ok("ok")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::valid_session_request;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn session_request_validation_accepts_supported_client_capabilities() {
+        assert_eq!(validate_session_request(&valid_session_request()), Ok(()));
+    }
+
+    #[test]
+    fn session_request_validation_rejects_invalid_identity_and_capabilities() {
+        let mut request = valid_session_request();
+        request.tenant_id = "bad\nidentity".to_string();
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        for invalid in ["bad/identity", "bad;identity", "bad=identity", "身份"] {
+            let mut request = valid_session_request();
+            request.room_id = moqcast_core::RoomId(invalid.to_string());
+            assert_eq!(
+                validate_session_request(&request),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+
+        let mut request = valid_session_request();
+        request.capabilities.video_codecs[0].width = MAX_VIDEO_WIDTH + 1;
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        let mut request = valid_session_request();
+        request.capabilities.transports = vec!["webrtc".to_string()];
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    #[test]
+    fn session_request_accepts_the_only_supported_media_protocol() {
+        let mut request = valid_session_request();
+        request.capabilities.media_protocols = vec![moqcast_core::MediaProtocolVersion::Moqt];
+        assert_eq!(validate_session_request(&request), Ok(()));
+
+        // Omission remains the documented backwards-compatible behavior.
+        request.capabilities.media_protocols.clear();
+        assert_eq!(validate_session_request(&request), Ok(()));
+    }
+}

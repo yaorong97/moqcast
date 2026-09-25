@@ -63,3 +63,41 @@ impl RoomEventHub {
             .len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::room;
+
+    #[tokio::test]
+    async fn room_event_hub_isolates_rooms_and_removes_idle_channels() {
+        let hub = RoomEventHub::new(2);
+        let first_room = room("room-a");
+        let second_room = room("room-b");
+        let mut first = hub.subscribe(&first_room);
+        let mut second = hub.subscribe(&second_room);
+
+        hub.send(SignalingEnvelope {
+            room: first_room.clone(),
+            target_publisher_id: None,
+            text: "first-room-event".to_string(),
+        })
+        .expect("deliver event to first room");
+
+        assert_eq!(
+            first.recv().await.expect("receive first room event").text,
+            "first-room-event"
+        );
+        assert!(matches!(
+            second.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        drop(first);
+        hub.remove_if_idle(&first_room);
+        assert_eq!(hub.room_count(), 1);
+        drop(second);
+        hub.remove_if_idle(&second_room);
+        assert_eq!(hub.room_count(), 0);
+    }
+}

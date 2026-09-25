@@ -135,3 +135,48 @@ pub(super) fn finalize_session_record(state: &AppState, record: &SessionRecord) 
         finalize_removed_session(state, &record);
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        event_hub::RoomEventHub, qoe_controller::QoeController, room_registry::RoomRegistry,
+        session_registry::SessionRegistry, state::AppState,
+    };
+    use moqcast_signaling::{SessionService, VideoProfilePolicy};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    #[tokio::test]
+    async fn state_janitor_stops_on_shutdown() {
+        let state = AppState {
+            session_service: Arc::new(SessionService {
+                media_endpoint: "https://relay.example.test/moq".to_string(),
+                media_certificate_hash: None,
+                media_cert_pem: None,
+                token_secret: None,
+                token_ttl_seconds: 3600,
+                max_video_profile: VideoProfilePolicy::default(),
+            }),
+            sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+            events: Arc::new(RoomEventHub::new(1)),
+            rooms: Arc::new(Mutex::new(RoomRegistry::default())),
+            registry_persistence: None,
+            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+            session_creation_auth: None,
+            admin: None,
+            relay_stats: None,
+            relay_pressure_enabled: false,
+            shutdown: tokio::sync::watch::channel(false).0,
+        };
+        let task = tokio::spawn(run_state_janitor(state.clone()));
+        tokio::task::yield_now().await;
+        state.shutdown.send_replace(true);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("janitor stops promptly")
+            .expect("janitor task completes");
+    }
+}

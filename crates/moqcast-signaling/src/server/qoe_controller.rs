@@ -556,3 +556,289 @@ fn pressure_score(pressure: QoePressure, reason: &str) -> u32 {
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{report, room};
+
+    #[test]
+    fn healthy_qoe_does_not_trigger_adaptation() {
+        let mut controller = QoeController::default();
+
+        assert!(controller
+            .observe_report(
+                room("live_123"),
+                report("subscriber-1", "camera/main/video")
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn congested_majority_triggers_adaptation() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.video.paint_fps = 8.0;
+        let mut congested = report("subscriber-2", "camera/main/video");
+        congested.video.paint_fps = 8.0;
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), congested)
+            .expect("confirmed active subscribers are congested");
+
+        assert_eq!(suggestion.target_state, "congested");
+        assert_eq!(suggestion.source, "subscriber_qoe");
+        assert_eq!(suggestion.reason, "paint_fps_low");
+        assert_eq!(suggestion.sample_count, 2);
+        assert_eq!(suggestion.bad_sample_count, 2);
+        assert_eq!(suggestion.severe_sample_count, 0);
+    }
+
+    #[test]
+    fn hard_decode_error_triggers_severe_immediately() {
+        let mut controller = QoeController::default();
+        let mut severe = report("subscriber-1", "camera/main/video");
+        severe.video.decode_errors = 3;
+
+        let suggestion = controller
+            .observe_report(room("live_123"), severe)
+            .expect("decode errors should trigger immediately");
+
+        assert_eq!(suggestion.target_state, "severe");
+        assert_eq!(suggestion.source, "subscriber_qoe");
+        assert_eq!(suggestion.reason, "decode_errors");
+        assert_eq!(suggestion.sample_count, 1);
+        assert_eq!(suggestion.bad_sample_count, 1);
+        assert_eq!(suggestion.severe_sample_count, 1);
+    }
+
+    #[test]
+    fn single_latency_severe_sample_does_not_trigger_immediately() {
+        let mut controller = QoeController::default();
+        let mut severe = report("subscriber-1", "camera/main/video");
+        severe.video.paint_latency_ms = Some(1_500);
+
+        assert!(controller
+            .observe_report(room("live_123"), severe)
+            .is_none());
+    }
+
+    #[test]
+    fn consecutive_latency_severe_reports_from_one_subscriber_trigger_adaptation() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.video.paint_latency_ms = Some(1_500);
+        let mut second = report("subscriber-1", "camera/main/video");
+        second.video.paint_latency_ms = Some(1_500);
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), second)
+            .expect("repeated severe latency from one subscriber should trigger adaptation");
+
+        assert_eq!(suggestion.target_state, "severe");
+        assert_eq!(suggestion.reason, "media_latency_severe");
+        assert_eq!(suggestion.sample_count, 1);
+    }
+
+    #[test]
+    fn consecutive_congested_reports_from_one_subscriber_trigger_adaptation() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.video.paint_fps = 8.0;
+        let mut second = report("subscriber-1", "camera/main/video");
+        second.video.paint_fps = 8.0;
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), second)
+            .expect("repeated congestion from one subscriber should trigger adaptation");
+
+        assert_eq!(suggestion.target_state, "congested");
+        assert_eq!(suggestion.reason, "paint_fps_low");
+        assert_eq!(suggestion.sample_count, 1);
+    }
+
+    #[test]
+    fn one_bad_subscriber_does_not_override_a_healthy_peer() {
+        let mut controller = QoeController::default();
+        assert!(controller
+            .observe_report(
+                room("live_123"),
+                report("subscriber-2", "camera/main/video")
+            )
+            .is_none());
+
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.video.paint_fps = 8.0;
+        let mut second = report("subscriber-1", "camera/main/video");
+        second.video.paint_fps = 8.0;
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        assert!(controller
+            .observe_report(room("live_123"), second)
+            .is_none());
+    }
+
+    #[test]
+    fn healthy_report_resets_single_subscriber_pressure_streak() {
+        let mut controller = QoeController::default();
+        let mut severe = report("subscriber-1", "camera/main/video");
+        severe.video.paint_latency_ms = Some(1_500);
+
+        assert!(controller
+            .observe_report(room("live_123"), severe)
+            .is_none());
+        assert!(controller
+            .observe_report(
+                room("live_123"),
+                report("subscriber-1", "camera/main/video")
+            )
+            .is_none());
+
+        let mut severe_again = report("subscriber-1", "camera/main/video");
+        severe_again.video.paint_latency_ms = Some(1_500);
+        assert!(controller
+            .observe_report(room("live_123"), severe_again)
+            .is_none());
+    }
+
+    #[test]
+    fn stage_latency_is_compatible_with_legacy_latency_and_can_trigger_adaptation() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.video.latency_ms = None;
+        first.video.paint_latency_ms = Some(1_500);
+        let mut second = report("subscriber-2", "camera/main/video");
+        second.video.latency_ms = None;
+        second.video.paint_latency_ms = Some(1_500);
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), second)
+            .expect("confirmed stage latency should trigger severe adaptation");
+
+        assert_eq!(suggestion.target_state, "severe");
+    }
+
+    #[test]
+    fn audio_jitter_underflow_triggers_congested_adaptation() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.audio.audio_jitter_underflow_frames = Some(960);
+        let mut second = report("subscriber-2", "camera/main/video");
+        second.audio.audio_jitter_underflow_frames = Some(960);
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), second)
+            .expect("confirmed audio underflow should trigger adaptation");
+
+        assert_eq!(suggestion.target_state, "congested");
+    }
+
+    #[test]
+    fn adaptation_is_throttled_per_track() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.video.latency_ms = Some(1400);
+        let mut second = report("subscriber-2", "camera/main/video");
+        second.video.latency_ms = Some(1400);
+        let mut third = report("subscriber-3", "camera/main/video");
+        third.video.latency_ms = Some(1400);
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        assert!(controller
+            .observe_report(room("live_123"), second)
+            .is_some());
+        assert!(controller.observe_report(room("live_123"), third).is_none());
+    }
+
+    #[test]
+    fn adaptation_throttle_is_isolated_per_publisher() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.video.latency_ms = Some(1400);
+        let mut first_confirm = report("subscriber-2", "camera/main/video");
+        first_confirm.video.latency_ms = Some(1400);
+        let mut second = report("subscriber-3", "camera/main/video");
+        second.context.publisher_id = Some("publisher-2".to_string());
+        second.video.latency_ms = Some(1400);
+        let mut second_confirm = report("subscriber-4", "camera/main/video");
+        second_confirm.context.publisher_id = Some("publisher-2".to_string());
+        second_confirm.video.latency_ms = Some(1400);
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let first_suggestion = controller
+            .observe_report(room("live_123"), first_confirm)
+            .expect("first publisher should trigger");
+        assert!(controller
+            .observe_report(room("live_123"), second)
+            .is_none());
+        let second_suggestion = controller
+            .observe_report(room("live_123"), second_confirm)
+            .expect("second publisher should have an independent window");
+
+        assert_eq!(first_suggestion.publisher_id, "publisher-1");
+        assert_eq!(second_suggestion.publisher_id, "publisher-2");
+    }
+
+    #[test]
+    fn qoe_controller_prunes_inactive_track_windows() {
+        let mut controller = QoeController::default();
+        assert!(controller
+            .observe_report(
+                room("live_123"),
+                report("subscriber-1", "camera/main/video"),
+            )
+            .is_none());
+        assert_eq!(controller.tracks.len(), 1);
+
+        controller.prune_stale(
+            Instant::now() + QOE_SAMPLE_TTL + Duration::from_millis(1),
+            QOE_SAMPLE_TTL,
+        );
+        assert!(controller.tracks.is_empty());
+    }
+}
+#[cfg(test)]
+mod relay_pressure_tests {
+    use super::*;
+    use crate::tests::{report, room};
+
+    use super::*;
+
+    #[test]
+    fn relay_queue_pressure_counts_as_congested() {
+        let mut controller = QoeController::default();
+        let mut first = report("subscriber-1", "camera/main/video");
+        first.relay.relay_subscriber_queued_objects = Some(16);
+        let mut second = report("subscriber-2", "camera/main/video");
+        second.relay.relay_subscriber_queued_objects = Some(16);
+
+        assert!(controller.observe_report(room("live_123"), first).is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), second)
+            .expect("confirmed relay queue pressure should trigger congested adaptation");
+
+        assert_eq!(suggestion.target_state, "congested");
+        assert_eq!(suggestion.source, "subscriber_relay_queue");
+        assert_eq!(suggestion.reason, "relay_queue_congested");
+    }
+
+    #[test]
+    fn severe_relay_queue_pressure_triggers_immediately() {
+        let mut controller = QoeController::default();
+        let mut report = report("subscriber-1", "camera/main/video");
+        report.relay.relay_subscriber_slow_strikes = Some(8);
+
+        let suggestion = controller
+            .observe_report(room("live_123"), report)
+            .expect("severe relay queue pressure should trigger immediately");
+
+        assert_eq!(suggestion.target_state, "severe");
+        assert_eq!(suggestion.source, "subscriber_relay_queue");
+        assert_eq!(suggestion.reason, "relay_queue_severe");
+    }
+}

@@ -279,3 +279,343 @@ pub(super) fn congestion_state(value: &str) -> moqcast_core::MediaCongestionStat
         _ => moqcast_core::MediaCongestionState::Normal,
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{
+        client_event_json, connection, publisher_telemetry_event, report, room, track,
+    };
+
+    #[test]
+    fn client_event_parser_rejects_invalid_protocol_envelopes() {
+        let wire = client_event_json(SignalingClientEvent::SubscriberQoeReport(Box::new(report(
+            "untrusted-session",
+            "camera/main/video",
+        ))));
+        assert!(parse_client_event(&wire).is_some());
+        let mut value: serde_json::Value = serde_json::from_str(&wire).expect("valid JSON");
+        value["schema_version"] = serde_json::json!(moqcast_core::PROTOCOL_SCHEMA_VERSION + 1);
+        assert!(parse_client_event(&value.to_string()).is_none());
+        value
+            .as_object_mut()
+            .expect("envelope object")
+            .remove("schema_version");
+        assert!(parse_client_event(&value.to_string()).is_none());
+        value["schema_version"] = serde_json::json!(moqcast_core::PROTOCOL_SCHEMA_VERSION);
+        value["type"] = serde_json::json!("unknown.event");
+        assert!(parse_client_event(&value.to_string()).is_none());
+        assert!(parse_client_event("not json").is_none());
+    }
+
+    #[test]
+    fn publisher_catalog_events_are_dispatched_to_the_room() {
+        let registry = Mutex::new(RoomRegistry::default());
+        let controller = Mutex::new(QoeController::default());
+        let publisher = connection("publisher", "publisher-1");
+        let entry = track("publisher-1", "camera/main/video");
+        for event in [
+            SignalingClientEvent::TrackPublished(moqcast_core::protocol::TrackEvent {
+                track: entry.clone(),
+            }),
+            SignalingClientEvent::TrackUnpublished(moqcast_core::protocol::TrackEvent {
+                track: entry.clone(),
+            }),
+        ] {
+            let published = matches!(&event, SignalingClientEvent::TrackPublished(_));
+            let wire = client_event_json(event);
+            let outcome = dispatch_client_event(
+                &parse_client_event(&wire).expect("valid catalog event"),
+                &publisher,
+                &registry,
+                &controller,
+            );
+            assert!(outcome.registry_changed);
+            assert!(matches!(outcome.forwarding, EventForwarding::Room));
+            assert!(outcome.subscriber_qoe.is_none());
+            assert!(outcome.publisher_telemetry.is_none());
+            assert!(outcome.adaptation.is_none());
+            assert_eq!(
+                registry
+                    .lock()
+                    .expect("registry lock")
+                    .snapshot(&publisher.room),
+                published.then(|| vec![entry.clone()]),
+            );
+        }
+        assert!(registry
+            .lock()
+            .expect("registry lock")
+            .snapshot(&publisher.room)
+            .is_none());
+    }
+
+    #[test]
+    fn publisher_catalog_events_cannot_cross_room_or_tenant_boundaries() {
+        let registry = Mutex::new(RoomRegistry::default());
+        let publisher = connection("publisher", "publisher-1");
+        for is_other_tenant in [false, true] {
+            let mut entry = track("publisher-1", "camera/main/video");
+            if is_other_tenant {
+                entry.namespace.tenant_id = "other-tenant".to_string();
+            } else {
+                entry.namespace.room_id = "other-room".to_string();
+            }
+            let outcome = dispatch_client_event(
+                &SignalingClientEvent::TrackPublished(moqcast_core::protocol::TrackEvent {
+                    track: entry,
+                }),
+                &publisher,
+                &registry,
+                &Mutex::new(QoeController::default()),
+            );
+            assert!(!outcome.registry_changed);
+            assert!(matches!(outcome.forwarding, EventForwarding::None));
+        }
+        assert!(registry.lock().expect("registry lock").rooms.is_empty());
+    }
+
+    #[test]
+    fn keyframe_requests_route_to_the_bound_publisher() {
+        let mut rooms = RoomRegistry::default();
+        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        let registry = Mutex::new(rooms);
+        for publisher_id in [None, Some("publisher-1".to_string())] {
+            let event = SignalingClientEvent::VideoKeyframeRequest(
+                moqcast_core::protocol::VideoKeyframeRequest {
+                    track: "camera/main/video".to_string(),
+                    publisher_id,
+                    reason: "decode_gap".to_string(),
+                    requested_by: None,
+                },
+            );
+            let outcome = dispatch_client_event(
+                &event,
+                &connection("subscriber", "publisher-1"),
+                &registry,
+                &Mutex::new(QoeController::default()),
+            );
+            assert!(
+                matches!(outcome.forwarding, EventForwarding::Publisher(ref id) if id == "publisher-1")
+            );
+            assert!(!outcome.registry_changed);
+            let denied = dispatch_client_event(
+                &event,
+                &connection("publisher", "publisher-1"),
+                &registry,
+                &Mutex::new(QoeController::default()),
+            );
+            assert!(matches!(denied.forwarding, EventForwarding::None));
+        }
+    }
+
+    #[test]
+    fn qoe_dispatch_normalizes_identity_before_logging_and_adaptation() {
+        let subscriber = connection("subscriber", "publisher-1");
+        let mut qoe = report("spoofed-session", "camera/main/video");
+        qoe.context.publisher_id = None;
+        qoe.video.decode_errors = 3;
+        let wire = client_event_json(SignalingClientEvent::SubscriberQoeReport(Box::new(qoe)));
+        let controller = Mutex::new(QoeController::default());
+        let outcome = dispatch_client_event(
+            &parse_client_event(&wire).expect("valid QoE event"),
+            &subscriber,
+            &Mutex::new(RoomRegistry::default()),
+            &controller,
+        );
+        let normalized = outcome.subscriber_qoe.expect("accepted QoE report");
+        assert_eq!(
+            normalized.context.session_id,
+            Some(subscriber.session_id.to_string())
+        );
+        assert_eq!(
+            normalized.context.publisher_id.as_deref(),
+            Some("publisher-1")
+        );
+        let adaptation = outcome
+            .adaptation
+            .expect("hard decode errors trigger adaptation");
+        assert_eq!(adaptation.publisher_id, "publisher-1");
+        assert_eq!(
+            adaptation.target_state,
+            moqcast_core::MediaCongestionState::Severe
+        );
+        assert!(matches!(outcome.forwarding, EventForwarding::None));
+        let controller = controller.lock().expect("controller lock");
+        let window = controller.tracks.values().next().expect("QoE window");
+        assert!(window
+            .samples
+            .contains_key(&subscriber.session_id.to_string()));
+        assert!(!window.samples.contains_key("spoofed-session"));
+    }
+
+    #[test]
+    fn qoe_dispatch_rejects_wrong_role_and_catalog_publisher() {
+        let event = SignalingClientEvent::SubscriberQoeReport(Box::new(report(
+            "subscriber",
+            "camera/main/video",
+        )));
+        for wrong_role in [false, true] {
+            let mut rooms = RoomRegistry::default();
+            if !wrong_role {
+                rooms.publish_track(&room("live_123"), track("publisher-2", "camera/main/video"));
+            }
+            let controller = Mutex::new(QoeController::default());
+            let outcome = dispatch_client_event(
+                &event,
+                &connection(
+                    if wrong_role {
+                        "publisher"
+                    } else {
+                        "subscriber"
+                    },
+                    "publisher-1",
+                ),
+                &Mutex::new(rooms),
+                &controller,
+            );
+            assert!(outcome.subscriber_qoe.is_none());
+            assert!(outcome.adaptation.is_none());
+            assert!(controller
+                .lock()
+                .expect("controller lock")
+                .tracks
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn publisher_telemetry_dispatch_normalizes_identity_and_checks_authority() {
+        let publisher = connection("publisher", "publisher-1");
+        let wire = client_event_json(publisher_telemetry_event());
+        let event = parse_client_event(&wire).expect("valid telemetry event");
+        let registry = Mutex::new(RoomRegistry::default());
+        let controller = Mutex::new(QoeController::default());
+        let outcome = dispatch_client_event(&event, &publisher, &registry, &controller);
+        let telemetry = outcome.publisher_telemetry.expect("accepted telemetry");
+        assert_eq!(
+            telemetry.identity.publisher_id.as_deref(),
+            Some("publisher-1")
+        );
+        assert_eq!(
+            telemetry.identity.session_id,
+            Some(publisher.session_id.to_string())
+        );
+        assert!(matches!(outcome.forwarding, EventForwarding::None));
+        let denied = dispatch_client_event(
+            &event,
+            &connection("subscriber", "publisher-1"),
+            &registry,
+            &controller,
+        );
+        assert!(denied.publisher_telemetry.is_none());
+        let mut mismatched = telemetry.clone();
+        mismatched.identity.publisher_id = Some("publisher-2".to_string());
+        let denied = dispatch_client_event(
+            &SignalingClientEvent::PublisherTelemetryReport(Box::new(mismatched)),
+            &publisher,
+            &registry,
+            &controller,
+        );
+        assert!(denied.publisher_telemetry.is_none());
+        registry
+            .lock()
+            .expect("registry lock")
+            .publish_track(&publisher.room, track("publisher-2", "camera/main/video"));
+        let denied = dispatch_client_event(&event, &publisher, &registry, &controller);
+        assert!(denied.publisher_telemetry.is_none());
+    }
+
+    #[test]
+    fn subscriber_cannot_change_track_catalog() {
+        let registry = Mutex::new(RoomRegistry::default());
+        let event = client_event_json(SignalingClientEvent::TrackPublished(
+            moqcast_core::protocol::TrackEvent {
+                track: track("publisher-1", "camera/main/video"),
+            },
+        ));
+
+        let outcome = dispatch_client_event(
+            &parse_client_event(&event).expect("valid track event"),
+            &connection("subscriber", "publisher-1"),
+            &registry,
+            &Mutex::new(QoeController::default()),
+        );
+        assert!(!outcome.registry_changed);
+        assert!(matches!(outcome.forwarding, EventForwarding::None));
+        assert!(registry
+            .lock()
+            .expect("registry lock")
+            .snapshot(&room("live_123"))
+            .is_none());
+    }
+
+    #[test]
+    fn publisher_cannot_publish_another_publishers_track() {
+        let registry = Mutex::new(RoomRegistry::default());
+        let event = client_event_json(SignalingClientEvent::TrackPublished(
+            moqcast_core::protocol::TrackEvent {
+                track: track("publisher-2", "camera/main/video"),
+            },
+        ));
+
+        let outcome = dispatch_client_event(
+            &parse_client_event(&event).expect("valid track event"),
+            &connection("publisher", "publisher-1"),
+            &registry,
+            &Mutex::new(QoeController::default()),
+        );
+        assert!(!outcome.registry_changed);
+        assert!(matches!(outcome.forwarding, EventForwarding::None));
+        assert!(registry
+            .lock()
+            .expect("registry lock")
+            .snapshot(&room("live_123"))
+            .is_none());
+    }
+
+    #[test]
+    fn subscriber_keyframe_request_must_target_its_bound_publisher() {
+        let event = serde_json::json!({
+            "schema_version": moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            "type": "video.keyframe.request",
+            "payload": {
+                "track": "camera/main/video",
+                "publisher_id": "publisher-2",
+                "reason": "decode_gap",
+            },
+        })
+        .to_string();
+
+        let outcome = dispatch_client_event(
+            &parse_client_event(&event).expect("valid keyframe event"),
+            &connection("subscriber", "publisher-1"),
+            &Mutex::new(RoomRegistry::default()),
+            &Mutex::new(QoeController::default()),
+        );
+        assert!(matches!(outcome.forwarding, EventForwarding::None));
+    }
+
+    #[test]
+    fn subscriber_qoe_report_must_target_its_bound_publisher() {
+        let mut mismatched = report("subscriber-1", "camera/main/video");
+        mismatched.context.publisher_id = Some("publisher-2".to_string());
+        let event = client_event_json(SignalingClientEvent::SubscriberQoeReport(Box::new(
+            mismatched,
+        )));
+
+        let controller = Mutex::new(QoeController::default());
+        let outcome = dispatch_client_event(
+            &parse_client_event(&event).expect("valid QoE event"),
+            &connection("subscriber", "publisher-1"),
+            &Mutex::new(RoomRegistry::default()),
+            &controller,
+        );
+        assert!(outcome.subscriber_qoe.is_none());
+        assert!(outcome.adaptation.is_none());
+        assert!(controller
+            .lock()
+            .expect("controller lock")
+            .tracks
+            .is_empty());
+    }
+}
