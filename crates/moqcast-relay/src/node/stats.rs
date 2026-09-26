@@ -1,7 +1,7 @@
 use super::{catalog::ReplayGroupStats, RelayState};
 use axum::{
     extract::State,
-    http::{HeaderValue, Method},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     routing::get,
     Json, Router,
 };
@@ -39,6 +39,10 @@ pub(super) struct RelayStats {
 }
 
 impl RelayStats {
+    pub(super) fn clear_namespace_tracks(&mut self, namespace: &str) {
+        self.tracks.retain(|_, track| track.namespace != namespace);
+    }
+
     fn into_response(
         self,
         replay_groups: Vec<ReplayGroupStats>,
@@ -87,7 +91,18 @@ impl RelayStats {
     }
 }
 
-pub(super) async fn run_stats_server(addr: SocketAddr, web_origin: String, state: Arc<RelayState>) {
+#[derive(Clone)]
+pub(super) struct StatsServerState {
+    relay: Arc<RelayState>,
+    access_token: Option<Arc<str>>,
+}
+
+pub(super) async fn run_stats_server(
+    addr: SocketAddr,
+    web_origin: String,
+    access_token: Option<String>,
+    state: Arc<RelayState>,
+) {
     let cors = match web_origin.parse::<HeaderValue>() {
         Ok(origin) => Some(
             CorsLayer::new()
@@ -103,7 +118,10 @@ pub(super) async fn run_stats_server(addr: SocketAddr, web_origin: String, state
     let app = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/stats", get(stats_handler))
-        .with_state(state);
+        .with_state(StatsServerState {
+            relay: state,
+            access_token: access_token.map(Arc::from),
+        });
     let app = if let Some(cors) = cors {
         app.layer(cors)
     } else {
@@ -124,14 +142,24 @@ async fn healthz_handler() -> &'static str {
 }
 
 pub(super) async fn stats_handler(
-    State(state): State<Arc<RelayState>>,
-) -> Json<RelayStatsResponse> {
+    State(server): State<StatsServerState>,
+    headers: HeaderMap,
+) -> Result<Json<RelayStatsResponse>, StatusCode> {
+    if let Some(expected) = &server.access_token {
+        let provided = headers
+            .get("x-moqcast-stats-token")
+            .and_then(|value| value.to_str().ok());
+        if provided != Some(expected.as_ref()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    let state = server.relay;
     let stats = state.stats.lock().await.clone();
     let replay_groups = state.catalog.lock().await.replay_group_stats();
     let subscribers = state.subscribers.lock().await.all();
     let mut subscriber_stats = Vec::with_capacity(subscribers.len());
     for (subscriber_id, subscriber) in subscribers {
-        let snapshot = subscriber.queue.snapshot().await;
+        let snapshot = subscriber.queue.snapshot(&subscriber.cursor).await;
         subscriber_stats.push(RelaySubscriberStats {
             subscriber_id,
             namespace: subscriber.namespace.as_moq_path(),
@@ -148,14 +176,14 @@ pub(super) async fn stats_handler(
         });
     }
     subscriber_stats.sort_by_key(|subscriber| subscriber.subscriber_id);
-    Json(stats.into_response(replay_groups, subscriber_stats))
+    Ok(Json(stats.into_response(replay_groups, subscriber_stats)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::RelayState;
-    use axum::{extract::State, Json};
+    use axum::{extract::State, http::HeaderMap, Json};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -206,7 +234,15 @@ mod tests {
             );
         }
 
-        let Json(response) = stats_handler(State(state)).await;
+        let Json(response) = stats_handler(
+            State(StatsServerState {
+                relay: state,
+                access_token: None,
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .expect("stats handler should allow an unprotected local request");
         let encoded = serde_json::to_value(response).expect("serialize relay stats response");
 
         assert_eq!(
@@ -255,5 +291,22 @@ mod tests {
                 "subscriber_stats": [],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn stats_endpoint_requires_configured_access_token() {
+        let server = StatsServerState {
+            relay: Arc::new(RelayState::default()),
+            access_token: Some(Arc::from("relay-secret")),
+        };
+
+        let denied = stats_handler(State(server.clone()), HeaderMap::new())
+            .await
+            .expect_err("missing token must be rejected");
+        assert_eq!(denied, StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-moqcast-stats-token", "relay-secret".parse().unwrap());
+        assert!(stats_handler(State(server), headers).await.is_ok());
     }
 }

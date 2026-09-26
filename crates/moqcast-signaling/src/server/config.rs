@@ -48,6 +48,10 @@ pub(super) struct Args {
     )]
     pub(super) relay_stats_url: String,
 
+    /// Optional shared secret sent to Relay as `x-moqcast-stats-token`.
+    #[arg(long, env = "MOQCAST_RELAY_STATS_TOKEN")]
+    pub(super) relay_stats_token: Option<String>,
+
     /// Enables Relay queue-pressure control and overrides the shared stats URL.
     /// The management API and pressure controller consume the same cached
     /// snapshots when both are enabled.

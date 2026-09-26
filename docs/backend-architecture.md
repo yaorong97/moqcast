@@ -93,7 +93,7 @@ session 不会跨进程恢复，因为对应 WebSocket 和媒体连接已经失�
 | 模块 | 职责 |
 |---|---|
 | `config.rs` | CLI、日志和 TLS identity |
-| `moqt_session.rs` | MOQT setup、control stream 和 session 参数 |
+| `connection.rs` | MOQT setup、control stream 和 session 参数 |
 | `publisher.rs` | publisher 注册、对象 ingest 和清理 |
 | `subscriber.rs` | subscribe/fetch、replay 和 live fanout |
 | `subscriber_queue.rs` | 有界队列、delta 淘汰、slow strike 和关闭唤醒 |

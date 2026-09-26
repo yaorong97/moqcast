@@ -1,6 +1,6 @@
 use super::{stats::RelayTrackStats, RelayState};
 use moqcast_core::{Namespace, TrackName};
-use moqcast_transport::{moqt, MediaObject};
+use moqcast_transport::MediaObject;
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -23,6 +23,8 @@ pub(super) async fn ingest_and_broadcast_object(
     let relay_ingest_timestamp_us = wall_clock_timestamp_us();
     let mut object = object;
     object.header.timing.relay_ingest_timestamp_us = relay_ingest_timestamp_us;
+    object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
+    let object = Arc::new(object);
     {
         let mut stats = state.stats.lock().await;
         stats.ingested_bytes += object_len as u64;
@@ -30,7 +32,7 @@ pub(super) async fn ingest_and_broadcast_object(
     }
     {
         let mut catalog = state.catalog.lock().await;
-        catalog.ingest_object(namespace, object.clone());
+        catalog.ingest_object(namespace, Arc::clone(&object));
     }
     record_track_ingest(state, namespace, &object.header.track, object_len as u64).await;
     broadcast_object(state, namespace, object).await;
@@ -81,74 +83,34 @@ pub(super) async fn record_datagram_ingest(
 pub(super) async fn broadcast_object(
     state: &Arc<RelayState>,
     namespace: &Namespace,
-    mut object: MediaObject,
+    object: Arc<MediaObject>,
 ) {
     let track = object.header.track.clone();
-    let subscribers = state.subscribers.lock().await.for_track(namespace, &track);
-    let priority = object.header.priority;
-    let mut delivered = 0_u64;
-    let mut dropped_delta = 0_u64;
-    let mut dropped_non_delta = 0_u64;
-    let mut slow = 0_u64;
-    let mut fanout_datagrams = 0_u64;
-    let mut fanout_streams = 0_u64;
-    let mut disconnects = Vec::new();
-
-    for (subscriber_id, subscriber) in subscribers {
-        object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
-        let frame_result =
-            if object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch {
-                object
-                    .to_object_datagram(subscriber.track_alias)
-                    .and_then(|object| moqt::encode_object_datagram(&object))
-                    .map(|frame| (frame, true))
-            } else {
-                object
-                    .to_subgroup(subscriber.track_alias)
-                    .and_then(|subgroup| moqt::encode_subgroup(&subgroup))
-                    .map(|frame| (frame, false))
-            };
-        let Ok((frame, datagram)) = frame_result else {
-            continue;
-        };
-        let frame: Arc<[u8]> = Arc::from(frame);
-        let result = subscriber
-            .queue
-            .push(frame.clone(), priority, datagram)
-            .await;
-        if result.queued {
-            delivered += 1;
-            if datagram {
-                fanout_datagrams += 1;
-            } else {
-                fanout_streams += 1;
-            }
-        }
-        dropped_delta += result.dropped_delta;
-        dropped_non_delta += result.dropped_non_delta;
-        if result.marked_slow {
-            slow += 1;
-        }
-        if result.disconnect {
-            disconnects.push((subscriber_id, Arc::clone(&subscriber.queue)));
-        }
-    }
+    let Some(queue) = state.active_media_queue(namespace, &track).await else {
+        return;
+    };
+    let datagram = object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
+    let object_bytes = object.payload.len() as u64;
+    let result = queue.push(object).await;
+    let delivered = result.queued;
+    let dropped_delta = result.dropped_delta;
+    let dropped_non_delta = result.dropped_non_delta;
+    let slow = result.slow;
+    let fanout_datagrams = if datagram { delivered } else { 0 };
+    let fanout_streams = if datagram { 0 } else { delivered };
+    let disconnects = state
+        .subscriber_ids_for_cursors(namespace, &track, &result.disconnects)
+        .await;
 
     if !disconnects.is_empty() {
-        let removed = {
-            let mut subscribers = state.subscribers.lock().await;
-            disconnects
-                .iter()
-                .filter_map(|(subscriber_id, _)| {
-                    subscribers
-                        .remove(subscriber_id)
-                        .map(|subscriber| (*subscriber_id, subscriber.queue))
-                })
-                .collect::<Vec<_>>()
-        };
+        let mut removed = Vec::with_capacity(disconnects.len());
+        for subscriber_id in &disconnects {
+            if state.remove_subscriber(*subscriber_id).await.is_some() {
+                removed.push(*subscriber_id);
+            }
+        }
         let removed_count = removed.len() as u64;
-        for (subscriber_id, queue) in removed {
-            queue.close().await;
+        for subscriber_id in removed {
             warn!(
                 subscriber_id,
                 "disconnecting slow subscriber after repeated queue pressure"
@@ -168,7 +130,6 @@ pub(super) async fn broadcast_object(
     {
         let mut stats = state.stats.lock().await;
         stats.fanout_objects += delivered;
-        let object_bytes = object.payload.len() as u64;
         stats.fanout_bytes += delivered * object_bytes;
         stats.queued_fanout_objects += delivered;
         stats.subscriber_queue_dropped_delta += dropped_delta;
@@ -199,10 +160,7 @@ pub(super) async fn broadcast_object(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        state::{RelayState, SubscriberHandle},
-        subscriber_queue::SubscriberQueue,
-    };
+    use crate::state::{RelayState, SubscriberHandle};
     use moqcast_core::{Namespace, ObjectPriority, TrackName};
     use moqcast_transport::MediaObject;
     use std::{sync::Arc, time::Instant};
@@ -221,17 +179,19 @@ mod tests {
         let first_namespace = namespace("room-a", "publisher-a");
         let other_namespace = namespace("room-b", "publisher-b");
         let track = TrackName("camera/main/video".to_string());
-        let first_queue = Arc::new(SubscriberQueue::new());
-        let other_queue = Arc::new(SubscriberQueue::new());
+        let first_queue = state.media_queue(&first_namespace, &track).await;
+        let other_queue = state.media_queue(&other_namespace, &track).await;
+        let first_cursor = first_queue.subscribe().await;
+        let other_cursor = other_queue.subscribe().await;
         {
             let mut subscribers = state.subscribers.lock().await;
             subscribers.insert(
                 1,
                 SubscriberHandle {
                     queue: Arc::clone(&first_queue),
+                    cursor: Arc::clone(&first_cursor),
                     namespace: first_namespace.clone(),
                     track: track.clone(),
-                    track_alias: 1,
                     connected_at: Instant::now(),
                 },
             );
@@ -239,9 +199,9 @@ mod tests {
                 2,
                 SubscriberHandle {
                     queue: Arc::clone(&other_queue),
+                    cursor: Arc::clone(&other_cursor),
                     namespace: other_namespace,
                     track: track.clone(),
-                    track_alias: 1,
                     connected_at: Instant::now(),
                 },
             );
@@ -250,7 +210,7 @@ mod tests {
         broadcast_object(
             &state,
             &first_namespace,
-            MediaObject {
+            Arc::new(MediaObject {
                 header: moqcast_core::MediaObjectHeader {
                     track,
                     group_id: 1,
@@ -262,11 +222,11 @@ mod tests {
                     payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
                 },
                 payload: vec![1, 2, 3],
-            },
+            }),
         )
         .await;
 
-        assert!(first_queue.try_pop().await.is_some());
-        assert!(other_queue.try_pop().await.is_none());
+        assert!(first_queue.try_pop(&first_cursor).await.is_some());
+        assert!(other_queue.try_pop(&other_cursor).await.is_none());
     }
 }

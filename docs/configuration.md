@@ -1,6 +1,6 @@
 # 配置参考
 
-最后更新：2026-09-18。
+最后更新：2026-09-26。
 
 本页记录进程和测试工具读取的环境变量。Docker 示例值见
 [Docker 部署](deployment/docker.md)；Linux 客户端使用 TOML，而不是本页的服务端变量。
@@ -18,6 +18,7 @@
 | `MOQCAST_SESSION_CREATION_SECRET` | 未设置 | 启用 trusted gateway session 创建 | 是 |
 | `MOQCAST_ADMIN_SECRET` | 未设置 | 启用 `/v1/admin/overview` | 是 |
 | `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | Admin 启用时的 Relay stats 来源 | 否 |
+| `MOQCAST_RELAY_STATS_TOKEN` | 未设置 | Relay `/stats` 的访问 token；设置 Relay token 时必须相同 | 是 |
 | `MOQCAST_RELAY_PRESSURE_URL` | 未设置 | 启用压力控制，并覆盖共享 stats URL | 否 |
 | `MOQCAST_REGISTRY_PATH` | 未设置 | room/track catalog JSON snapshot 路径 | 否 |
 | `MOQCAST_WEB_ORIGIN` | `https://127.0.0.1:5173` | Web Demo CORS origin | 否 |
@@ -43,11 +44,16 @@
 | `MOQCAST_RELAY_KEY_PEM` | `dev-certs/moqcast-relay.key.pem` | TLS private key | 是 |
 | `MOQCAST_MEDIA_TOKEN_SECRET` | 未设置 | 验证 Signaling 签发的媒体 token | 是 |
 | `MOQCAST_WEB_ORIGIN` | `https://127.0.0.1:5173` | Relay stats CORS origin | 否 |
+| `MOQCAST_RELAY_STATS_TOKEN` | 未设置 | 配置后 `/stats` 必须携带的 `x-moqcast-stats-token`；应与 Signaling 一致 | 是 |
+| `MOQCAST_RELAY_MAX_SUBSCRIBERS` | `4096` | Relay 进程允许的并发 Subscriber 总数 | 否 |
+| `MOQCAST_RELAY_MAX_TRACKS_PER_NAMESPACE` | `32` | 单个 namespace 允许的 distinct PUBLISH track 数 | 否 |
+| `MOQCAST_RELAY_MAX_FETCH_REQUESTS_PER_SUBSCRIBER` | `64` | 单条订阅连接允许的 distinct FETCH request ID 数 | 否 |
 | `MOQCAST_LOG_DIR` | 未设置 | 启用按 UTC 日期轮转的文件日志 | 否 |
 | `RUST_LOG` | 服务默认 filter | 覆盖 tracing filter | 否 |
 
 证书或私钥文件缺失时，Relay 会为 localhost 开发环境生成自签 identity。公网不得依赖
-该行为，必须挂载真实域名证书。Relay stats 端口应只暴露给受信任网络和 Signaling。
+该行为，必须挂载真实域名证书。Relay stats 端口应只暴露给受信任网络和 Signaling；若绑定
+到非 loopback 地址，必须设置 `MOQCAST_RELAY_STATS_TOKEN`，并在 Signaling 设置相同值。
 
 ## Web 与 Admin 容器
 

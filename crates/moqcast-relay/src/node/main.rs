@@ -5,19 +5,19 @@ use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, Se
 
 mod catalog;
 mod config;
+mod connection;
 mod fanout;
-mod moqt_session;
+mod media_queue;
 mod publisher;
 mod state;
 mod stats;
 mod subscriber;
-mod subscriber_queue;
 
 use config::{load_or_generate_identity, Args};
+use connection::{establish_moqt_session, SessionParams};
 use moqcast_observability::init_logging;
-use moqt_session::{establish_moqt_session, SessionParams};
 use publisher::handle_publisher;
-use state::RelayState;
+use state::{RelayLimits, RelayState};
 use stats::run_stats_server;
 use subscriber::handle_subscriber;
 
@@ -48,11 +48,22 @@ async fn main() -> anyhow::Result<()> {
         .with_custom_transport(identity, transport_config)
         .build();
     let endpoint = Endpoint::server(config)?;
-    let state = Arc::new(RelayState::default());
+    let state = Arc::new(RelayState::with_limits(RelayLimits {
+        max_subscribers: args.max_subscribers,
+        max_tracks_per_namespace: args.max_tracks_per_namespace,
+        max_fetch_requests_per_subscriber: args.max_fetch_requests_per_subscriber,
+    }));
     let media_token_secret = args.media_token_secret.clone();
+    let stats_token = args.stats_token.filter(|token| !token.trim().is_empty());
+    if !args.stats_addr.ip().is_loopback() && stats_token.is_none() {
+        anyhow::bail!(
+            "MOQCAST_RELAY_STATS_TOKEN is required when stats listens on a non-loopback address"
+        );
+    }
     tokio::spawn(run_stats_server(
         args.stats_addr,
         args.web_origin.clone(),
+        stats_token,
         Arc::clone(&state),
     ));
 

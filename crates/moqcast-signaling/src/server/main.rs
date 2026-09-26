@@ -76,12 +76,15 @@ async fn main() -> anyhow::Result<()> {
     let relay_pressure_enabled = relay_pressure_url.is_some();
     let relay_stats_url = relay_pressure_url.unwrap_or(args.relay_stats_url);
     let relay_stats = if admin.is_some() || relay_pressure_enabled {
-        Some(RelayStatsService::new(
-            relay_stats_url,
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()?,
-        ))
+        Some(
+            RelayStatsService::new(
+                relay_stats_url,
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(2))
+                    .build()?,
+            )
+            .with_access_token(args.relay_stats_token),
+        )
     } else {
         None
     };

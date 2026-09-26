@@ -40,6 +40,32 @@ pub(super) struct Args {
     /// accepts only signed, non-expired `mct1` tokens.
     #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
     pub(super) media_token_secret: Option<String>,
+
+    /// Optional shared secret required by GET /stats as the
+    /// `x-moqcast-stats-token` header. Set this whenever stats listens on a
+    /// non-loopback address.
+    #[arg(long, env = "MOQCAST_RELAY_STATS_TOKEN")]
+    pub(super) stats_token: Option<String>,
+
+    /// Maximum concurrent subscribers accepted by this Relay process.
+    #[arg(long, env = "MOQCAST_RELAY_MAX_SUBSCRIBERS", default_value_t = 4_096)]
+    pub(super) max_subscribers: usize,
+
+    /// Maximum distinct PUBLISH tracks accepted for one namespace.
+    #[arg(
+        long,
+        env = "MOQCAST_RELAY_MAX_TRACKS_PER_NAMESPACE",
+        default_value_t = 32
+    )]
+    pub(super) max_tracks_per_namespace: usize,
+
+    /// Maximum distinct FETCH request IDs accepted over one subscription.
+    #[arg(
+        long,
+        env = "MOQCAST_RELAY_MAX_FETCH_REQUESTS_PER_SUBSCRIBER",
+        default_value_t = 64
+    )]
+    pub(super) max_fetch_requests_per_subscriber: usize,
 }
 
 impl Args {

@@ -1,6 +1,6 @@
 use super::{
+    connection::{read_control_message, read_request, MoqtControlStreams},
     fanout::{ingest_and_broadcast_object, record_datagram_ingest},
-    moqt_session::{read_control_message, read_request, MoqtControlStreams},
     RelayState,
 };
 use moqcast_core::{Namespace, TrackName};
@@ -58,6 +58,12 @@ pub(super) async fn handle_publisher(
         stats.active_publishers = stats.active_publishers.saturating_sub(1);
     }
     let cleared = state.catalog.lock().await.clear_namespace(&namespace);
+    state
+        .stats
+        .lock()
+        .await
+        .clear_namespace_tracks(&namespace.as_moq_path());
+    state.clear_published_tracks(&namespace).await;
     release_publisher(&state, &namespace).await;
     info!(namespace = %namespace.as_moq_path(), cleared, "publisher disconnected; cleared replay groups");
     result
@@ -127,6 +133,20 @@ async fn handle_publisher_connection(
         response.finish().await?;
         anyhow::bail!("unsupported PUBLISH options");
     }
+    if !state
+        .try_register_published_track(&namespace, &request.track)
+        .await
+    {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 1_000,
+                reason: "relay track limit reached for namespace".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("relay track limit reached for namespace");
+    }
     let aliases = Arc::new(Mutex::new(HashMap::from([(
         track_alias,
         request.track.clone(),
@@ -140,6 +160,7 @@ async fn handle_publisher_connection(
     let control_aliases = Arc::clone(&aliases);
     let control_request_ids = Arc::new(Mutex::new(request_ids));
     let control_namespace = namespace.clone();
+    let control_state = Arc::clone(&state);
     tokio::spawn(async move {
         while let Ok((mut response, mut request_stream)) = controls.accept_bi().await {
             let Ok((kind, request)) = read_request(&mut request_stream).await else {
@@ -219,6 +240,23 @@ async fn handle_publisher_connection(
                             code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
                             retry_interval: 0,
                             reason: "duplicate track alias".into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                let _ = response.finish().await;
+                continue;
+            }
+            if !control_state
+                .try_register_published_track(&control_namespace, &request.track)
+                .await
+            {
+                let _ = response
+                    .write_all(
+                        &moqt::encode_request_error(&moqt::RequestError {
+                            code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                            retry_interval: 1_000,
+                            reason: "relay track limit reached for namespace".into(),
                         })
                         .unwrap_or_default(),
                     )

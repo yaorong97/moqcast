@@ -1,6 +1,6 @@
 use moqcast_core::{Namespace, ObjectPriority, TrackName};
 use moqcast_transport::MediaObject;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 const MAX_REPLAY_OBJECTS_PER_TRACK: usize = 180;
 const MAX_REPLAY_BYTES_PER_TRACK: usize = 2 * 1024 * 1024;
@@ -8,7 +8,7 @@ const MAX_REPLAY_BYTES_PER_TRACK: usize = 2 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub(super) struct RelayCatalog {
     latest_groups: HashMap<(String, TrackName), ReplayGroup>,
-    cached_objects: HashMap<(String, TrackName), Vec<MediaObject>>,
+    cached_objects: HashMap<(String, TrackName), Vec<Arc<MediaObject>>>,
     object_counts: HashMap<(String, TrackName), u64>,
 }
 
@@ -16,7 +16,7 @@ pub(super) struct RelayCatalog {
 struct ReplayGroup {
     group_id: u64,
     payload_bytes: usize,
-    objects: Vec<MediaObject>,
+    objects: Vec<Arc<MediaObject>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -29,12 +29,12 @@ pub(super) struct ReplayGroupStats {
 }
 
 impl RelayCatalog {
-    pub(super) fn ingest_object(&mut self, namespace: &Namespace, object: MediaObject) {
+    pub(super) fn ingest_object(&mut self, namespace: &Namespace, object: Arc<MediaObject>) {
         let key = (namespace.as_moq_path(), object.header.track.clone());
         *self.object_counts.entry(key.clone()).or_default() += 1;
 
         let cached = self.cached_objects.entry(key.clone()).or_default();
-        cached.push(object.clone());
+        cached.push(Arc::clone(&object));
         trim_cached_objects(cached);
 
         if object.header.priority == ObjectPriority::VideoKeyframe {
@@ -65,14 +65,14 @@ impl RelayCatalog {
     ) -> Option<&MediaObject> {
         self.latest_groups
             .get(&(namespace.as_moq_path(), track.clone()))
-            .and_then(|group| group.objects.first())
+            .and_then(|group| group.objects.first().map(AsRef::as_ref))
     }
 
     pub(super) fn latest_group(
         &self,
         namespace: &Namespace,
         track: &TrackName,
-    ) -> Vec<MediaObject> {
+    ) -> Vec<Arc<MediaObject>> {
         self.latest_groups
             .get(&(namespace.as_moq_path(), track.clone()))
             .map(|group| group.objects.clone())
@@ -95,7 +95,7 @@ impl RelayCatalog {
         track: &TrackName,
         start: (u64, u64),
         end: (u64, u64),
-    ) -> Vec<MediaObject> {
+    ) -> Vec<Arc<MediaObject>> {
         self.cached_objects
             .get(&(namespace.as_moq_path(), track.clone()))
             .map(|objects| {
@@ -160,11 +160,13 @@ impl RelayCatalog {
             .retain(|(cached_namespace, _), _| cached_namespace != &namespace_path);
         self.cached_objects
             .retain(|(cached_namespace, _), _| cached_namespace != &namespace_path);
+        self.object_counts
+            .retain(|(cached_namespace, _), _| cached_namespace != &namespace_path);
         before - self.latest_groups.len()
     }
 }
 
-fn trim_cached_objects(objects: &mut Vec<MediaObject>) {
+fn trim_cached_objects(objects: &mut Vec<Arc<MediaObject>>) {
     let mut bytes = objects
         .iter()
         .map(|object| object.payload.len())
@@ -226,8 +228,8 @@ mod tests {
         };
 
         let mut catalog = RelayCatalog::default();
-        catalog.ingest_object(&namespace, keyframe);
-        catalog.ingest_object(&namespace, delta);
+        catalog.ingest_object(&namespace, Arc::new(keyframe));
+        catalog.ingest_object(&namespace, Arc::new(delta));
 
         assert_eq!(catalog.object_count(&namespace, &track), 2);
         assert!(catalog.latest_keyframe(&namespace, &track).is_some());
@@ -236,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_namespace_removes_replay_groups_but_keeps_counts() {
+    fn clear_namespace_removes_replay_groups_and_counts() {
         let namespace = Namespace {
             tenant_id: "demo".to_string(),
             room_id: RoomId("live_123".to_string()),
@@ -257,10 +259,41 @@ mod tests {
             payload: vec![1, 2, 3],
         };
         let mut catalog = RelayCatalog::default();
-        catalog.ingest_object(&namespace, object);
+        catalog.ingest_object(&namespace, Arc::new(object));
 
         assert_eq!(catalog.clear_namespace(&namespace), 1);
         assert!(catalog.latest_group(&namespace, &track).is_empty());
-        assert_eq!(catalog.object_count(&namespace, &track), 1);
+        assert_eq!(catalog.object_count(&namespace, &track), 0);
+    }
+
+    #[test]
+    fn replay_views_share_object_payloads() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("live_123".to_string()),
+            publisher_id: UserId("user_1".to_string()),
+        };
+        let track = TrackName("camera/main/video".to_string());
+        let object = Arc::new(MediaObject {
+            header: MediaObjectHeader {
+                track: track.clone(),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timing: MediaObjectTiming::legacy(10),
+                duration_us: None,
+                priority: ObjectPriority::VideoKeyframe,
+                payload_kind: PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![1, 2, 3],
+        });
+        let mut catalog = RelayCatalog::default();
+        catalog.ingest_object(&namespace, Arc::clone(&object));
+
+        let key = (namespace.as_moq_path(), track);
+        let cached = &catalog.cached_objects[&key][0];
+        let latest = &catalog.latest_groups[&key].objects[0];
+        assert!(Arc::ptr_eq(&object, cached));
+        assert!(Arc::ptr_eq(cached, latest));
     }
 }

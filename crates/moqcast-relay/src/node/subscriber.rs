@@ -1,17 +1,12 @@
 use super::{
+    connection::{read_all_stream, read_request, MoqtControlStreams},
     fanout::wall_clock_timestamp_us,
-    moqt_session::{read_all_stream, read_request, MoqtControlStreams},
-    state::SubscriberHandle,
     stats::RelayTrackStats,
-    subscriber_queue::SubscriberQueue,
     RelayState,
 };
 use moqcast_core::{Namespace, ObjectPriority, TrackName};
 use moqcast_transport::moqt;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::timeout};
 use tracing::{info, warn};
 
@@ -76,26 +71,35 @@ pub(super) async fn handle_subscriber(
         anyhow::bail!("unsupported SUBSCRIBE parameters");
     }
     let track_alias = 1;
-    response
-        .write_all(&moqt::encode_subscribe_ok(track_alias)?)
-        .await?;
-    let queue = Arc::new(SubscriberQueue::new());
     let subscriber_id = {
         let mut next = state.next_subscriber_id.lock().await;
         let id = *next;
         *next += 1;
         id
     };
-    state.subscribers.lock().await.insert(
-        subscriber_id,
-        SubscriberHandle {
-            queue: Arc::clone(&queue),
-            namespace: namespace.clone(),
-            track: track.clone(),
-            track_alias,
-            connected_at: Instant::now(),
-        },
-    );
+    let Some(subscriber) = state
+        .try_add_subscriber(subscriber_id, namespace.clone(), track.clone())
+        .await
+    else {
+        response
+            .write_all(&moqt::encode_request_error(&moqt::RequestError {
+                code: moqt::REQUEST_ERROR_NOT_SUPPORTED,
+                retry_interval: 1_000,
+                reason: "relay subscriber limit reached".into(),
+            })?)
+            .await?;
+        response.finish().await?;
+        anyhow::bail!("relay subscriber limit reached");
+    };
+    let queue = Arc::clone(&subscriber.queue);
+    let cursor = Arc::clone(&subscriber.cursor);
+    if let Err(error) = response
+        .write_all(&moqt::encode_subscribe_ok(track_alias)?)
+        .await
+    {
+        state.remove_subscriber(subscriber_id).await;
+        return Err(error.into());
+    }
     info!(
         subscriber_id,
         track = %track.0,
@@ -129,7 +133,17 @@ pub(super) async fn handle_subscriber(
                         | moqt::Fetch::RelativeJoining { request_id, .. }
                         | moqt::Fetch::AbsoluteJoining { request_id, .. } => *request_id,
                     };
-                    if request_id & 1 != 0 || !fetch_request_ids.lock().await.insert(request_id) {
+                    let valid_request_id = {
+                        let mut request_ids = fetch_request_ids.lock().await;
+                        request_id & 1 == 0
+                            && !request_ids.contains(&request_id)
+                            // The set also contains the original SUBSCRIBE
+                            // ID so it cannot be reused as a FETCH ID.
+                            && request_ids.len().saturating_sub(1)
+                                < fetch_catalog.limits.max_fetch_requests_per_subscriber
+                            && request_ids.insert(request_id)
+                    };
+                    if !valid_request_id {
                         let _ = send_fetch_error(
                             &mut response,
                             moqt::REQUEST_ERROR_NOT_SUPPORTED,
@@ -168,17 +182,30 @@ pub(super) async fn handle_subscriber(
     let mut sent_streams = 0_u64;
     let mut stream: Option<wtransport::stream::SendStream> = None;
     let mut waiting_for_keyframe = false;
-    while let Some(queued) = queue.pop().await {
-        if queued.datagram {
-            if let Err(error) = connection.send_datagram(queued.frame.as_ref()) {
+    while let Some(object) = queue.pop(&cursor).await {
+        let priority = object.header.priority;
+        let datagram = object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
+        let frame_result = if datagram {
+            object
+                .to_object_datagram(track_alias)
+                .and_then(|object| moqt::encode_object_datagram(&object))
+        } else {
+            object
+                .to_subgroup(track_alias)
+                .and_then(|group| moqt::encode_subgroup(&group))
+        };
+        let Ok(frame): Result<Vec<u8>, _> = frame_result else {
+            continue;
+        };
+        if datagram {
+            if let Err(error) = connection.send_datagram(&frame) {
                 warn!(subscriber_id, %error, "subscriber datagram send failed; dropping unreliable object");
                 record_datagram_fanout_failure(&state, &namespace, &track).await;
                 continue;
             }
         } else {
-            if waiting_for_keyframe && queued.priority == ObjectPriority::VideoDelta {
-                let (dropped_delta, dropped_non_delta) =
-                    queue.record_dropped_object(queued.priority).await;
+            if waiting_for_keyframe && priority == ObjectPriority::VideoDelta {
+                let (dropped_delta, dropped_non_delta) = cursor.record_dropped_object(priority);
                 record_subscriber_stream_recovery(
                     &state,
                     &namespace,
@@ -190,7 +217,7 @@ pub(super) async fn handle_subscriber(
                 .await;
                 continue;
             }
-            if queued.priority == ObjectPriority::VideoKeyframe {
+            if priority == ObjectPriority::VideoKeyframe {
                 if let Some(mut previous_stream) = stream.take() {
                     // A keyframe starts a self-contained GOP. For live playback,
                     // bytes from the previous reliable stream are stale once the
@@ -225,7 +252,7 @@ pub(super) async fn handle_subscriber(
                 };
                 timeout(
                     SUBSCRIBER_STREAM_WRITE_TIMEOUT,
-                    active_stream.write_all(queued.frame.as_ref()),
+                    active_stream.write_all(&frame),
                 )
                 .await
             };
@@ -250,10 +277,7 @@ pub(super) async fn handle_subscriber(
                 let _ =
                     stale_stream.reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
             }
-            let mut dropped_delta = queue.drop_all_video_deltas().await;
-            let (current_delta, dropped_non_delta) =
-                queue.record_dropped_object(queued.priority).await;
-            dropped_delta += current_delta;
+            let (dropped_delta, dropped_non_delta) = cursor.record_dropped_object(priority);
             record_subscriber_stream_recovery(
                 &state,
                 &namespace,
@@ -286,13 +310,7 @@ pub(super) async fn handle_subscriber(
         .await;
     let _ = response.finish().await;
 
-    let removed = state
-        .subscribers
-        .lock()
-        .await
-        .remove(&subscriber_id)
-        .is_some();
-    queue.close().await;
+    let removed = state.remove_subscriber(subscriber_id).await.is_some();
     if removed {
         let mut stats = state.stats.lock().await;
         stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
@@ -533,7 +551,8 @@ async fn handle_fetch_request(
     response.finish().await?;
     let fetched = objects
         .into_iter()
-        .filter_map(|mut object| {
+        .filter_map(|object| {
+            let mut object = (*object).clone();
             object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
             object.to_subgroup(0).ok()
         })

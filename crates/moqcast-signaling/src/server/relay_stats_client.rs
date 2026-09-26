@@ -22,6 +22,7 @@ const RELAY_STATS_MAX_AGE: Duration = Duration::from_secs(6);
 #[derive(Clone)]
 pub(super) struct RelayStatsService {
     url: String,
+    access_token: Option<String>,
     client: reqwest::Client,
     poll_interval: Duration,
     cache: Arc<RwLock<RelayStatsCache>>,
@@ -46,11 +47,17 @@ impl RelayStatsService {
         let (updates, _) = watch::channel(None);
         Self {
             url,
+            access_token: None,
             client,
             poll_interval: RELAY_STATS_POLL_INTERVAL,
             cache: Arc::new(RwLock::new(RelayStatsCache::default())),
             updates,
         }
+    }
+
+    pub(super) fn with_access_token(mut self, access_token: Option<String>) -> Self {
+        self.access_token = access_token.filter(|token| !token.trim().is_empty());
+        self
     }
 
     pub(super) fn latest(&self) -> Option<Arc<RelayStatsReading>> {
@@ -114,7 +121,13 @@ impl RelayStatsService {
     }
 
     async fn fetch(&self) -> Option<RelayStatsSnapshot> {
-        match self.client.get(&self.url).send().await {
+        let request = self.client.get(&self.url);
+        let request = if let Some(access_token) = &self.access_token {
+            request.header("x-moqcast-stats-token", access_token)
+        } else {
+            request
+        };
+        match request.send().await {
             Ok(response) if response.status().is_success() => match response.json().await {
                 Ok(snapshot) => Some(snapshot),
                 Err(error) => {
