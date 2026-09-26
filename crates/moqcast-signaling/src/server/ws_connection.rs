@@ -1,14 +1,13 @@
 use super::{
     auth::authorized_session,
-    event_dispatch::{
-        adaptation_json, dispatch_client_event, parse_client_event, server_event_json,
-        EventForwarding,
-    },
-    lifecycle::finalize_socket,
-    room_registry::{persist_room_registry, RoomKey, RoomRegistry},
+    event_dispatch::handle_client_event,
+    room_registry::{RoomKey, RoomRegistry},
+    session_lifecycle::finalize_socket,
     state::AppState,
-    telemetry::{log_publisher_telemetry, log_subscriber_qoe},
-    ws_events::{ConnectionInfo, RoomSnapshot, ServerSignalingEvent, SignalingEnvelope, WsQuery},
+    ws_events::{
+        parse_client_event, server_event_json, ConnectionInfo, RoomSnapshot, ServerSignalingEvent,
+        WsQuery,
+    },
 };
 use axum::{
     extract::{
@@ -112,40 +111,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                         let Some(event) = parse_client_event(&text) else {
                             continue;
                         };
-                        let outcome = dispatch_client_event(
-                            &event,
-                            &connection,
-                            &state.rooms,
-                            &state.qoe_controller,
-                        );
-                        if let Some(report) = outcome.subscriber_qoe.as_ref() {
-                            log_subscriber_qoe(report);
-                        }
-                        if let Some(telemetry) = outcome.publisher_telemetry.as_ref() {
-                            log_publisher_telemetry(telemetry);
-                        }
-                        if outcome.registry_changed {
-                            persist_room_registry(&state);
-                        }
-                        let target = match outcome.forwarding {
-                            EventForwarding::None => None,
-                            EventForwarding::Room => Some(None),
-                            EventForwarding::Publisher(publisher_id) => Some(Some(publisher_id)),
-                        };
-                        if let Some(target_publisher_id) = target {
-                            let _ = events.send(SignalingEnvelope {
-                                room: connection.room.clone(),
-                                target_publisher_id,
-                                text,
-                            });
-                        }
-                        if let Some(adaptation) = outcome.adaptation {
-                            let _ = events.send(SignalingEnvelope {
-                                room: connection.room.clone(),
-                                target_publisher_id: Some(adaptation.publisher_id.clone()),
-                                text: adaptation_json(adaptation),
-                            });
-                        }
+                        handle_client_event(&state, &connection, text, &event);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(payload))) => {

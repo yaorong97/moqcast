@@ -1,14 +1,6 @@
 use super::{
-    event_dispatch::server_event_json,
-    qoe_controller::QOE_SAMPLE_TTL,
-    room_registry::persist_room_registry,
-    session_registry::SessionRecord,
-    state::AppState,
-    ws_events::{
-        ConnectionInfo, ServerSignalingEvent, SessionClosed, SignalingEnvelope, TrackEvent,
-    },
+    qoe_controller::QOE_SAMPLE_TTL, session_lifecycle::finalize_removed_session, state::AppState,
 };
-use moqcast_core::SessionRole;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -74,67 +66,6 @@ fn prune_expired_state(state: &AppState) {
     }
 }
 
-pub(super) fn finalize_socket(state: &AppState, connection: &ConnectionInfo) {
-    let Some(record) = remove_session_by_connection(state, connection) else {
-        return;
-    };
-    finalize_removed_session(state, &record);
-}
-
-fn finalize_removed_session(state: &AppState, record: &SessionRecord) {
-    if record.role != SessionRole::Publisher {
-        return;
-    }
-    let removed_tracks = state
-        .rooms
-        .lock()
-        .ok()
-        .map(|mut registry| registry.remove_publisher_tracks(&record.room, &record.publisher_id))
-        .unwrap_or_default();
-
-    if !removed_tracks.is_empty() {
-        persist_room_registry(state);
-    }
-
-    for track in removed_tracks {
-        let text = server_event_json(ServerSignalingEvent::TrackUnpublished(TrackEvent { track }));
-        let _ = state.events.send(SignalingEnvelope {
-            room: record.room.clone(),
-            target_publisher_id: None,
-            text,
-        });
-    }
-
-    let text = server_event_json(ServerSignalingEvent::SessionClosed(SessionClosed {
-        session_id: record.session_id.to_string(),
-        role: SessionRole::Publisher,
-    }));
-    let _ = state.events.send(SignalingEnvelope {
-        room: record.room.clone(),
-        target_publisher_id: None,
-        text,
-    });
-}
-
-fn remove_session_by_connection(
-    state: &AppState,
-    connection: &ConnectionInfo,
-) -> Option<SessionRecord> {
-    state.sessions.lock().ok().and_then(|mut sessions| {
-        sessions.remove_if_connection(&connection.session_id, connection.connection_id)
-    })
-}
-
-pub(super) fn finalize_session_record(state: &AppState, record: &SessionRecord) {
-    let removed = state
-        .sessions
-        .lock()
-        .ok()
-        .and_then(|mut sessions| sessions.remove(&record.session_id));
-    if let Some(record) = removed {
-        finalize_removed_session(state, &record);
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,7 +85,6 @@ mod tests {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
                 media_certificate_hash: None,
-                media_cert_pem: None,
                 token_secret: None,
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),

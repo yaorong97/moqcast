@@ -17,12 +17,16 @@ mod config;
 mod event_dispatch;
 mod event_hub;
 mod lifecycle;
+mod media_certificate;
 mod observability;
 mod qoe_controller;
+mod registry_persistence;
 mod relay_pressure;
+mod relay_pressure_policy;
 mod relay_stats_client;
 mod room_registry;
 mod session_api;
+mod session_lifecycle;
 mod session_registry;
 mod session_service;
 mod state;
@@ -35,13 +39,15 @@ use auth::SessionCreationAuth;
 use config::Args;
 use event_hub::RoomEventHub;
 use lifecycle::{run_state_janitor, shutdown_signal};
+use media_certificate::load_media_certificate_hash;
 use moqcast_observability::init_logging;
 use observability::{healthz, metrics, readyz};
 use qoe_controller::QoeController;
+use registry_persistence::{RegistryPersistence, RegistryStore};
 use relay_pressure::run_relay_pressure_controller;
 use relay_stats_client::RelayStatsService;
-use room_registry::{RegistryPersistence, RegistryStore, RoomRegistry};
-use session_api::{create_session, delete_session, load_media_certificate_hash};
+use room_registry::RoomRegistry;
+use session_api::{create_session, delete_session};
 use session_registry::SessionRegistry;
 use session_service::{SessionService, VideoProfilePolicy};
 use state::AppState;
@@ -55,8 +61,7 @@ async fn main() -> anyhow::Result<()> {
     )?;
     let args = Args::parse();
     let media_certificate_hash =
-        load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)
-            .await?;
+        load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)?;
     let registry_persistence = args.registry_path.map(|path| {
         let registry = RegistryStore::load(&path);
         let store = Arc::new(RegistryStore {
@@ -93,7 +98,6 @@ async fn main() -> anyhow::Result<()> {
         session_service: Arc::new(SessionService {
             media_endpoint: args.media_endpoint,
             media_certificate_hash,
-            media_cert_pem: Some(args.media_cert_pem),
             token_secret: args.media_token_secret,
             token_ttl_seconds: args.media_token_ttl_seconds,
             max_video_profile: VideoProfilePolicy {

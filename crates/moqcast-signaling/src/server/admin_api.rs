@@ -1,8 +1,9 @@
 use super::{
     auth::bearer_token,
+    relay_pressure_policy::relay_transport_state,
     relay_stats_client::{
-        relay_transport_state, RelayPressureSnapshot, RelayStatsSnapshot,
-        RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot,
+        RelayPressureSnapshot, RelayStatsSnapshot, RelaySubscriberStatsSnapshot,
+        RelayTrackStatsSnapshot,
     },
     room_registry::RoomRegistry,
     state::AppState,

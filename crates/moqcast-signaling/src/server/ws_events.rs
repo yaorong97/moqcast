@@ -31,6 +31,40 @@ pub(super) struct ConnectionInfo {
     pub(super) session_id: Uuid,
 }
 
+impl SignalingEnvelope {
+    pub(super) fn is_visible_to(&self, connection: &ConnectionInfo) -> bool {
+        match self.target_publisher_id.as_deref() {
+            Some(target) => {
+                connection.role == SessionRole::Publisher && connection.publisher_id == target
+            }
+            None => true,
+        }
+    }
+}
+
+pub(super) fn parse_client_event(text: &str) -> Option<SignalingClientEvent> {
+    let message = serde_json::from_str::<ClientSignalingMessage>(text).ok()?;
+    (message.schema_version == moqcast_core::PROTOCOL_SCHEMA_VERSION).then_some(message.event)
+}
+
+pub(super) fn server_event_json(event: ServerSignalingEvent) -> String {
+    serde_json::to_string(&ServerSignalingMessage::new(event))
+        .expect("server signaling event must serialize")
+}
+
+pub(super) fn adaptation_json(adaptation: AdaptationRequest) -> String {
+    server_event_json(ServerSignalingEvent::PublisherAdaptationRequest(adaptation))
+}
+
+pub(super) fn congestion_state(value: &str) -> moqcast_core::MediaCongestionState {
+    match value {
+        "severe" => moqcast_core::MediaCongestionState::Severe,
+        "congested" => moqcast_core::MediaCongestionState::Congested,
+        "guarded" => moqcast_core::MediaCongestionState::Guarded,
+        _ => moqcast_core::MediaCongestionState::Normal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

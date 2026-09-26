@@ -1,8 +1,8 @@
 use super::{
-    event_dispatch::{adaptation_json, congestion_state},
-    relay_stats_client::{relay_track_pressure, room_for_relay_namespace, RelayStatsReading},
+    relay_pressure_policy::{relay_track_pressure, room_for_relay_namespace},
+    relay_stats_client::RelayStatsReading,
     state::AppState,
-    ws_events::{AdaptationRequest, SignalingEnvelope},
+    ws_events::{adaptation_json, congestion_state, AdaptationRequest, SignalingEnvelope},
 };
 use tracing::warn;
 

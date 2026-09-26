@@ -3,7 +3,7 @@ use super::{
         apply_trusted_identity, bearer_token, claims_match_session_record,
         trusted_identity_for_session_creation, verified_session_claims,
     },
-    lifecycle::finalize_session_record,
+    session_lifecycle::finalize_session_record,
     state::AppState,
 };
 use axum::{
@@ -18,14 +18,7 @@ use moqcast_core::{
     is_valid_namespace_component, CreateSessionRequest, CreateSessionResponse,
     CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
-use rustls_pemfile::Item;
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Cursor,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_CAPABILITY_LIST: usize = 32;
@@ -33,87 +26,6 @@ pub(super) const MAX_VIDEO_WIDTH: u32 = 16_384;
 const MAX_VIDEO_HEIGHT: u32 = 16_384;
 const MAX_VIDEO_FPS: u32 = 240;
 const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
-
-fn parse_certificate_hash(input: &str) -> anyhow::Result<Vec<u8>> {
-    let trimmed = input.trim();
-
-    if trimmed.starts_with('[') {
-        let bytes = trimmed
-            .trim_matches(|value| value == '[' || value == ']')
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                value
-                    .parse::<u8>()
-                    .map_err(|error| anyhow::anyhow!("invalid certificate hash byte: {error}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        ensure_sha256_hash(&bytes)?;
-        return Ok(bytes);
-    }
-
-    if trimmed.contains(',') {
-        let bytes = trimmed
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                value
-                    .parse::<u8>()
-                    .map_err(|error| anyhow::anyhow!("invalid certificate hash byte: {error}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        ensure_sha256_hash(&bytes)?;
-        return Ok(bytes);
-    }
-
-    let hex = trimmed
-        .chars()
-        .filter(|value| value.is_ascii_hexdigit())
-        .collect::<String>();
-    if hex.len() != 64 {
-        anyhow::bail!("certificate hash must be 32 bytes or 64 hex characters");
-    }
-
-    let mut bytes = Vec::with_capacity(32);
-    for index in (0..hex.len()).step_by(2) {
-        bytes.push(u8::from_str_radix(&hex[index..index + 2], 16)?);
-    }
-    ensure_sha256_hash(&bytes)?;
-    Ok(bytes)
-}
-
-fn ensure_sha256_hash(bytes: &[u8]) -> anyhow::Result<()> {
-    if bytes.len() != 32 {
-        anyhow::bail!("certificate hash must be 32 bytes");
-    }
-    Ok(())
-}
-
-pub(super) async fn load_media_certificate_hash(
-    configured_hash: Option<&str>,
-    cert_pem: &PathBuf,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    if let Some(value) = configured_hash.filter(|value| !value.trim().is_empty()) {
-        return Ok(Some(parse_certificate_hash(value)?));
-    }
-    if !cert_pem.exists() {
-        return Ok(None);
-    }
-
-    let bytes = fs::read(cert_pem)?;
-    let mut reader = Cursor::new(bytes);
-    let cert = loop {
-        match rustls_pemfile::read_one(&mut reader)? {
-            Some(Item::X509Certificate(cert)) => break cert,
-            Some(_) => continue,
-            None => anyhow::bail!("no certificate found in {}", cert_pem.display()),
-        }
-    };
-    let digest = Sha256::digest(cert.as_ref());
-    Ok(Some(digest.to_vec()))
-}
 
 pub(super) async fn create_session(
     State(state): State<AppState>,

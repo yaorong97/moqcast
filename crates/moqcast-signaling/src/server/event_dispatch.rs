@@ -1,10 +1,12 @@
 use super::{
     qoe_controller::QoeController,
     room_registry::{RoomKey, RoomRegistry},
+    state::AppState,
+    telemetry::{log_publisher_telemetry, log_subscriber_qoe},
     ws_events::{
-        AdaptationRequest, ClientSignalingMessage, ConnectionInfo, PublisherTelemetryReport,
-        ServerSignalingEvent, ServerSignalingMessage, SignalingClientEvent, SignalingEnvelope,
-        SubscriberQoeReport, TrackCatalogEntry, TrackEvent, VideoKeyframeRequest,
+        adaptation_json, congestion_state, AdaptationRequest, ConnectionInfo,
+        PublisherTelemetryReport, SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport,
+        TrackCatalogEntry, TrackEvent, VideoKeyframeRequest,
     },
 };
 use moqcast_core::SessionRole;
@@ -26,6 +28,45 @@ pub(super) struct DispatchOutcome {
     pub(super) subscriber_qoe: Option<SubscriberQoeReport>,
     pub(super) publisher_telemetry: Option<PublisherTelemetryReport>,
     pub(super) adaptation: Option<AdaptationRequest>,
+}
+
+/// Applies the side effects of one authenticated client event. WebSocket transport only
+/// supplies the raw message and keeps ownership of socket I/O.
+pub(super) fn handle_client_event(
+    state: &AppState,
+    connection: &ConnectionInfo,
+    raw_event: String,
+    event: &SignalingClientEvent,
+) {
+    let outcome = dispatch_client_event(event, connection, &state.rooms, &state.qoe_controller);
+    if let Some(report) = outcome.subscriber_qoe.as_ref() {
+        log_subscriber_qoe(report);
+    }
+    if let Some(telemetry) = outcome.publisher_telemetry.as_ref() {
+        log_publisher_telemetry(telemetry);
+    }
+    if outcome.registry_changed {
+        state.persist_room_registry();
+    }
+    let target_publisher_id = match outcome.forwarding {
+        EventForwarding::None => None,
+        EventForwarding::Room => Some(None),
+        EventForwarding::Publisher(publisher_id) => Some(Some(publisher_id)),
+    };
+    if let Some(target_publisher_id) = target_publisher_id {
+        let _ = state.events.send(SignalingEnvelope {
+            room: connection.room.clone(),
+            target_publisher_id,
+            text: raw_event,
+        });
+    }
+    if let Some(adaptation) = outcome.adaptation {
+        let _ = state.events.send(SignalingEnvelope {
+            room: connection.room.clone(),
+            target_publisher_id: Some(adaptation.publisher_id.clone()),
+            text: adaptation_json(adaptation),
+        });
+    }
 }
 
 pub(super) fn dispatch_client_event(
@@ -246,45 +287,13 @@ fn publisher_for_track(rooms: &Mutex<RoomRegistry>, room: &RoomKey, track: &str)
     rooms.lock().ok()?.publisher_for_track(room, track)
 }
 
-impl SignalingEnvelope {
-    pub(super) fn is_visible_to(&self, connection: &ConnectionInfo) -> bool {
-        match self.target_publisher_id.as_deref() {
-            Some(target) => {
-                connection.role == SessionRole::Publisher && connection.publisher_id == target
-            }
-            None => true,
-        }
-    }
-}
-
-pub(super) fn parse_client_event(text: &str) -> Option<SignalingClientEvent> {
-    let message = serde_json::from_str::<ClientSignalingMessage>(text).ok()?;
-    (message.schema_version == moqcast_core::PROTOCOL_SCHEMA_VERSION).then_some(message.event)
-}
-
-pub(super) fn server_event_json(event: ServerSignalingEvent) -> String {
-    serde_json::to_string(&ServerSignalingMessage::new(event))
-        .expect("server signaling event must serialize")
-}
-
-pub(super) fn adaptation_json(adaptation: AdaptationRequest) -> String {
-    server_event_json(ServerSignalingEvent::PublisherAdaptationRequest(adaptation))
-}
-
-pub(super) fn congestion_state(value: &str) -> moqcast_core::MediaCongestionState {
-    match value {
-        "severe" => moqcast_core::MediaCongestionState::Severe,
-        "congested" => moqcast_core::MediaCongestionState::Congested,
-        "guarded" => moqcast_core::MediaCongestionState::Guarded,
-        _ => moqcast_core::MediaCongestionState::Normal,
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{
         client_event_json, connection, publisher_telemetry_event, report, room, track,
     };
+    use crate::ws_events::parse_client_event;
 
     #[test]
     fn client_event_parser_rejects_invalid_protocol_envelopes() {

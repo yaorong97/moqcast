@@ -1,12 +1,9 @@
 use super::{
     build_router,
-    event_dispatch::{dispatch_client_event, parse_client_event, EventForwarding},
     event_hub::RoomEventHub,
     qoe_controller::{QoeController, QoePressure},
     relay_stats_client::{
-        relay_track_pressure, relay_transport_state, room_for_relay_namespace,
-        RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelaySubscriberStatsSnapshot,
-        RelayTrackPressureSample, RelayTrackStatsSnapshot,
+        RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
     },
     room_registry::{RoomKey, RoomRegistry},
     session_registry::{SessionRecord, SessionRegistry},
@@ -258,7 +255,6 @@ fn integration_state() -> AppState {
         session_service: Arc::new(SessionService {
             media_endpoint: "https://relay.example.test/moq".to_string(),
             media_certificate_hash: None,
-            media_cert_pem: None,
             token_secret: Some("integration-test-secret".to_string()),
             token_ttl_seconds: 3600,
             max_video_profile: VideoProfilePolicy::default(),

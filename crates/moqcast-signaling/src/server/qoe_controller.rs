@@ -64,6 +64,19 @@ pub(super) struct PressureSignal {
     pub(super) score: u32,
 }
 
+struct WindowObservation {
+    consecutive_bad_reports: u32,
+    consecutive_severe_reports: u32,
+    sample_count: usize,
+    subscriber_sample_count: usize,
+    bad_sample_count: usize,
+    severe_sample_count: usize,
+    max_score: u32,
+    avg_score: u32,
+    has_hard_severe: bool,
+    dominant_signal: Option<PressureSignal>,
+}
+
 impl QoeController {
     pub(super) fn prune_stale(&mut self, now: Instant, max_age: Duration) {
         self.tracks.retain(|_, window| {
@@ -79,7 +92,6 @@ impl QoeController {
         room: RoomKey,
         report: SubscriberQoeReport,
     ) -> Option<QoeSuggestion> {
-        let now = Instant::now();
         let signal = qoe_pressure_signal(&report);
         let track = report.context.track.clone();
         let publisher_id = report
@@ -96,10 +108,115 @@ impl QoeController {
             .context
             .session_id
             .unwrap_or_else(|| format!("anonymous:{}", report.context.track));
-        let window = self.tracks.entry(track_key).or_default();
+        let observation = self.observe_signal(&track_key, subscriber, signal)?;
+        let is_single_subscriber = observation.subscriber_sample_count == 1;
+        let bad_threshold = observation.sample_count.div_ceil(2).max(2);
+        let dominant_signal = observation.dominant_signal.unwrap_or(PressureSignal {
+            pressure: QoePressure::Congested,
+            source: "subscriber_qoe",
+            reason: "subscriber_qoe_aggregate",
+            score: 45,
+        });
+        let (target_state, source, reason) = if (is_single_subscriber
+            && observation.consecutive_severe_reports >= 2)
+            || observation.has_hard_severe
+            || observation.severe_sample_count >= observation.sample_count.div_ceil(2).max(2)
+        {
+            ("severe", dominant_signal.source, dominant_signal.reason)
+        } else if (is_single_subscriber && observation.consecutive_bad_reports >= 2)
+            || observation.bad_sample_count >= bad_threshold
+        {
+            ("congested", dominant_signal.source, dominant_signal.reason)
+        } else {
+            return None;
+        };
+
+        self.mark_adaptation(&track_key);
+        Some(QoeSuggestion {
+            room,
+            publisher_id,
+            track,
+            target_state,
+            source,
+            reason,
+            sample_count: observation.sample_count,
+            bad_sample_count: observation.bad_sample_count,
+            severe_sample_count: observation.severe_sample_count,
+            max_score: observation.max_score,
+            avg_score: observation.avg_score,
+        })
+    }
+
+    pub(super) fn observe_relay_pressure(
+        &mut self,
+        room: RoomKey,
+        publisher_id: String,
+        track: String,
+        pressure: QoePressure,
+    ) -> Option<QoeSuggestion> {
+        let track_key = QoeTrackKey {
+            room: room.clone(),
+            publisher_id: publisher_id.clone(),
+            track: track.clone(),
+        };
+        let sample_key = format!("relay:{track}");
+        let observation = self.observe_signal(
+            &track_key,
+            sample_key,
+            PressureSignal {
+                pressure,
+                source: "relay_pressure",
+                reason: relay_pressure_reason(pressure),
+                score: relay_pressure_score(pressure),
+            },
+        )?;
+        let bad_threshold = observation.sample_count.div_ceil(2).max(2);
+        let dominant_signal = observation.dominant_signal.unwrap_or(PressureSignal {
+            pressure: QoePressure::Congested,
+            source: "relay_pressure",
+            reason: relay_pressure_reason(QoePressure::Congested),
+            score: relay_pressure_score(QoePressure::Congested),
+        });
+        let (target_state, source, reason) = if observation.consecutive_severe_reports >= 2
+            || observation.has_hard_severe
+            || observation.severe_sample_count >= observation.sample_count.div_ceil(2).max(2)
+        {
+            ("severe", dominant_signal.source, dominant_signal.reason)
+        } else if observation.consecutive_bad_reports >= 2
+            || observation.bad_sample_count >= bad_threshold
+        {
+            ("congested", dominant_signal.source, dominant_signal.reason)
+        } else {
+            return None;
+        };
+
+        self.mark_adaptation(&track_key);
+        Some(QoeSuggestion {
+            room,
+            publisher_id,
+            track,
+            target_state,
+            source,
+            reason,
+            sample_count: observation.sample_count,
+            bad_sample_count: observation.bad_sample_count,
+            severe_sample_count: observation.severe_sample_count,
+            max_score: observation.max_score,
+            avg_score: observation.avg_score,
+        })
+    }
+
+    fn observe_signal(
+        &mut self,
+        track_key: &QoeTrackKey,
+        sample_key: String,
+        signal: PressureSignal,
+    ) -> Option<WindowObservation> {
+        let now = Instant::now();
+        let window = self.tracks.entry(track_key.clone()).or_default();
         let previous = window
             .samples
-            .get(&subscriber)
+            .get(&sample_key)
             .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
         let consecutive_bad_reports = if signal.pressure >= QoePressure::Congested {
             previous
@@ -118,7 +235,7 @@ impl QoeController {
             0
         };
         window.samples.insert(
-            subscriber,
+            sample_key,
             QoeSample {
                 reported_at: now,
                 pressure: signal.pressure,
@@ -132,191 +249,51 @@ impl QoeController {
         window
             .samples
             .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-
         if window
             .last_adaptation_at
             .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
         {
             return None;
         }
-
         let sample_count = window.samples.len();
-        if sample_count == 0 {
-            return None;
-        }
-        let subscriber_sample_count = window
-            .samples
-            .keys()
-            .filter(|session_id| !session_id.starts_with("relay:"))
-            .count();
-        let is_single_subscriber = subscriber_sample_count == 1;
-        let severe_sample_count = window
-            .samples
-            .values()
-            .filter(|sample| sample.pressure == QoePressure::Severe)
-            .count();
-        let bad_sample_count = window
-            .samples
-            .values()
-            .filter(|sample| sample.pressure >= QoePressure::Congested)
-            .count();
-        let max_score = window
-            .samples
-            .values()
-            .map(|sample| sample.score)
-            .max()
-            .unwrap_or_default();
-        let avg_score = average_qoe_score(&window.samples);
-        let bad_threshold = sample_count.div_ceil(2).max(2);
-
-        let dominant_signal =
-            dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
-                pressure: QoePressure::Congested,
-                source: "subscriber_qoe",
-                reason: "subscriber_qoe_aggregate",
-                score: 45,
-            });
-        let (target_state, source, reason) = if (is_single_subscriber
-            && consecutive_severe_reports >= 2)
-            || should_trigger_severe(window, sample_count, severe_sample_count)
-        {
-            ("severe", dominant_signal.source, dominant_signal.reason)
-        } else if (is_single_subscriber && consecutive_bad_reports >= 2)
-            || bad_sample_count >= bad_threshold
-        {
-            ("congested", dominant_signal.source, dominant_signal.reason)
-        } else {
-            return None;
-        };
-
-        window.last_adaptation_at = Some(now);
-        Some(QoeSuggestion {
-            room,
-            publisher_id,
-            track,
-            target_state,
-            source,
-            reason,
+        (sample_count > 0).then(|| WindowObservation {
+            consecutive_bad_reports,
+            consecutive_severe_reports,
+            subscriber_sample_count: window
+                .samples
+                .keys()
+                .filter(|key| !key.starts_with("relay:"))
+                .count(),
+            bad_sample_count: window
+                .samples
+                .values()
+                .filter(|sample| sample.pressure >= QoePressure::Congested)
+                .count(),
+            severe_sample_count: window
+                .samples
+                .values()
+                .filter(|sample| sample.pressure == QoePressure::Severe)
+                .count(),
+            max_score: window
+                .samples
+                .values()
+                .map(|sample| sample.score)
+                .max()
+                .unwrap_or_default(),
+            avg_score: average_qoe_score(&window.samples),
+            has_hard_severe: window.samples.values().any(|sample| {
+                sample.pressure == QoePressure::Severe
+                    && matches!(sample.reason, "decode_errors" | "relay_queue_severe")
+            }),
+            dominant_signal: dominant_signal(&window.samples, QoePressure::Congested),
             sample_count,
-            bad_sample_count,
-            severe_sample_count,
-            max_score,
-            avg_score,
         })
     }
 
-    pub(super) fn observe_relay_pressure(
-        &mut self,
-        room: RoomKey,
-        publisher_id: String,
-        track: String,
-        pressure: QoePressure,
-    ) -> Option<QoeSuggestion> {
-        let now = Instant::now();
-        let track_key = QoeTrackKey {
-            room: room.clone(),
-            publisher_id: publisher_id.clone(),
-            track: track.clone(),
-        };
-        let window = self.tracks.entry(track_key).or_default();
-        let sample_key = format!("relay:{track}");
-        let previous = window
-            .samples
-            .get(&sample_key)
-            .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-        let consecutive_bad_reports = if pressure >= QoePressure::Congested {
-            previous
-                .filter(|sample| sample.pressure >= QoePressure::Congested)
-                .map_or(1, |sample| sample.consecutive_bad_reports.saturating_add(1))
-        } else {
-            0
-        };
-        let consecutive_severe_reports = if pressure == QoePressure::Severe {
-            previous
-                .filter(|sample| sample.pressure == QoePressure::Severe)
-                .map_or(1, |sample| {
-                    sample.consecutive_severe_reports.saturating_add(1)
-                })
-        } else {
-            0
-        };
-        window.samples.insert(
-            sample_key,
-            QoeSample {
-                reported_at: now,
-                pressure,
-                source: "relay_pressure",
-                reason: relay_pressure_reason(pressure),
-                score: relay_pressure_score(pressure),
-                consecutive_bad_reports,
-                consecutive_severe_reports,
-            },
-        );
-        window
-            .samples
-            .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-
-        if window
-            .last_adaptation_at
-            .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
-        {
-            return None;
+    fn mark_adaptation(&mut self, track_key: &QoeTrackKey) {
+        if let Some(window) = self.tracks.get_mut(track_key) {
+            window.last_adaptation_at = Some(Instant::now());
         }
-
-        let sample_count = window.samples.len();
-        if sample_count == 0 {
-            return None;
-        }
-        let severe_sample_count = window
-            .samples
-            .values()
-            .filter(|sample| sample.pressure == QoePressure::Severe)
-            .count();
-        let bad_sample_count = window
-            .samples
-            .values()
-            .filter(|sample| sample.pressure >= QoePressure::Congested)
-            .count();
-        let max_score = window
-            .samples
-            .values()
-            .map(|sample| sample.score)
-            .max()
-            .unwrap_or_default();
-        let avg_score = average_qoe_score(&window.samples);
-        let bad_threshold = sample_count.div_ceil(2).max(2);
-
-        let dominant_signal =
-            dominant_signal(&window.samples, QoePressure::Congested).unwrap_or(PressureSignal {
-                pressure: QoePressure::Congested,
-                source: "relay_pressure",
-                reason: relay_pressure_reason(QoePressure::Congested),
-                score: relay_pressure_score(QoePressure::Congested),
-            });
-        let (target_state, source, reason) = if consecutive_severe_reports >= 2
-            || should_trigger_severe(window, sample_count, severe_sample_count)
-        {
-            ("severe", dominant_signal.source, dominant_signal.reason)
-        } else if consecutive_bad_reports >= 2 || bad_sample_count >= bad_threshold {
-            ("congested", dominant_signal.source, dominant_signal.reason)
-        } else {
-            return None;
-        };
-
-        window.last_adaptation_at = Some(now);
-        Some(QoeSuggestion {
-            room,
-            publisher_id,
-            track,
-            target_state,
-            source,
-            reason,
-            sample_count,
-            bad_sample_count,
-            severe_sample_count,
-            max_score,
-            avg_score,
-        })
     }
 }
 
@@ -326,19 +303,6 @@ fn average_qoe_score(samples: &HashMap<String, QoeSample>) -> u32 {
     }
     let total: u32 = samples.values().map(|sample| sample.score).sum();
     total / samples.len() as u32
-}
-
-fn should_trigger_severe(
-    window: &TrackQoeWindow,
-    sample_count: usize,
-    severe_sample_count: usize,
-) -> bool {
-    let severe_threshold = sample_count.div_ceil(2).max(2);
-    let hard_severe = window.samples.values().any(|sample| {
-        sample.pressure == QoePressure::Severe
-            && matches!(sample.reason, "decode_errors" | "relay_queue_severe")
-    });
-    hard_severe || severe_sample_count >= severe_threshold
 }
 
 fn dominant_signal(
@@ -806,8 +770,6 @@ mod tests {
 mod relay_pressure_tests {
     use super::*;
     use crate::tests::{report, room};
-
-    use super::*;
 
     #[test]
     fn relay_queue_pressure_counts_as_congested() {

@@ -1,12 +1,8 @@
 use super::{
-    admin_api::AdminConfig,
-    auth::SessionCreationAuth,
-    event_hub::RoomEventHub,
-    qoe_controller::QoeController,
-    relay_stats_client::RelayStatsService,
-    room_registry::{RegistryPersistence, RoomRegistry},
-    session_registry::SessionRegistry,
-    session_service::SessionService,
+    admin_api::AdminConfig, auth::SessionCreationAuth, event_hub::RoomEventHub,
+    qoe_controller::QoeController, registry_persistence::RegistryPersistence,
+    relay_stats_client::RelayStatsService, room_registry::RoomRegistry,
+    session_registry::SessionRegistry, session_service::SessionService,
 };
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -24,4 +20,20 @@ pub(super) struct AppState {
     pub(super) relay_stats: Option<RelayStatsService>,
     pub(super) relay_pressure_enabled: bool,
     pub(super) shutdown: watch::Sender<bool>,
+}
+
+impl AppState {
+    pub(super) fn persist_room_registry(&self) {
+        let Some(persistence) = self.registry_persistence.as_ref() else {
+            return;
+        };
+        let snapshot = match self.rooms.lock() {
+            Ok(registry) => registry.clone(),
+            Err(_) => {
+                tracing::warn!("room registry lock poisoned; skipping snapshot write");
+                return;
+            }
+        };
+        persistence.enqueue(snapshot);
+    }
 }

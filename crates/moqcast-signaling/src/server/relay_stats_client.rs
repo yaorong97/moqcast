@@ -1,9 +1,7 @@
-use super::{qoe_controller::QoePressure, room_registry::RoomKey};
 pub(super) use moqcast_core::protocol::{
     RelayStatsResponse as RelayStatsSnapshot, RelaySubscriberStats as RelaySubscriberStatsSnapshot,
     RelayTrackStats as RelayTrackStatsSnapshot,
 };
-use moqcast_core::MediaCongestionState;
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -12,10 +10,6 @@ use std::{
 use tokio::sync::{watch, watch::Receiver};
 use tracing::warn;
 
-pub(super) const RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO: f64 = 0.10;
-pub(super) const RELAY_DATAGRAM_FAILURE_SEVERE_RATIO: f64 = 0.25;
-pub(super) const RELAY_STREAM_FALLBACK_CONGESTED_RATIO: f64 = 0.50;
-pub(super) const RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST: u64 = 30;
 const RELAY_STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RELAY_STATS_MAX_AGE: Duration = Duration::from_secs(6);
 
@@ -281,92 +275,6 @@ impl RelayTrackPressureSample {
     }
 }
 
-pub(super) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
-    let parts = namespace.split('/').collect::<Vec<_>>();
-    if parts.len() != 6 {
-        return None;
-    }
-    if parts[0] != "tenant" || parts[2] != "room" || parts[4] != "publisher" {
-        return None;
-    }
-    Some((
-        RoomKey {
-            tenant_id: parts[1].to_string(),
-            room_id: parts[3].to_string(),
-        },
-        parts[5].to_string(),
-    ))
-}
-
-pub(super) fn relay_track_pressure(
-    sample: &RelayTrackPressureSample,
-    subscribers: &[&RelaySubscriberStatsSnapshot],
-) -> QoePressure {
-    match relay_transport_state(sample, subscribers) {
-        MediaCongestionState::Normal | MediaCongestionState::Guarded => QoePressure::Normal,
-        MediaCongestionState::Congested => QoePressure::Congested,
-        MediaCongestionState::Severe => QoePressure::Severe,
-    }
-}
-
-pub(super) fn relay_transport_state(
-    sample: &RelayTrackPressureSample,
-    subscribers: &[&RelaySubscriberStatsSnapshot],
-) -> MediaCongestionState {
-    let queued_objects = subscribers
-        .iter()
-        .map(|subscriber| subscriber.queued_objects)
-        .sum::<u64>();
-    let queued_bytes = subscribers
-        .iter()
-        .map(|subscriber| subscriber.queued_bytes)
-        .sum::<u64>();
-    let slow_strikes = subscribers
-        .iter()
-        .map(|subscriber| subscriber.slow_strikes)
-        .sum::<u32>();
-    let datagram_attempts = sample.fanout_datagram_objects + sample.fanout_datagram_send_failures;
-    let datagram_failure_ratio = ratio(
-        sample.fanout_datagram_send_failures,
-        datagram_attempts.max(1),
-    );
-    let fanout_delivery = sample.fanout_datagram_objects + sample.fanout_stream_objects;
-    let stream_fallback_ratio = ratio(sample.fanout_stream_objects, fanout_delivery.max(1));
-    if sample.slow_subscribers >= 8
-        || queued_objects >= 48
-        || queued_bytes >= 786_432
-        || slow_strikes >= 8
-        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_SEVERE_RATIO)
-    {
-        return MediaCongestionState::Severe;
-    }
-    if sample.slow_subscribers > 0
-        || queued_objects >= 16
-        || queued_bytes >= 262_144
-        || slow_strikes > 0
-        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO)
-        || (sample.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && stream_fallback_ratio >= RELAY_STREAM_FALLBACK_CONGESTED_RATIO)
-    {
-        return MediaCongestionState::Congested;
-    }
-    if datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-        || sample.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-    {
-        return MediaCongestionState::Guarded;
-    }
-    MediaCongestionState::Normal
-}
-
-pub(super) fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        return 0.0;
-    }
-    numerator as f64 / denominator as f64
-}
-
 fn counter_delta(current: u64, previous: u64) -> u64 {
     if current >= previous {
         current - previous
@@ -530,6 +438,12 @@ mod service_tests {
 mod stats_tests {
     use super::*;
     use crate::tests::relay_track;
+    use crate::{
+        qoe_controller::QoePressure,
+        relay_pressure_policy::{
+            relay_track_pressure, relay_transport_state, room_for_relay_namespace,
+        },
+    };
 
     #[test]
     fn relay_namespace_maps_to_room_and_publisher() {

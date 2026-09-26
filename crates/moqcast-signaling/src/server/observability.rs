@@ -87,7 +87,6 @@ mod tests {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
                 media_certificate_hash: None,
-                media_cert_pem: None,
                 token_secret: None,
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
@@ -119,7 +118,6 @@ mod tests {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
                 media_certificate_hash: None,
-                media_cert_pem: None,
                 token_secret: None,
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
