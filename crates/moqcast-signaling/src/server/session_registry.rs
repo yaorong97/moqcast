@@ -9,6 +9,7 @@ pub(super) struct SessionRecord {
     pub(super) room: RoomKey,
     pub(super) role: SessionRole,
     pub(super) publisher_id: String,
+    pub(super) signaling_ticket: Option<String>,
     pub(super) active_connection_id: Option<Uuid>,
     pub(super) expires_at: Instant,
 }
@@ -35,6 +36,7 @@ impl SessionRegistry {
                 },
                 role: request.role,
                 publisher_id: response.namespace.publisher_id.0.clone(),
+                signaling_ticket: Some(response.signaling_ticket.clone()),
                 active_connection_id: None,
                 expires_at,
             },
@@ -52,15 +54,19 @@ impl SessionRegistry {
         self.sessions.remove(session_id)
     }
 
-    pub(super) fn claim_connection(
+    pub(super) fn claim_connection_with_ticket(
         &mut self,
         session_id: &Uuid,
+        signaling_ticket: &str,
         connection_id: Uuid,
     ) -> Option<SessionRecord> {
         let record = self.sessions.get_mut(session_id)?;
-        if record.expires_at <= Instant::now() {
+        if record.expires_at <= Instant::now()
+            || record.signaling_ticket.as_deref() != Some(signaling_ticket)
+        {
             return None;
         }
+        record.signaling_ticket = None;
         record.active_connection_id = Some(connection_id);
         Some(record.clone())
     }
@@ -109,10 +115,10 @@ mod tests {
     }
 
     #[test]
-    fn superseded_connection_cannot_remove_session() {
+    fn signaling_ticket_is_single_use() {
         let session_id = Uuid::new_v4();
         let first_connection = Uuid::new_v4();
-        let current_connection = Uuid::new_v4();
+        let second_connection = Uuid::new_v4();
         let mut registry = SessionRegistry::default();
         registry.sessions.insert(
             session_id,
@@ -120,23 +126,20 @@ mod tests {
         );
 
         registry
-            .claim_connection(&session_id, first_connection)
-            .expect("claim first connection");
-        registry
-            .claim_connection(&session_id, current_connection)
-            .expect("replace active connection");
-
+            .claim_connection_with_ticket(&session_id, "test-ticket", first_connection)
+            .expect("claim first connection with ticket");
         assert!(registry
-            .remove_if_connection(&session_id, first_connection)
+            .claim_connection_with_ticket(&session_id, "test-ticket", second_connection)
             .is_none());
+
         assert_eq!(
             registry
                 .get(&session_id)
                 .and_then(|record| record.active_connection_id),
-            Some(current_connection)
+            Some(first_connection)
         );
         assert!(registry
-            .remove_if_connection(&session_id, current_connection)
+            .remove_if_connection(&session_id, first_connection)
             .is_some());
     }
 

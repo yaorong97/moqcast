@@ -62,6 +62,7 @@ impl SessionService {
             endpoint: self.media_endpoint.clone(),
             namespace,
             token,
+            signaling_ticket: Uuid::new_v4().simple().to_string(),
             media_certificate_hash: self.media_certificate_hash.clone(),
             congestion_policy: MediaCongestionPolicy::default(),
             selected: SelectedCapabilities {

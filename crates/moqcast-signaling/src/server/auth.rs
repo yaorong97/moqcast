@@ -75,16 +75,6 @@ pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-pub(super) fn authorized_session(
-    state: &AppState,
-    session_id: Uuid,
-    token: &str,
-) -> Option<SessionRecord> {
-    let claims = verified_session_claims(state, session_id, token)?;
-    let record = state.sessions.lock().ok()?.get(&session_id)?;
-    claims_match_session_record(&claims, &record).then_some(record)
-}
-
 pub(super) fn verified_session_claims(
     state: &AppState,
     session_id: Uuid,

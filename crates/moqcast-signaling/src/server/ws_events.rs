@@ -19,7 +19,7 @@ pub(super) struct SignalingEnvelope {
 #[derive(Debug, Deserialize)]
 pub(super) struct WsQuery {
     pub(super) session_id: Option<String>,
-    pub(super) token: Option<String>,
+    pub(super) ticket: Option<String>,
 }
 
 #[derive(Clone, Debug)]

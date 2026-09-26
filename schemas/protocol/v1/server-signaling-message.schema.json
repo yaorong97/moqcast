@@ -87,6 +87,12 @@
     },
     "RoomSnapshot": {
       "properties": {
+        "revision": {
+          "description": "Monotonically increasing room catalog version. Clients retain this\nvalue to distinguish a full resynchronization from incremental events.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "tracks": {
           "items": {
             "$ref": "#/$defs/TrackCatalogEntry"
@@ -95,6 +101,7 @@
         }
       },
       "required": [
+        "revision",
         "tracks"
       ],
       "type": "object"

@@ -1,5 +1,4 @@
 use super::{
-    auth::authorized_session,
     event_dispatch::handle_client_event,
     room_registry::{RoomKey, RoomRegistry},
     session_lifecycle::finalize_socket,
@@ -36,15 +35,13 @@ pub(super) async fn ws_handler(
         .as_deref()
         .and_then(|session_id| Uuid::parse_str(session_id).ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let token = query.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
-    let authorized_record =
-        authorized_session(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?;
+    let ticket = query.ticket.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
     let connection_id = Uuid::new_v4();
     let session_record = state
         .sessions
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .claim_connection(&authorized_record.session_id, connection_id)
+        .claim_connection_with_ticket(&session_id, ticket, connection_id)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let connection = ConnectionInfo {
         connection_id,
@@ -161,12 +158,15 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
 }
 
 fn room_snapshot_for(rooms: &Mutex<RoomRegistry>, room: &RoomKey) -> String {
-    let tracks = rooms
+    let (revision, tracks) = rooms
         .lock()
         .ok()
-        .and_then(|registry| registry.snapshot(room))
+        .and_then(|registry| registry.snapshot_with_revision(room))
         .unwrap_or_default();
-    server_event_json(ServerSignalingEvent::RoomSnapshot(RoomSnapshot { tracks }))
+    server_event_json(ServerSignalingEvent::RoomSnapshot(RoomSnapshot {
+        revision,
+        tracks,
+    }))
 }
 
 fn connection_is_current(state: &AppState, connection: &ConnectionInfo) -> bool {

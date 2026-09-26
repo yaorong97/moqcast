@@ -15,33 +15,37 @@ pub(super) struct RoomRegistry {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct RoomState {
+    #[serde(default)]
+    pub(super) revision: u64,
     pub(super) tracks: HashMap<String, TrackCatalogEntry>,
 }
 
 impl RoomRegistry {
+    #[cfg(test)]
     pub(super) fn snapshot(&self, room: &RoomKey) -> Option<Vec<TrackCatalogEntry>> {
-        let mut tracks = self
-            .rooms
-            .get(room)?
-            .tracks
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        Some(self.snapshot_with_revision(room)?.1)
+    }
+
+    pub(super) fn snapshot_with_revision(
+        &self,
+        room: &RoomKey,
+    ) -> Option<(u64, Vec<TrackCatalogEntry>)> {
+        let state = self.rooms.get(room)?;
+        let mut tracks = state.tracks.values().cloned().collect::<Vec<_>>();
         tracks.sort_by(|left, right| left.track.cmp(&right.track));
-        Some(tracks)
+        Some((state.revision, tracks))
     }
 
     pub(super) fn publish_track(&mut self, room: &RoomKey, track: TrackCatalogEntry) {
-        self.rooms
-            .entry(room.clone())
-            .or_default()
-            .tracks
-            .insert(track_key(&track), track);
+        let state = self.rooms.entry(room.clone()).or_default();
+        state.revision = state.revision.wrapping_add(1);
+        state.tracks.insert(track_key(&track), track);
     }
 
     pub(super) fn unpublish_track(&mut self, room: &RoomKey, track: &TrackCatalogEntry) {
         if let Some(state) = self.rooms.get_mut(room) {
             state.tracks.remove(&track_key(track));
+            state.revision = state.revision.wrapping_add(1);
             if state.tracks.is_empty() {
                 self.rooms.remove(room);
             }

@@ -90,8 +90,8 @@ async fn websocket_route_publishes_and_cleans_up_a_track() {
         .await
         .expect("deserialize create-session response");
     let websocket_url = format!(
-        "ws://{address}/v1/ws?session_id={}&token={}",
-        session.session_id, session.token
+        "ws://{address}/v1/ws?session_id={}&ticket={}",
+        session.session_id, session.signaling_ticket
     );
     let (mut socket, response) = tokio_tungstenite::connect_async(websocket_url)
         .await

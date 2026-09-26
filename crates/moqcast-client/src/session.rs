@@ -237,7 +237,7 @@ impl NativeClient {
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("session_id", &session.session_id.to_string());
-            query.append_pair("token", &session.token);
+            query.append_pair("ticket", &session.signaling_ticket);
         }
         let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
             .await

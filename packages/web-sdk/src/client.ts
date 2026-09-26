@@ -48,6 +48,7 @@ export type SessionResponse = {
   endpoint: string;
   namespace: Namespace;
   token: string;
+  signaling_ticket: string;
   media_certificate_hash?: number[];
   congestion_policy: {
     write_sample_window: number;
@@ -135,6 +136,7 @@ export type TrackCatalogEntry = {
 export type SignalingEvent<CongestionState extends string = string> =
   | {
       type: "room.snapshot";
+      revision: number;
       tracks: TrackCatalogEntry[];
     }
   | {
@@ -358,14 +360,14 @@ export function signalingWebSocketUrl(baseUrl: string) {
 
 export function signalingWebSocketSessionUrl(
   baseUrl: string,
-  session?: Pick<SessionResponse, "session_id" | "token">,
+  session?: Pick<SessionResponse, "session_id" | "signaling_ticket">,
 ) {
   const url = new URL(baseUrl);
   if (session?.session_id) {
     url.searchParams.set("session_id", session.session_id);
   }
-  if (session?.token) {
-    url.searchParams.set("token", session.token);
+  if (session?.signaling_ticket) {
+    url.searchParams.set("ticket", session.signaling_ticket);
   }
   return url.toString();
 }

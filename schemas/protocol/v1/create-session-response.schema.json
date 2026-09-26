@@ -437,6 +437,10 @@
       "format": "uuid",
       "type": "string"
     },
+    "signaling_ticket": {
+      "description": "Single-use credential for the signaling WebSocket. Unlike the media\ntoken, it is never accepted by the Relay or session deletion endpoint.",
+      "type": "string"
+    },
     "token": {
       "type": "string"
     }
@@ -447,6 +451,7 @@
     "endpoint",
     "namespace",
     "token",
+    "signaling_ticket",
     "congestion_policy",
     "selected"
   ],

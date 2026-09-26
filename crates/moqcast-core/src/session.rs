@@ -55,6 +55,9 @@ pub struct CreateSessionResponse {
     pub endpoint: String,
     pub namespace: Namespace,
     pub token: String,
+    /// Single-use credential for the signaling WebSocket. Unlike the media
+    /// token, it is never accepted by the Relay or session deletion endpoint.
+    pub signaling_ticket: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_certificate_hash: Option<Vec<u8>>,
     pub congestion_policy: MediaCongestionPolicy,

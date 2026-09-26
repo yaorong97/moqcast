@@ -156,6 +156,7 @@ pub(crate) fn session_record(
         room: room("live_123"),
         role,
         publisher_id: publisher_id.to_string(),
+        signaling_ticket: Some("test-ticket".to_string()),
         active_connection_id: None,
         expires_at: Instant::now() + Duration::from_secs(3_600),
     }

@@ -58,6 +58,7 @@ POST /v1/session
     "publisher_id": "user_456"
   },
   "token": "mct1.***",
+  "signaling_ticket": "single-use-websocket-ticket",
   "congestion_policy": {
     "write_sample_window": 64,
     "guarded_write_p95_ms": 60,
@@ -149,7 +150,7 @@ MVP 行为：
 {
   "schema_version": 1,
   "type": "room.snapshot",
-  "payload": { "tracks": [] }
+  "payload": { "revision": 0, "tracks": [] }
 }
 ```
 
@@ -201,7 +202,7 @@ MVP 行为：
 
 MVP 当前 WebSocket 行为：
 
-- 客户端连接 `/v1/ws?session_id=...&token=...` 后，服务端验证该 session token，并只从 server-side session record 取得 tenant、room、role 和 publisher 身份；缺失、失效或不匹配的 session/token 会收到 `401`。验证成功后服务端立即发送当前房间的 `room.snapshot`。
+- 客户端连接 `/v1/ws?session_id=...&ticket=...` 后，服务端消费 session 响应中一次性的 `signaling_ticket`，并只从 server-side session record 取得 tenant、room、role 和 publisher 身份；缺失、失效、不匹配或已使用的 ticket 会收到 `401`。媒体 token 不会再出现在 WebSocket URL 中。验证成功后服务端立即发送当前房间的 `room.snapshot`，其中包含单调递增的 `revision`；客户端可将后续 `track.*` 视为目录增量，并在重连或接收滞后后以 snapshot 重新同步。
 - 服务端会按 `tenant_id + room_id` 隔离广播客户端发送的文本消息，形成房间级 MVP 事件总线。
 - Signaling 服务端维护每个房间的 track catalog；设置 `MOQCAST_REGISTRY_PATH=/data/moqcast/registry.json` 时，catalog 会在启动时恢复，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空 catalog 安全启动。
 - Publisher 发布时广播 `track.published`，主动停止时广播 `track.unpublished`，Subscriber 用它更新 track catalog。

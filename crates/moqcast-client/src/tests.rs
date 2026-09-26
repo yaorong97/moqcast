@@ -181,6 +181,7 @@ fn moqt_selection_is_accepted_before_connecting() {
         },
         token: "mcdev.role=publisher;tenant=demo;room=room;publisher=publisher;session=x"
             .to_string(),
+        signaling_ticket: "ticket".to_string(),
         media_certificate_hash: None,
         congestion_policy: MediaCongestionPolicy::default(),
         selected: moqcast_core::SelectedCapabilities {

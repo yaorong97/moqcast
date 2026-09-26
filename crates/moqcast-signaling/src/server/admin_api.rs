@@ -87,7 +87,8 @@ pub(super) async fn admin_overview(
     let rooms = state
         .rooms
         .lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .clone();
     Ok(Json(build_admin_overview(&rooms, relay, pressure)))
 }
 
