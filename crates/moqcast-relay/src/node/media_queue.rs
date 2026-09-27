@@ -138,6 +138,15 @@ impl MediaQueue {
             ..Default::default()
         };
         let priority = object.header.priority;
+        if object.payload.len() > MEDIA_QUEUE_MAX_BYTES {
+            result.queued = 0;
+            for cursor in active_cursors {
+                let (delta, non_delta) = cursor.record_dropped_object(priority);
+                result.dropped_delta += delta;
+                result.dropped_non_delta += non_delta;
+            }
+            return result;
+        }
         prune_expired_deltas(&mut inner, &cursors, &mut result);
         if priority == ObjectPriority::VideoKeyframe {
             remove_matching(&mut inner, &cursors, &mut result, |frame| {
@@ -158,9 +167,14 @@ impl MediaQueue {
                 }
             }
         }
+        let active_cursors = active_cursors
+            .into_iter()
+            .filter(|cursor| !cursor.closed.load(Ordering::Relaxed))
+            .collect::<Vec<_>>();
+        result.queued = active_cursors.len() as u64;
         let sequence = inner.next_sequence;
-        inner.next_sequence += 1;
-        inner.bytes += object.payload.len();
+        inner.next_sequence = inner.next_sequence.saturating_add(1);
+        inner.bytes = inner.bytes.saturating_add(object.payload.len());
         inner.frames.push_back(QueuedMedia {
             sequence,
             object,
@@ -408,5 +422,19 @@ mod tests {
         let snapshot = queue.snapshot(&cursor).await;
         assert!(snapshot.dropped_non_delta > 0);
         assert!(snapshot.slow_events > 0);
+    }
+
+    #[tokio::test]
+    async fn object_larger_than_byte_limit_is_not_queued() {
+        let queue = MediaQueue::new();
+        let cursor = queue.subscribe().await;
+        let mut oversized = (*object(1)).clone();
+        oversized.payload = vec![0; MEDIA_QUEUE_MAX_BYTES + 1];
+
+        let result = queue.push(Arc::new(oversized)).await;
+
+        assert_eq!(result.queued, 0);
+        assert_eq!(result.dropped_non_delta, 1);
+        assert_eq!(queue.snapshot(&cursor).await.queued_objects, 0);
     }
 }

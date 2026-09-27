@@ -31,7 +31,11 @@ pub(super) struct ReplayGroupStats {
 impl RelayCatalog {
     pub(super) fn ingest_object(&mut self, namespace: &Namespace, object: Arc<MediaObject>) {
         let key = (namespace.as_moq_path(), object.header.track.clone());
-        *self.object_counts.entry(key.clone()).or_default() += 1;
+        let object_count = self.object_counts.entry(key.clone()).or_default();
+        *object_count = object_count.saturating_add(1);
+        if object.payload.len() > MAX_REPLAY_BYTES_PER_TRACK {
+            return;
+        }
 
         let cached = self.cached_objects.entry(key.clone()).or_default();
         cached.push(Arc::clone(&object));
@@ -51,13 +55,14 @@ impl RelayCatalog {
 
         if let Some(group) = self.latest_groups.get_mut(&key) {
             if group.group_id == object.header.group_id {
-                group.payload_bytes += object.payload.len();
+                group.payload_bytes = group.payload_bytes.saturating_add(object.payload.len());
                 group.objects.push(object);
                 trim_replay_group(group);
             }
         }
     }
 
+    #[cfg(test)]
     pub(super) fn latest_keyframe(
         &self,
         namespace: &Namespace,
@@ -68,6 +73,7 @@ impl RelayCatalog {
             .and_then(|group| group.objects.first().map(AsRef::as_ref))
     }
 
+    #[cfg(test)]
     pub(super) fn latest_group(
         &self,
         namespace: &Namespace,
@@ -79,6 +85,7 @@ impl RelayCatalog {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(super) fn object_count(&self, namespace: &Namespace, track: &TrackName) -> u64 {
         self.object_counts
             .get(&(namespace.as_moq_path(), track.clone()))
@@ -295,5 +302,37 @@ mod tests {
         let latest = &catalog.latest_groups[&key].objects[0];
         assert!(Arc::ptr_eq(&object, cached));
         assert!(Arc::ptr_eq(cached, latest));
+    }
+
+    #[test]
+    fn object_larger_than_replay_limit_is_counted_but_not_cached() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("live_123".to_string()),
+            publisher_id: UserId("user_1".to_string()),
+        };
+        let track = TrackName("camera/main/video".to_string());
+        let object = MediaObject {
+            header: MediaObjectHeader {
+                track: track.clone(),
+                group_id: 1,
+                object_id: 0,
+                sequence: 1,
+                timing: MediaObjectTiming::legacy(10),
+                duration_us: None,
+                priority: ObjectPriority::VideoKeyframe,
+                payload_kind: PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![0; MAX_REPLAY_BYTES_PER_TRACK + 1],
+        };
+        let mut catalog = RelayCatalog::default();
+
+        catalog.ingest_object(&namespace, Arc::new(object));
+
+        assert_eq!(catalog.object_count(&namespace, &track), 1);
+        assert!(catalog.latest_group(&namespace, &track).is_empty());
+        assert!(catalog
+            .fetch_range(&namespace, &track, (0, 0), (u64::MAX, u64::MAX))
+            .is_empty());
     }
 }

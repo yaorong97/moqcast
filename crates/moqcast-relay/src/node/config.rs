@@ -51,7 +51,8 @@ pub(super) struct Args {
     #[arg(long, env = "MOQCAST_RELAY_MAX_SUBSCRIBERS", default_value_t = 4_096)]
     pub(super) max_subscribers: usize,
 
-    /// Maximum distinct PUBLISH tracks accepted for one namespace.
+    /// Maximum distinct tracks, aliases and request IDs accepted for one
+    /// namespace's PUBLISH session.
     #[arg(
         long,
         env = "MOQCAST_RELAY_MAX_TRACKS_PER_NAMESPACE",

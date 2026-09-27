@@ -1,27 +1,35 @@
+//! Shared Relay lifecycle, admission state and runtime registries.
+
 use super::{
     catalog::RelayCatalog,
     media_queue::{MediaQueue, SubscriberCursor},
     stats::RelayStats,
+    subscriber_registry::{subscriber_key, SubscriberRegistry},
 };
 use moqcast_core::{Namespace, TrackName};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 use tokio::sync::Mutex;
+
+pub(super) use super::subscriber_registry::SubscriberHandle;
 
 #[derive(Default)]
 pub(super) struct RelayState {
     pub(super) catalog: Mutex<RelayCatalog>,
     pub(super) media_queues: Mutex<HashMap<(String, String), Arc<MediaQueue>>>,
     pub(super) subscribers: Mutex<SubscriberRegistry>,
-    pub(super) next_subscriber_id: Mutex<u64>,
-    pub(super) published_tracks: Mutex<HashMap<String, HashSet<String>>>,
+    next_subscriber_id: AtomicU64,
+    published_tracks: Mutex<HashMap<String, HashSet<String>>>,
     pub(super) limits: RelayLimits,
     /// A namespace may have one active publisher. Different rooms and
     /// publishers are independent and can ingest concurrently.
-    pub(super) active_publisher_namespaces: Mutex<HashSet<String>>,
+    active_publisher_namespaces: Mutex<HashSet<String>>,
     pub(super) stats: Mutex<RelayStats>,
 }
 
@@ -42,15 +50,6 @@ impl Default for RelayLimits {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct SubscriberHandle {
-    pub(super) queue: Arc<MediaQueue>,
-    pub(super) cursor: Arc<SubscriberCursor>,
-    pub(super) namespace: Namespace,
-    pub(super) track: TrackName,
-    pub(super) connected_at: Instant,
-}
-
 impl RelayState {
     pub(super) fn with_limits(limits: RelayLimits) -> Self {
         Self {
@@ -59,6 +58,7 @@ impl RelayState {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn media_queue(
         &self,
         namespace: &Namespace,
@@ -103,6 +103,9 @@ impl RelayState {
             connected_at: Instant::now(),
         };
         subscribers.insert(subscriber_id, handle.clone());
+        let mut stats = self.stats.lock().await;
+        stats.subscriber_connections = stats.subscriber_connections.saturating_add(1);
+        stats.active_subscribers = stats.active_subscribers.saturating_add(1);
         Some(handle)
     }
 
@@ -124,10 +127,42 @@ impl RelayState {
                     queues.remove(&key);
                 }
             }
+            let mut stats = self.stats.lock().await;
+            stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
             removed
         };
         removed.queue.unsubscribe(&removed.cursor).await;
         Some(removed)
+    }
+
+    pub(super) fn allocate_subscriber_id(&self) -> u64 {
+        self.next_subscriber_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) async fn try_activate_publisher(&self, namespace: &Namespace) -> bool {
+        let mut active = self.active_publisher_namespaces.lock().await;
+        let mut stats = self.stats.lock().await;
+        stats.publisher_connections = stats.publisher_connections.saturating_add(1);
+        if !active.insert(namespace.as_moq_path()) {
+            return false;
+        }
+        stats.active_publishers = stats.active_publishers.saturating_add(1);
+        true
+    }
+
+    pub(super) async fn deactivate_publisher(&self, namespace: &Namespace) -> usize {
+        let cleared = self.catalog.lock().await.clear_namespace(namespace);
+        self.stats
+            .lock()
+            .await
+            .clear_namespace_tracks(&namespace.as_moq_path());
+        self.clear_published_tracks(namespace).await;
+        let mut active = self.active_publisher_namespaces.lock().await;
+        if active.remove(&namespace.as_moq_path()) {
+            let mut stats = self.stats.lock().await;
+            stats.active_publishers = stats.active_publishers.saturating_sub(1);
+        }
+        cleared
     }
 
     pub(super) async fn try_register_published_track(
@@ -178,111 +213,10 @@ impl RelayState {
     }
 }
 
-#[derive(Default)]
-pub(super) struct SubscriberRegistry {
-    by_id: HashMap<u64, SubscriberHandle>,
-    by_track: HashMap<(String, String), HashSet<u64>>,
-}
-
-impl SubscriberRegistry {
-    pub(super) fn insert(
-        &mut self,
-        subscriber_id: u64,
-        subscriber: SubscriberHandle,
-    ) -> Option<SubscriberHandle> {
-        let previous = self.remove(&subscriber_id);
-        let key = subscriber_key(&subscriber.namespace, &subscriber.track);
-        self.by_track.entry(key).or_default().insert(subscriber_id);
-        self.by_id.insert(subscriber_id, subscriber);
-        previous
-    }
-
-    pub(super) fn remove(&mut self, subscriber_id: &u64) -> Option<SubscriberHandle> {
-        let subscriber = self.by_id.remove(subscriber_id)?;
-        let key = subscriber_key(&subscriber.namespace, &subscriber.track);
-        let remove_key = self.by_track.get_mut(&key).is_some_and(|ids| {
-            ids.remove(subscriber_id);
-            ids.is_empty()
-        });
-        if remove_key {
-            self.by_track.remove(&key);
-        }
-        Some(subscriber)
-    }
-
-    pub(super) fn for_track(
-        &self,
-        namespace: &Namespace,
-        track: &TrackName,
-    ) -> Vec<(u64, SubscriberHandle)> {
-        self.by_track
-            .get(&subscriber_key(namespace, track))
-            .into_iter()
-            .flatten()
-            .filter_map(|subscriber_id| {
-                self.by_id
-                    .get(subscriber_id)
-                    .cloned()
-                    .map(|subscriber| (*subscriber_id, subscriber))
-            })
-            .collect()
-    }
-
-    pub(super) fn all(&self) -> Vec<(u64, SubscriberHandle)> {
-        self.by_id
-            .iter()
-            .map(|(subscriber_id, subscriber)| (*subscriber_id, subscriber.clone()))
-            .collect()
-    }
-
-    fn queue_for_track(&self, namespace: &Namespace, track: &TrackName) -> Option<Arc<MediaQueue>> {
-        self.by_track
-            .get(&subscriber_key(namespace, track))?
-            .iter()
-            .find_map(|subscriber_id| self.by_id.get(subscriber_id))
-            .map(|subscriber| Arc::clone(&subscriber.queue))
-    }
-
-    fn ids_for_cursors(
-        &self,
-        namespace: &Namespace,
-        track: &TrackName,
-        cursors: &[Arc<SubscriberCursor>],
-    ) -> Vec<u64> {
-        self.by_track
-            .get(&subscriber_key(namespace, track))
-            .into_iter()
-            .flatten()
-            .filter_map(|subscriber_id| {
-                let subscriber = self.by_id.get(subscriber_id)?;
-                cursors
-                    .iter()
-                    .any(|cursor| Arc::ptr_eq(cursor, &subscriber.cursor))
-                    .then_some(*subscriber_id)
-            })
-            .collect()
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.by_id.len()
-    }
-
-    fn has_track(&self, namespace: &Namespace, track: &TrackName) -> bool {
-        self.by_track
-            .contains_key(&subscriber_key(namespace, track))
-    }
-}
-
-fn subscriber_key(namespace: &Namespace, track: &TrackName) -> (String, String) {
-    (namespace.as_moq_path(), track.0.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_queue::{MediaQueue, SubscriberCursor};
     use moqcast_core::{Namespace, TrackName};
-    use std::{sync::Arc, time::Instant};
 
     fn namespace(room_id: &str, publisher_id: &str) -> Namespace {
         Namespace {
@@ -290,29 +224,6 @@ mod tests {
             room_id: moqcast_core::RoomId(room_id.to_string()),
             publisher_id: moqcast_core::UserId(publisher_id.to_string()),
         }
-    }
-
-    #[test]
-    fn subscriber_registry_removes_track_index_with_last_subscriber() {
-        let namespace = namespace("room-a", "publisher-a");
-        let track = TrackName("camera/main/video".to_string());
-        let mut subscribers = SubscriberRegistry::default();
-        subscribers.insert(
-            1,
-            SubscriberHandle {
-                queue: Arc::new(MediaQueue::new()),
-                cursor: Arc::new(SubscriberCursor::new(1)),
-                namespace: namespace.clone(),
-                track: track.clone(),
-                connected_at: Instant::now(),
-            },
-        );
-
-        assert_eq!(subscribers.len(), 1);
-        assert_eq!(subscribers.for_track(&namespace, &track).len(), 1);
-        assert!(subscribers.remove(&1).is_some());
-        assert_eq!(subscribers.len(), 0);
-        assert!(subscribers.for_track(&namespace, &track).is_empty());
     }
 
     #[tokio::test]
@@ -329,8 +240,13 @@ mod tests {
             .expect("subscriber should fit within limit");
 
         assert_eq!(state.media_queues.lock().await.len(), 1);
+        assert_eq!(state.stats.lock().await.active_subscribers, 1);
         assert!(state.remove_subscriber(1).await.is_some());
         assert!(state.media_queues.lock().await.is_empty());
+        let stats = state.stats.lock().await;
+        assert_eq!(stats.subscriber_connections, 1);
+        assert_eq!(stats.active_subscribers, 0);
+        drop(stats);
         assert_eq!(
             subscriber
                 .queue
@@ -362,5 +278,19 @@ mod tests {
             .is_none());
         assert!(state.try_register_published_track(&namespace, &video).await);
         assert!(!state.try_register_published_track(&namespace, &audio).await);
+    }
+
+    #[tokio::test]
+    async fn publisher_ownership_is_scoped_to_namespace() {
+        let state = RelayState::default();
+        let first = namespace("room-a", "publisher-a");
+        let other_room = namespace("room-b", "publisher-a");
+        let duplicate = namespace("room-a", "publisher-a");
+
+        assert!(state.try_activate_publisher(&first).await);
+        assert!(state.try_activate_publisher(&other_room).await);
+        assert!(!state.try_activate_publisher(&duplicate).await);
+        state.deactivate_publisher(&first).await;
+        assert!(state.try_activate_publisher(&duplicate).await);
     }
 }

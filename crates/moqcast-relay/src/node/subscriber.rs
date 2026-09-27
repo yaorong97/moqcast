@@ -1,7 +1,8 @@
+//! Live subscription control and per-connection media delivery.
+
 use super::{
     connection::{read_all_stream, read_request, MoqtControlStreams},
-    fanout::wall_clock_timestamp_us,
-    stats::RelayTrackStats,
+    fetch::{handle_fetch_request, send_fetch_error},
     RelayState,
 };
 use moqcast_core::{Namespace, ObjectPriority, TrackName};
@@ -71,12 +72,7 @@ pub(super) async fn handle_subscriber(
         anyhow::bail!("unsupported SUBSCRIBE parameters");
     }
     let track_alias = 1;
-    let subscriber_id = {
-        let mut next = state.next_subscriber_id.lock().await;
-        let id = *next;
-        *next += 1;
-        id
-    };
+    let subscriber_id = state.allocate_subscriber_id();
     let Some(subscriber) = state
         .try_add_subscriber(subscriber_id, namespace.clone(), track.clone())
         .await
@@ -93,10 +89,14 @@ pub(super) async fn handle_subscriber(
     };
     let queue = Arc::clone(&subscriber.queue);
     let cursor = Arc::clone(&subscriber.cursor);
-    if let Err(error) = response
-        .write_all(&moqt::encode_subscribe_ok(track_alias)?)
-        .await
-    {
+    let subscribe_ok = match moqt::encode_subscribe_ok(track_alias) {
+        Ok(subscribe_ok) => subscribe_ok,
+        Err(error) => {
+            state.remove_subscriber(subscriber_id).await;
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = response.write_all(&subscribe_ok).await {
         state.remove_subscriber(subscriber_id).await;
         return Err(error.into());
     }
@@ -105,12 +105,6 @@ pub(super) async fn handle_subscriber(
         track = %track.0,
         "Relay subscriber connected"
     );
-    {
-        let mut stats = state.stats.lock().await;
-        stats.subscriber_connections += 1;
-        stats.active_subscribers += 1;
-    }
-
     // Historical objects are deliberately not sent as part of SUBSCRIBE.
     // Each subsequent bidi stream is dispatched by its first request message;
     // FETCH therefore cannot race with another accept_bi() consumer.
@@ -301,20 +295,16 @@ pub(super) async fn handle_subscriber(
     // stopped all data delivery.  This is the draft-18 PUBLISH_DONE
     // lifecycle; late-opening subgroup streams are accounted for by the
     // stream count.
-    let _ = response
-        .write_all(&moqt::encode_publish_done(&moqt::PublishDone {
-            status_code: moqt::PUBLISH_DONE_TRACK_ENDED,
-            stream_count: sent_streams,
-            reason: "subscription ended".into(),
-        })?)
-        .await;
+    if let Ok(done) = moqt::encode_publish_done(&moqt::PublishDone {
+        status_code: moqt::PUBLISH_DONE_TRACK_ENDED,
+        stream_count: sent_streams,
+        reason: "subscription ended".into(),
+    }) {
+        let _ = response.write_all(&done).await;
+    }
     let _ = response.finish().await;
 
-    let removed = state.remove_subscriber(subscriber_id).await.is_some();
-    if removed {
-        let mut stats = state.stats.lock().await;
-        stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
-    }
+    state.remove_subscriber(subscriber_id).await;
     info!(subscriber_id, "Relay subscriber disconnected");
     Ok(())
 }
@@ -328,25 +318,13 @@ async fn record_subscriber_stream_recovery(
     slow_event: bool,
 ) {
     let mut stats = state.stats.lock().await;
-    stats.subscriber_queue_dropped_delta += dropped_delta;
-    stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
-    if slow_event {
-        stats.slow_subscribers += 1;
-    }
-    let namespace_path = namespace.as_moq_path();
-    let track_stats = stats
-        .tracks
-        .entry(format!("{namespace_path}/track/{}", track.0))
-        .or_insert_with(|| RelayTrackStats {
-            namespace: namespace_path,
-            track: track.0.clone(),
-            ..RelayTrackStats::default()
-        });
-    track_stats.subscriber_queue_dropped_delta += dropped_delta;
-    track_stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
-    if slow_event {
-        track_stats.slow_subscribers += 1;
-    }
+    stats.record_stream_recovery(
+        namespace,
+        track,
+        dropped_delta,
+        dropped_non_delta,
+        slow_event,
+    );
 }
 
 async fn record_datagram_fanout_failure(
@@ -355,255 +333,5 @@ async fn record_datagram_fanout_failure(
     track: &TrackName,
 ) {
     let mut stats = state.stats.lock().await;
-    stats.fanout_datagram_send_failures += 1;
-    let namespace = namespace.as_moq_path();
-    let track_stats = stats
-        .tracks
-        .entry(format!("{namespace}/track/{}", track.0))
-        .or_insert_with(|| RelayTrackStats {
-            namespace,
-            track: track.0.clone(),
-            ..RelayTrackStats::default()
-        });
-    track_stats.fanout_datagram_send_failures += 1;
-}
-
-async fn handle_fetch_request(
-    connection: &wtransport::Connection,
-    state: &Arc<RelayState>,
-    subscription_namespace: &Namespace,
-    subscription_track: &TrackName,
-    response: &mut wtransport::stream::SendStream,
-    fetch: moqt::Fetch,
-) -> anyhow::Result<()> {
-    let (request_id, namespace, track, start, requested_end) = match fetch {
-        moqt::Fetch::Standalone {
-            request_id,
-            namespace,
-            track,
-            start,
-            end,
-            parameters,
-        } => {
-            if parameters.iter().any(|parameter| parameter.kind != 0x03) {
-                return send_fetch_error(
-                    response,
-                    moqt::REQUEST_ERROR_NOT_SUPPORTED,
-                    "FETCH parameters are not supported",
-                )
-                .await;
-            }
-            (request_id, namespace, track, start, end)
-        }
-        moqt::Fetch::RelativeJoining {
-            request_id,
-            joining_request_id,
-            joining_start_groups,
-            parameters,
-        } => {
-            if parameters.iter().any(|parameter| parameter.kind != 0x03) {
-                return send_fetch_error(
-                    response,
-                    moqt::REQUEST_ERROR_NOT_SUPPORTED,
-                    "FETCH parameters are not supported",
-                )
-                .await;
-            }
-            if joining_request_id != 0 {
-                return send_fetch_error(
-                    response,
-                    moqt::REQUEST_ERROR_INVALID_JOINING_REQUEST_ID,
-                    "unknown joining subscription",
-                )
-                .await;
-            }
-            let latest = state
-                .catalog
-                .lock()
-                .await
-                .largest_location(subscription_namespace, subscription_track);
-            let Some((group_id, object_id)) = latest else {
-                return send_fetch_error(
-                    response,
-                    moqt::REQUEST_ERROR_INVALID_RANGE,
-                    "track has no cached objects",
-                )
-                .await;
-            };
-            let start_group = group_id.saturating_sub(joining_start_groups);
-            (
-                request_id,
-                subscription_namespace.clone(),
-                subscription_track.clone(),
-                moqt::Location {
-                    group_id: start_group,
-                    object_id: 0,
-                },
-                moqt::Location {
-                    group_id,
-                    object_id: object_id.saturating_add(1),
-                },
-            )
-        }
-        moqt::Fetch::AbsoluteJoining {
-            request_id,
-            joining_request_id,
-            joining_start_group,
-            parameters,
-        } => {
-            if parameters.iter().any(|parameter| parameter.kind != 0x03) {
-                return send_fetch_error(
-                    response,
-                    moqt::REQUEST_ERROR_NOT_SUPPORTED,
-                    "FETCH parameters are not supported",
-                )
-                .await;
-            }
-            if joining_request_id != 0 {
-                return send_fetch_error(
-                    response,
-                    moqt::REQUEST_ERROR_INVALID_JOINING_REQUEST_ID,
-                    "unknown joining subscription",
-                )
-                .await;
-            }
-            let latest = state
-                .catalog
-                .lock()
-                .await
-                .largest_location(subscription_namespace, subscription_track);
-            let Some((group_id, object_id)) = latest else {
-                return send_fetch_error(
-                    response,
-                    moqt::REQUEST_ERROR_INVALID_RANGE,
-                    "track has no cached objects",
-                )
-                .await;
-            };
-            (
-                request_id,
-                subscription_namespace.clone(),
-                subscription_track.clone(),
-                moqt::Location {
-                    group_id: joining_start_group,
-                    object_id: 0,
-                },
-                moqt::Location {
-                    group_id,
-                    object_id: object_id.saturating_add(1),
-                },
-            )
-        }
-    };
-    if namespace != *subscription_namespace || track != *subscription_track {
-        return send_fetch_error(
-            response,
-            moqt::REQUEST_ERROR_UNAUTHORIZED,
-            "FETCH track does not match subscription",
-        )
-        .await;
-    }
-    let (objects, largest) = {
-        let catalog = state.catalog.lock().await;
-        (
-            catalog.fetch_range(
-                &namespace,
-                &track,
-                (start.group_id, start.object_id),
-                (requested_end.group_id, requested_end.object_id),
-            ),
-            catalog.largest_location(&namespace, &track),
-        )
-    };
-    let Some((largest_group_id, largest_object_id)) = largest else {
-        return send_fetch_error(
-            response,
-            moqt::REQUEST_ERROR_INVALID_RANGE,
-            "track has no cached objects",
-        )
-        .await;
-    };
-    if start
-        > (moqt::Location {
-            group_id: largest_group_id,
-            object_id: largest_object_id,
-        })
-    {
-        return send_fetch_error(
-            response,
-            moqt::REQUEST_ERROR_INVALID_RANGE,
-            "FETCH starts beyond available objects",
-        )
-        .await;
-    }
-    let end = moqt::FetchOk {
-        end_of_track: false,
-        end_group_id: requested_end.group_id.min(largest_group_id),
-        end_object_id: if requested_end.group_id > largest_group_id
-            || requested_end.object_id > largest_object_id.saturating_add(1)
-        {
-            largest_object_id.saturating_add(1)
-        } else {
-            requested_end.object_id
-        },
-    };
-    response.write_all(&moqt::encode_fetch_ok(&end)?).await?;
-    response.finish().await?;
-    let fetched = objects
-        .into_iter()
-        .filter_map(|object| {
-            let mut object = (*object).clone();
-            object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
-            object.to_subgroup(0).ok()
-        })
-        .collect::<Vec<_>>();
-    let bytes = moqt::encode_fetch_stream(request_id, &fetched)?;
-    let mut stream = connection.open_uni().await?.await?;
-    stream.write_all(&bytes).await?;
-    stream.finish().await?;
-    Ok(())
-}
-
-async fn send_fetch_error(
-    response: &mut wtransport::stream::SendStream,
-    code: u64,
-    reason: &str,
-) -> anyhow::Result<()> {
-    response
-        .write_all(&moqt::encode_request_error(&moqt::RequestError {
-            code,
-            retry_interval: 0,
-            reason: reason.into(),
-        })?)
-        .await?;
-    response.finish().await?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use moqcast_core::{ObjectPriority, TrackName};
-    use moqcast_transport::MediaObject;
-
-    #[test]
-    fn video_delta_uses_reliable_stream_delivery() {
-        let object = MediaObject {
-            header: moqcast_core::MediaObjectHeader {
-                track: TrackName("camera/main/video".to_string()),
-                group_id: 1,
-                object_id: 0,
-                sequence: 1,
-                timing: moqcast_core::MediaObjectTiming::legacy(1),
-                duration_us: None,
-                priority: ObjectPriority::VideoDelta,
-                payload_kind: moqcast_core::PayloadKind::EncodedVideoChunk,
-            },
-            payload: vec![1, 2, 3],
-        };
-
-        assert_eq!(
-            object.header.priority.delivery(),
-            moqcast_core::ObjectDelivery::ReliableStream
-        );
-    }
+    stats.record_datagram_fanout_failure(namespace, track);
 }

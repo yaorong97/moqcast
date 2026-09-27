@@ -7,18 +7,21 @@ mod catalog;
 mod config;
 mod connection;
 mod fanout;
+mod fetch;
 mod media_queue;
 mod publisher;
+mod publisher_ingest;
 mod state;
 mod stats;
 mod subscriber;
+mod subscriber_registry;
 
 use config::{load_or_generate_identity, Args};
 use connection::{establish_moqt_session, SessionParams};
 use moqcast_observability::init_logging;
 use publisher::handle_publisher;
 use state::{RelayLimits, RelayState};
-use stats::run_stats_server;
+use stats::start_stats_server;
 use subscriber::handle_subscriber;
 
 #[tokio::main]
@@ -60,12 +63,13 @@ async fn main() -> anyhow::Result<()> {
             "MOQCAST_RELAY_STATS_TOKEN is required when stats listens on a non-loopback address"
         );
     }
-    tokio::spawn(run_stats_server(
+    let _stats_task = start_stats_server(
         args.stats_addr,
         args.web_origin.clone(),
         stats_token,
         Arc::clone(&state),
-    ));
+    )
+    .await?;
 
     info!(
         "MoqCast relay WebTransport server listening on https://{}",

@@ -1,4 +1,6 @@
-use super::{stats::RelayTrackStats, RelayState};
+//! Media ingest commit point and live fanout coordination.
+
+use super::RelayState;
 use moqcast_core::{Namespace, TrackName};
 use moqcast_transport::MediaObject;
 use std::{
@@ -27,35 +29,13 @@ pub(super) async fn ingest_and_broadcast_object(
     let object = Arc::new(object);
     {
         let mut stats = state.stats.lock().await;
-        stats.ingested_bytes += object_len as u64;
-        stats.ingested_objects += 1;
+        stats.record_ingest(namespace, &object.header.track, object_len as u64);
     }
     {
         let mut catalog = state.catalog.lock().await;
         catalog.ingest_object(namespace, Arc::clone(&object));
     }
-    record_track_ingest(state, namespace, &object.header.track, object_len as u64).await;
     broadcast_object(state, namespace, object).await;
-}
-
-async fn record_track_ingest(
-    state: &Arc<RelayState>,
-    namespace: &Namespace,
-    track: &TrackName,
-    bytes: u64,
-) {
-    let mut stats = state.stats.lock().await;
-    let namespace = namespace.as_moq_path();
-    let track_stats = stats
-        .tracks
-        .entry(format!("{namespace}/track/{}", track.0))
-        .or_insert_with(|| RelayTrackStats {
-            namespace,
-            track: track.0.clone(),
-            ..RelayTrackStats::default()
-        });
-    track_stats.ingested_objects += 1;
-    track_stats.ingested_bytes += bytes;
 }
 
 pub(super) async fn record_datagram_ingest(
@@ -65,19 +45,7 @@ pub(super) async fn record_datagram_ingest(
     bytes: u64,
 ) {
     let mut stats = state.stats.lock().await;
-    stats.ingested_datagram_objects += 1;
-    stats.ingested_datagram_bytes += bytes;
-    let namespace = namespace.as_moq_path();
-    let track_stats = stats
-        .tracks
-        .entry(format!("{namespace}/track/{}", track.0))
-        .or_insert_with(|| RelayTrackStats {
-            namespace,
-            track: track.0.clone(),
-            ..RelayTrackStats::default()
-        });
-    track_stats.ingested_datagram_objects += 1;
-    track_stats.ingested_datagram_bytes += bytes;
+    stats.record_datagram_ingest(namespace, track, bytes);
 }
 
 pub(super) async fn broadcast_object(
@@ -96,12 +64,11 @@ pub(super) async fn broadcast_object(
     let dropped_delta = result.dropped_delta;
     let dropped_non_delta = result.dropped_non_delta;
     let slow = result.slow;
-    let fanout_datagrams = if datagram { delivered } else { 0 };
-    let fanout_streams = if datagram { 0 } else { delivered };
     let disconnects = state
         .subscriber_ids_for_cursors(namespace, &track, &result.disconnects)
         .await;
 
+    let mut disconnected = 0_u64;
     if !disconnects.is_empty() {
         let mut removed = Vec::with_capacity(disconnects.len());
         for subscriber_id in &disconnects {
@@ -109,51 +76,28 @@ pub(super) async fn broadcast_object(
                 removed.push(*subscriber_id);
             }
         }
-        let removed_count = removed.len() as u64;
+        disconnected = removed.len() as u64;
         for subscriber_id in removed {
             warn!(
                 subscriber_id,
                 "disconnecting slow subscriber after repeated queue pressure"
             );
         }
-        if removed_count > 0 {
-            let mut stats = state.stats.lock().await;
-            stats.active_subscribers = stats.active_subscribers.saturating_sub(removed_count);
-        }
     }
 
-    if delivered > 0
-        || dropped_delta > 0
-        || dropped_non_delta > 0
-        || slow > 0
-        || !disconnects.is_empty()
-    {
+    if delivered > 0 || dropped_delta > 0 || dropped_non_delta > 0 || slow > 0 || disconnected > 0 {
         let mut stats = state.stats.lock().await;
-        stats.fanout_objects += delivered;
-        stats.fanout_bytes += delivered * object_bytes;
-        stats.queued_fanout_objects += delivered;
-        stats.subscriber_queue_dropped_delta += dropped_delta;
-        stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
-        stats.slow_subscribers += slow;
-        stats.slow_subscriber_disconnects += disconnects.len() as u64;
-        stats.fanout_datagram_objects += fanout_datagrams;
-        stats.fanout_stream_objects += fanout_streams;
-        let track_stats = stats
-            .tracks
-            .entry(format!("{}/track/{}", namespace.as_moq_path(), track.0))
-            .or_insert_with(|| RelayTrackStats {
-                namespace: namespace.as_moq_path(),
-                track: track.0.clone(),
-                ..RelayTrackStats::default()
-            });
-        track_stats.fanout_objects += delivered;
-        track_stats.fanout_bytes += delivered * object_bytes;
-        track_stats.queued_fanout_objects += delivered;
-        track_stats.subscriber_queue_dropped_delta += dropped_delta;
-        track_stats.subscriber_queue_dropped_non_delta += dropped_non_delta;
-        track_stats.slow_subscribers += slow;
-        track_stats.fanout_datagram_objects += fanout_datagrams;
-        track_stats.fanout_stream_objects += fanout_streams;
+        stats.record_fanout(
+            namespace,
+            &track,
+            delivered,
+            object_bytes,
+            dropped_delta,
+            dropped_non_delta,
+            slow,
+            disconnected,
+            datagram,
+        );
     }
 }
 

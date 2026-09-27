@@ -1,6 +1,6 @@
 # MoqCast 后端架构
 
-最后更新：2026-09-17。
+最后更新：2026-09-27。
 
 本文描述当前单节点后端实现。协议对象以 `moqcast-core` 为唯一来源，信令服务负责控制面，Relay 负责媒体面；多节点调度、录制和跨 Relay 转发仍属于后续阶段。
 
@@ -32,7 +32,7 @@ Rust 内部通过组合结构表达职责，现有 JSON 字段保持扁平，以
 
 ## Signaling
 
-入口文件 [server.rs](../crates/moqcast-signaling/src/bin/server.rs) 只负责配置、依赖组装、路由、后台任务和优雅关闭。业务模块位于 `crates/moqcast-signaling/src/bin/server/`：
+入口文件 [main.rs](../crates/moqcast-signaling/src/server/main.rs) 只负责配置、依赖组装、路由、后台任务和优雅关闭。业务模块位于 `crates/moqcast-signaling/src/server/`：
 
 | 模块 | 职责 |
 |---|---|
@@ -49,7 +49,7 @@ Rust 内部通过组合结构表达职责，现有 JSON 字段保持扁平，以
 | `relay_pressure.rs` | 消费 Relay 快照并生成控制面压力建议 |
 | `admin_api.rs` | 鉴权后的管理投影和 Relay stats 索引连接 |
 | `observability.rs` | health、readiness 和 Prometheus 文本指标 |
-| `lifecycle.rs` | session 清理、janitor 和优雅关闭 |
+| `session_cleanup.rs` / `process_lifecycle.rs` | session 清理、janitor 和进程优雅关闭 |
 | `telemetry.rs` | 结构化 QoE/Publisher telemetry 日志 |
 | `config.rs` / `state.rs` | 启动配置和共享应用状态 |
 
@@ -88,25 +88,29 @@ session 不会跨进程恢复，因为对应 WebSocket 和媒体连接已经失�
 
 ## Relay
 
-入口文件 [node.rs](../crates/moqcast-relay/src/bin/node.rs) 负责 WebTransport endpoint、连接接收和顶层分派。业务模块位于 `crates/moqcast-relay/src/bin/node/`：
+入口文件 [main.rs](../crates/moqcast-relay/src/node/main.rs) 负责 WebTransport endpoint、连接接收和顶层分派。业务模块位于 `crates/moqcast-relay/src/node/`：
 
 | 模块 | 职责 |
 |---|---|
-| `config.rs` | CLI、日志和 TLS identity |
+| `config.rs` | CLI 和 TLS identity |
 | `connection.rs` | MOQT setup、control stream 和 session 参数 |
-| `publisher.rs` | publisher 注册、对象 ingest 和清理 |
-| `subscriber.rs` | subscribe/fetch、replay 和 live fanout |
-| `subscriber_queue.rs` | 有界队列、delta 淘汰、slow strike 和关闭唤醒 |
-| `fanout.rs` | track 定向 fanout 和发送方式选择 |
-| `state.rs` | catalog、publisher namespace、subscriber 索引和统计状态 |
-| `stats.rs` | `/healthz`、`/stats` 和内部状态到协议 DTO 的 `into_response()` 投影 |
+| `publisher.rs` | PUBLISH control、namespace 发布权和子任务生命周期 |
+| `publisher_ingest.rs` | 对象 stream/datagram 接收、alias 解析和 `MediaObject` 解码 |
+| `subscriber.rs` | SUBSCRIBE control、live queue 消费和连接清理 |
+| `fetch.rs` | FETCH 授权、catalog 查询和回放响应编码 |
+| `media_queue.rs` | 共享有界队列、独立 cursor、delta 淘汰和 slow strike |
+| `subscriber_registry.rs` | subscriber id 主表和 namespace/track 二级索引 |
+| `fanout.rs` | ingest 提交、catalog 写入和 track 定向 fanout |
+| `catalog.rs` | 有界 replay cache 和 FETCH 范围查询 |
+| `state.rs` | Publisher/Subscriber 生命周期、准入状态和共享 registry |
+| `stats.rs` | 全局与逐 track 指标更新、`/healthz`、`/stats` 和协议 DTO 投影 |
 
 Relay 内部累计状态 `RelayStats` 与对外 `RelayStatsResponse` 分离，投影集中在 `stats.rs`；新增 wire 字段时应同时更新 `moqcast-core::protocol`、投影和 Schema，而不是在多个 handler 手工拼接。
 
 ## 并发与锁
 
 - Signaling 的 session、room catalog 和 QoE 窗口使用短临界区同步锁；异步网络请求不会持锁执行。
-- Relay 的 catalog、subscriber registry 和统计使用异步锁；每个 subscriber 拥有独立队列，慢观看者不会阻塞 ingest 或其他观看者。
+- Relay 的 catalog、subscriber registry 和统计使用异步锁；同一 track 的 subscriber 共享一份媒体队列并持有独立 cursor，慢观看者不会阻塞 ingest 或其他观看者。
 - Relay subscriber registry 同时维护 `by_id` 和 `(namespace, track)` 索引，fanout 不扫描全部 subscriber。
 - 管理 API 为 Relay track/subscriber stats 构造一次请求内索引，避免按 catalog stream 重复全表扫描。
 

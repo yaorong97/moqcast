@@ -46,7 +46,7 @@
 | `MOQCAST_WEB_ORIGIN` | `https://127.0.0.1:5173` | Relay stats CORS origin | 否 |
 | `MOQCAST_RELAY_STATS_TOKEN` | 未设置 | 配置后 `/stats` 必须携带的 `x-moqcast-stats-token`；应与 Signaling 一致 | 是 |
 | `MOQCAST_RELAY_MAX_SUBSCRIBERS` | `4096` | Relay 进程允许的并发 Subscriber 总数 | 否 |
-| `MOQCAST_RELAY_MAX_TRACKS_PER_NAMESPACE` | `32` | 单个 namespace 允许的 distinct PUBLISH track 数 | 否 |
+| `MOQCAST_RELAY_MAX_TRACKS_PER_NAMESPACE` | `32` | 单个 namespace 的 distinct PUBLISH track、alias 和 request ID 上限 | 否 |
 | `MOQCAST_RELAY_MAX_FETCH_REQUESTS_PER_SUBSCRIBER` | `64` | 单条订阅连接允许的 distinct FETCH request ID 数 | 否 |
 | `MOQCAST_LOG_DIR` | 未设置 | 启用按 UTC 日期轮转的文件日志 | 否 |
 | `RUST_LOG` | 服务默认 filter | 覆盖 tracing filter | 否 |

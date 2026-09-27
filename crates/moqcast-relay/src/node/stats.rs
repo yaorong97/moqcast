@@ -1,3 +1,5 @@
+//! Relay metric mutation and HTTP stats projection.
+
 use super::{catalog::ReplayGroupStats, RelayState};
 use axum::{
     extract::State,
@@ -6,7 +8,10 @@ use axum::{
     Json, Router,
 };
 pub(super) use moqcast_core::protocol::RelayTrackStats;
-use moqcast_core::protocol::{RelayReplayGroupStats, RelayStatsResponse, RelaySubscriberStats};
+use moqcast_core::{
+    protocol::{RelayReplayGroupStats, RelayStatsResponse, RelaySubscriberStats},
+    Namespace, TrackName,
+};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
@@ -39,8 +44,126 @@ pub(super) struct RelayStats {
 }
 
 impl RelayStats {
+    pub(super) fn record_ingest(&mut self, namespace: &Namespace, track: &TrackName, bytes: u64) {
+        self.ingested_objects = self.ingested_objects.saturating_add(1);
+        self.ingested_bytes = self.ingested_bytes.saturating_add(bytes);
+        let track = self.track_mut(namespace, track);
+        track.ingested_objects = track.ingested_objects.saturating_add(1);
+        track.ingested_bytes = track.ingested_bytes.saturating_add(bytes);
+    }
+
+    pub(super) fn record_datagram_ingest(
+        &mut self,
+        namespace: &Namespace,
+        track: &TrackName,
+        bytes: u64,
+    ) {
+        self.ingested_datagram_objects = self.ingested_datagram_objects.saturating_add(1);
+        self.ingested_datagram_bytes = self.ingested_datagram_bytes.saturating_add(bytes);
+        let track = self.track_mut(namespace, track);
+        track.ingested_datagram_objects = track.ingested_datagram_objects.saturating_add(1);
+        track.ingested_datagram_bytes = track.ingested_datagram_bytes.saturating_add(bytes);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_fanout(
+        &mut self,
+        namespace: &Namespace,
+        track: &TrackName,
+        delivered: u64,
+        object_bytes: u64,
+        dropped_delta: u64,
+        dropped_non_delta: u64,
+        slow: u64,
+        disconnects: u64,
+        datagram: bool,
+    ) {
+        let fanout_bytes = delivered.saturating_mul(object_bytes);
+        let datagram_objects = if datagram { delivered } else { 0 };
+        let stream_objects = if datagram { 0 } else { delivered };
+        self.fanout_objects = self.fanout_objects.saturating_add(delivered);
+        self.fanout_bytes = self.fanout_bytes.saturating_add(fanout_bytes);
+        self.queued_fanout_objects = self.queued_fanout_objects.saturating_add(delivered);
+        self.subscriber_queue_dropped_delta = self
+            .subscriber_queue_dropped_delta
+            .saturating_add(dropped_delta);
+        self.subscriber_queue_dropped_non_delta = self
+            .subscriber_queue_dropped_non_delta
+            .saturating_add(dropped_non_delta);
+        self.slow_subscribers = self.slow_subscribers.saturating_add(slow);
+        self.dropped_subscribers = self.dropped_subscribers.saturating_add(disconnects);
+        self.slow_subscriber_disconnects =
+            self.slow_subscriber_disconnects.saturating_add(disconnects);
+        self.fanout_datagram_objects = self
+            .fanout_datagram_objects
+            .saturating_add(datagram_objects);
+        self.fanout_stream_objects = self.fanout_stream_objects.saturating_add(stream_objects);
+        let track = self.track_mut(namespace, track);
+        track.fanout_objects = track.fanout_objects.saturating_add(delivered);
+        track.fanout_bytes = track.fanout_bytes.saturating_add(fanout_bytes);
+        track.queued_fanout_objects = track.queued_fanout_objects.saturating_add(delivered);
+        track.subscriber_queue_dropped_delta = track
+            .subscriber_queue_dropped_delta
+            .saturating_add(dropped_delta);
+        track.subscriber_queue_dropped_non_delta = track
+            .subscriber_queue_dropped_non_delta
+            .saturating_add(dropped_non_delta);
+        track.slow_subscribers = track.slow_subscribers.saturating_add(slow);
+        track.fanout_datagram_objects = track
+            .fanout_datagram_objects
+            .saturating_add(datagram_objects);
+        track.fanout_stream_objects = track.fanout_stream_objects.saturating_add(stream_objects);
+    }
+
+    pub(super) fn record_stream_recovery(
+        &mut self,
+        namespace: &Namespace,
+        track: &TrackName,
+        dropped_delta: u64,
+        dropped_non_delta: u64,
+        slow_event: bool,
+    ) {
+        self.subscriber_queue_dropped_delta = self
+            .subscriber_queue_dropped_delta
+            .saturating_add(dropped_delta);
+        self.subscriber_queue_dropped_non_delta = self
+            .subscriber_queue_dropped_non_delta
+            .saturating_add(dropped_non_delta);
+        let slow_events = if slow_event { 1 } else { 0 };
+        self.slow_subscribers = self.slow_subscribers.saturating_add(slow_events);
+        let track = self.track_mut(namespace, track);
+        track.subscriber_queue_dropped_delta = track
+            .subscriber_queue_dropped_delta
+            .saturating_add(dropped_delta);
+        track.subscriber_queue_dropped_non_delta = track
+            .subscriber_queue_dropped_non_delta
+            .saturating_add(dropped_non_delta);
+        track.slow_subscribers = track.slow_subscribers.saturating_add(slow_events);
+    }
+
+    pub(super) fn record_datagram_fanout_failure(
+        &mut self,
+        namespace: &Namespace,
+        track: &TrackName,
+    ) {
+        self.fanout_datagram_send_failures = self.fanout_datagram_send_failures.saturating_add(1);
+        let track = self.track_mut(namespace, track);
+        track.fanout_datagram_send_failures = track.fanout_datagram_send_failures.saturating_add(1);
+    }
+
     pub(super) fn clear_namespace_tracks(&mut self, namespace: &str) {
         self.tracks.retain(|_, track| track.namespace != namespace);
+    }
+
+    fn track_mut(&mut self, namespace: &Namespace, track: &TrackName) -> &mut RelayTrackStats {
+        let namespace = namespace.as_moq_path();
+        self.tracks
+            .entry(format!("{namespace}/track/{}", track.0))
+            .or_insert_with(|| RelayTrackStats {
+                namespace,
+                track: track.0.clone(),
+                ..RelayTrackStats::default()
+            })
     }
 
     fn into_response(
@@ -97,12 +220,12 @@ pub(super) struct StatsServerState {
     access_token: Option<Arc<str>>,
 }
 
-pub(super) async fn run_stats_server(
+pub(super) async fn start_stats_server(
     addr: SocketAddr,
     web_origin: String,
     access_token: Option<String>,
     state: Arc<RelayState>,
-) {
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let cors = match web_origin.parse::<HeaderValue>() {
         Ok(origin) => Some(
             CorsLayer::new()
@@ -127,14 +250,12 @@ pub(super) async fn run_stats_server(
     } else {
         app
     };
-    match TcpListener::bind(addr).await {
-        Ok(listener) => {
-            if let Err(error) = axum::serve(listener, app).await {
-                error!(%error, "relay stats server failed");
-            }
+    let listener = TcpListener::bind(addr).await?;
+    Ok(tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            error!(%error, "relay stats server failed");
         }
-        Err(error) => error!(%error, %addr, "failed to bind relay stats server"),
-    }
+    }))
 }
 
 async fn healthz_handler() -> &'static str {

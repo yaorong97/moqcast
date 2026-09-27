@@ -1,6 +1,6 @@
 # Relay 架构
 
-最后更新：2026-09-26。
+最后更新：2026-09-27。
 
 本文描述当前单节点 `moqcast-relay-node` 的实现。Relay 是媒体数据平面：它通过
 WebTransport/QUIC 接收 Publisher 的 MOQT 对象，按 namespace 和 track 转发给
@@ -14,7 +14,7 @@ Subscriber，并提供有限的回放缓存与 HTTP 统计接口。Session 创�
 1. 初始化共享结构化日志；
 2. 解析配置并加载或生成 TLS identity；
 3. 创建 WebTransport/QUIC endpoint；
-4. 初始化全局 `RelayState`，并在独立任务中启动 stats HTTP server；
+4. 初始化全局 `RelayState`，绑定 stats HTTP listener，成功后启动 stats 任务；
 5. 持续接收连接、校验媒体 token、建立 MOQT control stream，并按 token role 分派给
    Publisher 或 Subscriber。
 
@@ -31,10 +31,13 @@ flowchart LR
     subgraph Relay[moqcast-relay-node]
         Main[main<br/>endpoint and connection dispatch]
         Session[connection<br/>token validation and MOQT setup]
-        Publisher[publisher<br/>ingest]
+        Publisher[publisher<br/>publish control and lifecycle]
+        PublisherIngest[publisher_ingest<br/>stream and datagram decode]
         Fanout[fanout<br/>per-track distribution]
         Queue[media_queue<br/>shared MediaQueue + cursor]
-        Subscriber[subscriber<br/>subscribe and fetch]
+        Subscriber[subscriber<br/>live subscription delivery]
+        Fetch[fetch<br/>authorized replay response]
+        Registry[subscriber_registry<br/>identity and track index]
         Catalog[catalog<br/>replay cache]
         State[state<br/>shared state]
         Stats[stats<br/>HTTP projection]
@@ -42,11 +45,15 @@ flowchart LR
         Main --> Session
         Session --> Publisher
         Session --> Subscriber
-        Publisher --> Fanout
-        Publisher --> Catalog
+        Publisher --> PublisherIngest
+        PublisherIngest --> Fanout
+        Fanout --> Catalog
         Fanout --> Queue
         Queue --> Subscriber
-        Subscriber --> Catalog
+        Subscriber --> Fetch
+        Fetch --> Catalog
+        State --- Registry
+        Registry --- Queue
         State --- Catalog
         State --- Queue
         State --> Stats
@@ -63,13 +70,16 @@ flowchart LR
 | [`main.rs`](../../crates/moqcast-relay/src/node/main.rs) | 进程组装与连接分派 | 创建 QUIC endpoint、启动 stats 任务、接受连接、根据 token role 调用 publisher/subscriber handler。 |
 | [`config.rs`](../../crates/moqcast-relay/src/node/config.rs) | 启动配置与 TLS identity | 定义 CLI/environment 参数；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
 | [`connection.rs`](../../crates/moqcast-relay/src/node/connection.rs) | 连接认证与 MOQT 会话基础设施 | 解析 URL token 和可选 `role`；验证 `mct1` token；建立双向 control stream；编码/解码 request 与 control message。 |
-| [`publisher.rs`](../../crates/moqcast-relay/src/node/publisher.rs) | 发布端生命周期与 ingest | 限制每个 namespace 仅一个活跃 Publisher；处理 `PUBLISH`、对象 stream 和 datagram；断开时清除该 namespace 的 replay cache。 |
-| [`subscriber.rs`](../../crates/moqcast-relay/src/node/subscriber.rs) | 订阅、回放与发送 | 校验 `SUBSCRIBE`；登记 per-subscriber cursor；处理 `FETCH`；从共享媒体队列读取并用本连接的 track alias 编码发送。 |
-| [`fanout.rs`](../../crates/moqcast-relay/src/node/fanout.rs) | 单个媒体对象的分发 | 写入 Relay ingest/fanout 时间戳；更新全局与 track 统计；将对象一次写入同 namespace + track 的共享 `MediaQueue`。 |
+| [`publisher.rs`](../../crates/moqcast-relay/src/node/publisher.rs) | 发布控制与生命周期 | 获取 namespace 发布权；校验 `PUBLISH`、request ID 与 alias；管理 control/stream/datagram 子任务；退出后统一释放发布状态。 |
+| [`publisher_ingest.rs`](../../crates/moqcast-relay/src/node/publisher_ingest.rs) | 发布数据解码 | 接收对象 stream 和 datagram；按 alias 解析 track；转换为 `MediaObject` 后交给 fanout。 |
+| [`subscriber.rs`](../../crates/moqcast-relay/src/node/subscriber.rs) | 实时订阅与发送 | 校验 `SUBSCRIBE`；登记 cursor；驱动 live queue；用本连接的 track alias 编码发送；退出时统一移除订阅。 |
+| [`fetch.rs`](../../crates/moqcast-relay/src/node/fetch.rs) | 授权回放读取 | 校验 `FETCH` 类型、范围和订阅边界；查询 catalog；编码 `FETCH_OK`、错误和回放对象流。 |
+| [`fanout.rs`](../../crates/moqcast-relay/src/node/fanout.rs) | ingest 提交点与实时分发 | 写入 Relay 时间戳；提交 catalog；写入同 namespace + track 的共享 `MediaQueue`；将分发结果交给统一统计入口。 |
 | [`media_queue.rs`](../../crates/moqcast-relay/src/node/media_queue.rs) | 共享媒体队列与慢消费者控制 | 每个 namespace/track 一个有界 `MediaQueue`；每个 Subscriber 以独立 cursor 消费；队列满时淘汰 delta 或推进慢 cursor。 |
 | [`catalog.rs`](../../crates/moqcast-relay/src/node/catalog.rs) | 有界 replay cache | 缓存每个 namespace/track 最近对象；保存最新关键帧所在 group；按 MOQT Location 范围服务 `FETCH`；输出 replay group 统计。 |
-| [`state.rs`](../../crates/moqcast-relay/src/node/state.rs) | 共享运行时状态 | 汇总 catalog、Publisher namespace 锁、Subscriber 双索引和 `RelayStats`，并用异步 mutex 保护。 |
-| [`stats.rs`](../../crates/moqcast-relay/src/node/stats.rs) | HTTP health/stats 与协议投影 | 提供 `/healthz`、`/stats` 和 CORS；将内部累计统计、catalog 和队列快照转换为 `RelayStatsResponse`。 |
+| [`subscriber_registry.rs`](../../crates/moqcast-relay/src/node/subscriber_registry.rs) | Subscriber 身份与 track 索引 | 维护 subscriber id 主表和 `(namespace, track)` 二级索引；定位共享队列和慢 cursor 对应的连接。 |
+| [`state.rs`](../../crates/moqcast-relay/src/node/state.rs) | 共享状态与生命周期原子操作 | 汇总 catalog、队列、发布准入、Subscriber registry 和统计；集中执行 Publisher/Subscriber 注册与清理。 |
+| [`stats.rs`](../../crates/moqcast-relay/src/node/stats.rs) | 指标权威写入与 HTTP 投影 | 同时更新全局和逐 track 指标；提供 `/healthz`、`/stats` 和 CORS；组装 `RelayStatsResponse`。 |
 
 ## 连接认证与角色分派
 
@@ -103,6 +113,15 @@ sequenceDiagram
 签名 token；未设置时保留开发 token 路径。Publisher 请求若显式带 `role`，必须与 token
 声明一致；未指定时默认按 Publisher 处理。
 
+Publisher 的首个 `PUBLISH` request stream 是该发布会话的生命周期所有者。Relay 接受后
+创建 additional-PUBLISH control、对象 stream ingest 和 datagram ingest 三类子任务；首个
+request stream 结束时先停止并等待这些子任务，再清理 catalog、track 准入、逐 track 指标
+和 namespace 发布权。因此旧连接的后台任务不会在 namespace 交给新 Publisher 后继续写入。
+
+Subscriber 的 registry 记录、共享队列 cursor 和 active 计数由 `RelayState` 在同一注册或
+移除操作中更新。fanout 触发慢消费者断开与连接自身退出使用同一个幂等移除入口，避免
+订阅已经进入索引但 active 计数尚未增加，或连接已经移除但计数残留。
+
 ## 媒体数据流
 
 ### Publisher ingest 与 live fanout
@@ -118,7 +137,7 @@ Publisher 建立 `PUBLISH` 后，Relay 将对象 stream 与 datagram 统一转�
 
 ```mermaid
 flowchart TD
-    P[Publisher object stream or datagram] --> Decode[publisher: decode MediaObject]
+    P[Publisher object stream or datagram] --> Decode[publisher_ingest: decode MediaObject]
     Decode --> Ingest[fanout: add relay_ingest timestamp]
     Ingest --> Counters[RelayStats + per-track counters]
     Ingest --> Cache[RelayCatalog cache]
@@ -169,8 +188,9 @@ Subscriber 的队列视图，而无需复制媒体 payload。
 - 最近对象缓存：用于按半开区间 Location `[start, end)` 执行 `FETCH`；
 - 最新 GOP：从最近 `VideoKeyframe` 开始，保留同一 group 的对象，供统计与快速起播。
 
-缓存受每 track 的对象数量和 payload 字节上限约束。Publisher 断开时，Relay 清除该
-namespace 的缓存，因此缓存不跨 Publisher 连接恢复。
+缓存受每 track 的对象数量和 payload 字节上限约束。大于单 track replay 字节上限的单个
+对象只计入 ingest 总数，不写入最近对象或最新 GOP，避免一个对象直接突破内存边界。
+Publisher 断开时，Relay 清除该 namespace 的缓存，因此缓存不跨 Publisher 连接恢复。
 
 ## 背压和慢订阅者处理
 
@@ -178,10 +198,11 @@ namespace 的缓存，因此缓存不跨 Publisher 连接恢复。
 队列，每个 Subscriber 保存独立 cursor。队列按对象数量、总字节数、video delta 数量与
 delta 年龄施加限制。压力出现时优先：
 
-1. 淘汰过期或较旧的 video delta；
-2. 新关键帧到达时淘汰前一 GOP 的 delta；
-3. 记录 slow strike、丢弃计数和队列快照；
-4. 推进落后的 cursor、记录 slow strike；到达阈值时断开该慢连接。
+1. 单个对象已经大于 live queue 字节上限时拒绝入队，并为活跃 cursor 记录丢弃；
+2. 淘汰过期或较旧的 video delta；
+3. 新关键帧到达时淘汰前一 GOP 的 delta；
+4. 记录 slow strike、丢弃计数和队列快照；
+5. 推进落后的 cursor、记录 slow strike；到达阈值时断开该慢连接。
 
 这使关键帧、音频和其他 Subscriber 可以继续推进；统计会把 queued、dropped、slow 与
 disconnect 信息暴露到 `/stats`。
@@ -196,11 +217,13 @@ disconnect 信息暴露到 `/stats`。
 | `subscribers` | 观看者记录及 namespace/track 二级索引；记录连接专属 cursor。 |
 | `media_queues` | 每个 namespace/track 的共享媒体队列。 |
 | `next_subscriber_id` | 为新 Subscriber 分配内部 id。 |
+| `published_tracks` | 每个 namespace 已准入的 distinct track 集合。 |
 | `active_publisher_namespaces` | 防止相同 namespace 被并发 Publisher 占用。 |
 | `stats` | 全局与每 track 的累计 Relay 指标。 |
 
-这些状态用 `tokio::sync::Mutex` 保护。网络读写和单 Subscriber 的发送在锁外进行；锁主要
-用于短暂的索引、缓存和计数更新。Relay 当前没有跨进程状态同步或连接恢复能力。
+共享集合与统计用 `tokio::sync::Mutex` 保护，Subscriber id 使用原子计数器分配。网络读写
+和单 Subscriber 的发送在锁外进行；锁主要用于短暂的索引、缓存和计数更新。Relay 当前
+没有跨进程状态同步或连接恢复能力。
 
 一个 track 的媒体对象同时存在于 live `MediaQueue` 和 replay `RelayCatalog` 时，两者以
 `Arc<MediaObject>` 共享同一 payload；Catalog 内部的“最近对象”和“最新 GOP”也只是保存
@@ -209,7 +232,8 @@ payload；仅在 `FETCH` 需要写入该次发送的 fanout 时间戳时复制�
 
 ## 统计与运维接口
 
-`stats.rs` 启动独立 TCP HTTP server：
+`stats.rs` 先绑定 TCP listener，再启动独立 HTTP task。绑定失败会让 Relay 启动失败，避免
+媒体 endpoint 已提供服务但健康检查和可观测性静默缺失。
 
 | 路径 | 含义 |
 |---|---|
@@ -217,8 +241,9 @@ payload；仅在 `FETCH` 需要写入该次发送的 fanout 时间戳时复制�
 | `GET /stats` | 返回 `RelayStatsResponse`：全局计数、track 统计、Subscriber 队列快照和 replay group。 |
 
 `/stats` 的 wire DTO 定义在 `moqcast-core::protocol`，并由 JSON Schema 生成 Web SDK
-类型。Relay 内部 `RelayStats` 与对外 DTO 分离；字段新增时应同时更新 protocol、投影、
-schema 以及 Web 生成物，而不要在多个 handler 中复制 JSON 拼装逻辑。
+类型。Relay 内部 `RelayStats` 与对外 DTO 分离；全局和逐 track 计数通过 `RelayStats` 方法
+成对更新，调用方不直接复制两套加法。字段新增时应同时更新 protocol、投影、schema 以及
+Web 生成物。
 
 `MOQCAST_WEB_ORIGIN` 控制 stats endpoint 的 CORS origin。对于公网部署，通常由
 Signaling 在受信任容器网络内轮询 stats，再为 Admin 提供聚合读模型；不建议让公网浏览器
@@ -230,9 +255,10 @@ Signaling 在受信任容器网络内轮询 stats，再为 Admin 提供聚合读
 
 Relay 对单节点进程施加以下准入上限，均可通过配置调整：总 Subscriber 数（默认 4096）、
 每个 namespace 的 distinct PUBLISH track 数（默认 32），以及每条订阅连接的 distinct
-FETCH request ID 数（默认 64）。前两项限制队列、cursor 和缓存键的增长；FETCH 限制避免
-单连接持续累积 request ID。Publisher 断开时会清理该 namespace 的 replay cache、track
-准入记录和逐 track 统计。
+FETCH request ID 数（默认 64）。Publisher 的 request ID 和 alias 集合也受同一 PUBLISH
+track 上限约束，防止重复 track 或无效请求让控制面集合持续增长。live queue 与 replay
+cache 另外具有固定对象数和字节上限，超大单对象不会突破这些边界。Publisher 断开时会
+清理该 namespace 的 replay cache、track 准入记录和逐 track 统计。
 
 ## 当前限制
 
