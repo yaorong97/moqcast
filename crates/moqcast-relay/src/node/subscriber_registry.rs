@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(super) struct SubscriberHandle {
+pub(super) struct SubscriberEntry {
     pub(super) queue: Arc<MediaQueue>,
     pub(super) cursor: Arc<SubscriberCursor>,
     pub(super) namespace: Namespace,
@@ -19,7 +19,7 @@ pub(super) struct SubscriberHandle {
 
 #[derive(Default)]
 pub(super) struct SubscriberRegistry {
-    by_id: HashMap<u64, SubscriberHandle>,
+    by_id: HashMap<u64, SubscriberEntry>,
     by_track: HashMap<(String, String), HashSet<u64>>,
 }
 
@@ -27,18 +27,18 @@ impl SubscriberRegistry {
     pub(super) fn insert(
         &mut self,
         subscriber_id: u64,
-        subscriber: SubscriberHandle,
-    ) -> Option<SubscriberHandle> {
+        subscriber: SubscriberEntry,
+    ) -> Option<SubscriberEntry> {
         let previous = self.remove(&subscriber_id);
-        let key = subscriber_key(&subscriber.namespace, &subscriber.track);
+        let key = track_key(&subscriber.namespace, &subscriber.track);
         self.by_track.entry(key).or_default().insert(subscriber_id);
         self.by_id.insert(subscriber_id, subscriber);
         previous
     }
 
-    pub(super) fn remove(&mut self, subscriber_id: &u64) -> Option<SubscriberHandle> {
+    pub(super) fn remove(&mut self, subscriber_id: &u64) -> Option<SubscriberEntry> {
         let subscriber = self.by_id.remove(subscriber_id)?;
-        let key = subscriber_key(&subscriber.namespace, &subscriber.track);
+        let key = track_key(&subscriber.namespace, &subscriber.track);
         let remove_key = self.by_track.get_mut(&key).is_some_and(|ids| {
             ids.remove(subscriber_id);
             ids.is_empty()
@@ -54,9 +54,9 @@ impl SubscriberRegistry {
         &self,
         namespace: &Namespace,
         track: &TrackName,
-    ) -> Vec<(u64, SubscriberHandle)> {
+    ) -> Vec<(u64, SubscriberEntry)> {
         self.by_track
-            .get(&subscriber_key(namespace, track))
+            .get(&track_key(namespace, track))
             .into_iter()
             .flatten()
             .filter_map(|subscriber_id| {
@@ -68,7 +68,7 @@ impl SubscriberRegistry {
             .collect()
     }
 
-    pub(super) fn all(&self) -> Vec<(u64, SubscriberHandle)> {
+    pub(super) fn all(&self) -> Vec<(u64, SubscriberEntry)> {
         self.by_id
             .iter()
             .map(|(subscriber_id, subscriber)| (*subscriber_id, subscriber.clone()))
@@ -81,7 +81,7 @@ impl SubscriberRegistry {
         track: &TrackName,
     ) -> Option<Arc<MediaQueue>> {
         self.by_track
-            .get(&subscriber_key(namespace, track))?
+            .get(&track_key(namespace, track))?
             .iter()
             .find_map(|subscriber_id| self.by_id.get(subscriber_id))
             .map(|subscriber| Arc::clone(&subscriber.queue))
@@ -94,7 +94,7 @@ impl SubscriberRegistry {
         cursors: &[Arc<SubscriberCursor>],
     ) -> Vec<u64> {
         self.by_track
-            .get(&subscriber_key(namespace, track))
+            .get(&track_key(namespace, track))
             .into_iter()
             .flatten()
             .filter_map(|subscriber_id| {
@@ -112,12 +112,11 @@ impl SubscriberRegistry {
     }
 
     pub(super) fn has_track(&self, namespace: &Namespace, track: &TrackName) -> bool {
-        self.by_track
-            .contains_key(&subscriber_key(namespace, track))
+        self.by_track.contains_key(&track_key(namespace, track))
     }
 }
 
-pub(super) fn subscriber_key(namespace: &Namespace, track: &TrackName) -> (String, String) {
+pub(super) fn track_key(namespace: &Namespace, track: &TrackName) -> (String, String) {
     (namespace.as_moq_path(), track.0.clone())
 }
 
@@ -137,7 +136,7 @@ mod tests {
         let mut subscribers = SubscriberRegistry::default();
         subscribers.insert(
             1,
-            SubscriberHandle {
+            SubscriberEntry {
                 queue: Arc::new(MediaQueue::new()),
                 cursor: Arc::new(SubscriberCursor::new(1)),
                 namespace: namespace.clone(),

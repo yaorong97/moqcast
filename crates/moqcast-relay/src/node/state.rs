@@ -1,10 +1,10 @@
 //! Shared Relay lifecycle, admission state and runtime registries.
 
 use super::{
-    catalog::RelayCatalog,
     media_queue::{MediaQueue, SubscriberCursor},
+    replay_cache::ReplayCache,
     stats::RelayStats,
-    subscriber_registry::{subscriber_key, SubscriberRegistry},
+    subscriber_registry::{track_key, SubscriberRegistry},
 };
 use moqcast_core::{Namespace, TrackName};
 use std::{
@@ -17,11 +17,11 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-pub(super) use super::subscriber_registry::SubscriberHandle;
+pub(super) use super::subscriber_registry::SubscriberEntry;
 
 #[derive(Default)]
 pub(super) struct RelayState {
-    pub(super) catalog: Mutex<RelayCatalog>,
+    pub(super) replay_cache: Mutex<ReplayCache>,
     pub(super) media_queues: Mutex<HashMap<(String, String), Arc<MediaQueue>>>,
     pub(super) subscribers: Mutex<SubscriberRegistry>,
     next_subscriber_id: AtomicU64,
@@ -67,17 +67,17 @@ impl RelayState {
         self.media_queues
             .lock()
             .await
-            .entry(subscriber_key(namespace, track))
+            .entry(track_key(namespace, track))
             .or_insert_with(|| Arc::new(MediaQueue::new()))
             .clone()
     }
 
-    pub(super) async fn try_add_subscriber(
+    pub(super) async fn try_register_subscriber(
         &self,
         subscriber_id: u64,
         namespace: Namespace,
         track: TrackName,
-    ) -> Option<SubscriberHandle> {
+    ) -> Option<SubscriberEntry> {
         // Keep the registry lock while selecting the queue and registering its
         // cursor. Removal takes the same lock first, so an empty queue cannot
         // be removed between these steps and replaced with a second queue for
@@ -86,7 +86,7 @@ impl RelayState {
         if subscribers.len() >= self.limits.max_subscribers {
             return None;
         }
-        let key = subscriber_key(&namespace, &track);
+        let key = track_key(&namespace, &track);
         let queue = self
             .media_queues
             .lock()
@@ -95,30 +95,33 @@ impl RelayState {
             .or_insert_with(|| Arc::new(MediaQueue::new()))
             .clone();
         let cursor = queue.subscribe().await;
-        let handle = SubscriberHandle {
+        let entry = SubscriberEntry {
             queue,
             cursor,
             namespace,
             track,
             connected_at: Instant::now(),
         };
-        subscribers.insert(subscriber_id, handle.clone());
+        subscribers.insert(subscriber_id, entry.clone());
         let mut stats = self.stats.lock().await;
         stats.subscriber_connections = stats.subscriber_connections.saturating_add(1);
         stats.active_subscribers = stats.active_subscribers.saturating_add(1);
-        Some(handle)
+        Some(entry)
     }
 
-    pub(super) async fn remove_subscriber(&self, subscriber_id: u64) -> Option<SubscriberHandle> {
+    pub(super) async fn unregister_subscriber(
+        &self,
+        subscriber_id: u64,
+    ) -> Option<SubscriberEntry> {
         // This lock order (subscribers, then media_queues) is also used by
-        // try_add_subscriber. It makes removing the final subscriber and
+        // try_register_subscriber. It makes removing the final subscriber and
         // creating a new subscriber for the same track atomic at the state
         // level, so fanout always observes one shared queue per track.
         let removed = {
             let mut subscribers = self.subscribers.lock().await;
             let removed = subscribers.remove(&subscriber_id)?;
             if !subscribers.has_track(&removed.namespace, &removed.track) {
-                let key = subscriber_key(&removed.namespace, &removed.track);
+                let key = track_key(&removed.namespace, &removed.track);
                 let mut queues = self.media_queues.lock().await;
                 if queues
                     .get(&key)
@@ -151,7 +154,7 @@ impl RelayState {
     }
 
     pub(super) async fn deactivate_publisher(&self, namespace: &Namespace) -> usize {
-        let cleared = self.catalog.lock().await.clear_namespace(namespace);
+        let cleared = self.replay_cache.lock().await.clear_namespace(namespace);
         self.stats
             .lock()
             .await
@@ -235,13 +238,13 @@ mod tests {
         let namespace = namespace("room-a", "publisher-a");
         let track = TrackName("camera/main/video".to_string());
         let subscriber = state
-            .try_add_subscriber(1, namespace, track)
+            .try_register_subscriber(1, namespace, track)
             .await
             .expect("subscriber should fit within limit");
 
         assert_eq!(state.media_queues.lock().await.len(), 1);
         assert_eq!(state.stats.lock().await.active_subscribers, 1);
-        assert!(state.remove_subscriber(1).await.is_some());
+        assert!(state.unregister_subscriber(1).await.is_some());
         assert!(state.media_queues.lock().await.is_empty());
         let stats = state.stats.lock().await;
         assert_eq!(stats.subscriber_connections, 1);
@@ -269,11 +272,11 @@ mod tests {
         let audio = TrackName("camera/main/audio".to_string());
 
         assert!(state
-            .try_add_subscriber(1, namespace.clone(), video.clone())
+            .try_register_subscriber(1, namespace.clone(), video.clone())
             .await
             .is_some());
         assert!(state
-            .try_add_subscriber(2, namespace.clone(), audio.clone())
+            .try_register_subscriber(2, namespace.clone(), audio.clone())
             .await
             .is_none());
         assert!(state.try_register_published_track(&namespace, &video).await);

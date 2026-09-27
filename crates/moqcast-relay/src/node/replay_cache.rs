@@ -6,7 +6,7 @@ const MAX_REPLAY_OBJECTS_PER_TRACK: usize = 180;
 const MAX_REPLAY_BYTES_PER_TRACK: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Default)]
-pub(super) struct RelayCatalog {
+pub(super) struct ReplayCache {
     latest_groups: HashMap<(String, TrackName), ReplayGroup>,
     cached_objects: HashMap<(String, TrackName), Vec<Arc<MediaObject>>>,
     object_counts: HashMap<(String, TrackName), u64>,
@@ -28,7 +28,7 @@ pub(super) struct ReplayGroupStats {
     pub(super) payload_bytes: usize,
 }
 
-impl RelayCatalog {
+impl ReplayCache {
     pub(super) fn ingest_object(&mut self, namespace: &Namespace, object: Arc<MediaObject>) {
         let key = (namespace.as_moq_path(), object.header.track.clone());
         let object_count = self.object_counts.entry(key.clone()).or_default();
@@ -234,14 +234,14 @@ mod tests {
             payload: vec![4, 5, 6],
         };
 
-        let mut catalog = RelayCatalog::default();
-        catalog.ingest_object(&namespace, Arc::new(keyframe));
-        catalog.ingest_object(&namespace, Arc::new(delta));
+        let mut cache = ReplayCache::default();
+        cache.ingest_object(&namespace, Arc::new(keyframe));
+        cache.ingest_object(&namespace, Arc::new(delta));
 
-        assert_eq!(catalog.object_count(&namespace, &track), 2);
-        assert!(catalog.latest_keyframe(&namespace, &track).is_some());
-        assert_eq!(catalog.latest_group(&namespace, &track).len(), 2);
-        assert_eq!(catalog.replay_group_stats()[0].objects, 2);
+        assert_eq!(cache.object_count(&namespace, &track), 2);
+        assert!(cache.latest_keyframe(&namespace, &track).is_some());
+        assert_eq!(cache.latest_group(&namespace, &track).len(), 2);
+        assert_eq!(cache.replay_group_stats()[0].objects, 2);
     }
 
     #[test]
@@ -265,12 +265,12 @@ mod tests {
             },
             payload: vec![1, 2, 3],
         };
-        let mut catalog = RelayCatalog::default();
-        catalog.ingest_object(&namespace, Arc::new(object));
+        let mut cache = ReplayCache::default();
+        cache.ingest_object(&namespace, Arc::new(object));
 
-        assert_eq!(catalog.clear_namespace(&namespace), 1);
-        assert!(catalog.latest_group(&namespace, &track).is_empty());
-        assert_eq!(catalog.object_count(&namespace, &track), 0);
+        assert_eq!(cache.clear_namespace(&namespace), 1);
+        assert!(cache.latest_group(&namespace, &track).is_empty());
+        assert_eq!(cache.object_count(&namespace, &track), 0);
     }
 
     #[test]
@@ -294,12 +294,12 @@ mod tests {
             },
             payload: vec![1, 2, 3],
         });
-        let mut catalog = RelayCatalog::default();
-        catalog.ingest_object(&namespace, Arc::clone(&object));
+        let mut cache = ReplayCache::default();
+        cache.ingest_object(&namespace, Arc::clone(&object));
 
         let key = (namespace.as_moq_path(), track);
-        let cached = &catalog.cached_objects[&key][0];
-        let latest = &catalog.latest_groups[&key].objects[0];
+        let cached = &cache.cached_objects[&key][0];
+        let latest = &cache.latest_groups[&key].objects[0];
         assert!(Arc::ptr_eq(&object, cached));
         assert!(Arc::ptr_eq(cached, latest));
     }
@@ -325,13 +325,13 @@ mod tests {
             },
             payload: vec![0; MAX_REPLAY_BYTES_PER_TRACK + 1],
         };
-        let mut catalog = RelayCatalog::default();
+        let mut cache = ReplayCache::default();
 
-        catalog.ingest_object(&namespace, Arc::new(object));
+        cache.ingest_object(&namespace, Arc::new(object));
 
-        assert_eq!(catalog.object_count(&namespace, &track), 1);
-        assert!(catalog.latest_group(&namespace, &track).is_empty());
-        assert!(catalog
+        assert_eq!(cache.object_count(&namespace, &track), 1);
+        assert!(cache.latest_group(&namespace, &track).is_empty());
+        assert!(cache
             .fetch_range(&namespace, &track, (0, 0), (u64::MAX, u64::MAX))
             .is_empty());
     }

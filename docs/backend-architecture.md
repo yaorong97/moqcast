@@ -97,11 +97,11 @@ session 不会跨进程恢复，因为对应 WebSocket 和媒体连接已经失�
 | `publisher.rs` | PUBLISH control、namespace 发布权和子任务生命周期 |
 | `publisher_ingest.rs` | 对象 stream/datagram 接收、alias 解析和 `MediaObject` 解码 |
 | `subscriber.rs` | SUBSCRIBE control、live queue 消费和连接清理 |
-| `fetch.rs` | FETCH 授权、catalog 查询和回放响应编码 |
+| `fetch.rs` | FETCH 授权、replay cache 查询和回放响应编码 |
 | `media_queue.rs` | 共享有界队列、独立 cursor、delta 淘汰和 slow strike |
 | `subscriber_registry.rs` | subscriber id 主表和 namespace/track 二级索引 |
-| `fanout.rs` | ingest 提交、catalog 写入和 track 定向 fanout |
-| `catalog.rs` | 有界 replay cache 和 FETCH 范围查询 |
+| `fanout.rs` | ingest 提交、replay cache 写入和 track 定向 fanout |
+| `replay_cache.rs` | 有界 replay cache 和 FETCH 范围查询 |
 | `state.rs` | Publisher/Subscriber 生命周期、准入状态和共享 registry |
 | `stats.rs` | 全局与逐 track 指标更新、`/healthz`、`/stats` 和协议 DTO 投影 |
 
@@ -110,7 +110,7 @@ Relay 内部累计状态 `RelayStats` 与对外 `RelayStatsResponse` 分离，�
 ## 并发与锁
 
 - Signaling 的 session、room catalog 和 QoE 窗口使用短临界区同步锁；异步网络请求不会持锁执行。
-- Relay 的 catalog、subscriber registry 和统计使用异步锁；同一 track 的 subscriber 共享一份媒体队列并持有独立 cursor，慢观看者不会阻塞 ingest 或其他观看者。
+- Relay 的 replay cache、subscriber registry 和统计使用异步锁；同一 track 的 subscriber 共享一份媒体队列并持有独立 cursor，慢观看者不会阻塞 ingest 或其他观看者。
 - Relay subscriber registry 同时维护 `by_id` 和 `(namespace, track)` 索引，fanout 不扫描全部 subscriber。
 - 管理 API 为 Relay track/subscriber stats 构造一次请求内索引，避免按 catalog stream 重复全表扫描。
 

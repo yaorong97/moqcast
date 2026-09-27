@@ -1,7 +1,7 @@
 //! Live subscription control and per-connection media delivery.
 
 use super::{
-    connection::{read_all_stream, read_request, MoqtControlStreams},
+    connection::{read_request, read_stream_to_end, MoqtControlStreams},
     fetch::{handle_fetch_request, send_fetch_error},
     RelayState,
 };
@@ -74,7 +74,7 @@ pub(super) async fn handle_subscriber(
     let track_alias = 1;
     let subscriber_id = state.allocate_subscriber_id();
     let Some(subscriber) = state
-        .try_add_subscriber(subscriber_id, namespace.clone(), track.clone())
+        .try_register_subscriber(subscriber_id, namespace.clone(), track.clone())
         .await
     else {
         response
@@ -92,12 +92,12 @@ pub(super) async fn handle_subscriber(
     let subscribe_ok = match moqt::encode_subscribe_ok(track_alias) {
         Ok(subscribe_ok) => subscribe_ok,
         Err(error) => {
-            state.remove_subscriber(subscriber_id).await;
+            state.unregister_subscriber(subscriber_id).await;
             return Err(error.into());
         }
     };
     if let Err(error) = response.write_all(&subscribe_ok).await {
-        state.remove_subscriber(subscriber_id).await;
+        state.unregister_subscriber(subscriber_id).await;
         return Err(error.into());
     }
     info!(
@@ -117,7 +117,7 @@ pub(super) async fn handle_subscriber(
     ])));
     let fetch_task = tokio::spawn(async move {
         while let Ok((mut response, mut request_stream)) = fetch_connection.accept_bi().await {
-            let Ok(bytes) = read_all_stream(&mut request_stream).await else {
+            let Ok(bytes) = read_stream_to_end(&mut request_stream).await else {
                 continue;
             };
             match moqt::decode_fetch(&bytes) {
@@ -304,7 +304,7 @@ pub(super) async fn handle_subscriber(
     }
     let _ = response.finish().await;
 
-    state.remove_subscriber(subscriber_id).await;
+    state.unregister_subscriber(subscriber_id).await;
     info!(subscriber_id, "Relay subscriber disconnected");
     Ok(())
 }

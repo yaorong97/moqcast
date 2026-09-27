@@ -1,6 +1,6 @@
 //! Relay metric mutation and HTTP stats projection.
 
-use super::{catalog::ReplayGroupStats, RelayState};
+use super::{replay_cache::ReplayGroupStats, RelayState};
 use axum::{
     extract::State,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
@@ -276,7 +276,7 @@ pub(super) async fn stats_handler(
     }
     let state = server.relay;
     let stats = state.stats.lock().await.clone();
-    let replay_groups = state.catalog.lock().await.replay_group_stats();
+    let replay_groups = state.replay_cache.lock().await.replay_group_stats();
     let subscribers = state.subscribers.lock().await.all();
     let mut subscriber_stats = Vec::with_capacity(subscribers.len());
     for (subscriber_id, subscriber) in subscribers {

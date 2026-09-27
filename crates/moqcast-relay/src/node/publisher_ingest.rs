@@ -1,16 +1,13 @@
 //! Publisher object stream and datagram ingest loops.
 
-use super::{
-    fanout::{ingest_and_broadcast_object, record_datagram_ingest},
-    RelayState,
-};
+use super::{fanout::ingest_object, RelayState};
 use moqcast_core::{Namespace, TrackName};
 use moqcast_transport::{moqt, MediaObject};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-pub(super) async fn handle_publisher_data_streams(
+pub(super) async fn run_stream_ingest(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
     namespace: Namespace,
@@ -63,7 +60,7 @@ pub(super) async fn handle_publisher_data_streams(
                 let object = MediaObject::from_subgroup(track.clone(), subgroup)?;
                 total_bytes += consumed;
                 interval_bytes += consumed;
-                ingest_and_broadcast_object(&state, &namespace, object, consumed).await;
+                ingest_object(&state, &namespace, object, consumed).await;
                 total_objects += 1;
                 interval_objects += 1;
                 if last_log_at.elapsed().as_secs_f32() >= 1.0 {
@@ -93,7 +90,7 @@ pub(super) async fn handle_publisher_data_streams(
     Ok(())
 }
 
-pub(super) async fn handle_publisher_datagrams(
+pub(super) async fn run_datagram_ingest(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
     namespace: Namespace,
@@ -128,8 +125,12 @@ pub(super) async fn handle_publisher_datagrams(
             continue;
         };
         let object = MediaObject::from_object_datagram(track, object_datagram)?;
-        record_datagram_ingest(&state, &namespace, &object.header.track, bytes.len() as u64).await;
-        ingest_and_broadcast_object(&state, &namespace, object, bytes.len()).await;
+        state.stats.lock().await.record_datagram_ingest(
+            &namespace,
+            &object.header.track,
+            bytes.len() as u64,
+        );
+        ingest_object(&state, &namespace, object, bytes.len()).await;
     }
     Ok(())
 }

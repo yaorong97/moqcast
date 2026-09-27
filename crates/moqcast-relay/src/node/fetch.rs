@@ -1,6 +1,6 @@
 //! Authorized replay lookup and MOQT FETCH response encoding.
 
-use super::{fanout::wall_clock_timestamp_us, RelayState};
+use super::{fanout::unix_timestamp_us, RelayState};
 use moqcast_core::{Namespace, TrackName};
 use moqcast_transport::moqt;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ pub(super) async fn handle_fetch_request(
                 .await;
             }
             let latest = state
-                .catalog
+                .replay_cache
                 .lock()
                 .await
                 .largest_location(subscription_namespace, subscription_track);
@@ -105,7 +105,7 @@ pub(super) async fn handle_fetch_request(
                 .await;
             }
             let latest = state
-                .catalog
+                .replay_cache
                 .lock()
                 .await
                 .largest_location(subscription_namespace, subscription_track);
@@ -141,15 +141,15 @@ pub(super) async fn handle_fetch_request(
         .await;
     }
     let (objects, largest) = {
-        let catalog = state.catalog.lock().await;
+        let replay_cache = state.replay_cache.lock().await;
         (
-            catalog.fetch_range(
+            replay_cache.fetch_range(
                 &namespace,
                 &track,
                 (start.group_id, start.object_id),
                 (requested_end.group_id, requested_end.object_id),
             ),
-            catalog.largest_location(&namespace, &track),
+            replay_cache.largest_location(&namespace, &track),
         )
     };
     let Some((largest_group_id, largest_object_id)) = largest else {
@@ -190,7 +190,7 @@ pub(super) async fn handle_fetch_request(
         .into_iter()
         .filter_map(|object| {
             let mut object = (*object).clone();
-            object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
+            object.header.timing.relay_fanout_timestamp_us = unix_timestamp_us();
             object.to_subgroup(0).ok()
         })
         .collect::<Vec<_>>();

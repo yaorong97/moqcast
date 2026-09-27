@@ -2,7 +2,7 @@
 
 use super::{
     connection::{read_control_message, read_request, MoqtControlStreams},
-    publisher_ingest::{handle_publisher_data_streams, handle_publisher_datagrams},
+    publisher_ingest::{run_datagram_ingest, run_stream_ingest},
     RelayState,
 };
 use moqcast_core::{Namespace, TrackName};
@@ -278,12 +278,9 @@ async fn handle_publisher_connection(
     let data_namespace = namespace.clone();
     let data_aliases = Arc::clone(&aliases);
     let data_task = tokio::spawn(async move {
-        handle_publisher_data_streams(data_connection, data_state, data_namespace, data_aliases)
-            .await
+        run_stream_ingest(data_connection, data_state, data_namespace, data_aliases).await
     });
-    let datagram_task = tokio::spawn(handle_publisher_datagrams(
-        connection, state, namespace, aliases,
-    ));
+    let datagram_task = tokio::spawn(run_datagram_ingest(connection, state, namespace, aliases));
     let _ = publish_request.await;
     control_task.abort();
     data_task.abort();

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use tracing::info;
 
 #[derive(Debug)]
-pub(super) struct SessionParams {
+pub(super) struct AuthenticatedSession {
     pub(super) token: VerifiedMediaToken,
 }
 
@@ -14,7 +14,7 @@ pub(super) struct VerifiedMediaToken {
     pub(super) namespace: Namespace,
 }
 
-impl SessionParams {
+impl AuthenticatedSession {
     pub(super) fn parse(path: &str, token_secret: Option<&str>) -> anyhow::Result<Self> {
         let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
         let params = query_params(query);
@@ -156,7 +156,7 @@ pub(super) async fn read_control_message(
     Ok(message)
 }
 
-pub(super) async fn read_all_stream(
+pub(super) async fn read_stream_to_end(
     stream: &mut wtransport::stream::RecvStream,
 ) -> anyhow::Result<Vec<u8>> {
     let mut output = Vec::new();
@@ -186,7 +186,7 @@ mod tests {
             publisher_id: moqcast_core::UserId("web_pub".to_string()),
         };
         let raw_token = dev_media_token(Uuid::new_v4(), SessionRole::Publisher, &namespace);
-        let token = SessionParams::parse(&format!("/moq?token={raw_token}"), None)
+        let token = AuthenticatedSession::parse(&format!("/moq?token={raw_token}"), None)
             .expect("parse token")
             .token;
 
@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn rejects_role_mismatch_between_url_and_token() {
-        let error = SessionParams::parse(
+        let error = AuthenticatedSession::parse(
             "/moq?role=subscriber&token=mcdev.role=publisher;tenant=demo;room=live_123;publisher=web_pub;session=00000000-0000-0000-0000-000000000000",
             None,
         )
@@ -222,11 +222,15 @@ mod tests {
         )
         .expect("sign token");
 
-        assert!(
-            SessionParams::parse(&format!("/moq?token={raw_token}"), Some("shared-secret")).is_ok()
-        );
-        assert!(
-            SessionParams::parse(&format!("/moq?token={raw_token}"), Some("wrong-secret")).is_err()
-        );
+        assert!(AuthenticatedSession::parse(
+            &format!("/moq?token={raw_token}"),
+            Some("shared-secret"),
+        )
+        .is_ok());
+        assert!(AuthenticatedSession::parse(
+            &format!("/moq?token={raw_token}"),
+            Some("wrong-secret"),
+        )
+        .is_err());
     }
 }

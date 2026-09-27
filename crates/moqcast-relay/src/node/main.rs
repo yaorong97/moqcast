@@ -3,7 +3,6 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, ServerConfig};
 
-mod catalog;
 mod config;
 mod connection;
 mod fanout;
@@ -11,13 +10,14 @@ mod fetch;
 mod media_queue;
 mod publisher;
 mod publisher_ingest;
+mod replay_cache;
 mod state;
 mod stats;
 mod subscriber;
 mod subscriber_registry;
 
 use config::{load_or_generate_identity, Args};
-use connection::{establish_moqt_session, SessionParams};
+use connection::{establish_moqt_session, AuthenticatedSession};
 use moqcast_observability::init_logging;
 use publisher::handle_publisher;
 use state::{RelayLimits, RelayState};
@@ -87,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             match incoming_session.await {
                 Ok(request) => {
-                    let session = match SessionParams::parse(
+                    let session = match AuthenticatedSession::parse(
                         request.path(),
                         media_token_secret.as_deref(),
                     ) {
@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
 async fn handle_connection(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
-    session: SessionParams,
+    session: AuthenticatedSession,
 ) -> anyhow::Result<()> {
     // draft-18 requires each peer to keep one unidirectional control stream
     // open for the whole MOQT session.  Complete this before accepting

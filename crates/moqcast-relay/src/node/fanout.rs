@@ -9,46 +9,36 @@ use std::{
 };
 use tracing::warn;
 
-pub(super) fn wall_clock_timestamp_us() -> u64 {
+pub(super) fn unix_timestamp_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
 }
 
-pub(super) async fn ingest_and_broadcast_object(
+pub(super) async fn ingest_object(
     state: &Arc<RelayState>,
     namespace: &Namespace,
     object: MediaObject,
     object_len: usize,
 ) {
-    let relay_ingest_timestamp_us = wall_clock_timestamp_us();
+    let relay_ingest_timestamp_us = unix_timestamp_us();
     let mut object = object;
     object.header.timing.relay_ingest_timestamp_us = relay_ingest_timestamp_us;
-    object.header.timing.relay_fanout_timestamp_us = wall_clock_timestamp_us();
+    object.header.timing.relay_fanout_timestamp_us = unix_timestamp_us();
     let object = Arc::new(object);
     {
         let mut stats = state.stats.lock().await;
         stats.record_ingest(namespace, &object.header.track, object_len as u64);
     }
     {
-        let mut catalog = state.catalog.lock().await;
-        catalog.ingest_object(namespace, Arc::clone(&object));
+        let mut replay_cache = state.replay_cache.lock().await;
+        replay_cache.ingest_object(namespace, Arc::clone(&object));
     }
-    broadcast_object(state, namespace, object).await;
+    enqueue_for_subscribers(state, namespace, object).await;
 }
 
-pub(super) async fn record_datagram_ingest(
-    state: &Arc<RelayState>,
-    namespace: &Namespace,
-    track: &TrackName,
-    bytes: u64,
-) {
-    let mut stats = state.stats.lock().await;
-    stats.record_datagram_ingest(namespace, track, bytes);
-}
-
-pub(super) async fn broadcast_object(
+pub(super) async fn enqueue_for_subscribers(
     state: &Arc<RelayState>,
     namespace: &Namespace,
     object: Arc<MediaObject>,
@@ -72,7 +62,7 @@ pub(super) async fn broadcast_object(
     if !disconnects.is_empty() {
         let mut removed = Vec::with_capacity(disconnects.len());
         for subscriber_id in &disconnects {
-            if state.remove_subscriber(*subscriber_id).await.is_some() {
+            if state.unregister_subscriber(*subscriber_id).await.is_some() {
                 removed.push(*subscriber_id);
             }
         }
@@ -104,7 +94,7 @@ pub(super) async fn broadcast_object(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{RelayState, SubscriberHandle};
+    use crate::state::{RelayState, SubscriberEntry};
     use moqcast_core::{Namespace, ObjectPriority, TrackName};
     use moqcast_transport::MediaObject;
     use std::{sync::Arc, time::Instant};
@@ -131,7 +121,7 @@ mod tests {
             let mut subscribers = state.subscribers.lock().await;
             subscribers.insert(
                 1,
-                SubscriberHandle {
+                SubscriberEntry {
                     queue: Arc::clone(&first_queue),
                     cursor: Arc::clone(&first_cursor),
                     namespace: first_namespace.clone(),
@@ -141,7 +131,7 @@ mod tests {
             );
             subscribers.insert(
                 2,
-                SubscriberHandle {
+                SubscriberEntry {
                     queue: Arc::clone(&other_queue),
                     cursor: Arc::clone(&other_cursor),
                     namespace: other_namespace,
@@ -151,7 +141,7 @@ mod tests {
             );
         }
 
-        broadcast_object(
+        enqueue_for_subscribers(
             &state,
             &first_namespace,
             Arc::new(MediaObject {
