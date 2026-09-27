@@ -270,3 +270,95 @@ impl SignalingSocket {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qoe_wire_event_has_required_signaling_identity() {
+        let report = NativeSubscriberQoeReport {
+            track: "camera/main/video".into(),
+            receive_kbps: 12.5,
+            decode_fps: 30.0,
+            paint_fps: 30.0,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(SubscriberQoeReportEvent {
+            event_type: "subscriber.qoe.report",
+            session_id: "session",
+            publisher_id: "publisher",
+            report: &report,
+        })
+        .expect("serialize QoE report");
+        assert_eq!(json["type"], "subscriber.qoe.report");
+        assert_eq!(json["session_id"], "session");
+        assert_eq!(json["publisher_id"], "publisher");
+        assert_eq!(json["track"], "camera/main/video");
+    }
+
+    #[test]
+    fn parses_track_catalog_events_for_native_shells() {
+        let event = parse_native_signaling_event(
+            r#"{"type":"track.published","track":{"namespace":{"tenant_id":"demo","room_id":"room","publisher_id":"camera"},"track":"camera/main/video","kind":"video","codec":"vp8","width":1280,"height":720,"fps":30,"bitrate_bps":1000000}}"#,
+        )
+        .expect("parse event");
+        let Some(NativeSignalingEvent::TrackPublished(track)) = event else {
+            panic!("expected published track event");
+        };
+        assert_eq!(track.namespace.publisher_id.0, "camera");
+        assert_eq!(track.track, "camera/main/video");
+    }
+
+    #[test]
+    fn parses_publisher_adaptation_request_control_event() {
+        let event = parse_publisher_control_event(
+            r#"{"type":"publisher.adaptation.request","publisher_id":"camera-01","track":"camera/main/video","target_state":"congested","source":"subscriber_qoe","reason":"subscriber_qoe_aggregate_congested","sample_count":3,"bad_sample_count":2,"severe_sample_count":0,"max_score":62,"avg_score":48}"#,
+        )
+        .expect("parse control event")
+        .expect("known control event");
+
+        assert_eq!(
+            event,
+            NativePublisherControlEvent::AdaptationRequest(NativeAdaptationRequest {
+                publisher_id: "camera-01".to_string(),
+                track: "camera/main/video".to_string(),
+                target_state: NativeCongestionState::Congested,
+                source: Some("subscriber_qoe".to_string()),
+                reason: "subscriber_qoe_aggregate_congested".to_string(),
+                sample_count: 3,
+                bad_sample_count: 2,
+                severe_sample_count: 0,
+                max_score: Some(62),
+                avg_score: Some(48),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_keyframe_request_control_event() {
+        let event = parse_publisher_control_event(
+            r#"{"type":"video.keyframe.request","publisher_id":"camera-01","track":"camera/main/video","reason":"decoder_error","requested_by":"viewer-01"}"#,
+        )
+        .expect("parse control event")
+        .expect("known control event");
+
+        assert_eq!(
+            event,
+            NativePublisherControlEvent::KeyframeRequest(NativeKeyframeRequest {
+                publisher_id: Some("camera-01".to_string()),
+                track: "camera/main/video".to_string(),
+                reason: Some("decoder_error".to_string()),
+                requested_by: Some("viewer-01".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_non_control_signaling_events() {
+        let event = parse_publisher_control_event(r#"{"type":"room.snapshot","tracks":[]}"#)
+            .expect("parse non-control event");
+
+        assert_eq!(event, None);
+    }
+}

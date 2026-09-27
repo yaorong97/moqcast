@@ -553,3 +553,121 @@ pub(crate) fn ensure_supported_media_protocol(session: &CreateSessionResponse) -
     let _ = session;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moqcast_core::{
+        ClientCapabilities, CreateSessionResponse, MediaCongestionPolicy, Namespace, RoomId,
+        SessionRole, UserId, CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT,
+    };
+
+    #[test]
+    fn subscriber_request_preserves_target_publisher() {
+        let request = SessionRequest {
+            role: SessionRole::Subscriber,
+            tenant_id: "demo".to_string(),
+            room_id: "room".to_string(),
+            user_id: "viewer".to_string(),
+            target_publisher_id: Some("camera-01".to_string()),
+            capabilities: ClientCapabilities {
+                transports: vec!["webtransport".to_string()],
+                moq_draft: "draft-18".to_string(),
+                object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+                media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
+                video_codecs: Vec::new(),
+                audio_codecs: Vec::new(),
+                tracks: Vec::new(),
+            },
+        }
+        .into_wire();
+        assert_eq!(
+            request.target_publisher_id,
+            Some(UserId("camera-01".to_string()))
+        );
+    }
+
+    #[test]
+    fn subscriber_session_config_builds_wire_request() {
+        let config = NativeSubscriberSessionConfig {
+            tenant_id: "demo".to_string(),
+            room_id: "room".to_string(),
+            user_id: "viewer".to_string(),
+            publisher_id: "camera-01".to_string(),
+            video_profiles: vec![NativeVideoProfile {
+                track: "camera/main/video".to_string(),
+                codec: "VP8".to_string(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate_bps: 1_000_000,
+            }],
+            audio_profiles: vec![NativeAudioProfile {
+                track: "microphone/main/audio".to_string(),
+                codec: "Opus".to_string(),
+                sample_rate: 48_000,
+                channels: 2,
+                bitrate_bps: None,
+            }],
+        };
+
+        let request = SessionRequest {
+            role: SessionRole::Subscriber,
+            tenant_id: config.tenant_id,
+            room_id: config.room_id,
+            user_id: config.user_id,
+            target_publisher_id: Some(config.publisher_id),
+            capabilities: native_client_capabilities(
+                &config.video_profiles,
+                &config.audio_profiles,
+            ),
+        }
+        .into_wire();
+
+        assert_eq!(
+            request.target_publisher_id,
+            Some(UserId("camera-01".into()))
+        );
+        assert_eq!(
+            request.capabilities.tracks,
+            vec![
+                moqcast_core::TrackName("camera/main/video".to_string()),
+                moqcast_core::TrackName("microphone/main/audio".to_string())
+            ]
+        );
+        assert_eq!(request.capabilities.video_codecs[0].codec, "vp8");
+        assert_eq!(request.capabilities.audio_codecs[0].codec, "opus");
+    }
+
+    #[test]
+    fn moqt_selection_is_accepted_before_connecting() {
+        let session = CreateSessionResponse {
+            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            session_id: "00000000-0000-0000-0000-000000000000"
+                .parse()
+                .expect("valid UUID"),
+            endpoint: "https://relay.example.test/moq".to_string(),
+            namespace: Namespace {
+                tenant_id: "demo".to_string(),
+                room_id: RoomId("room".to_string()),
+                publisher_id: UserId("publisher".to_string()),
+            },
+            token: "mcdev.role=publisher;tenant=demo;room=room;publisher=publisher;session=x"
+                .to_string(),
+            signaling_ticket: "ticket".to_string(),
+            media_certificate_hash: None,
+            congestion_policy: MediaCongestionPolicy::default(),
+            selected: moqcast_core::SelectedCapabilities {
+                transport: "webtransport".to_string(),
+                moq_draft: "draft-18".to_string(),
+                object_format: ENCODED_FRAME_OBJECT_FORMAT.to_string(),
+                media_protocol: moqcast_core::MediaProtocolVersion::Moqt,
+                video_codec: None,
+                audio_codec: None,
+                allowed_video_profiles: Vec::new(),
+            },
+        };
+
+        assert!(ensure_supported_media_protocol(&session).is_ok());
+    }
+}

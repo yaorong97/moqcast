@@ -609,3 +609,287 @@ pub fn video_profile_is_allowed(
 ) -> bool {
     session.selected.allows_video_profile(profile)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moqcast_core::{
+        MediaCongestionSignals, MediaCongestionState, Namespace, ObjectPriority, PayloadKind,
+        RoomId, TrackName, UserId,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn native_packet_loss_signal_uses_sampling_delta() {
+        assert_eq!(packet_loss_per_mille(None, 100, 20), None);
+        assert_eq!(packet_loss_per_mille(Some((100, 20)), 200, 30), Some(100));
+        assert_eq!(packet_loss_per_mille(Some((200, 30)), 200, 30), None);
+    }
+
+    #[test]
+    fn reconnect_policy_starts_with_web_interval_and_caps_growth() {
+        let policy = NativeReconnectPolicy::default();
+        assert_eq!(policy.delay_for_attempt(0), Duration::from_secs(1));
+        assert_eq!(policy.delay_for_attempt(1), Duration::from_secs(2));
+        assert_eq!(policy.delay_for_attempt(20), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn jitter_buffer_reorders_and_skips_a_bounded_missing_sequence() {
+        let mut buffer = NativeMediaJitterBuffer::new(2);
+        let object = |sequence| {
+            media_object(
+                "camera/main/video",
+                0,
+                sequence,
+                sequence,
+                1,
+                Some(1),
+                ObjectPriority::VideoDelta,
+                PayloadKind::EncodedVideoChunk,
+                vec![],
+            )
+        };
+        assert_eq!(buffer.push(object(10)).len(), 1);
+        assert!(buffer.push(object(12)).is_empty());
+        let ready = buffer.push(object(11));
+        assert_eq!(
+            ready
+                .iter()
+                .map(|object| object.header.sequence)
+                .collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+        assert!(buffer.push(object(14)).is_empty());
+        let ready = buffer.push(object(15));
+        assert_eq!(ready[0].header.sequence, 14);
+        assert_eq!(buffer.stats().dropped_gap_objects, 1);
+    }
+
+    #[test]
+    fn native_capabilities_are_built_from_media_profiles() {
+        let video = NativeVideoProfile {
+            track: "camera/main/video".to_string(),
+            codec: "VP8".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_bps: 1_000_000,
+        };
+        let audio = NativeAudioProfile {
+            track: "microphone/main/audio".to_string(),
+            codec: "Opus".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_bps: Some(48_000),
+        };
+
+        let capabilities = native_client_capabilities(&[video], &[audio]);
+
+        assert_eq!(capabilities.moq_draft, moqcast_core::MOQ_DRAFT_VERSION);
+        assert_eq!(
+            capabilities.object_formats,
+            vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()]
+        );
+        assert_eq!(capabilities.media_protocols, vec![CURRENT_MEDIA_PROTOCOL]);
+        assert_eq!(capabilities.video_codecs[0].codec, "vp8");
+        assert_eq!(capabilities.audio_codecs[0].codec, "opus");
+        assert_eq!(
+            capabilities.tracks,
+            vec![
+                TrackName("camera/main/video".to_string()),
+                TrackName("microphone/main/audio".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn track_catalog_entries_match_signaling_shape() {
+        let namespace = Namespace {
+            tenant_id: "demo".to_string(),
+            room_id: RoomId("room".to_string()),
+            publisher_id: UserId("publisher".to_string()),
+        };
+        let video = NativeVideoProfile {
+            track: "camera/main/video".to_string(),
+            codec: "h264".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+        };
+        let audio = NativeAudioProfile {
+            track: "microphone/main/audio".to_string(),
+            codec: "opus".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_bps: Some(64_000),
+        };
+
+        let tracks = track_catalog_entries(&namespace, &[video], &[audio]);
+
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].namespace, namespace);
+        assert_eq!(tracks[0].kind, "video");
+        assert_eq!(tracks[0].width, Some(1920));
+        assert_eq!(tracks[1].kind, "audio");
+        assert_eq!(tracks[1].bitrate_bps, Some(64_000));
+    }
+
+    #[test]
+    fn mca1_audio_payload_round_trips() {
+        let payload = encode_mca1_audio_payload(
+            &[1, 2, 3],
+            AudioPayloadConfig {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        )
+        .expect("valid MCA1 payload");
+
+        assert_eq!(
+            payload,
+            vec![b'M', b'C', b'A', b'1', 0xbb, 0x80, 2, 0, 1, 2, 3]
+        );
+        let decoded = decode_mca1_audio_payload(&payload).expect("decode MCA1");
+        assert_eq!(
+            decoded.config,
+            AudioPayloadConfig {
+                sample_rate: 48_000,
+                channels: 2
+            }
+        );
+        assert_eq!(decoded.packet, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn native_sender_controller_defaults_video_delta_to_stream_first() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+
+        let decision = controller.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+        );
+
+        assert!(!decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_can_enable_datagram_first_for_video_delta() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let decision = controller.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+        );
+
+        assert!(decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_falls_back_when_datagram_is_too_large() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let decision = controller.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            2000,
+            1200,
+        );
+
+        assert!(decision.prefer_datagram);
+        assert!(decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_prefers_datagram_for_audio_batches() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+
+        let decision = controller.decide(
+            ObjectPriority::Audio,
+            PayloadKind::EncodedAudioBatch,
+            200,
+            1200,
+        );
+
+        assert!(decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_keeps_keyframes_on_stream() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let decision = controller.decide(
+            ObjectPriority::VideoKeyframe,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+        );
+
+        assert!(!decision.prefer_datagram);
+        assert!(!decision.fallback_to_stream);
+    }
+
+    #[test]
+    fn native_sender_controller_exposes_the_shared_congestion_policy_decision() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+        let decision = controller.decide_with_congestion(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1200,
+            MediaCongestionSignals {
+                write_p95_ms: 140,
+                pending_objects: 0,
+                oldest_object_age_ms: 0,
+            },
+        );
+
+        assert_eq!(decision.congestion.state, MediaCongestionState::Congested);
+        assert_eq!(decision.congestion.video_delta_max_age_ms, Some(120));
+    }
+
+    #[test]
+    fn native_sender_controller_matches_web_datagram_priority_policy() {
+        let stream_first = NativeSenderController::new(NativeSenderControllerConfig::default());
+        let datagram_first = NativeSenderController::new(NativeSenderControllerConfig {
+            video_delta_transport_mode: VideoDeltaTransportMode::DatagramFirst,
+        });
+
+        let audio = stream_first.decide(
+            ObjectPriority::Audio,
+            PayloadKind::EncodedAudioBatch,
+            400,
+            1_200,
+        );
+        let keyframe = datagram_first.decide(
+            ObjectPriority::VideoKeyframe,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1_200,
+        );
+        let delta = datagram_first.decide(
+            ObjectPriority::VideoDelta,
+            PayloadKind::EncodedVideoChunk,
+            400,
+            1_200,
+        );
+
+        assert!(audio.prefer_datagram);
+        assert!(!keyframe.prefer_datagram);
+        assert!(delta.prefer_datagram);
+    }
+}

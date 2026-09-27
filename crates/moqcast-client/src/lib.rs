@@ -13,6 +13,3 @@ pub use media::*;
 pub use session::*;
 pub use signaling::*;
 pub use transport::{Publisher, Subscriber};
-
-#[cfg(test)]
-mod tests;
