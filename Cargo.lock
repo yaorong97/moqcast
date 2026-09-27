@@ -1238,6 +1238,7 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "moqcast-client",
  "moqcast-core",
  "moqcast-observability",
  "reqwest",

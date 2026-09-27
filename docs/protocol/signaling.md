@@ -1,6 +1,6 @@
 # 信令协议
 
-最后更新：2026-09-17。
+最后更新：2026-09-27。
 
 MoqCast 主链路不使用 SDP。信令使用 JSON，负责会话、鉴权、端点发现、能力协商、房间事件和 track catalog。
 
@@ -132,7 +132,7 @@ DELETE /v1/session/{session_id}
 MVP 行为：
 
 - 请求必须携带该 session 的媒体 token：`Authorization: Bearer <token>`。服务端校验 token 签名/过期时间（开发模式仅接受显式 `mcdev.*` token）并比对 session、role 和 namespace；session 已经被关闭时，同一有效 token 的重复 `DELETE` 仍返回 `200 OK`。
-- 服务端从内存 session registry 删除该 session；启用 `MOQCAST_REGISTRY_PATH` 时会把 room/track catalog 落盘为 JSON 快照。快照不会保存或恢复 session，因为重启后的 WebSocket 已失效。
+- 服务端从内存 session registry 删除该 session；启用 `MOQCAST_REGISTRY_PATH` 时只把 room revision 游标落盘。活跃 track、session 和 WebSocket 都不会跨重启恢复。
 - 如果被删除的是 Publisher session，服务端会清理该 publisher 的 track catalog。
 - 服务端向同房间广播对应的 `track.unpublished` 和 `session.closed`。
 - 如果 session 不存在，当前仍返回 `200 OK`，方便前端重复关闭时保持幂等。
@@ -159,6 +159,7 @@ MVP 行为：
   "schema_version": 1,
   "type": "track.published",
   "payload": {
+    "revision": 1,
     "track": {
       "namespace": {
         "tenant_id": "demo",
@@ -199,15 +200,18 @@ MVP 行为：
 所有 WebSocket 消息都使用 `{schema_version, type, payload}` envelope。完整 client/server
 事件结构以 `schemas/protocol/v1/client-signaling-message.schema.json` 和
 `server-signaling-message.schema.json` 为准；前端必须先通过生成 validator，再转换为领域事件。
+Web SDK 与 Rust native client 使用同一套 envelope 和 `moqcast-core` 事件模型，不再维护独立的
+flat JSON 方言。
 
 MVP 当前 WebSocket 行为：
 
 - 客户端连接 `/v1/ws?session_id=...&ticket=...` 后，服务端消费 session 响应中一次性的 `signaling_ticket`，并只从 server-side session record 取得 tenant、room、role 和 publisher 身份；缺失、失效、不匹配或已使用的 ticket 会收到 `401`。媒体 token 不会再出现在 WebSocket URL 中。验证成功后服务端立即发送当前房间的 `room.snapshot`，其中包含单调递增的 `revision`；客户端可将后续 `track.*` 视为目录增量，并在重连或接收滞后后以 snapshot 重新同步。
-- 服务端会按 `tenant_id + room_id` 隔离广播客户端发送的文本消息，形成房间级 MVP 事件总线。
-- Signaling 服务端维护每个房间的 track catalog；设置 `MOQCAST_REGISTRY_PATH=/data/moqcast/registry.json` 时，catalog 会在启动时恢复，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空 catalog 安全启动。
-- Publisher 发布时广播 `track.published`，主动停止时广播 `track.unpublished`，Subscriber 用它更新 track catalog。
+- 服务端按 `tenant_id + room_id` 隔离事件。经认证和授权后，服务端用 canonical 协议对象重新编码事件；不会把客户端原始文本直接转发给其他连接。
+- Signaling 服务端维护每个房间的活跃 track catalog。设置 `MOQCAST_REGISTRY_PATH=/data/moqcast/registry.json` 时，v2 文件只保存 revision 游标，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空状态启动；v1 文件中的旧 track 会被丢弃。
+- Publisher 发布时，服务端广播带 revision 的 `track.published`；主动停止或 session 清理时广播带 revision 的 `track.unpublished`。每次实际目录变更恰好递增一次，房间变空时 revision 也不会重置。
+- 客户端以 `room.snapshot.revision` 建立目录基线，并忽略 revision 小于或等于当前值的 `track.*`，避免订阅和首个 snapshot 之间的重复事件被应用两次。
 - 只有 Publisher session 可以变更 track catalog，且 event 中 namespace 必须和该 session 的 room/publisher 完全一致；Subscriber 的 keyframe request 和 QoE report 也只能指向其 session 绑定的 publisher。
-- Publisher WebSocket 断开时，Signaling 服务端会清理该 publisher 在内存 track catalog 中的所有 track，并向同房间广播对应 `track.unpublished` 和 `session.closed`。
+- 每个 track 还绑定发布它的 session。Publisher WebSocket 断开时只清理该 session 拥有的 track；旧连接的延迟清理不会删除同一 Publisher 新 session 的 track。
 - 前端主动停止时会调用 `DELETE /v1/session/{session_id}`；如果浏览器刷新、关闭 Tab 或网络中断，WebSocket 断线清理会兜底。
 - Subscriber 可发送 `video.keyframe.request`，服务端按 `publisher_id` 定向给目标 Publisher；缺少 `publisher_id` 时会尝试从 track catalog 反查。
 - Subscriber 每 2s 发送 `subscriber.qoe.report`，其中包含观看端 QoE 和从 Relay stats 轮询得到的队列压力摘要。
@@ -215,7 +219,7 @@ MVP 当前 WebSocket 行为：
 - `audio_playout_queue_ms` 是浏览器 AudioWorklet jitter buffer 的当前 PCM 队列时长；`audio_playout_latency_ms` 以 `MOQT.capture_timestamp_us` 为起点估算音频进入输出队列时的总延迟；`av_sync_skew_ms` 为视频绘制延迟减音频输出延迟，正值表示视频较音频晚。underflow / dropped 字段为距上次报告的增量 PCM frame 数；`av_sync_corrections` 是客户端在音频明显落后时限频裁剪少量旧 PCM 的计数。视频较慢时客户端不做强制 seek，而由 jitter buffer 与关键帧恢复保持时钟连续。
 - Signaling 服务端按 `room + publisher_id + track` 保留最近 8s QoE 样本；严重问题立即触发 adaptation request，普通拥塞需要达到当前活跃样本的一半。
 - Signaling 服务端对每个 `room + publisher_id + track` 的 `publisher.adaptation.request` 做 6s 节流，并定向给目标 Publisher。
-- 当前已经接入 session 鉴权 token、持久 room registry，以及基于 Relay stats 快照的 adaptation 控制链路；仍需继续验证公网部署和阈值。
+- 当前已经接入 session 鉴权 token、持久化 room revision，以及基于 Relay stats 快照的 adaptation 控制链路；仍需继续验证公网部署和阈值。
 
 `POST /v1/session` 目前接收的 tenant、room、user 等业务身份仍由调用方提供；生产环境需要在该入口前接入业务登录态、JWT/JWKS 或 API gateway，并据此生成请求字段，而不是直接信任浏览器提交值。
 

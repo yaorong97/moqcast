@@ -4,9 +4,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 pub(super) use moqcast_core::protocol::{
-    AdaptationRequest, ClientSignalingEvent as SignalingClientEvent, ClientSignalingMessage,
-    PublisherTelemetryReport, RoomSnapshot, ServerSignalingEvent, ServerSignalingMessage,
-    SessionClosed, SubscriberQoeReport, TrackCatalogEntry, TrackEvent, VideoKeyframeRequest,
+    AdaptationRequest, CatalogTrackEvent, ClientSignalingEvent as SignalingClientEvent,
+    ClientSignalingMessage, PublisherTelemetryReport, RoomSnapshot, ServerSignalingEvent,
+    ServerSignalingMessage, SessionClosed, SubscriberQoeReport, TrackCatalogEntry, TrackEvent,
+    VideoKeyframeRequest,
 };
 
 #[derive(Clone, Debug)]
@@ -54,15 +55,6 @@ pub(super) fn server_event_json(event: ServerSignalingEvent) -> String {
 
 pub(super) fn adaptation_json(adaptation: AdaptationRequest) -> String {
     server_event_json(ServerSignalingEvent::PublisherAdaptationRequest(adaptation))
-}
-
-pub(super) fn congestion_state(value: &str) -> moqcast_core::MediaCongestionState {
-    match value {
-        "severe" => moqcast_core::MediaCongestionState::Severe,
-        "congested" => moqcast_core::MediaCongestionState::Congested,
-        "guarded" => moqcast_core::MediaCongestionState::Guarded,
-        _ => moqcast_core::MediaCongestionState::Normal,
-    }
 }
 
 #[cfg(test)]

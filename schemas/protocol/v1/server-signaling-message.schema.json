@@ -57,6 +57,24 @@
       ],
       "type": "object"
     },
+    "CatalogTrackEvent": {
+      "properties": {
+        "revision": {
+          "description": "Room catalog revision after this mutation was committed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "track": {
+          "$ref": "#/$defs/TrackCatalogEntry"
+        }
+      },
+      "required": [
+        "revision",
+        "track"
+      ],
+      "type": "object"
+    },
     "MediaCongestionState": {
       "enum": [
         "normal",
@@ -183,17 +201,6 @@
       ],
       "type": "object"
     },
-    "TrackEvent": {
-      "properties": {
-        "track": {
-          "$ref": "#/$defs/TrackCatalogEntry"
-        }
-      },
-      "required": [
-        "track"
-      ],
-      "type": "object"
-    },
     "VideoKeyframeRequest": {
       "properties": {
         "publisher_id": {
@@ -243,7 +250,7 @@
     {
       "properties": {
         "payload": {
-          "$ref": "#/$defs/TrackEvent"
+          "$ref": "#/$defs/CatalogTrackEvent"
         },
         "type": {
           "const": "track.published",
@@ -259,7 +266,7 @@
     {
       "properties": {
         "payload": {
-          "$ref": "#/$defs/TrackEvent"
+          "$ref": "#/$defs/CatalogTrackEvent"
         },
         "type": {
           "const": "track.unpublished",

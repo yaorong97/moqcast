@@ -1,4 +1,4 @@
-use super::room_registry::{RoomKey, RoomRegistry, RoomState};
+use super::room_registry::{RoomKey, RoomRegistry};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -12,7 +12,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-const REGISTRY_SNAPSHOT_VERSION: u32 = 1;
+const REGISTRY_SNAPSHOT_VERSION: u32 = 2;
 const PERSIST_RETRY_ATTEMPTS: u32 = 3;
 const PERSIST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -25,7 +25,27 @@ struct RegistrySnapshot {
 #[derive(Debug, Deserialize, Serialize)]
 struct PersistedRoom {
     key: RoomKey,
-    state: RoomState,
+    revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyRegistrySnapshot {
+    version: u32,
+    rooms: Vec<LegacyPersistedRoom>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyPersistedRoom {
+    key: RoomKey,
+    state: LegacyRoomState,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyRoomState {
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    tracks: serde_json::Map<String, serde_json::Value>,
 }
 
 pub(super) struct RegistryStore {
@@ -48,7 +68,7 @@ impl RegistrySnapshot {
             .iter()
             .map(|(key, state)| PersistedRoom {
                 key: key.clone(),
-                state: state.clone(),
+                revision: state.revision,
             })
             .collect::<Vec<_>>();
         rooms.sort_by(|left, right| {
@@ -69,13 +89,32 @@ impl RegistrySnapshot {
                 REGISTRY_SNAPSHOT_VERSION
             );
         }
-        Ok(RoomRegistry {
-            rooms: self
-                .rooms
-                .into_iter()
-                .map(|room| (room.key, room.state))
-                .collect(),
-        })
+        let mut registry = RoomRegistry::default();
+        for room in self.rooms {
+            registry.restore_revision(room.key, room.revision);
+        }
+        Ok(registry)
+    }
+}
+
+impl LegacyRegistrySnapshot {
+    fn into_registry(self) -> anyhow::Result<RoomRegistry> {
+        if self.version != 1 {
+            anyhow::bail!(
+                "unsupported legacy registry snapshot version {}",
+                self.version
+            );
+        }
+        let mut registry = RoomRegistry::default();
+        for room in self.rooms {
+            let revision = if room.state.tracks.is_empty() {
+                room.state.revision
+            } else {
+                room.state.revision.saturating_add(1)
+            };
+            registry.restore_revision(room.key, revision);
+        }
+        Ok(registry)
     }
 }
 
@@ -92,18 +131,25 @@ impl RegistryStore {
                 return RoomRegistry::default();
             }
         };
-        match serde_json::from_str::<RegistrySnapshot>(&contents)
-            .map_err(anyhow::Error::from)
-            .and_then(RegistrySnapshot::into_registry)
-        {
+        let version = serde_json::from_str::<serde_json::Value>(&contents)
+            .ok()
+            .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64));
+        let restored = match version {
+            Some(1) => serde_json::from_str::<LegacyRegistrySnapshot>(&contents)
+                .map_err(anyhow::Error::from)
+                .and_then(LegacyRegistrySnapshot::into_registry),
+            Some(2) => serde_json::from_str::<RegistrySnapshot>(&contents)
+                .map_err(anyhow::Error::from)
+                .and_then(RegistrySnapshot::into_registry),
+            Some(version) => Err(anyhow::anyhow!(
+                "unsupported registry snapshot version {version}; expected {REGISTRY_SNAPSHOT_VERSION}"
+            )),
+            None => Err(anyhow::anyhow!("registry snapshot is missing a numeric version")),
+        };
+        match restored {
             Ok(registry) => {
                 let room_count = registry.rooms.len();
-                let track_count = registry
-                    .rooms
-                    .values()
-                    .map(|room| room.tracks.len())
-                    .sum::<usize>();
-                info!(path = %path.display(), room_count, track_count, "restored room registry snapshot");
+                info!(path = %path.display(), room_count, "restored room catalog revision snapshot");
                 registry
             }
             Err(error) => {
@@ -218,12 +264,17 @@ mod tests {
     }
 
     #[test]
-    fn registry_snapshot_round_trip_preserves_room_catalog() {
+    fn registry_snapshot_round_trip_preserves_revisions_without_live_tracks() {
         let mut registry = RoomRegistry::default();
-        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            Uuid::new_v4(),
+        );
         registry.publish_track(
             &room("other_room"),
             track("publisher-2", "screen/main/video"),
+            Uuid::new_v4(),
         );
 
         let encoded = serde_json::to_string(&RegistrySnapshot::from_registry(&registry))
@@ -233,8 +284,14 @@ mod tests {
             .into_registry()
             .expect("snapshot version is supported");
 
-        assert_eq!(restored.snapshot(&room("live_123")).unwrap().len(), 1);
-        assert_eq!(restored.snapshot(&room("other_room")).unwrap().len(), 1);
+        assert_eq!(
+            restored.snapshot_with_revision(&room("live_123")),
+            Some((1, Vec::new()))
+        );
+        assert_eq!(
+            restored.snapshot_with_revision(&room("other_room")),
+            Some((1, Vec::new()))
+        );
     }
 
     #[test]
@@ -253,6 +310,43 @@ mod tests {
     }
 
     #[test]
+    fn version_one_snapshot_drops_stale_tracks_and_advances_revision() {
+        let path = registry_store_path("version-one-migration");
+        let legacy = serde_json::json!({
+            "version": 1,
+            "rooms": [{
+                "key": { "tenant_id": "demo", "room_id": "live_123" },
+                "state": {
+                    "revision": 7,
+                    "tracks": {
+                        "demo/live_123/publisher-1/camera/main/video": {
+                            "namespace": {
+                                "tenant_id": "demo",
+                                "room_id": "live_123",
+                                "publisher_id": "publisher-1"
+                            },
+                            "track": "camera/main/video",
+                            "kind": "video",
+                            "codec": "vp8"
+                        }
+                    }
+                }
+            }]
+        });
+        fs::write(
+            &path,
+            serde_json::to_vec(&legacy).expect("serialize legacy fixture"),
+        )
+        .expect("write legacy fixture");
+
+        assert_eq!(
+            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            Some((8, Vec::new()))
+        );
+        fs::remove_file(path).expect("remove legacy fixture");
+    }
+
+    #[test]
     fn registry_store_atomically_replaces_previous_snapshot() {
         let path = registry_store_path("atomic-replace");
         let store = RegistryStore {
@@ -260,19 +354,33 @@ mod tests {
             write_lock: Mutex::new(()),
         };
         let mut first = RoomRegistry::default();
-        first.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        first.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            Uuid::new_v4(),
+        );
         store.persist(&first).expect("persist first registry");
 
         let mut second = RoomRegistry::default();
-        second.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        let second_session = Uuid::new_v4();
+        second.publish_track(
+            &room("live_123"),
+            track("publisher-2", "screen/main/video"),
+            second_session,
+        );
+        second.publish_track(
+            &room("live_123"),
+            track("publisher-2", "microphone/main/audio"),
+            second_session,
+        );
         store
             .persist(&second)
             .expect("persist replacement registry");
 
-        let tracks = RegistryStore::load(&path)
-            .snapshot(&room("live_123"))
-            .expect("room restored");
-        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+        assert_eq!(
+            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            Some((2, Vec::new()))
+        );
         assert!(!path.with_extension("json.tmp").exists());
         fs::remove_file(path).expect("remove snapshot fixture");
     }
@@ -285,9 +393,23 @@ mod tests {
             write_lock: Mutex::new(()),
         }));
         let mut first = RoomRegistry::default();
-        first.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        first.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            Uuid::new_v4(),
+        );
         let mut latest = RoomRegistry::default();
-        latest.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        let latest_session = Uuid::new_v4();
+        latest.publish_track(
+            &room("live_123"),
+            track("publisher-2", "screen/main/video"),
+            latest_session,
+        );
+        latest.publish_track(
+            &room("live_123"),
+            track("publisher-2", "microphone/main/audio"),
+            latest_session,
+        );
 
         persistence.enqueue(first);
         persistence
@@ -295,35 +417,43 @@ mod tests {
             .await
             .expect("flush latest registry snapshot");
 
-        let tracks = RegistryStore::load(&path)
-            .snapshot(&room("live_123"))
-            .expect("latest registry snapshot is persisted");
-        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+        assert_eq!(
+            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            Some((2, Vec::new()))
+        );
         fs::remove_file(path).expect("remove snapshot fixture");
     }
 
     #[test]
-    fn unpublishing_publisher_tracks_is_reflected_in_persisted_snapshot() {
+    fn publisher_cleanup_revision_is_reflected_in_persisted_snapshot() {
         let path = registry_store_path("publisher-cleanup");
         let store = RegistryStore {
             path: path.clone(),
             write_lock: Mutex::new(()),
         };
         let mut registry = RoomRegistry::default();
-        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
-        registry.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        let first_session = Uuid::new_v4();
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            first_session,
+        );
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-2", "screen/main/video"),
+            Uuid::new_v4(),
+        );
         store
             .persist(&registry)
             .expect("persist populated registry");
 
-        registry.remove_publisher_tracks(&room("live_123"), "publisher-1");
+        registry.remove_session_tracks(&room("live_123"), "publisher-1", first_session);
         store.persist(&registry).expect("persist publisher cleanup");
 
-        let tracks = RegistryStore::load(&path)
-            .snapshot(&room("live_123"))
-            .expect("room still exists");
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].namespace.publisher_id, "publisher-2");
+        assert_eq!(
+            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            Some((3, Vec::new()))
+        );
         fs::remove_file(path).expect("remove snapshot fixture");
     }
 }

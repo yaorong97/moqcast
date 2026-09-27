@@ -1,6 +1,7 @@
-use super::ws_events::TrackCatalogEntry;
+use super::ws_events::{CatalogTrackEvent, TrackCatalogEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub(super) struct RoomKey {
@@ -8,16 +9,21 @@ pub(super) struct RoomKey {
     pub(super) room_id: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct RoomRegistry {
     pub(super) rooms: HashMap<RoomKey, RoomState>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct RoomState {
-    #[serde(default)]
     pub(super) revision: u64,
-    pub(super) tracks: HashMap<String, TrackCatalogEntry>,
+    pub(super) tracks: HashMap<String, OwnedTrack>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OwnedTrack {
+    pub(super) entry: TrackCatalogEntry,
+    pub(super) owner_session_id: Uuid,
 }
 
 impl RoomRegistry {
@@ -31,58 +37,117 @@ impl RoomRegistry {
         room: &RoomKey,
     ) -> Option<(u64, Vec<TrackCatalogEntry>)> {
         let state = self.rooms.get(room)?;
-        let mut tracks = state.tracks.values().cloned().collect::<Vec<_>>();
+        let mut tracks = state
+            .tracks
+            .values()
+            .map(|track| track.entry.clone())
+            .collect::<Vec<_>>();
         tracks.sort_by(|left, right| left.track.cmp(&right.track));
         Some((state.revision, tracks))
     }
 
-    pub(super) fn publish_track(&mut self, room: &RoomKey, track: TrackCatalogEntry) {
+    pub(super) fn publish_track(
+        &mut self,
+        room: &RoomKey,
+        track: TrackCatalogEntry,
+        owner_session_id: Uuid,
+    ) -> Option<CatalogTrackEvent> {
         let state = self.rooms.entry(room.clone()).or_default();
-        state.revision = state.revision.wrapping_add(1);
-        state.tracks.insert(track_key(&track), track);
+        let key = track_key(&track);
+        if state.tracks.get(&key).is_some_and(|current| {
+            current.owner_session_id == owner_session_id && current.entry == track
+        }) {
+            return None;
+        }
+        state.revision = next_revision(state.revision);
+        state.tracks.insert(
+            key,
+            OwnedTrack {
+                entry: track.clone(),
+                owner_session_id,
+            },
+        );
+        Some(CatalogTrackEvent {
+            revision: state.revision,
+            track,
+        })
     }
 
-    pub(super) fn unpublish_track(&mut self, room: &RoomKey, track: &TrackCatalogEntry) {
-        if let Some(state) = self.rooms.get_mut(room) {
-            state.tracks.remove(&track_key(track));
-            state.revision = state.revision.wrapping_add(1);
-            if state.tracks.is_empty() {
-                self.rooms.remove(room);
-            }
+    pub(super) fn unpublish_track(
+        &mut self,
+        room: &RoomKey,
+        track: &TrackCatalogEntry,
+        owner_session_id: Uuid,
+    ) -> Option<CatalogTrackEvent> {
+        let state = self.rooms.get_mut(room)?;
+        let key = track_key(track);
+        let owned = state.tracks.get(&key)?;
+        if owned.owner_session_id != owner_session_id {
+            return None;
         }
+        let removed = state.tracks.remove(&key)?;
+        state.revision = next_revision(state.revision);
+        Some(CatalogTrackEvent {
+            revision: state.revision,
+            track: removed.entry,
+        })
     }
 
     pub(super) fn publisher_for_track(&self, room: &RoomKey, track: &str) -> Option<String> {
-        self.rooms
-            .get(room)?
-            .tracks
-            .values()
-            .find_map(|entry| (entry.track == track).then(|| entry.namespace.publisher_id.clone()))
+        self.rooms.get(room)?.tracks.values().find_map(|owned| {
+            (owned.entry.track == track).then(|| owned.entry.namespace.publisher_id.clone())
+        })
     }
 
-    pub(super) fn remove_publisher_tracks(
+    pub(super) fn remove_session_tracks(
         &mut self,
         room: &RoomKey,
         publisher_id: &str,
-    ) -> Vec<TrackCatalogEntry> {
+        owner_session_id: Uuid,
+    ) -> Vec<CatalogTrackEvent> {
         let Some(state) = self.rooms.get_mut(room) else {
             return Vec::new();
         };
-        let keys = state
+        let mut keys = state
             .tracks
             .iter()
-            .filter(|(_, track)| track.namespace.publisher_id == publisher_id)
+            .filter(|(_, track)| {
+                track.entry.namespace.publisher_id == publisher_id
+                    && track.owner_session_id == owner_session_id
+            })
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
-        let removed = keys
-            .into_iter()
-            .filter_map(|key| state.tracks.remove(&key))
-            .collect::<Vec<_>>();
-        if state.tracks.is_empty() {
-            self.rooms.remove(room);
-        }
-        removed
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|key| {
+                let removed = state.tracks.remove(&key)?;
+                state.revision = next_revision(state.revision);
+                Some(CatalogTrackEvent {
+                    revision: state.revision,
+                    track: removed.entry,
+                })
+            })
+            .collect()
     }
+
+    pub(super) fn restore_revision(&mut self, room: RoomKey, revision: u64) {
+        self.rooms.entry(room).or_default().revision = revision;
+    }
+
+    pub(super) fn active_room_count(&self) -> usize {
+        self.rooms
+            .values()
+            .filter(|room| !room.tracks.is_empty())
+            .count()
+    }
+
+    pub(super) fn track_count(&self) -> usize {
+        self.rooms.values().map(|room| room.tracks.len()).sum()
+    }
+}
+
+fn next_revision(revision: u64) -> u64 {
+    revision.saturating_add(1)
 }
 
 fn track_key(track: &TrackCatalogEntry) -> String {
@@ -103,7 +168,11 @@ mod tests {
     #[test]
     fn room_registry_snapshots_are_isolated() {
         let mut registry = RoomRegistry::default();
-        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            Uuid::new_v4(),
+        );
 
         assert_eq!(registry.snapshot(&room("live_123")).unwrap().len(), 1);
         assert!(registry.snapshot(&room("other_room")).is_none());
@@ -112,15 +181,62 @@ mod tests {
     #[test]
     fn removing_publisher_tracks_keeps_other_publishers() {
         let mut registry = RoomRegistry::default();
-        registry.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
-        registry.publish_track(&room("live_123"), track("publisher-1", "screen/main/video"));
-        registry.publish_track(&room("live_123"), track("publisher-2", "camera/main/video"));
+        let first_session = Uuid::new_v4();
+        let second_session = Uuid::new_v4();
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            first_session,
+        );
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-1", "screen/main/video"),
+            first_session,
+        );
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-2", "camera/main/video"),
+            second_session,
+        );
 
-        let removed = registry.remove_publisher_tracks(&room("live_123"), "publisher-1");
+        let removed =
+            registry.remove_session_tracks(&room("live_123"), "publisher-1", first_session);
         let remaining = registry.snapshot(&room("live_123")).unwrap();
 
         assert_eq!(removed.len(), 2);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].namespace.publisher_id, "publisher-2");
+    }
+
+    #[test]
+    fn stale_session_cannot_remove_replacement_track() {
+        let mut registry = RoomRegistry::default();
+        let stale_session = Uuid::new_v4();
+        let current_session = Uuid::new_v4();
+        let entry = track("publisher-1", "camera/main/video");
+        registry.publish_track(&room("live_123"), entry.clone(), stale_session);
+        registry.publish_track(&room("live_123"), entry, current_session);
+
+        assert!(registry
+            .remove_session_tracks(&room("live_123"), "publisher-1", stale_session)
+            .is_empty());
+        assert_eq!(registry.snapshot(&room("live_123")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn revisions_advance_for_cleanup_and_survive_empty_catalogs() {
+        let mut registry = RoomRegistry::default();
+        let session = Uuid::new_v4();
+        registry.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            session,
+        );
+        let removed = registry.remove_session_tracks(&room("live_123"), "publisher-1", session);
+        assert_eq!(removed[0].revision, 2);
+        assert_eq!(
+            registry.snapshot_with_revision(&room("live_123")),
+            Some((2, Vec::new()))
+        );
     }
 }

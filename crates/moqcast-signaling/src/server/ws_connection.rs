@@ -1,7 +1,7 @@
 use super::{
     event_dispatch::handle_client_event,
-    room_registry::{RoomKey, RoomRegistry},
-    session_lifecycle::finalize_socket,
+    room_registry::RoomKey,
+    session_cleanup::finalize_socket,
     state::AppState,
     ws_events::{
         parse_client_event, server_event_json, ConnectionInfo, RoomSnapshot, ServerSignalingEvent,
@@ -17,10 +17,7 @@ use axum::{
     response::IntoResponse,
 };
 use moqcast_core::SessionRole;
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -73,7 +70,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
         return;
     }
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
-    let snapshot = room_snapshot_for(&state.rooms, &connection.room);
+    let snapshot = room_snapshot_for(&state, &connection.room);
     if socket
         .send(Message::Text(snapshot.to_string()))
         .await
@@ -108,7 +105,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                         let Some(event) = parse_client_event(&text) else {
                             continue;
                         };
-                        handle_client_event(&state, &connection, text, &event);
+                        handle_client_event(&state, &connection, &event);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(payload))) => {
@@ -141,7 +138,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "signaling websocket receiver lagged");
-                        let snapshot = room_snapshot_for(&state.rooms, &connection.room);
+                        let snapshot = room_snapshot_for(&state, &connection.room);
                         if socket.send(Message::Text(snapshot)).await.is_err() {
                             break;
                         }
@@ -157,11 +154,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
     finalize_socket(&state, &connection);
 }
 
-fn room_snapshot_for(rooms: &Mutex<RoomRegistry>, room: &RoomKey) -> String {
-    let (revision, tracks) = rooms
-        .lock()
-        .ok()
-        .and_then(|registry| registry.snapshot_with_revision(room))
+fn room_snapshot_for(state: &AppState, room: &RoomKey) -> String {
+    let (revision, tracks) = state
+        .catalog
+        .snapshot_with_revision(room)
         .unwrap_or_default();
     server_event_json(ServerSignalingEvent::RoomSnapshot(RoomSnapshot {
         revision,

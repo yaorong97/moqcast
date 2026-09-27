@@ -37,16 +37,17 @@ impl VideoProfilePolicy {
 }
 
 impl SessionService {
-    pub(super) fn create_session(&self, request: CreateSessionRequest) -> CreateSessionResponse {
+    pub(super) fn create_session(
+        &self,
+        request: CreateSessionRequest,
+    ) -> Result<CreateSessionResponse, MediaTokenError> {
         let session_id = Uuid::new_v4();
         let namespace = Namespace {
             tenant_id: request.tenant_id,
             room_id: request.room_id,
             publisher_id: request.target_publisher_id.unwrap_or(request.user_id),
         };
-        let token = self
-            .create_token(session_id, request.role, &namespace)
-            .unwrap_or_else(|_| dev_media_token(session_id, request.role, &namespace));
+        let token = self.create_token(session_id, request.role, &namespace)?;
 
         let allowed_video_profiles = request
             .capabilities
@@ -56,7 +57,7 @@ impl SessionService {
             .cloned()
             .collect::<Vec<_>>();
 
-        CreateSessionResponse {
+        Ok(CreateSessionResponse {
             schema_version: PROTOCOL_SCHEMA_VERSION,
             session_id,
             endpoint: self.media_endpoint.clone(),
@@ -80,7 +81,7 @@ impl SessionService {
                     .map(|codec| codec.codec.clone()),
                 allowed_video_profiles,
             },
-        }
+        })
     }
 
     fn create_token(
@@ -218,38 +219,40 @@ mod tests {
                 ..VideoProfilePolicy::default()
             },
         };
-        let response = service.create_session(CreateSessionRequest {
-            schema_version: PROTOCOL_SCHEMA_VERSION,
-            role: SessionRole::Publisher,
-            tenant_id: "demo".to_string(),
-            room_id: RoomId("live_123".to_string()),
-            user_id: UserId("web_pub".to_string()),
-            target_publisher_id: None,
-            capabilities: moqcast_core::ClientCapabilities {
-                transports: vec!["webtransport".to_string()],
-                moq_draft: MOQ_DRAFT_VERSION.to_string(),
-                object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
-                media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
-                video_codecs: vec![
-                    VideoCodecCapability {
-                        codec: "vp8".to_string(),
-                        width: 1280,
-                        height: 720,
-                        fps: 30,
-                        bitrate_bps: 1_000_000,
-                    },
-                    VideoCodecCapability {
-                        codec: "vp8".to_string(),
-                        width: 1280,
-                        height: 720,
-                        fps: 24,
-                        bitrate_bps: 700_000,
-                    },
-                ],
-                audio_codecs: Vec::new(),
-                tracks: Vec::new(),
-            },
-        });
+        let response = service
+            .create_session(CreateSessionRequest {
+                schema_version: PROTOCOL_SCHEMA_VERSION,
+                role: SessionRole::Publisher,
+                tenant_id: "demo".to_string(),
+                room_id: RoomId("live_123".to_string()),
+                user_id: UserId("web_pub".to_string()),
+                target_publisher_id: None,
+                capabilities: moqcast_core::ClientCapabilities {
+                    transports: vec!["webtransport".to_string()],
+                    moq_draft: MOQ_DRAFT_VERSION.to_string(),
+                    object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+                    media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
+                    video_codecs: vec![
+                        VideoCodecCapability {
+                            codec: "vp8".to_string(),
+                            width: 1280,
+                            height: 720,
+                            fps: 30,
+                            bitrate_bps: 1_000_000,
+                        },
+                        VideoCodecCapability {
+                            codec: "vp8".to_string(),
+                            width: 1280,
+                            height: 720,
+                            fps: 24,
+                            bitrate_bps: 700_000,
+                        },
+                    ],
+                    audio_codecs: Vec::new(),
+                    tracks: Vec::new(),
+                },
+            })
+            .expect("create session response");
 
         assert_eq!(response.selected.allowed_video_profiles.len(), 1);
         assert_eq!(response.selected.video_codec.as_deref(), Some("vp8"));

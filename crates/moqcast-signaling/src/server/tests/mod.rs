@@ -1,5 +1,6 @@
 use super::{
     build_router,
+    catalog_service::CatalogService,
     event_hub::RoomEventHub,
     qoe_controller::{QoeController, QoePressure},
     relay_stats_client::{
@@ -252,6 +253,7 @@ pub(crate) fn valid_session_request() -> CreateSessionRequest {
 }
 
 fn integration_state() -> AppState {
+    let events = Arc::new(RoomEventHub::new(16));
     AppState {
         session_service: Arc::new(SessionService {
             media_endpoint: "https://relay.example.test/moq".to_string(),
@@ -261,9 +263,12 @@ fn integration_state() -> AppState {
             max_video_profile: VideoProfilePolicy::default(),
         }),
         sessions: Arc::new(Mutex::new(SessionRegistry::default())),
-        events: Arc::new(RoomEventHub::new(16)),
-        rooms: Arc::new(Mutex::new(RoomRegistry::default())),
-        registry_persistence: None,
+        events: Arc::clone(&events),
+        catalog: Arc::new(CatalogService::new(
+            RoomRegistry::default(),
+            Arc::clone(&events),
+            None,
+        )),
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: None,
         admin: None,

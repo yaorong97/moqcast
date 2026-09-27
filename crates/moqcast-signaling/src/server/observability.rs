@@ -8,7 +8,7 @@ pub(super) async fn healthz() -> &'static str {
 pub(super) async fn readyz(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
     if *state.shutdown.borrow()
         || state.sessions.lock().is_err()
-        || state.rooms.lock().is_err()
+        || !state.catalog.is_available()
         || state.qoe_controller.lock().is_err()
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -23,18 +23,9 @@ pub(super) async fn metrics(State(state): State<AppState>) -> String {
         .map(|sessions| sessions.sessions.len())
         .unwrap_or_default();
     let (rooms, tracks) = state
-        .rooms
-        .lock()
-        .map(|rooms| {
-            (
-                rooms.rooms.len(),
-                rooms
-                    .rooms
-                    .values()
-                    .map(|room| room.tracks.len())
-                    .sum::<usize>(),
-            )
-        })
+        .catalog
+        .registry_snapshot()
+        .map(|registry| (registry.active_room_count(), registry.track_count()))
         .unwrap_or_default();
     let qoe_track_windows = state
         .qoe_controller
@@ -61,6 +52,7 @@ mod tests {
     use super::*;
     use crate::tests::{room, session_record, track};
     use crate::{
+        catalog_service::CatalogService,
         event_hub::RoomEventHub,
         qoe_controller::QoeController,
         room_registry::RoomRegistry,
@@ -82,7 +74,11 @@ mod tests {
             session_record(session_id, SessionRole::Publisher, "publisher-1"),
         );
         let mut rooms = RoomRegistry::default();
-        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        rooms.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            session_id,
+        );
         let state = AppState {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
@@ -92,9 +88,8 @@ mod tests {
                 max_video_profile: VideoProfilePolicy::default(),
             }),
             sessions: Arc::new(Mutex::new(sessions)),
-            events,
-            rooms: Arc::new(Mutex::new(rooms)),
-            registry_persistence: None,
+            events: Arc::clone(&events),
+            catalog: Arc::new(CatalogService::new(rooms, events, None)),
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
             session_creation_auth: None,
             admin: None,
@@ -123,9 +118,8 @@ mod tests {
                 max_video_profile: VideoProfilePolicy::default(),
             }),
             sessions: Arc::new(Mutex::new(SessionRegistry::default())),
-            events,
-            rooms: Arc::new(Mutex::new(RoomRegistry::default())),
-            registry_persistence: None,
+            events: Arc::clone(&events),
+            catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
             session_creation_auth: None,
             admin: None,

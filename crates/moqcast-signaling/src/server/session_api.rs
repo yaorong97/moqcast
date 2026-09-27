@@ -3,7 +3,7 @@ use super::{
         apply_trusted_identity, bearer_token, claims_match_session_record,
         trusted_identity_for_session_creation, verified_session_claims,
     },
-    session_lifecycle::finalize_session_record,
+    session_cleanup::finalize_session_record,
     state::AppState,
 };
 use axum::{
@@ -42,14 +42,24 @@ pub(super) async fn create_session(
         apply_trusted_identity(&mut request, identity);
     }
     validate_session_request(&request)?;
-    let response = state.session_service.create_session(request.clone());
+    let response = state
+        .session_service
+        .create_session(request.clone())
+        .map_err(|error| {
+            tracing::error!(%error, "could not sign session media token");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     let expires_at = Instant::now()
         .checked_add(Duration::from_secs(state.session_service.token_ttl_seconds))
         .unwrap_or_else(Instant::now);
-    let _ = state
+    state
         .sessions
         .lock()
-        .map(|mut sessions| sessions.insert(&request, &response, expires_at));
+        .map_err(|_| {
+            tracing::error!("session registry lock poisoned during session creation");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?
+        .insert(&request, &response, expires_at);
     Ok((
         [
             (CACHE_CONTROL.as_str(), "no-store"),

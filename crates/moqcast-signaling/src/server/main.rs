@@ -11,22 +11,25 @@ use tokio::net::TcpListener;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::info;
 
+mod adaptation;
 mod admin_api;
 mod auth;
+mod catalog_service;
 mod config;
 mod event_dispatch;
 mod event_hub;
-mod lifecycle;
 mod media_certificate;
 mod observability;
+mod process_lifecycle;
 mod qoe_controller;
+mod qoe_signal;
 mod registry_persistence;
 mod relay_pressure;
 mod relay_pressure_policy;
 mod relay_stats_client;
 mod room_registry;
 mod session_api;
-mod session_lifecycle;
+mod session_cleanup;
 mod session_registry;
 mod session_service;
 mod state;
@@ -36,12 +39,13 @@ mod ws_events;
 
 use admin_api::{admin_overview, AdminConfig};
 use auth::SessionCreationAuth;
+use catalog_service::CatalogService;
 use config::Args;
 use event_hub::RoomEventHub;
-use lifecycle::{run_state_janitor, shutdown_signal};
 use media_certificate::load_media_certificate_hash;
 use moqcast_observability::init_logging;
 use observability::{healthz, metrics, readyz};
+use process_lifecycle::{run_state_janitor, shutdown_signal};
 use qoe_controller::QoeController;
 use registry_persistence::{RegistryPersistence, RegistryStore};
 use relay_pressure::run_relay_pressure_controller;
@@ -94,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     let (shutdown, _) = tokio::sync::watch::channel(false);
+    let events = Arc::new(RoomEventHub::new(256));
     let state = AppState {
         session_service: Arc::new(SessionService {
             media_endpoint: args.media_endpoint,
@@ -108,9 +113,8 @@ async fn main() -> anyhow::Result<()> {
             },
         }),
         sessions: Arc::new(Mutex::new(SessionRegistry::default())),
-        events: Arc::new(RoomEventHub::new(256)),
-        rooms: Arc::new(Mutex::new(rooms)),
-        registry_persistence,
+        events: Arc::clone(&events),
+        catalog: Arc::new(CatalogService::new(rooms, events, registry_persistence)),
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: args
             .session_creation_secret
@@ -151,14 +155,7 @@ async fn main() -> anyhow::Result<()> {
     if let Err(error) = janitor_task.await {
         tracing::warn!(%error, "state janitor task failed during shutdown");
     }
-    if let Some(persistence) = state.registry_persistence.as_ref() {
-        let snapshot = state
-            .rooms
-            .lock()
-            .map_err(|_| anyhow::anyhow!("room registry lock poisoned during shutdown"))?
-            .clone();
-        persistence.shutdown_and_flush(snapshot).await?;
-    }
+    state.catalog.shutdown_and_flush().await?;
     server_result?;
     info!("MoqCast signaling server stopped");
     Ok(())

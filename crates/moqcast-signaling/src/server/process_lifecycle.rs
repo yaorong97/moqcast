@@ -1,5 +1,7 @@
+//! Process shutdown handling and periodic in-memory state cleanup.
+
 use super::{
-    qoe_controller::QOE_SAMPLE_TTL, session_lifecycle::finalize_removed_session, state::AppState,
+    qoe_controller::QOE_SAMPLE_TTL, session_cleanup::finalize_removed_session, state::AppState,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -71,8 +73,8 @@ mod tests {
     use super::*;
     use crate::session_service::{SessionService, VideoProfilePolicy};
     use crate::{
-        event_hub::RoomEventHub, qoe_controller::QoeController, room_registry::RoomRegistry,
-        session_registry::SessionRegistry, state::AppState,
+        catalog_service::CatalogService, event_hub::RoomEventHub, qoe_controller::QoeController,
+        room_registry::RoomRegistry, session_registry::SessionRegistry, state::AppState,
     };
     use std::{
         sync::{Arc, Mutex},
@@ -81,6 +83,7 @@ mod tests {
 
     #[tokio::test]
     async fn state_janitor_stops_on_shutdown() {
+        let events = Arc::new(RoomEventHub::new(1));
         let state = AppState {
             session_service: Arc::new(SessionService {
                 media_endpoint: "https://relay.example.test/moq".to_string(),
@@ -90,9 +93,8 @@ mod tests {
                 max_video_profile: VideoProfilePolicy::default(),
             }),
             sessions: Arc::new(Mutex::new(SessionRegistry::default())),
-            events: Arc::new(RoomEventHub::new(1)),
-            rooms: Arc::new(Mutex::new(RoomRegistry::default())),
-            registry_persistence: None,
+            events: Arc::clone(&events),
+            catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
             session_creation_auth: None,
             admin: None,

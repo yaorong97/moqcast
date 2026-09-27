@@ -85,10 +85,9 @@ pub(super) async fn admin_overview(
     let relay = reading.as_deref().map(|reading| &reading.snapshot);
     let pressure = reading.as_deref().map(|reading| &reading.pressure);
     let rooms = state
-        .rooms
-        .lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .clone();
+        .catalog
+        .registry_snapshot()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(build_admin_overview(&rooms, relay, pressure)))
 }
 
@@ -101,11 +100,12 @@ pub(super) fn build_admin_overview(
     let mut room_entries = rooms
         .rooms
         .iter()
+        .filter(|(_, state)| !state.tracks.is_empty())
         .map(|(room, state)| {
             let mut streams = state
                 .tracks
                 .values()
-                .map(|track| admin_stream_overview(track, &relay_index, pressure))
+                .map(|track| admin_stream_overview(&track.entry, &relay_index, pressure))
                 .collect::<Vec<_>>();
             streams.sort_by(|left, right| {
                 (&left.publisher_id, &left.track).cmp(&(&right.publisher_id, &right.track))
@@ -292,7 +292,11 @@ mod tests {
     #[test]
     fn admin_overview_joins_catalog_with_relay_viewers() {
         let mut rooms = RoomRegistry::default();
-        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        rooms.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            uuid::Uuid::new_v4(),
+        );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             publisher_connections: 0,
@@ -370,8 +374,16 @@ mod tests {
     #[test]
     fn admin_overview_counts_transport_states() {
         let mut rooms = RoomRegistry::default();
-        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
-        rooms.publish_track(&room("live_123"), track("publisher-2", "screen/main/video"));
+        rooms.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            uuid::Uuid::new_v4(),
+        );
+        rooms.publish_track(
+            &room("live_123"),
+            track("publisher-2", "screen/main/video"),
+            uuid::Uuid::new_v4(),
+        );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             publisher_connections: 0,
@@ -446,7 +458,11 @@ mod tests {
     #[test]
     fn admin_overview_uses_live_subscriber_queue_pressure() {
         let mut rooms = RoomRegistry::default();
-        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        rooms.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            uuid::Uuid::new_v4(),
+        );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             track_stats: vec![relay_track()],
@@ -469,7 +485,11 @@ mod tests {
     #[test]
     fn admin_overview_does_not_treat_baseline_counters_as_current_pressure() {
         let mut rooms = RoomRegistry::default();
-        rooms.publish_track(&room("live_123"), track("publisher-1", "camera/main/video"));
+        rooms.publish_track(
+            &room("live_123"),
+            track("publisher-1", "camera/main/video"),
+            uuid::Uuid::new_v4(),
+        );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
             track_stats: vec![RelayTrackStatsSnapshot {

@@ -1,8 +1,8 @@
 use super::{
+    adaptation::publish_adaptation,
     relay_pressure_policy::{relay_track_pressure, room_for_relay_namespace},
     relay_stats_client::RelayStatsReading,
     state::AppState,
-    ws_events::{adaptation_json, congestion_state, AdaptationRequest, SignalingEnvelope},
 };
 use tracing::warn;
 
@@ -43,9 +43,9 @@ pub(super) async fn run_relay_pressure_controller(state: AppState) {
 
 fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
     let relay = &reading.snapshot;
-    let room_registry = match state.rooms.lock() {
-        Ok(registry) => registry.clone(),
-        Err(_) => {
+    let room_registry = match state.catalog.registry_snapshot() {
+        Some(registry) => registry,
+        None => {
             warn!("room registry lock poisoned; skipping relay pressure update");
             return;
         }
@@ -60,8 +60,9 @@ fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
                 .rooms
                 .get(&room)
                 .and_then(|state| {
-                    state.tracks.values().find(|entry| {
-                        entry.namespace.publisher_id == publisher_id && entry.track == track.track
+                    state.tracks.values().find(|owned| {
+                        owned.entry.namespace.publisher_id == publisher_id
+                            && owned.entry.track == track.track
                     })
                 })
                 .is_none()
@@ -89,21 +90,6 @@ fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
         }
     }
     for suggestion in suggestions {
-        let _ = state.events.send(SignalingEnvelope {
-            room: suggestion.room.clone(),
-            target_publisher_id: Some(suggestion.publisher_id.clone()),
-            text: adaptation_json(AdaptationRequest {
-                publisher_id: suggestion.publisher_id,
-                track: suggestion.track,
-                target_state: congestion_state(suggestion.target_state),
-                source: suggestion.source.to_string(),
-                reason: suggestion.reason.to_string(),
-                sample_count: suggestion.sample_count as u64,
-                bad_sample_count: suggestion.bad_sample_count as u64,
-                severe_sample_count: suggestion.severe_sample_count as u64,
-                max_score: suggestion.max_score,
-                avg_score: suggestion.avg_score,
-            }),
-        });
+        publish_adaptation(&state.events, suggestion);
     }
 }

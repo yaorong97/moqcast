@@ -37,6 +37,7 @@ export type ClientSessionState = {
 };
 
 export type ClientTrackCatalogState = {
+  revision?: number;
   lastReceivedVideoTrack?: string;
   videoTracks: TrackCatalogEntry[];
   audioTracks: TrackCatalogEntry[];
@@ -137,6 +138,9 @@ export class SessionSignalingController {
     this.publishedTracksAnnounced = false;
     this.audioTrackReady = false;
     this.audioTrackAnnounced = false;
+    // Revision comparison is scoped to one signaling connection. The first
+    // snapshot on a new connection establishes the local baseline.
+    state.catalog.revision = undefined;
     if (role === "subscriber" && targetPublisherId === undefined) {
       // A token binds a subscriber to one publisher. Discard an old room
       // catalog so the first session can discover the current publisher.
@@ -408,6 +412,8 @@ export class SessionSignalingController {
   private handleSignalingEvent(event: SignalingEvent<CongestionState>) {
     const state = this.options.state();
     if (event.type === "room.snapshot") {
+      if (state.catalog.revision !== undefined && event.revision < state.catalog.revision) return;
+      state.catalog.revision = event.revision;
       state.catalog.audioTracks = event.tracks.filter((track) => track.kind === "audio");
       this.options.onAudioTracksChanged();
       state.catalog.videoTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
@@ -416,6 +422,16 @@ export class SessionSignalingController {
       this.resolveSubscriberTrackCatalog = undefined;
       this.options.render();
       return;
+    }
+    if (
+      (event.type === "track.published" || event.type === "track.unpublished") &&
+      state.catalog.revision !== undefined &&
+      event.revision <= state.catalog.revision
+    ) {
+      return;
+    }
+    if (event.type === "track.published" || event.type === "track.unpublished") {
+      state.catalog.revision = event.revision;
     }
     if ((event.type === "track.published" || event.type === "track.unpublished") && event.track.kind === "audio") {
       state.catalog.audioTracks = state.catalog.audioTracks.filter((track) => !this.sameTrack(track, event.track));

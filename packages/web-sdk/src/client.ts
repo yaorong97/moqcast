@@ -141,10 +141,12 @@ export type SignalingEvent<CongestionState extends string = string> =
     }
   | {
       type: "track.published";
+      revision: number;
       track: TrackCatalogEntry;
     }
   | {
       type: "track.unpublished";
+      revision: number;
       track: TrackCatalogEntry;
     }
   | {

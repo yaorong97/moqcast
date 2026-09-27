@@ -13,12 +13,11 @@ use wtransport::{ClientConfig, Endpoint};
 use crate::transport::{establish_moqt_session, NativeConnection};
 use crate::{
     native_client_capabilities, parse_native_signaling_event, parse_publisher_control_event,
-    track_catalog_entries, video_profile_is_allowed, KeyframeRequestEvent, NativeAudioProfile,
-    NativePendingMedia, NativePublishOutcome, NativePublisherControlEvent,
-    NativePublisherTelemetryReport, NativeSenderController, NativeSenderControllerConfig,
-    NativeSignalingEvent, NativeSubscriberQoeReport, NativeTransportFeedback, NativeVideoProfile,
-    Publisher, PublisherTelemetryReportEvent, SignalingSocket, Subscriber,
-    SubscriberQoeReportEvent, TrackCatalogEntry,
+    track_catalog_entries, video_profile_is_allowed, NativeAudioProfile, NativePendingMedia,
+    NativePublishOutcome, NativePublisherControlEvent, NativePublisherTelemetryReport,
+    NativeSenderController, NativeSenderControllerConfig, NativeSignalingEvent,
+    NativeSubscriberQoeReport, NativeTransportFeedback, NativeVideoProfile, Publisher,
+    SignalingSocket, Subscriber, TrackCatalogEntry,
 };
 pub struct SessionRequest {
     pub role: SessionRole,
@@ -458,12 +457,7 @@ impl NativePublisherSession {
         let session_id = self.session.session_id.to_string();
         let publisher_id = self.publisher_id().to_string();
         self.signaling
-            .send_json(&PublisherTelemetryReportEvent {
-                event_type: "publisher.telemetry.report",
-                session_id: &session_id,
-                publisher_id: &publisher_id,
-                report,
-            })
+            .send_publisher_telemetry(report, &session_id, &publisher_id)
             .await
     }
 
@@ -510,12 +504,7 @@ impl NativeSubscriberSession {
         let session_id = self.session.session_id.to_string();
         let publisher_id = self.publisher_id().to_string();
         self.signaling
-            .send_json(&SubscriberQoeReportEvent {
-                event_type: "subscriber.qoe.report",
-                session_id: &session_id,
-                publisher_id: &publisher_id,
-                report,
-            })
+            .send_qoe_report(report, &session_id, &publisher_id)
             .await
     }
 
@@ -523,13 +512,7 @@ impl NativeSubscriberSession {
         let publisher_id = self.publisher_id().to_string();
         let requested_by = self.session.session_id.to_string();
         self.signaling
-            .send_json(&KeyframeRequestEvent {
-                event_type: "video.keyframe.request",
-                publisher_id: &publisher_id,
-                track,
-                reason,
-                requested_by: &requested_by,
-            })
+            .request_keyframe(&publisher_id, track, reason, &requested_by)
             .await
     }
 

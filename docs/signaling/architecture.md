@@ -1,6 +1,6 @@
 # Signaling 架构
 
-最后更新：2026-09-26。
+最后更新：2026-09-27。
 
 本文描述 `crates/moqcast-signaling` 中 `moqcast-signaling-server` 的当前实现。它是
 MoqCast 的**控制面**：创建和关闭媒体会话、签发媒体 token、维护房间 track 目录，并在
@@ -25,12 +25,15 @@ flowchart LR
         SessionSvc[session_service<br/>能力协商、namespace、媒体 token]
         Sessions[(SessionRegistry<br/>内存会话与连接归属)]
         WS[ws_connection<br/>认证、快照、收发循环]
-        Dispatch[event_dispatch<br/>事件授权、目录更新、路由]
+        Dispatch[event_dispatch<br/>事件授权、语义校验、路由]
+        Catalog[CatalogService<br/>目录事务边界]
         Hub[RoomEventHub<br/>按房间 broadcast]
         Rooms[(RoomRegistry<br/>房间 Track Catalog)]
         QoE[QoeController<br/>QoE/Relay 压力聚合]
-        Lifecycle[lifecycle + session_lifecycle<br/>超时清理、关闭与发布撤销]
-        Persist[registry_persistence<br/>可选 JSON 快照]
+        Signals[qoe_signal<br/>压力分类]
+        Adaptation[adaptation<br/>自适应事件构造与定向发布]
+        Lifecycle[process_lifecycle + session_cleanup<br/>进程回收、会话关闭与发布撤销]
+        Persist[registry_persistence<br/>可选 revision 游标快照]
         RelayStats[RelayStatsService<br/>轮询与缓存]
         Pressure[relay_pressure + policy<br/>压力分类与自适应请求]
 
@@ -39,16 +42,19 @@ flowchart LR
         Router --> WS
         WS --> Sessions
         WS --> Dispatch
-        Dispatch --> Rooms
-        Dispatch --> Hub
+        Dispatch --> Catalog
         Dispatch --> QoE
         WS --> Hub
-        Rooms --> Persist
+        Catalog --> Rooms
+        Catalog --> Hub
+        Catalog --> Persist
         Lifecycle --> Sessions
-        Lifecycle --> Rooms
+        Lifecycle --> Catalog
         Lifecycle --> QoE
-        RelayStats --> Pressure --> QoE
-        Pressure --> Hub
+        Dispatch --> Signals --> QoE
+        RelayStats --> Pressure --> Signals
+        Pressure --> QoE
+        QoE --> Adaptation --> Hub
     end
 
     SessionSvc -->|session response：endpoint、namespace、token| Pub
@@ -58,13 +64,13 @@ flowchart LR
     RelayStats <-->|每 2 秒 GET /stats<br/>可选 x-moqcast-stats-token| Relay
     Pub -->|WebTransport + MOQT 媒体对象| Relay[moqcast-relay：数据面]
     Relay -->|WebTransport + MOQT 媒体对象| Sub
-    Persist -->|可选恢复/写入| Disk[(registry JSON)]
+    Persist -->|可选恢复/写入 revision| Disk[(registry JSON v2)]
 ```
 
 ## 请求、状态与后台任务
 
 服务入口在 `main.rs`。启动时解析环境变量/CLI 参数，读取 Relay 证书哈希，恢复可选的
-房间目录快照，并组装共享 `AppState`。`build_router()` 暴露以下接口：
+房间 revision 游标，并组装共享 `AppState`。`build_router()` 暴露以下接口：
 
 | 路径 | 职责 |
 |---|---|
@@ -76,23 +82,44 @@ flowchart LR
 
 进程还会并发运行三个可停止任务：状态清理器（每 30 秒）、Relay stats 轮询器（启用管理
 API 或压力控制时，每 2 秒）和 Relay 压力控制器（显式配置时）。关闭信号会终止这些任务，
-关闭 WebSocket，并在启用持久化时把最后的 room registry 快照同步写盘。
+关闭 WebSocket，并在启用持久化时把最后的 room revision 游标同步写盘。
 
 ### 事件处理边界
 
 `event_dispatch.rs` 是客户端 WebSocket 消息的策略中心。它会先以 `ConnectionInfo`
 （来自服务端 session，而非客户端 payload）限定 tenant、room、role 和 publisher：
 
-- 只有 Publisher 可以发布或撤销 track；匹配 namespace 后更新 `RoomRegistry`，再向全房间广播。
-- 只有 Subscriber 可以提出关键帧请求；请求仅会定向发送给它在 session 中绑定的 Publisher。
+- 只有 Publisher 可以发布或撤销 track；匹配 namespace 后交给 `CatalogService` 提交。
+- 只有 Subscriber 可以提出关键帧请求；服务端使用认证后的连接身份重建事件，再定向发送给 session 绑定的 Publisher，不转发客户端原始 JSON。
 - Subscriber QoE 报告和 Publisher telemetry 都会校验 track 与 Publisher 归属，随后记录结构化日志；QoE 报告还可能触发定向的 `publisher.adaptation.request`。
 - Relay stats 派生的拥塞压力不信任客户端输入，通过同一 QoE 控制器生成定向自适应请求。
 
-所有会话、连接、目录和 QoE 窗口均为单进程内存状态。`RoomRegistry` 为每个房间维护单调
-递增的 catalog revision；`room.snapshot` 携带该 revision，后续 `track.*` 事件构成增量更新。
-`RoomRegistry` 是唯一可选持久化
-对象；它只保存房间 track catalog，不保存已失效的 session 或 WebSocket 连接。因此当前
-实现没有多实例共享状态、跨进程广播或故障转移能力。
+`CatalogService` 是目录的唯一提交边界。它在同一把 registry 锁内完成 track 变更、revision
+分配、canonical `track.*` 事件广播和持久化入队，因此并发提交的事件顺序与 snapshot
+revision 一致。每条 track 都记录发布它的 `owner_session_id`；旧 WebSocket/session 的延迟
+清理不能删除同一 Publisher 新 session 重新发布的 track。房间清空后仍保留 revision，避免
+下一次发布把序号重置为 1。
+
+`room.snapshot` 和服务端 `track.published`/`track.unpublished` 都携带 revision。客户端以首个
+snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订阅 broadcast 后再取 snapshot
+产生的重复事件不会重复应用；broadcast receiver 滞后时服务端会立即补发最新 snapshot，
+客户端也会忽略队列中 revision 较旧的增量。
+
+所有会话、连接、活跃目录和 QoE 窗口均为单进程内存状态。可选的 v2 registry 文件只保存
+每个房间的 revision 游标，不保存活跃 track，因为进程重启后原 session 和 WebSocket 已经
+失效。Publisher 重连后必须重新发布 track。加载 v1 文件时会丢弃旧 track，并把含 track 的
+房间 revision 前移一次，显式表示目录已转为空。当前实现没有多实例共享状态、跨进程广播或
+故障转移能力。
+
+### 状态所有权
+
+| 状态 | 权威组件 | 生命周期/持久化 |
+|---|---|---|
+| Session、一次性 ticket、连接归属 | `SessionRegistry` | 进程内；超时、删除或连接结束时清理。 |
+| Track、owner session、room revision | `CatalogService` + `RoomRegistry` | 活跃 track 仅在内存；可选文件只保存 revision。 |
+| 房间事件订阅 | `RoomEventHub` | 进程内；最后一个 receiver 离开后回收 channel。 |
+| QoE/Relay 压力窗口与节流 | `QoeController` | 进程内；按 TTL 和 session 生命周期清理。 |
+| Relay stats 读模型 | `RelayStatsService` | 进程内缓存；轮询新快照覆盖。 |
 
 ## 文件职责
 
@@ -105,29 +132,32 @@ API 或压力控制时，每 2 秒）和 Relay 压力控制器（显式配置时
 | [`Dockerfile`](../../crates/moqcast-signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中以 `0.0.0.0:8080` 启动。 |
 | [`src/server/main.rs`](../../crates/moqcast-signaling/src/server/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
 | [`src/server/config.rs`](../../crates/moqcast-signaling/src/server/config.rs) | 用 Clap 定义 CLI 与环境变量：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化及 CORS origin。 |
-| [`src/server/state.rs`](../../crates/moqcast-signaling/src/server/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、room catalog、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
+| [`src/server/state.rs`](../../crates/moqcast-signaling/src/server/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
 | [`src/server/media_certificate.rs`](../../crates/moqcast-signaling/src/server/media_certificate.rs) | 统一加载配置的或 PEM 派生的 Relay 证书 SHA-256 哈希；启动时计算一次后注入 session service。 |
-| [`src/server/session_api.rs`](../../crates/moqcast-signaling/src/server/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session。 |
-| [`src/server/session_service.rs`](../../crates/moqcast-signaling/src/server/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置。 |
+| [`src/server/session_api.rs`](../../crates/moqcast-signaling/src/server/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |
+| [`src/server/session_service.rs`](../../crates/moqcast-signaling/src/server/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
 | [`src/server/session_registry.rs`](../../crates/moqcast-signaling/src/server/session_registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
 | [`src/server/auth.rs`](../../crates/moqcast-signaling/src/server/auth.rs) | 认证工具：解析 Bearer token，验证媒体 token 与 server-side session claims；启用时校验可信网关密钥并覆盖 session 请求中的身份。 |
 | [`src/server/ws_events.rs`](../../crates/moqcast-signaling/src/server/ws_events.rs) | 复用 `moqcast-core` 的信令 wire 类型，并集中 JSON 编解码、WebSocket query、服务端连接上下文和带可选 Publisher 定向的内部事件信封。 |
 | [`src/server/ws_connection.rs`](../../crates/moqcast-signaling/src/server/ws_connection.rs) | WebSocket transport：用一次性 ticket 认证并认领 session、首发带 revision 的目录快照、socket 收发、ping/shutdown/接收滞后处理；认证后的业务事件交给 `event_dispatch`。 |
-| [`src/server/event_dispatch.rs`](../../crates/moqcast-signaling/src/server/event_dispatch.rs) | 信令事件应用层：授权和归属校验、目录更新、QoE 决策，并统一执行日志、持久化和房间/Publisher 定向广播副作用。 |
+| [`src/server/event_dispatch.rs`](../../crates/moqcast-signaling/src/server/event_dispatch.rs) | 信令事件应用层：授权和归属校验，调用 catalog/QoE 用例，并为关键帧请求生成经服务端身份归一化的定向事件。 |
 | [`src/server/event_hub.rs`](../../crates/moqcast-signaling/src/server/event_hub.rs) | 以 room 为 key 的 Tokio broadcast channel 池；按需订阅、发送并在最后一个接收者离开后回收 channel。 |
-| [`src/server/room_registry.rs`](../../crates/moqcast-signaling/src/server/room_registry.rs) | 纯内存房间/track catalog：快照、发布/撤销和按 Publisher 清理；不依赖 `AppState` 或文件系统。 |
-| [`src/server/registry_persistence.rs`](../../crates/moqcast-signaling/src/server/registry_persistence.rs) | `RoomRegistry` 的可选 JSON 存储适配器：版本化快照、原子替换、异步合并写入、重试及停机 flush。 |
-| [`src/server/qoe_controller.rs`](../../crates/moqcast-signaling/src/server/qoe_controller.rs) | 按 `(room, publisher, track)` 聚合统一 pressure signal；共享样本 TTL、连续坏样本/严重样本判断和最小自适应间隔，并保留 QoE 与 Relay 各自的触发规则。 |
+| [`src/server/catalog_service.rs`](../../crates/moqcast-signaling/src/server/catalog_service.rs) | Track catalog 应用服务和提交边界：串行化 mutation/revision，广播 canonical 增量，触发 revision 持久化，并提供只读 snapshot。 |
+| [`src/server/room_registry.rs`](../../crates/moqcast-signaling/src/server/room_registry.rs) | 纯内存 catalog 数据结构：保存 track 的 owner session、维护不会因空房间而重置的 revision，并提供快照和 owner 安全的清理操作。 |
+| [`src/server/registry_persistence.rs`](../../crates/moqcast-signaling/src/server/registry_persistence.rs) | room revision 的可选 JSON 存储适配器：v2 快照、v1 安全迁移、原子替换、异步合并写入、重试及停机 flush；不恢复活跃 track。 |
+| [`src/server/qoe_signal.rs`](../../crates/moqcast-signaling/src/server/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
+| [`src/server/qoe_controller.rs`](../../crates/moqcast-signaling/src/server/qoe_controller.rs) | 按 `(room, publisher, track)` 聚合 pressure signal；负责样本 TTL、连续坏样本/严重样本判断、最小自适应间隔和 typed suggestion。 |
+| [`src/server/adaptation.rs`](../../crates/moqcast-signaling/src/server/adaptation.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
 | [`src/server/relay_stats_client.rs`](../../crates/moqcast-signaling/src/server/relay_stats_client.rs) | Relay `/stats` 的 HTTP 轮询、时效缓存和 watch 更新流；将累计 counters 转为窗口差值，不包含拥塞阈值策略。 |
 | [`src/server/relay_pressure_policy.rs`](../../crates/moqcast-signaling/src/server/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/server/relay_pressure.rs`](../../crates/moqcast-signaling/src/server/relay_pressure.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
-| [`src/server/lifecycle.rs`](../../crates/moqcast-signaling/src/server/lifecycle.rs) | 响应 Ctrl-C/SIGTERM，并定期回收过期 session 与 QoE 样本。 |
-| [`src/server/session_lifecycle.rs`](../../crates/moqcast-signaling/src/server/session_lifecycle.rs) | 统一 session/WebSocket 结束后的业务清理：删除当前连接、撤销 Publisher track、持久化目录并广播 `track.unpublished`/`session.closed`。 |
+| [`src/server/process_lifecycle.rs`](../../crates/moqcast-signaling/src/server/process_lifecycle.rs) | 进程级生命周期：响应 Ctrl-C/SIGTERM，并定期回收过期 session 与 QoE 样本。 |
+| [`src/server/session_cleanup.rs`](../../crates/moqcast-signaling/src/server/session_cleanup.rs) | Session 级清理：统一处理显式删除、超时和 WebSocket 结束，删除连接归属，通过 catalog service 撤销该 owner session 的 track，并广播 `session.closed`。 |
 | [`src/server/admin_api.rs`](../../crates/moqcast-signaling/src/server/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
 | [`src/server/observability.rs`](../../crates/moqcast-signaling/src/server/observability.rs) | `/healthz`、`/readyz` 与 Prometheus 文本 `/metrics`；就绪检查会验证关闭状态和关键互斥锁。 |
 | [`src/server/telemetry.rs`](../../crates/moqcast-signaling/src/server/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |
 | [`src/server/tests/mod.rs`](../../crates/moqcast-signaling/src/server/tests/mod.rs) | 集成测试公共夹具：构造 AppState、测试 Router、token、session、track、QoE 及 Relay stats 样本。 |
-| [`src/server/tests/routes.rs`](../../crates/moqcast-signaling/src/server/tests/routes.rs) | 端到端 route 测试，覆盖创建/删除 session、WebSocket 鉴权、track 发布和断开后的目录清理。 |
+| [`src/server/tests/routes.rs`](../../crates/moqcast-signaling/src/server/tests/routes.rs) | 端到端 route 测试，覆盖创建/删除 session、WebSocket 鉴权、带 revision 的 track 发布、断开清理，以及原生客户端与服务端的统一协议契约。 |
 | [`src/server/tests/qoe_and_relay_pressure.rs`](../../crates/moqcast-signaling/src/server/tests/qoe_and_relay_pressure.rs) | 回归测试 Relay 压力的连续坏窗口门槛，以及健康窗口如何重置压力计数。 |
 
 ## 与 Relay 的契约
@@ -143,6 +173,6 @@ MOQT 的 `PUBLISH`/`SUBSCRIBE`/`FETCH` 以及慢消费者队列都属于 Relay �
 
 - `MOQCAST_SESSION_CREATION_SECRET` 启用后，只有受信任网关可创建 session；浏览器不应持有此 secret。未启用时是本地开发兼容模式，应置于可信 HTTPS 边界后。
 - `MOQCAST_ADMIN_SECRET` 与媒体/session token 分离；管理 API 应只对管理网络或网关开放。
-- `MOQCAST_REGISTRY_PATH` 仅改善重启后的目录可见性，不能恢复客户端连接或正在使用的 session。
+- `MOQCAST_REGISTRY_PATH` 保存 room revision 游标，避免同一部署重启后目录序号回退；它不恢复活跃 track、客户端连接或 session。Publisher 必须在重连后重新发布 track。
 - 仅在配置 `MOQCAST_RELAY_PRESSURE_URL` 时启用基于 Relay 队列压力的控制回路；仅启用管理 API 时也会轮询 stats，但不会发送自适应请求。
 - 当前实现刻意保持单实例。未来多副本时，session、room revision、QoE 节流和房间事件必须迁移至共享状态/跨实例 pub-sub，并为每个 room 或 Relay 压力回路指定唯一决策者；不能仅通过增加 Signaling 副本扩容。

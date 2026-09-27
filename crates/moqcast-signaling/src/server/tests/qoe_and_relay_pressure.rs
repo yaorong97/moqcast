@@ -21,8 +21,8 @@ fn relay_pressure_requires_two_consecutive_bad_windows() {
         assert_eq!(
             suggestion.target_state,
             match pressure {
-                QoePressure::Severe => "severe",
-                QoePressure::Congested => "congested",
+                QoePressure::Severe => moqcast_core::MediaCongestionState::Severe,
+                QoePressure::Congested => moqcast_core::MediaCongestionState::Congested,
                 QoePressure::Normal => unreachable!(),
             }
         );

@@ -102,11 +102,11 @@ Relay pressure、关键帧请求以及 stream/datagram 混合发送。动态分�
 | [packages/web-sdk/src/quic-media-rate-controller.ts](../packages/web-sdk/src/quic-media-rate-controller.ts) | WebTransport/Relay ingress 统计适配和同一速率控制语义 |
 | [apps/web-demo/src/qoe-telemetry.ts](../apps/web-demo/src/qoe-telemetry.ts) | Subscriber QoE、Publisher telemetry 和远端 adaptation |
 | [crates/moqcast-client/src/lib.rs](../crates/moqcast-client/src/lib.rs) | native SDK sender controller，统一 stream-first / datagram-first 发送决策和 datagram 过大回退语义 |
-| [subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs) | per-subscriber live queue、delta 淘汰和 slow subscriber 断开 |
-| [stats.rs](../crates/moqcast-relay/src/bin/node/stats.rs) | 内部累计状态到聚合/track/subscriber stats DTO 的集中投影 |
-| [qoe_controller.rs](../crates/moqcast-signaling/src/bin/server/qoe_controller.rs) | room/publisher/track QoE 窗口、评分、确认和节流 |
-| [relay_stats_client.rs](../crates/moqcast-signaling/src/bin/server/relay_stats_client.rs) | Relay 轮询、共享缓存、过期判定和累计计数差值窗口 |
-| [relay_pressure.rs](../crates/moqcast-signaling/src/bin/server/relay_pressure.rs) | Relay 快照到 QoE pressure/adaptation request |
+| [media_queue.rs](../crates/moqcast-relay/src/node/media_queue.rs) | per-subscriber live queue、delta 淘汰和 slow subscriber 断开 |
+| [stats.rs](../crates/moqcast-relay/src/node/stats.rs) | 内部累计状态到聚合/track/subscriber stats DTO 的集中投影 |
+| [qoe_controller.rs](../crates/moqcast-signaling/src/server/qoe_controller.rs) | room/publisher/track QoE 窗口、确认和节流 |
+| [relay_stats_client.rs](../crates/moqcast-signaling/src/server/relay_stats_client.rs) | Relay 轮询、共享缓存、过期判定和累计计数差值窗口 |
+| [relay_pressure.rs](../crates/moqcast-signaling/src/server/relay_pressure.rs) | Relay 快照到 QoE pressure/adaptation request |
 | [catalog.rs](../crates/moqcast-relay/src/node/catalog.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
 | [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | MOQT PUBLISH/SUBSCRIBE、subgroup 与 opaque application payload 映射 |
 
@@ -212,7 +212,7 @@ UI 已展示：
 
 ### 5. Relay Per-Subscriber 队列隔离
 
-位置：[subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs)
+位置：[media_queue.rs](../crates/moqcast-relay/src/node/media_queue.rs)
 
 已实现：
 
@@ -235,7 +235,7 @@ UI 已展示：
 
 ### 6. 慢观看者自动断开
 
-位置：[subscriber_queue.rs](../crates/moqcast-relay/src/bin/node/subscriber_queue.rs)
+位置：[media_queue.rs](../crates/moqcast-relay/src/node/media_queue.rs)
 
 已实现：
 
@@ -254,7 +254,7 @@ UI 已展示：
 
 位置：
 
-- [stats.rs](../crates/moqcast-relay/src/bin/node/stats.rs)
+- [stats.rs](../crates/moqcast-relay/src/node/stats.rs)
 - [ui-renderer.ts](../apps/web-demo/src/ui-renderer.ts)
 
 已增加字段：
@@ -274,7 +274,7 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 位置：
 
-- [stats.rs](../crates/moqcast-relay/src/bin/node/stats.rs)
+- [stats.rs](../crates/moqcast-relay/src/node/stats.rs)
 - [ui-renderer.ts](../apps/web-demo/src/ui-renderer.ts)
 
 已实现：
@@ -289,8 +289,8 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 位置：
 
-- [ws_connection.rs](../crates/moqcast-signaling/src/bin/server/ws_connection.rs)
-- [event_dispatch.rs](../crates/moqcast-signaling/src/bin/server/event_dispatch.rs)
+- [ws_connection.rs](../crates/moqcast-signaling/src/server/ws_connection.rs)
+- [event_dispatch.rs](../crates/moqcast-signaling/src/server/event_dispatch.rs)
 - [session-signaling-controller.ts](../apps/web-demo/src/session-signaling-controller.ts)
 - [media-codecs.ts](../apps/web-demo/src/media-codecs.ts)
 
@@ -311,9 +311,9 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 
 - [qoe-telemetry.ts](../apps/web-demo/src/qoe-telemetry.ts)
 - [session-signaling-controller.ts](../apps/web-demo/src/session-signaling-controller.ts)
-- [qoe_controller.rs](../crates/moqcast-signaling/src/bin/server/qoe_controller.rs)
-- [relay_stats_client.rs](../crates/moqcast-signaling/src/bin/server/relay_stats_client.rs)
-- [relay_pressure.rs](../crates/moqcast-signaling/src/bin/server/relay_pressure.rs)
+- [qoe_controller.rs](../crates/moqcast-signaling/src/server/qoe_controller.rs)
+- [relay_stats_client.rs](../crates/moqcast-signaling/src/server/relay_stats_client.rs)
+- [relay_pressure.rs](../crates/moqcast-signaling/src/server/relay_pressure.rs)
 
 已实现：
 

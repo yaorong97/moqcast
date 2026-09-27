@@ -31,6 +31,13 @@ pub struct TrackEvent {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub struct CatalogTrackEvent {
+    /// Room catalog revision after this mutation was committed.
+    pub revision: u64,
+    pub track: TrackCatalogEntry,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct RoomSnapshot {
     /// Monotonically increasing room catalog version. Clients retain this
     /// value to distinguish a full resynchronization from incremental events.

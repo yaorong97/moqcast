@@ -24,6 +24,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+moqcast-client = { path = "../moqcast-client" }
 tokio-tungstenite.workspace = true
 tower = { version = "0.5", features = ["util"] }
 
