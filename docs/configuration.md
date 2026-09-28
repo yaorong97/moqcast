@@ -20,7 +20,7 @@
 | `MOQCAST_RELAY_STATS_URL` | `http://127.0.0.1:4444/stats` | Admin 启用时的 Relay stats 来源 | 否 |
 | `MOQCAST_RELAY_STATS_TOKEN` | 未设置 | Relay `/stats` 的访问 token；设置 Relay token 时必须相同 | 是 |
 | `MOQCAST_RELAY_PRESSURE_URL` | 未设置 | 启用压力控制，并覆盖共享 stats URL | 否 |
-| `MOQCAST_REGISTRY_PATH` | 未设置 | room/track catalog JSON snapshot 路径 | 否 |
+| `MOQCAST_REGISTRY_PATH` | 未设置 | room revision 游标 JSON snapshot 路径；不保存活跃 track | 否 |
 | `MOQCAST_WEB_ORIGIN` | `https://127.0.0.1:5173` | Web Demo CORS origin | 否 |
 | `MOQCAST_ADMIN_ORIGIN` | `http://127.0.0.1:5174` | Admin Console CORS origin | 否 |
 | `MOQCAST_MAX_VIDEO_WIDTH` | 未设置 | Publisher capability 最大宽度 | 否 |

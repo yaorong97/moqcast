@@ -3,7 +3,7 @@ use super::{
         apply_trusted_identity, bearer_token, claims_match_session_record,
         trusted_identity_for_session_creation, verified_session_claims,
     },
-    session_cleanup::finalize_session_record,
+    session_cleanup::cleanup_session_record,
     state::AppState,
 };
 use axum::{
@@ -156,7 +156,7 @@ pub(super) async fn delete_session(
         if !claims_match_session_record(&claims, &record) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        finalize_session_record(&state, &record);
+        cleanup_session_record(&state, &record);
     }
     Ok("ok")
 }

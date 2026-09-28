@@ -2,7 +2,7 @@ pub(super) use super::qoe_signal::{PressureSignal, QoePressure};
 use super::{
     qoe_signal::{qoe_pressure_signal, relay_pressure_signal},
     room_registry::RoomKey,
-    ws_events::SubscriberQoeReport,
+    ws_protocol::SubscriberQoeReport,
 };
 use moqcast_core::MediaCongestionState;
 use std::{

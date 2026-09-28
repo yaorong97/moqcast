@@ -3,33 +3,34 @@
 use super::{
     session_registry::SessionRecord,
     state::AppState,
-    ws_events::{
-        server_event_json, ConnectionInfo, ServerSignalingEvent, SessionClosed, SignalingEnvelope,
+    ws_protocol::{
+        server_event_json, AuthenticatedConnection, ServerSignalingEvent, SessionClosed,
+        SignalingEnvelope,
     },
 };
 use moqcast_core::SessionRole;
 
-pub(super) fn finalize_socket(state: &AppState, connection: &ConnectionInfo) {
+pub(super) fn cleanup_socket_session(state: &AppState, connection: &AuthenticatedConnection) {
     let Some(record) = state.sessions.lock().ok().and_then(|mut sessions| {
         sessions.remove_if_connection(&connection.session_id, connection.connection_id)
     }) else {
         return;
     };
-    finalize_removed_session(state, &record);
+    cleanup_removed_session(state, &record);
 }
 
-pub(super) fn finalize_session_record(state: &AppState, record: &SessionRecord) {
+pub(super) fn cleanup_session_record(state: &AppState, record: &SessionRecord) {
     let removed = state
         .sessions
         .lock()
         .ok()
         .and_then(|mut sessions| sessions.remove(&record.session_id));
     if let Some(record) = removed {
-        finalize_removed_session(state, &record);
+        cleanup_removed_session(state, &record);
     }
 }
 
-pub(super) fn finalize_removed_session(state: &AppState, record: &SessionRecord) {
+pub(super) fn cleanup_removed_session(state: &AppState, record: &SessionRecord) {
     if record.role != SessionRole::Publisher {
         return;
     }

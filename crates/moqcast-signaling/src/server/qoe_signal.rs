@@ -1,4 +1,4 @@
-use super::ws_events::SubscriberQoeReport;
+use super::ws_protocol::SubscriberQoeReport;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum QoePressure {

@@ -72,11 +72,10 @@ pub(super) struct Args {
     #[arg(long, env = "MOQCAST_MAX_VIDEO_BITRATE_BPS")]
     pub(super) max_video_bitrate_bps: Option<u32>,
 
-    /// Optional JSON snapshot for the room and track catalog. Active sessions
-    /// are deliberately not restored because their WebSocket connections no
-    /// longer exist after a process restart.
-    #[arg(long, env = "MOQCAST_REGISTRY_PATH")]
-    pub(super) registry_path: Option<PathBuf>,
+    /// Optional JSON snapshot for room revision cursors. Active sessions and
+    /// tracks are deliberately not restored after a process restart.
+    #[arg(long = "registry-path", env = "MOQCAST_REGISTRY_PATH")]
+    pub(super) room_revision_path: Option<PathBuf>,
 
     #[arg(
         long,

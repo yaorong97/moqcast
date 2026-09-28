@@ -1,8 +1,8 @@
 use super::{
     event_hub::RoomEventHub,
-    registry_persistence::RegistryPersistence,
     room_registry::{RoomKey, RoomRegistry},
-    ws_events::{server_event_json, ServerSignalingEvent, SignalingEnvelope, TrackCatalogEntry},
+    room_revision_persistence::RoomRevisionPersistence,
+    ws_protocol::{server_event_json, ServerSignalingEvent, SignalingEnvelope, TrackCatalogEntry},
 };
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -12,14 +12,14 @@ use uuid::Uuid;
 pub(super) struct CatalogService {
     registry: Mutex<RoomRegistry>,
     events: Arc<RoomEventHub>,
-    persistence: Option<RegistryPersistence>,
+    persistence: Option<RoomRevisionPersistence>,
 }
 
 impl CatalogService {
     pub(super) fn new(
         registry: RoomRegistry,
         events: Arc<RoomEventHub>,
-        persistence: Option<RegistryPersistence>,
+        persistence: Option<RoomRevisionPersistence>,
     ) -> Self {
         Self {
             registry: Mutex::new(registry),
@@ -158,11 +158,12 @@ mod tests {
 
         for expected_revision in [1, 2] {
             let envelope = receiver.recv().await.expect("receive catalog event");
-            let message = serde_json::from_str::<super::super::ws_events::ServerSignalingMessage>(
-                &envelope.text,
-            )
-            .expect("parse catalog event");
-            let super::super::ws_events::ServerSignalingEvent::TrackPublished(event) =
+            let message =
+                serde_json::from_str::<super::super::ws_protocol::ServerSignalingMessage>(
+                    &envelope.text,
+                )
+                .expect("parse catalog event");
+            let super::super::ws_protocol::ServerSignalingEvent::TrackPublished(event) =
                 message.event
             else {
                 panic!("expected track.published event");

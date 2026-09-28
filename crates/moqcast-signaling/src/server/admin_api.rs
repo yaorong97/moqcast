@@ -1,13 +1,13 @@
 use super::{
     auth::bearer_token,
     relay_pressure_policy::relay_transport_state,
-    relay_stats_client::{
+    relay_stats_service::{
         RelayPressureSnapshot, RelayStatsSnapshot, RelaySubscriberStatsSnapshot,
         RelayTrackStatsSnapshot,
     },
     room_registry::RoomRegistry,
     state::AppState,
-    ws_events::TrackCatalogEntry,
+    ws_protocol::TrackCatalogEntry,
 };
 use axum::{
     extract::State,
@@ -284,7 +284,7 @@ fn admin_stream_overview(
 }
 #[cfg(test)]
 mod tests {
-    use crate::relay_stats_client::RelayStatsWindow;
+    use crate::relay_stats_service::RelayStatsWindow;
     use crate::tests::{relay_pressure_after_zero_baseline, relay_track, room, track};
 
     use super::*;

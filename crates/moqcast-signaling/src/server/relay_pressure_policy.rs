@@ -1,6 +1,6 @@
 use super::{
     qoe_controller::QoePressure,
-    relay_stats_client::{RelaySubscriberStatsSnapshot, RelayTrackPressureSample},
+    relay_stats_service::{RelaySubscriberStatsSnapshot, RelayTrackPressureSample},
     room_registry::RoomKey,
 };
 use moqcast_core::MediaCongestionState;

@@ -1,3 +1,5 @@
+//! WebSocket wire types, codecs and authenticated connection context.
+
 use super::room_registry::RoomKey;
 use moqcast_core::SessionRole;
 use serde::Deserialize;
@@ -24,7 +26,7 @@ pub(super) struct WsQuery {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ConnectionInfo {
+pub(super) struct AuthenticatedConnection {
     pub(super) connection_id: Uuid,
     pub(super) room: RoomKey,
     pub(super) role: SessionRole,
@@ -33,7 +35,7 @@ pub(super) struct ConnectionInfo {
 }
 
 impl SignalingEnvelope {
-    pub(super) fn is_visible_to(&self, connection: &ConnectionInfo) -> bool {
+    pub(super) fn is_visible_to(&self, connection: &AuthenticatedConnection) -> bool {
         match self.target_publisher_id.as_deref() {
             Some(target) => {
                 connection.role == SessionRole::Publisher && connection.publisher_id == target
@@ -120,18 +122,18 @@ mod visibility_tests {
             target_publisher_id: Some("publisher-1".to_string()),
             text: "{}".to_string(),
         };
-        let target = ConnectionInfo {
+        let target = AuthenticatedConnection {
             connection_id: Uuid::new_v4(),
             room: room("live_123"),
             role: SessionRole::Publisher,
             publisher_id: "publisher-1".to_string(),
             session_id: Uuid::new_v4(),
         };
-        let other_publisher = ConnectionInfo {
+        let other_publisher = AuthenticatedConnection {
             publisher_id: "publisher-2".to_string(),
             ..target.clone()
         };
-        let subscriber = ConnectionInfo {
+        let subscriber = AuthenticatedConnection {
             role: SessionRole::Subscriber,
             publisher_id: "publisher-1".to_string(),
             ..target.clone()

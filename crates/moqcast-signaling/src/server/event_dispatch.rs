@@ -1,12 +1,12 @@
 use super::{
-    adaptation::publish_adaptation,
+    adaptation::publish_adaptation_request,
     catalog_service::CatalogService,
     qoe_controller::QoeController,
     room_registry::RoomKey,
     state::AppState,
     telemetry::{log_publisher_telemetry, log_subscriber_qoe},
-    ws_events::{
-        server_event_json, ConnectionInfo, PublisherTelemetryReport, ServerSignalingEvent,
+    ws_protocol::{
+        server_event_json, AuthenticatedConnection, PublisherTelemetryReport, ServerSignalingEvent,
         SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackCatalogEntry,
         TrackEvent, VideoKeyframeRequest,
     },
@@ -27,7 +27,7 @@ pub(super) struct DispatchOutcome {
     pub(super) forwarding: EventForwarding,
     pub(super) subscriber_qoe: Option<SubscriberQoeReport>,
     pub(super) publisher_telemetry: Option<PublisherTelemetryReport>,
-    pub(super) adaptation: Option<super::qoe_controller::QoeSuggestion>,
+    pub(super) adaptation_suggestion: Option<super::qoe_controller::QoeSuggestion>,
     pub(super) forwarding_event: Option<ServerSignalingEvent>,
 }
 
@@ -35,7 +35,7 @@ pub(super) struct DispatchOutcome {
 /// supplies the raw message and keeps ownership of socket I/O.
 pub(super) fn handle_client_event(
     state: &AppState,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     event: &SignalingClientEvent,
 ) {
     let outcome = dispatch_client_event(event, connection, &state.catalog, &state.qoe_controller);
@@ -58,24 +58,24 @@ pub(super) fn handle_client_event(
             text: server_event_json(event),
         });
     }
-    if let Some(suggestion) = outcome.adaptation {
-        publish_adaptation(&state.events, suggestion);
+    if let Some(suggestion) = outcome.adaptation_suggestion {
+        publish_adaptation_request(&state.events, suggestion);
     }
 }
 
 pub(super) fn dispatch_client_event(
     event: &SignalingClientEvent,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     catalog: &CatalogService,
     qoe_controller: &Mutex<QoeController>,
 ) -> DispatchOutcome {
     match event {
         SignalingClientEvent::TrackPublished(_) | SignalingClientEvent::TrackUnpublished(_) => {
-            observe_room_event_value(event, connection, catalog);
+            apply_track_event(event, connection, catalog);
             DispatchOutcome::default()
         }
         SignalingClientEvent::VideoKeyframeRequest(_) => {
-            let forwarding = target_publisher_for_event_value(event, connection, catalog)
+            let forwarding = target_publisher_for_keyframe_request(event, connection, catalog)
                 .map_or(EventForwarding::None, EventForwarding::Publisher);
             let forwarding_event = match (&forwarding, event) {
                 (
@@ -98,27 +98,27 @@ pub(super) fn dispatch_client_event(
             }
         }
         SignalingClientEvent::SubscriberQoeReport(_) => {
-            let Some(report) = subscriber_qoe_for_event_value(event, connection, catalog) else {
+            let Some(report) = validated_subscriber_qoe(event, connection, catalog) else {
                 return DispatchOutcome::default();
             };
-            let adaptation =
-                adaptation_request_for_report(report.clone(), connection, qoe_controller);
+            let adaptation_suggestion =
+                adaptation_suggestion_for_report(report.clone(), connection, qoe_controller);
             DispatchOutcome {
                 subscriber_qoe: Some(report),
-                adaptation,
+                adaptation_suggestion,
                 ..DispatchOutcome::default()
             }
         }
         SignalingClientEvent::PublisherTelemetryReport(_) => DispatchOutcome {
-            publisher_telemetry: publisher_telemetry_for_event_value(event, connection, catalog),
+            publisher_telemetry: validated_publisher_telemetry(event, connection, catalog),
             ..DispatchOutcome::default()
         },
     }
 }
 
-fn observe_room_event_value(
+fn apply_track_event(
     event: &SignalingClientEvent,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     catalog: &CatalogService,
 ) -> bool {
     if connection.role != SessionRole::Publisher {
@@ -147,9 +147,9 @@ fn track_matches_publisher(track: &TrackCatalogEntry, room: &RoomKey, publisher_
         && track.namespace.publisher_id == publisher_id
 }
 
-fn target_publisher_for_event_value(
+fn target_publisher_for_keyframe_request(
     event: &SignalingClientEvent,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     catalog: &CatalogService,
 ) -> Option<String> {
     match event {
@@ -180,9 +180,9 @@ fn target_publisher_for_event_value(
     }
 }
 
-fn adaptation_request_for_report(
+fn adaptation_suggestion_for_report(
     report: SubscriberQoeReport,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     qoe_controller: &Mutex<QoeController>,
 ) -> Option<super::qoe_controller::QoeSuggestion> {
     let suggestion = qoe_controller
@@ -207,9 +207,9 @@ fn adaptation_request_for_report(
     Some(suggestion)
 }
 
-fn subscriber_qoe_for_event_value(
+fn validated_subscriber_qoe(
     event: &SignalingClientEvent,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     catalog: &CatalogService,
 ) -> Option<SubscriberQoeReport> {
     if connection.role != SessionRole::Subscriber {
@@ -232,9 +232,9 @@ fn subscriber_qoe_for_event_value(
     Some(report)
 }
 
-fn publisher_telemetry_for_event_value(
+fn validated_publisher_telemetry(
     event: &SignalingClientEvent,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     catalog: &CatalogService,
 ) -> Option<PublisherTelemetryReport> {
     if connection.role != SessionRole::Publisher {
@@ -260,7 +260,7 @@ fn publisher_telemetry_for_event_value(
 fn report_matches_connection(
     track: &str,
     reported_publisher_id: Option<&str>,
-    connection: &ConnectionInfo,
+    connection: &AuthenticatedConnection,
     catalog: &CatalogService,
 ) -> bool {
     reported_publisher_id.is_none_or(|publisher_id| publisher_id == connection.publisher_id)
@@ -278,7 +278,7 @@ mod tests {
     use crate::tests::{
         client_event_json, connection, publisher_telemetry_event, report, room, track,
     };
-    use crate::ws_events::parse_client_event;
+    use crate::ws_protocol::parse_client_event;
     use crate::{
         catalog_service::CatalogService, event_hub::RoomEventHub, room_registry::RoomRegistry,
     };
@@ -335,7 +335,7 @@ mod tests {
             assert!(matches!(outcome.forwarding, EventForwarding::None));
             assert!(outcome.subscriber_qoe.is_none());
             assert!(outcome.publisher_telemetry.is_none());
-            assert!(outcome.adaptation.is_none());
+            assert!(outcome.adaptation_suggestion.is_none());
             assert_eq!(
                 registry
                     .snapshot_with_revision(&publisher.room)
@@ -437,7 +437,7 @@ mod tests {
             Some("publisher-1")
         );
         let adaptation = outcome
-            .adaptation
+            .adaptation_suggestion
             .expect("hard decode errors trigger adaptation");
         assert_eq!(adaptation.publisher_id, "publisher-1");
         assert_eq!(
@@ -483,7 +483,7 @@ mod tests {
                 &controller,
             );
             assert!(outcome.subscriber_qoe.is_none());
-            assert!(outcome.adaptation.is_none());
+            assert!(outcome.adaptation_suggestion.is_none());
             assert!(controller
                 .lock()
                 .expect("controller lock")
@@ -611,7 +611,7 @@ mod tests {
             &controller,
         );
         assert!(outcome.subscriber_qoe.is_none());
-        assert!(outcome.adaptation.is_none());
+        assert!(outcome.adaptation_suggestion.is_none());
         assert!(controller
             .lock()
             .expect("controller lock")

@@ -3,14 +3,16 @@ use super::{
     catalog_service::CatalogService,
     event_hub::RoomEventHub,
     qoe_controller::{QoeController, QoePressure},
-    relay_stats_client::{
+    relay_stats_service::{
         RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
     },
     room_registry::{RoomKey, RoomRegistry},
     session_registry::{SessionRecord, SessionRegistry},
     session_service::{SessionService, VideoProfilePolicy},
     state::AppState,
-    ws_events::{ConnectionInfo, SignalingClientEvent, SubscriberQoeReport, TrackCatalogEntry},
+    ws_protocol::{
+        AuthenticatedConnection, SignalingClientEvent, SubscriberQoeReport, TrackCatalogEntry,
+    },
 };
 use axum::{
     body::{to_bytes, Body},
@@ -203,8 +205,8 @@ pub(crate) fn relay_pressure_after_zero_baseline(
     window.observe(relay)
 }
 
-pub(crate) fn connection(role: &str, publisher_id: &str) -> ConnectionInfo {
-    ConnectionInfo {
+pub(crate) fn connection(role: &str, publisher_id: &str) -> AuthenticatedConnection {
+    AuthenticatedConnection {
         connection_id: Uuid::new_v4(),
         room: room("live_123"),
         role: match role {

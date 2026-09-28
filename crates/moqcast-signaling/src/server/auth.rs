@@ -4,7 +4,7 @@ use moqcast_core::{verify_media_token, CreateSessionRequest, MediaTokenClaims, S
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub(super) struct SessionCreationAuth {
+pub(super) struct SessionCreationAuthConfig {
     pub(super) secret: String,
 }
 

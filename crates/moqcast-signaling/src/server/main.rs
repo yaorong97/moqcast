@@ -18,16 +18,16 @@ mod catalog_service;
 mod config;
 mod event_dispatch;
 mod event_hub;
-mod media_certificate;
+mod media_certificate_hash;
 mod observability;
 mod process_lifecycle;
 mod qoe_controller;
 mod qoe_signal;
-mod registry_persistence;
-mod relay_pressure;
+mod relay_pressure_controller;
 mod relay_pressure_policy;
-mod relay_stats_client;
+mod relay_stats_service;
 mod room_registry;
+mod room_revision_persistence;
 mod session_api;
 mod session_cleanup;
 mod session_registry;
@@ -35,22 +35,22 @@ mod session_service;
 mod state;
 mod telemetry;
 mod ws_connection;
-mod ws_events;
+mod ws_protocol;
 
 use admin_api::{admin_overview, AdminConfig};
-use auth::SessionCreationAuth;
+use auth::SessionCreationAuthConfig;
 use catalog_service::CatalogService;
 use config::Args;
 use event_hub::RoomEventHub;
-use media_certificate::load_media_certificate_hash;
+use media_certificate_hash::load_media_certificate_hash;
 use moqcast_observability::init_logging;
 use observability::{healthz, metrics, readyz};
 use process_lifecycle::{run_state_janitor, shutdown_signal};
 use qoe_controller::QoeController;
-use registry_persistence::{RegistryPersistence, RegistryStore};
-use relay_pressure::run_relay_pressure_controller;
-use relay_stats_client::RelayStatsService;
+use relay_pressure_controller::run_relay_pressure_controller;
+use relay_stats_service::RelayStatsService;
 use room_registry::RoomRegistry;
+use room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
 use session_api::{create_session, delete_session};
 use session_registry::SessionRegistry;
 use session_service::{SessionService, VideoProfilePolicy};
@@ -66,15 +66,15 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let media_certificate_hash =
         load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)?;
-    let registry_persistence = args.registry_path.map(|path| {
-        let registry = RegistryStore::load(&path);
-        let store = Arc::new(RegistryStore {
+    let room_revision_persistence = args.room_revision_path.map(|path| {
+        let registry = RoomRevisionStore::load(&path);
+        let store = Arc::new(RoomRevisionStore {
             path,
             write_lock: Mutex::new(()),
         });
-        (RegistryPersistence::start(store), registry)
+        (RoomRevisionPersistence::start(store), registry)
     });
-    let (registry_persistence, rooms) = registry_persistence
+    let (room_revision_persistence, rooms) = room_revision_persistence
         .map(|(persistence, rooms)| (Some(persistence), rooms))
         .unwrap_or_else(|| (None, RoomRegistry::default()));
     let admin = args
@@ -114,12 +114,16 @@ async fn main() -> anyhow::Result<()> {
         }),
         sessions: Arc::new(Mutex::new(SessionRegistry::default())),
         events: Arc::clone(&events),
-        catalog: Arc::new(CatalogService::new(rooms, events, registry_persistence)),
+        catalog: Arc::new(CatalogService::new(
+            rooms,
+            events,
+            room_revision_persistence,
+        )),
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: args
             .session_creation_secret
             .filter(|secret| !secret.trim().is_empty())
-            .map(|secret| SessionCreationAuth { secret }),
+            .map(|secret| SessionCreationAuthConfig { secret }),
         admin,
         relay_stats,
         relay_pressure_enabled,

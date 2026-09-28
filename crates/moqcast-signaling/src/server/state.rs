@@ -1,6 +1,6 @@
 use super::{
-    admin_api::AdminConfig, auth::SessionCreationAuth, catalog_service::CatalogService,
-    event_hub::RoomEventHub, qoe_controller::QoeController, relay_stats_client::RelayStatsService,
+    admin_api::AdminConfig, auth::SessionCreationAuthConfig, catalog_service::CatalogService,
+    event_hub::RoomEventHub, qoe_controller::QoeController, relay_stats_service::RelayStatsService,
     session_registry::SessionRegistry, session_service::SessionService,
 };
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ pub(super) struct AppState {
     pub(super) events: Arc<RoomEventHub>,
     pub(super) catalog: Arc<CatalogService>,
     pub(super) qoe_controller: Arc<Mutex<QoeController>>,
-    pub(super) session_creation_auth: Option<SessionCreationAuth>,
+    pub(super) session_creation_auth: Option<SessionCreationAuthConfig>,
     pub(super) admin: Option<AdminConfig>,
     pub(super) relay_stats: Option<RelayStatsService>,
     pub(super) relay_pressure_enabled: bool,

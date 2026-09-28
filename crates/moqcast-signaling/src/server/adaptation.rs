@@ -1,10 +1,10 @@
 use super::{
     event_hub::RoomEventHub,
     qoe_controller::QoeSuggestion,
-    ws_events::{adaptation_json, AdaptationRequest, SignalingEnvelope},
+    ws_protocol::{adaptation_json, AdaptationRequest, SignalingEnvelope},
 };
 
-pub(super) fn publish_adaptation(events: &RoomEventHub, suggestion: QoeSuggestion) {
+pub(super) fn publish_adaptation_request(events: &RoomEventHub, suggestion: QoeSuggestion) {
     let room = suggestion.room.clone();
     let target_publisher_id = suggestion.publisher_id.clone();
     let request = adaptation_request(suggestion);

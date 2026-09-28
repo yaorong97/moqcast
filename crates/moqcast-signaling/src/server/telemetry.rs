@@ -1,4 +1,4 @@
-use super::ws_events::{PublisherTelemetryReport, SubscriberQoeReport};
+use super::ws_protocol::{PublisherTelemetryReport, SubscriberQoeReport};
 use tracing::info;
 
 pub(super) fn log_subscriber_qoe(report: &SubscriberQoeReport) {

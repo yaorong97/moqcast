@@ -1,3 +1,5 @@
+//! Relay stats polling, freshness cache and counter-delta windows.
+
 pub(super) use moqcast_core::protocol::{
     RelayStatsResponse as RelayStatsSnapshot, RelaySubscriberStats as RelaySubscriberStatsSnapshot,
     RelayTrackStats as RelayTrackStatsSnapshot,

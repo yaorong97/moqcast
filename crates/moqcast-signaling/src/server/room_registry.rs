@@ -1,4 +1,4 @@
-use super::ws_events::{CatalogTrackEvent, TrackCatalogEntry};
+use super::ws_protocol::{CatalogTrackEvent, TrackCatalogEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;

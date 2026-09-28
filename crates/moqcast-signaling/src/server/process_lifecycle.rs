@@ -1,7 +1,7 @@
 //! Process shutdown handling and periodic in-memory state cleanup.
 
 use super::{
-    qoe_controller::QOE_SAMPLE_TTL, session_cleanup::finalize_removed_session, state::AppState,
+    qoe_controller::QOE_SAMPLE_TTL, session_cleanup::cleanup_removed_session, state::AppState,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -61,7 +61,7 @@ fn prune_expired_state(state: &AppState) {
         .map(|mut sessions| sessions.drain_expired(now))
         .unwrap_or_default();
     for record in expired_sessions {
-        finalize_removed_session(state, &record);
+        cleanup_removed_session(state, &record);
     }
     if let Ok(mut controller) = state.qoe_controller.lock() {
         controller.prune_stale(now, QOE_SAMPLE_TTL);

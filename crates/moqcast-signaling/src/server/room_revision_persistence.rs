@@ -1,3 +1,5 @@
+//! Durable room revision cursors and their asynchronous persistence worker.
+
 use super::room_registry::{RoomKey, RoomRegistry};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,18 +14,18 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-const REGISTRY_SNAPSHOT_VERSION: u32 = 2;
+const ROOM_REVISION_SNAPSHOT_VERSION: u32 = 2;
 const PERSIST_RETRY_ATTEMPTS: u32 = 3;
 const PERSIST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Debug, Deserialize, Serialize)]
-struct RegistrySnapshot {
+struct RoomRevisionSnapshot {
     version: u32,
-    rooms: Vec<PersistedRoom>,
+    rooms: Vec<PersistedRoomRevision>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct PersistedRoom {
+struct PersistedRoomRevision {
     key: RoomKey,
     revision: u64,
 }
@@ -48,25 +50,25 @@ struct LegacyRoomState {
     tracks: serde_json::Map<String, serde_json::Value>,
 }
 
-pub(super) struct RegistryStore {
+pub(super) struct RoomRevisionStore {
     pub(super) path: PathBuf,
     pub(super) write_lock: Mutex<()>,
 }
 
 #[derive(Clone)]
-pub(super) struct RegistryPersistence {
+pub(super) struct RoomRevisionPersistence {
     sender: watch::Sender<Option<RoomRegistry>>,
     shutdown: watch::Sender<bool>,
     worker: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
-    store: Arc<RegistryStore>,
+    store: Arc<RoomRevisionStore>,
 }
 
-impl RegistrySnapshot {
+impl RoomRevisionSnapshot {
     fn from_registry(registry: &RoomRegistry) -> Self {
         let mut rooms = registry
             .rooms
             .iter()
-            .map(|(key, state)| PersistedRoom {
+            .map(|(key, state)| PersistedRoomRevision {
                 key: key.clone(),
                 revision: state.revision,
             })
@@ -76,17 +78,17 @@ impl RegistrySnapshot {
                 .cmp(&(&right.key.tenant_id, &right.key.room_id))
         });
         Self {
-            version: REGISTRY_SNAPSHOT_VERSION,
+            version: ROOM_REVISION_SNAPSHOT_VERSION,
             rooms,
         }
     }
 
     fn into_registry(self) -> anyhow::Result<RoomRegistry> {
-        if self.version != REGISTRY_SNAPSHOT_VERSION {
+        if self.version != ROOM_REVISION_SNAPSHOT_VERSION {
             anyhow::bail!(
                 "unsupported registry snapshot version {}; expected {}",
                 self.version,
-                REGISTRY_SNAPSHOT_VERSION
+                ROOM_REVISION_SNAPSHOT_VERSION
             );
         }
         let mut registry = RoomRegistry::default();
@@ -118,7 +120,7 @@ impl LegacyRegistrySnapshot {
     }
 }
 
-impl RegistryStore {
+impl RoomRevisionStore {
     pub(super) fn load(path: &Path) -> RoomRegistry {
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
@@ -138,11 +140,11 @@ impl RegistryStore {
             Some(1) => serde_json::from_str::<LegacyRegistrySnapshot>(&contents)
                 .map_err(anyhow::Error::from)
                 .and_then(LegacyRegistrySnapshot::into_registry),
-            Some(2) => serde_json::from_str::<RegistrySnapshot>(&contents)
+            Some(2) => serde_json::from_str::<RoomRevisionSnapshot>(&contents)
                 .map_err(anyhow::Error::from)
-                .and_then(RegistrySnapshot::into_registry),
+                .and_then(RoomRevisionSnapshot::into_registry),
             Some(version) => Err(anyhow::anyhow!(
-                "unsupported registry snapshot version {version}; expected {REGISTRY_SNAPSHOT_VERSION}"
+                "unsupported registry snapshot version {version}; expected {ROOM_REVISION_SNAPSHOT_VERSION}"
             )),
             None => Err(anyhow::anyhow!("registry snapshot is missing a numeric version")),
         };
@@ -164,7 +166,7 @@ impl RegistryStore {
             .write_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("room registry write lock poisoned"))?;
-        let snapshot = RegistrySnapshot::from_registry(registry);
+        let snapshot = RoomRevisionSnapshot::from_registry(registry);
         let encoded = serde_json::to_vec_pretty(&snapshot)?;
         if let Some(parent) = self
             .path
@@ -183,8 +185,8 @@ impl RegistryStore {
     }
 }
 
-impl RegistryPersistence {
-    pub(super) fn start(store: Arc<RegistryStore>) -> Self {
+impl RoomRevisionPersistence {
+    pub(super) fn start(store: Arc<RoomRevisionStore>) -> Self {
         let (sender, mut receiver) = watch::channel::<Option<RoomRegistry>>(None);
         let (shutdown, mut shutdown_receiver) = watch::channel(false);
         let worker_store = Arc::clone(&store);
@@ -230,7 +232,7 @@ impl RegistryPersistence {
 }
 
 async fn persist_with_retry(
-    store: Arc<RegistryStore>,
+    store: Arc<RoomRevisionStore>,
     snapshot: RoomRegistry,
 ) -> anyhow::Result<()> {
     let mut last_error = None;
@@ -256,7 +258,7 @@ mod tests {
     use crate::tests::{room, track};
     use uuid::Uuid;
 
-    fn registry_store_path(test_name: &str) -> PathBuf {
+    fn room_revision_store_path(test_name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "moqcast-signaling-{test_name}-{}.json",
             Uuid::new_v4()
@@ -264,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_snapshot_round_trip_preserves_revisions_without_live_tracks() {
+    fn room_revision_snapshot_round_trip_omits_live_tracks() {
         let mut registry = RoomRegistry::default();
         registry.publish_track(
             &room("live_123"),
@@ -277,9 +279,9 @@ mod tests {
             Uuid::new_v4(),
         );
 
-        let encoded = serde_json::to_string(&RegistrySnapshot::from_registry(&registry))
+        let encoded = serde_json::to_string(&RoomRevisionSnapshot::from_registry(&registry))
             .expect("snapshot serializes");
-        let restored = serde_json::from_str::<RegistrySnapshot>(&encoded)
+        let restored = serde_json::from_str::<RoomRevisionSnapshot>(&encoded)
             .expect("snapshot deserializes")
             .into_registry()
             .expect("snapshot version is supported");
@@ -295,23 +297,23 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_registry_snapshot_starts_empty() {
-        let path = registry_store_path("corrupt");
+    fn corrupt_room_revision_snapshot_starts_empty() {
+        let path = room_revision_store_path("corrupt");
         fs::write(&path, b"not json").expect("write corrupt fixture");
 
-        assert!(RegistryStore::load(&path).rooms.is_empty());
+        assert!(RoomRevisionStore::load(&path).rooms.is_empty());
         fs::remove_file(path).expect("remove corrupt fixture");
     }
 
     #[test]
-    fn missing_registry_snapshot_starts_empty() {
-        let path = registry_store_path("missing");
-        assert!(RegistryStore::load(&path).rooms.is_empty());
+    fn missing_room_revision_snapshot_starts_empty() {
+        let path = room_revision_store_path("missing");
+        assert!(RoomRevisionStore::load(&path).rooms.is_empty());
     }
 
     #[test]
     fn version_one_snapshot_drops_stale_tracks_and_advances_revision() {
-        let path = registry_store_path("version-one-migration");
+        let path = room_revision_store_path("version-one-migration");
         let legacy = serde_json::json!({
             "version": 1,
             "rooms": [{
@@ -340,16 +342,16 @@ mod tests {
         .expect("write legacy fixture");
 
         assert_eq!(
-            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            RoomRevisionStore::load(&path).snapshot_with_revision(&room("live_123")),
             Some((8, Vec::new()))
         );
         fs::remove_file(path).expect("remove legacy fixture");
     }
 
     #[test]
-    fn registry_store_atomically_replaces_previous_snapshot() {
-        let path = registry_store_path("atomic-replace");
-        let store = RegistryStore {
+    fn room_revision_store_atomically_replaces_previous_snapshot() {
+        let path = room_revision_store_path("atomic-replace");
+        let store = RoomRevisionStore {
             path: path.clone(),
             write_lock: Mutex::new(()),
         };
@@ -378,7 +380,7 @@ mod tests {
             .expect("persist replacement registry");
 
         assert_eq!(
-            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            RoomRevisionStore::load(&path).snapshot_with_revision(&room("live_123")),
             Some((2, Vec::new()))
         );
         assert!(!path.with_extension("json.tmp").exists());
@@ -386,9 +388,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_persistence_writes_latest_pending_snapshot() {
-        let path = registry_store_path("async-latest");
-        let persistence = RegistryPersistence::start(Arc::new(RegistryStore {
+    async fn room_revision_persistence_writes_latest_pending_snapshot() {
+        let path = room_revision_store_path("async-latest");
+        let persistence = RoomRevisionPersistence::start(Arc::new(RoomRevisionStore {
             path: path.clone(),
             write_lock: Mutex::new(()),
         }));
@@ -418,7 +420,7 @@ mod tests {
             .expect("flush latest registry snapshot");
 
         assert_eq!(
-            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            RoomRevisionStore::load(&path).snapshot_with_revision(&room("live_123")),
             Some((2, Vec::new()))
         );
         fs::remove_file(path).expect("remove snapshot fixture");
@@ -426,8 +428,8 @@ mod tests {
 
     #[test]
     fn publisher_cleanup_revision_is_reflected_in_persisted_snapshot() {
-        let path = registry_store_path("publisher-cleanup");
-        let store = RegistryStore {
+        let path = room_revision_store_path("publisher-cleanup");
+        let store = RoomRevisionStore {
             path: path.clone(),
             write_lock: Mutex::new(()),
         };
@@ -451,7 +453,7 @@ mod tests {
         store.persist(&registry).expect("persist publisher cleanup");
 
         assert_eq!(
-            RegistryStore::load(&path).snapshot_with_revision(&room("live_123")),
+            RoomRevisionStore::load(&path).snapshot_with_revision(&room("live_123")),
             Some((3, Vec::new()))
         );
         fs::remove_file(path).expect("remove snapshot fixture");

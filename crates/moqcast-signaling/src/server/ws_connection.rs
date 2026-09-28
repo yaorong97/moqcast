@@ -1,11 +1,11 @@
 use super::{
     event_dispatch::handle_client_event,
     room_registry::RoomKey,
-    session_cleanup::finalize_socket,
+    session_cleanup::cleanup_socket_session,
     state::AppState,
-    ws_events::{
-        parse_client_event, server_event_json, ConnectionInfo, RoomSnapshot, ServerSignalingEvent,
-        WsQuery,
+    ws_protocol::{
+        parse_client_event, server_event_json, AuthenticatedConnection, RoomSnapshot,
+        ServerSignalingEvent, WsQuery,
     },
 };
 use axum::{
@@ -40,7 +40,7 @@ pub(super) async fn ws_handler(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .claim_connection_with_ticket(&session_id, ticket, connection_id)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let connection = ConnectionInfo {
+    let connection = AuthenticatedConnection {
         connection_id,
         room: session_record.room.clone(),
         role: session_record.role,
@@ -61,12 +61,16 @@ pub(super) async fn ws_handler(
     Ok(ws.on_upgrade(|socket| handle_socket(socket, state, connection)))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, connection: ConnectionInfo) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    connection: AuthenticatedConnection,
+) {
     let events = Arc::clone(&state.events);
     let mut receiver = events.subscribe(&connection.room);
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
-        finalize_socket(&state, &connection);
+        cleanup_socket_session(&state, &connection);
         return;
     }
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
@@ -78,7 +82,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
     {
         drop(receiver);
         events.remove_if_idle(&connection.room);
-        finalize_socket(&state, &connection);
+        cleanup_socket_session(&state, &connection);
         return;
     }
 
@@ -151,7 +155,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, connection: Conne
 
     drop(receiver);
     events.remove_if_idle(&connection.room);
-    finalize_socket(&state, &connection);
+    cleanup_socket_session(&state, &connection);
 }
 
 fn room_snapshot_for(state: &AppState, room: &RoomKey) -> String {
@@ -165,7 +169,7 @@ fn room_snapshot_for(state: &AppState, room: &RoomKey) -> String {
     }))
 }
 
-fn connection_is_current(state: &AppState, connection: &ConnectionInfo) -> bool {
+fn connection_is_current(state: &AppState, connection: &AuthenticatedConnection) -> bool {
     state
         .sessions
         .lock()

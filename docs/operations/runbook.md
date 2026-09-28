@@ -68,7 +68,7 @@ docker run --rm --network moqcast_default \
 
 ## Registry 备份与恢复
 
-`MOQCAST_REGISTRY_PATH` 只保存 room/track catalog，不保存活跃 session。备份前可以
+`MOQCAST_REGISTRY_PATH` 只保存 room revision 游标，不保存活跃 track 或 session。备份前可以
 优雅停止 Signaling，确保最后一次 snapshot 已刷新：
 
 ```bash

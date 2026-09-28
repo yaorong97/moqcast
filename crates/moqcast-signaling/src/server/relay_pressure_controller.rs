@@ -1,7 +1,9 @@
+//! Relay pressure control loop and adaptation dispatch.
+
 use super::{
-    adaptation::publish_adaptation,
+    adaptation::publish_adaptation_request,
     relay_pressure_policy::{relay_track_pressure, room_for_relay_namespace},
-    relay_stats_client::RelayStatsReading,
+    relay_stats_service::RelayStatsReading,
     state::AppState,
 };
 use tracing::warn;
@@ -90,6 +92,6 @@ fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
         }
     }
     for suggestion in suggestions {
-        publish_adaptation(&state.events, suggestion);
+        publish_adaptation_request(&state.events, suggestion);
     }
 }

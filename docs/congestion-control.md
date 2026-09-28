@@ -105,8 +105,8 @@ Relay pressure、关键帧请求以及 stream/datagram 混合发送。动态分�
 | [media_queue.rs](../crates/moqcast-relay/src/node/media_queue.rs) | per-subscriber live queue、delta 淘汰和 slow subscriber 断开 |
 | [stats.rs](../crates/moqcast-relay/src/node/stats.rs) | 内部累计状态到聚合/track/subscriber stats DTO 的集中投影 |
 | [qoe_controller.rs](../crates/moqcast-signaling/src/server/qoe_controller.rs) | room/publisher/track QoE 窗口、确认和节流 |
-| [relay_stats_client.rs](../crates/moqcast-signaling/src/server/relay_stats_client.rs) | Relay 轮询、共享缓存、过期判定和累计计数差值窗口 |
-| [relay_pressure.rs](../crates/moqcast-signaling/src/server/relay_pressure.rs) | Relay 快照到 QoE pressure/adaptation request |
+| [relay_stats_service.rs](../crates/moqcast-signaling/src/server/relay_stats_service.rs) | Relay 轮询、共享缓存、过期判定和累计计数差值窗口 |
+| [relay_pressure_controller.rs](../crates/moqcast-signaling/src/server/relay_pressure_controller.rs) | Relay 快照到 QoE pressure/adaptation request |
 | [replay_cache.rs](../crates/moqcast-relay/src/node/replay_cache.rs) | latest group replay cache，用于新观看者从最近关键帧起播 |
 | [crates/moqcast-transport/src/lib.rs](../crates/moqcast-transport/src/lib.rs) | MOQT PUBLISH/SUBSCRIBE、subgroup 与 opaque application payload 映射 |
 
@@ -312,8 +312,8 @@ Web Demo 已在 Relay stats 面板展示这些指标。
 - [qoe-telemetry.ts](../apps/web-demo/src/qoe-telemetry.ts)
 - [session-signaling-controller.ts](../apps/web-demo/src/session-signaling-controller.ts)
 - [qoe_controller.rs](../crates/moqcast-signaling/src/server/qoe_controller.rs)
-- [relay_stats_client.rs](../crates/moqcast-signaling/src/server/relay_stats_client.rs)
-- [relay_pressure.rs](../crates/moqcast-signaling/src/server/relay_pressure.rs)
+- [relay_stats_service.rs](../crates/moqcast-signaling/src/server/relay_stats_service.rs)
+- [relay_pressure_controller.rs](../crates/moqcast-signaling/src/server/relay_pressure_controller.rs)
 
 已实现：
 

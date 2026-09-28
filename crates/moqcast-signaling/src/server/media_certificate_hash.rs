@@ -1,3 +1,5 @@
+//! Relay certificate SHA-256 hash parsing and startup loading.
+
 use rustls_pemfile::Item;
 use sha2::{Digest, Sha256};
 use std::{fs, io::Cursor, path::Path};

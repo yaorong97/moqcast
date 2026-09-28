@@ -1,6 +1,6 @@
 # MoqCast 后端架构
 
-最后更新：2026-09-27。
+最后更新：2026-09-28。
 
 本文描述当前单节点后端实现。协议对象以 `moqcast-core` 为唯一来源，信令服务负责控制面，Relay 负责媒体面；多节点调度、录制和跨 Relay 转发仍属于后续阶段。
 
@@ -36,17 +36,18 @@ Rust 内部通过组合结构表达职责，现有 JSON 字段保持扁平，以
 
 | 模块 | 职责 |
 |---|---|
-| `session_api.rs` | 创建/删除 session、能力校验、媒体证书 hash |
+| `session_api.rs` | 创建/删除 session 的 HTTP 处理与请求校验 |
 | `auth.rs` | Bearer token、媒体 claims、trusted gateway 身份 |
 | `session_registry.rs` | 活跃 session、连接所有权和过期回收 |
-| `room_registry.rs` | room/track catalog、快照持久化 |
+| `room_registry.rs` | 内存 room/track catalog 与 revision 游标 |
 | `ws_connection.rs` | WebSocket 升级、收发循环和断连清理 |
-| `ws_events.rs` | WebSocket 内部类型别名与连接上下文 |
+| `ws_protocol.rs` | WebSocket wire 类型、编解码与连接上下文 |
 | `event_dispatch.rs` | client event 鉴权、规范化和转发决策 |
 | `event_hub.rs` | 按房间隔离的广播通道 |
 | `qoe_controller.rs` | QoE 窗口、压力评分、节流和 adaptation 建议 |
-| `relay_stats_client.rs` | Relay `/stats` 轮询、缓存、计数器差值窗口和新鲜度 |
-| `relay_pressure.rs` | 消费 Relay 快照并生成控制面压力建议 |
+| `relay_stats_service.rs` | Relay `/stats` 轮询、缓存、计数器差值窗口和新鲜度 |
+| `relay_pressure_controller.rs` | 消费 Relay 快照并生成控制面压力建议 |
+| `room_revision_persistence.rs` | room revision 快照加载、合并写入与停机刷新 |
 | `admin_api.rs` | 鉴权后的管理投影和 Relay stats 索引连接 |
 | `observability.rs` | health、readiness 和 Prometheus 文本指标 |
 | `session_cleanup.rs` / `process_lifecycle.rs` | session 清理、janitor 和进程优雅关闭 |
