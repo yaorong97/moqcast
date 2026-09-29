@@ -5,6 +5,8 @@
 本文面向当前 Docker Compose 单节点部署。多节点故障转移尚未实现，任何 Relay 或
 Signaling 重启都会中断对应实时连接，客户端需要重新创建 session。
 
+以下 Compose 命令均在仓库根目录执行。
+
 ## 发布前检查
 
 1. 镜像 tag 固定为版本号或 commit SHA，不以 `latest` 作为唯一回滚依据；
@@ -34,8 +36,8 @@ Signaling 重启都会中断对应实时连接，客户端需要重新创建 ses
 ## 常用诊断
 
 ```bash
-docker compose -f docker-compose.public.yml ps
-docker compose -f docker-compose.public.yml logs --since 15m signaling relay
+docker compose -f deploy/docker-compose.public.yml ps
+docker compose -f deploy/docker-compose.public.yml logs --since 15m signaling relay
 curl -fsS https://moq.example.com/healthz
 ```
 
@@ -72,9 +74,9 @@ docker run --rm --network moqcast_default \
 优雅停止 Signaling，确保最后一次 snapshot 已刷新：
 
 ```bash
-docker compose -f docker-compose.public.yml stop signaling
+docker compose -f deploy/docker-compose.public.yml stop signaling
 cp /opt/moqcast/data/registry.json /opt/moqcast/backups/registry.json
-docker compose -f docker-compose.public.yml start signaling
+docker compose -f deploy/docker-compose.public.yml start signaling
 ```
 
 路径应替换为实际宿主机挂载位置。恢复时先停止 Signaling，保留损坏文件副本，再用
@@ -119,8 +121,8 @@ subscribe -> Admin/metrics。
 把四个业务镜像都切回同一已验证版本或同一 release tag，再执行：
 
 ```bash
-docker compose -f docker-compose.public.yml pull
-docker compose -f docker-compose.public.yml up -d
+docker compose -f deploy/docker-compose.public.yml pull
+docker compose -f deploy/docker-compose.public.yml up -d
 ```
 
 协议或 payload version 发生变化时，不支持只回滚某一个服务。兼容要求见

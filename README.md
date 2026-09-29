@@ -51,10 +51,10 @@ npm --prefix packages/web-sdk ci
 
 ### 公网 Docker Compose
 
-确认 [docker-compose.public.yml](docker-compose.public.yml) 中的域名、镜像和密钥，并准备 TLS 证书后启动：
+确认 [docker-compose.public.yml](deploy/docker-compose.public.yml) 中的域名、镜像和密钥，并准备 TLS 证书后在仓库根目录启动：
 
 ```bash
-docker compose -f docker-compose.public.yml up -d
+docker compose -f deploy/docker-compose.public.yml up -d
 ```
 
 公网部署细节见 [Docker 部署](docs/deployment/docker.md)，镜像和 `.deb` 版本流程见

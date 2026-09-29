@@ -1,10 +1,12 @@
+name: moqcast
+
 services:
   nginx:
     image: nginx:1.27-alpine
     restart: unless-stopped
     volumes:
       - ./nginx.public.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./deploy/certs:/certs:ro
+      - ./certs:/certs:ro
     ports:
       - "80:80/tcp"
       - "443:443/tcp"
@@ -43,7 +45,7 @@ services:
       MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
       - signaling-data:/var/lib/moqcast
-      - ./logs:/var/log/moqcast
+      - ../logs:/var/log/moqcast
 
   relay:
     image: ghcr.io/yaorong97/moqcast-relay:latest
@@ -57,8 +59,8 @@ services:
       MOQCAST_WEB_ORIGIN: https://www.moqcast.tech
       MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
-      - ./deploy/certs:/certs:ro
-      - ./logs:/var/log/moqcast
+      - ./certs:/certs:ro
+      - ../logs:/var/log/moqcast
     ports:
       - "443:4443/udp"
 

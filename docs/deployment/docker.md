@@ -17,7 +17,7 @@ MVP 拆成 4 个业务镜像：
 
 本地测试使用 [docker-compose.yml](../../docker-compose.yml)。
 
-公网部署使用 [docker-compose.public.yml](../../docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../nginx.public.conf) 做 HTTPS 入口：
+公网部署使用 [docker-compose.public.yml](../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../deploy/nginx.public.conf) 做 HTTPS 入口。以下 Compose 命令均在仓库根目录执行；项目名固定为 `moqcast`，证书仍放在 `deploy/certs/`，日志仍写入根目录的 `logs/`。
 
 - `443/tcp`：前端页面、管理后台、信令 REST、WebSocket。
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
@@ -99,7 +99,7 @@ MoqCast relay certificate SHA-256 bytes: [...]
 服务端容器会保留 stdout/stderr，因此 Docker 里仍可直接用：
 
 ```bash
-docker compose logs -f signaling relay
+docker compose -f deploy/docker-compose.public.yml logs -f signaling relay
 ```
 
 同时，`signaling` 和 `relay` 设置了 `MOQCAST_LOG_DIR=/var/log/moqcast`，并把容器目录映射到宿主机 `./logs`。Rust 服务会按 UTC 日期把 `tracing` 日志按天轮转写入：
@@ -131,7 +131,7 @@ python3 scripts/analyze_cc_logs.py logs/signaling.log.$(date -u +%F)
 
 设置 `MOQCAST_ADMIN_SECRET` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。Signaling 后台任务在容器网络内每 2 秒查询并缓存 Relay stats；管理请求只读取缓存并输出 room、流、观看人数、队列和慢观看者汇总，不会同步等待 Relay。缓存超过 6 秒未更新时响应中的 `relay_available` 为 `false`；Relay `4444` 不需要对公网暴露。
 
-编辑 [docker-compose.public.yml](../../docker-compose.public.yml)，把 `moq.example.com`、`ghcr.io/your-org`、`latest` 和 `change-me-media-token-secret` 改成实际公网域名、镜像仓库、镜像 tag 和共享媒体密钥。
+编辑 [docker-compose.public.yml](../../deploy/docker-compose.public.yml)，把 `moq.example.com`、`ghcr.io/your-org`、`latest` 和 `change-me-media-token-secret` 改成实际公网域名、镜像仓库、镜像 tag 和共享媒体密钥。
 
 准备证书：
 
@@ -140,10 +140,10 @@ deploy/certs/fullchain.pem
 deploy/certs/privkey.pem
 ```
 
-启动：
+在仓库根目录启动：
 
 ```bash
-docker compose -f docker-compose.public.yml up -d
+docker compose -f deploy/docker-compose.public.yml up -d
 ```
 
 访问：
