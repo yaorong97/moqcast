@@ -1,11 +1,12 @@
 # 单节点运维手册
 
-最后更新：2026-09-18。
+最后更新：2026-09-29。
 
 本文面向当前 Docker Compose 单节点部署。多节点故障转移尚未实现，任何 Relay 或
 Signaling 重启都会中断对应实时连接，客户端需要重新创建 session。
 
-以下 Compose 命令均在仓库根目录执行。
+以下 Compose 命令均在仓库根目录执行，并要求当前 shell 已设置
+`MOQCAST_RELAY_STATS_TOKEN`，或在仓库根目录的 Git 忽略文件 `.env` 中提供该变量。
 
 ## 发布前检查
 
@@ -14,11 +15,11 @@ Signaling 重启都会中断对应实时连接，客户端需要重新创建 ses
 3. `MOQCAST_SESSION_CREATION_SECRET`、`MOQCAST_ADMIN_SECRET` 和媒体 secret 相互独立；
 4. Relay certificate/key 与 `MOQCAST_MEDIA_ENDPOINT` 的公网域名匹配；
 5. `443/tcp`、`443/udp` 已放行，Relay stats 端口未公开；
-6. registry、日志和证书目录已挂载到宿主机；
+6. registry 的 Compose 命名卷、宿主机 `logs/` 和 `deploy/certs/` 已准备好；
 7. health、ready 和一次真实 session 创建均通过。
 
-完整变量见 [配置参考](../configuration.md)，部署文件见
-[Docker 部署](../deployment/docker.md)。
+服务变量及默认值见 [Docker 部署](docker.md#运行时配置)，部署文件见
+[Docker 部署](docker.md)。
 
 ## 健康判断
 
@@ -41,12 +42,15 @@ docker compose -f deploy/docker-compose.public.yml logs --since 15m signaling re
 curl -fsS https://moq.example.com/healthz
 ```
 
-Relay stats 只在宿主机或容器网络检查：
+Relay stats 只在受信任的容器网络检查。下列命令要求当前 shell 已导出
+`MOQCAST_RELAY_STATS_TOKEN`；Compose 自动读取 `.env` 不会把变量导出到 shell：
 
 ```bash
 docker network ls
 docker run --rm --network moqcast_default \
-  curlimages/curl:8.12.1 -fsS http://relay:4444/stats
+  curlimages/curl:8.12.1 -fsS \
+  -H "x-moqcast-stats-token: ${MOQCAST_RELAY_STATS_TOKEN:?export token first}" \
+  http://relay:4444/stats
 ```
 
 把 `moqcast_default` 替换为 `docker network ls` 显示的实际 Compose network。当前服务
@@ -70,17 +74,23 @@ docker run --rm --network moqcast_default \
 
 ## Registry 备份与恢复
 
-`MOQCAST_REGISTRY_PATH` 只保存 room revision 游标，不保存活跃 track 或 session。备份前可以
-优雅停止 Signaling，确保最后一次 snapshot 已刷新：
+`MOQCAST_REGISTRY_PATH` 只保存 room revision 游标，不保存活跃 track 或 session。公网
+Compose 将 `/var/lib/moqcast` 放在 `moqcast_signaling-data` 命名卷中，不对应宿主机的
+`/opt/moqcast/data`。先优雅停止 Signaling，确保最后一次 snapshot 已刷新，再从已停止的
+容器复制文件：
 
 ```bash
+mkdir -p artifacts/backups
 docker compose -f deploy/docker-compose.public.yml stop signaling
-cp /opt/moqcast/data/registry.json /opt/moqcast/backups/registry.json
+registry_container="$(docker compose -f deploy/docker-compose.public.yml ps -a -q signaling)"
+registry_backup="artifacts/backups/registry-$(date -u +%Y%m%dT%H%M%SZ).json"
+docker cp "$registry_container:/var/lib/moqcast/registry.json" "$registry_backup"
 docker compose -f deploy/docker-compose.public.yml start signaling
 ```
 
-路径应替换为实际宿主机挂载位置。恢复时先停止 Signaling，保留损坏文件副本，再用
-已验证 JSON 覆盖 snapshot 并启动。文件缺失、损坏或版本不支持时，Signaling 会记录
+恢复前保留当前文件的副本并验证备份 JSON；然后停止 Signaling，将备份复制回容器内
+同一个卷路径，再启动服务。[`docker cp`](https://docs.docker.com/reference/cli/docker/container/cp/) 支持已停止的容器，容器重建后命名卷仍保留。
+文件缺失、损坏或版本不支持时，Signaling 会记录
 告警并以空 catalog 启动；客户端仍需重新创建 session 和重新发布 track。
 
 ## Secret 轮换
@@ -125,6 +135,6 @@ docker compose -f deploy/docker-compose.public.yml pull
 docker compose -f deploy/docker-compose.public.yml up -d
 ```
 
-协议或 payload version 发生变化时，不支持只回滚某一个服务。兼容要求见
-[兼容性](../compatibility.md)。回滚后检查 registry schema、session 创建和真实媒体
+协议或 payload version 发生变化时，不支持只回滚某一个服务。版本边界见
+[MOQT profile 与媒体对象格式](../protocol/moqt-profile.md#版本演进与兼容边界)。回滚后检查 registry schema、session 创建和真实媒体
 互通，不要只看容器状态。

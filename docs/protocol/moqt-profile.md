@@ -1,8 +1,8 @@
-# MoqCast MOQT Profile
+# MoqCast MOQT Profile 与媒体对象格式
 
-最后更新：2026-09-18。
+最后更新：2026-10-01。
 
-本文是 MoqCast 当前唯一的 MOQT 协议契约。它定义的是一个稳定、受限的 draft-18 子集，不是对 MOQT 的泛泛介绍。
+本文定义 MoqCast 使用的 draft-18 子集、track 映射及应用 payload 布局。
 
 ## 目标
 
@@ -23,9 +23,23 @@ WebCodecs encoded chunk
 
 ## 固定版本
 
+- 信令 JSON schema：`1`，请求、响应和 WebSocket envelope 必须匹配。
 - 传输草案：`draft-18`
 - 应用媒体映射：`moqt`
 - 应用 payload 版本：`3`（当前唯一支持版本；不兼容 v1/v2 客户端）
+
+## 版本演进与兼容边界
+
+当前不提供跨 schema、MOQT draft 或 payload 版本的自动协商和滚动升级。删除或重命名
+必填 JSON 字段、改变类型或字段语义、改变 WebSocket envelope 时，需要新 schema version
+或明确的兼容策略。改变 58 字节 payload 头布局、字段单位、`payload_kind` 或 codec
+封装时，需要提升 payload version。切换 MOQT draft，或改变 request stream、Track Alias、
+subgroup、FETCH 和 OBJECT_DATAGRAM 的 wire 语义时，需要定义新的 MOQT profile。
+
+只改内部实现、保持序列化字段和 wire 语义不变，不需要提升协议版本。发布前应生成 Schema、
+运行 Rust/Web contract 测试，并验证 Web、Linux、Android 需要支持的组合。服务端四个
+镜像使用同一 release tag；协议变化时整体升级或回滚，并验证实际 publish/subscribe。
+第三方 draft-18 互操作尚未完成，仓库内 profile 一致不表示已通过外部实现验证。
 
 ## 必须支持的 wire 语义
 
@@ -39,18 +53,50 @@ WebCodecs encoded chunk
 - `SUBGROUP_HEADER` one-object-per-subgroup。
 - 标准 `OBJECT_DATAGRAM` type `0x00`。
 
-## 固定命名
+## Track 与媒体对象
 
-- namespace 必须是 `tenant/{id}/room/{id}/publisher/{id}`。
-- `track` 仍是应用层字符串，不再从 URL query 选择。
-- Relay 必须把 Track Alias 视为 session-local 值。
+Full Track Name 的 namespace 为 `("tenant", tenantId, "room", roomId, "publisher", publisherId)`，
+track 是应用层字符串，例如 `camera/main/video` 或 `microphone/main/audio`。Relay 按媒体
+token 对 namespace 授权；URL query 不选择 track，Track Alias 只在当前 MOQT session 内有效。
 
-## 应用 payload
+发布端在独立的双向 request stream 上发送 `PUBLISH`；观看端发送 `SUBSCRIBE`，由 Relay
+返回 `SUBSCRIBE_OK` 和 Track Alias。可靠媒体对象采用一个 object 一个
+`SUBGROUP_HEADER` 单向 stream：
 
-应用 payload 固定使用 `encoded-frame-v3`，头长度为 58 字节且不兼容 v1/v2。
-字段布局、时间戳语义和 codec payload 约定见
-[媒体对象格式](object-wire-format.md)，机器可读 registry 见
-[media-object-v3.schema.json](media-object-v3.schema.json)。
+```text
+SUBGROUP_HEADER(track_alias, group_id, subgroup_id=0, publisher_priority)
+  Object ID Delta
+  Object Payload Length
+  Opaque Application Payload
+```
+
+音频优先使用标准 `OBJECT_DATAGRAM`，视频关键帧使用可靠 subgroup stream；视频 delta
+默认 stream-first，可切换 datagram-first 对照，datagram 不可用或过大时回退到 stream。
+没有自定义 datagram 格式或 object framing。
+一个编码视频帧或音频 packet 对应一个媒体 object；视频关键帧开启新 group，后续 delta
+属于该 group。
+
+## 应用 payload v3
+
+MOQT 只提供 delivery metadata。MoqCast 的 opaque payload 使用 `encoded-frame-v3`，
+头长 58 字节，所有多字节整数采用大端序；v1/v2 不兼容。
+
+| Offset | 字段 | 长度 | 说明 |
+|---:|---|---:|---|
+| 0 | `version` | 1 | 固定 `3` |
+| 1 | `payload_kind` | 1 | 1=video, 2=audio, 3=metadata |
+| 2 | `sequence` | 8 | 应用调试与 QoE 顺序号 |
+| 10 | `capture_timestamp_us` | 8 | 发布端 wall-clock capture 时间 |
+| 18 | `encode_timestamp_us` | 8 | 编码完成时间 |
+| 26 | `send_timestamp_us` | 8 | Publisher 开始发送 object 的时间 |
+| 34 | `relay_ingest_timestamp_us` | 8 | Relay 完成接收/解码 object 的时间 |
+| 42 | `relay_fanout_timestamp_us` | 8 | Relay 开始向 Subscriber 入队广播的时间 |
+| 50 | `duration_us` | 8 | `u64::MAX` 表示未知 |
+| 58 | payload | 剩余 | 协商 codec 的编码字节 |
+
+视频 payload 是协商后的编码帧字节，当前 Web 使用 VP8，原生客户端也可使用 H.264；
+音频 payload 是 `MCA1` codec config header 加单个 Opus chunk。Relay 不解析或修改 codec
+payload。机器可读字段 registry 见 [media-object-v3.schema.json](media-object-v3.schema.json)。
 
 ## 明确不支持
 

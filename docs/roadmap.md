@@ -5,7 +5,6 @@
 ## 当前进度
 
 - Web MVP 主链路已跑通：信令、Relay、WebTransport + MOQT、QoE 面板和关键帧请求已接上。
-- Web MVP 已交付能力与未完成验收见 [Web MVP 验收记录](mvp/web-mvp.md)。
 - 已完成 Relay 压力进入控制面的第一版闭环：Signaling 可轮询 Relay stats，把队列压力聚合成标准化 adaptation request。
 - 后端职责拆分已完成：Signaling 与 Relay 的入口文件只保留配置、组装和连接分派，session、WebSocket、registry、QoE、publisher、subscriber、queue 和 stats 已进入独立模块。
 - Relay stats 已收敛为 Signaling 内唯一后台服务；管理 API 与压力控制共享快照和累计计数差值窗口，避免重复请求和口径漂移。
@@ -68,7 +67,7 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 - Web Client：已完成 SDK 收口。Web Demo 已通过 `MoqCastBrowserSession`、`BrowserPublisher` 和 `BrowserSubscriber` 处理信令、WebTransport、MOQT 发布 / 订阅、joining FETCH 与对象收发；页面保留采集、WebCodecs、渲染和高级观测面板。尚待真实浏览器端到端与弱网回归。
 - Linux Client：关键帧请求、QoE 上报、退避重连和基础 A/V 时钟已接入。下一优先级是实机长稳和与 Web 连续双向互测，而不是再复制一套协议逻辑。
 - Android：已完成发布/观看首版，下一步做真机互操作、关键帧恢复、QoE/重连和后台网络状态；iOS 继续复用 `moqcast-client` 的 signaling、WebTransport、MOQT 和对象优先级逻辑。
-- 跨端分层与验收矩阵见 [客户端架构与验收计划](client-development-plan.md)。
+- 跨端分层与验收矩阵见 [客户端架构与验收计划](architecture/clients.md)。
 
 ### 第五阶段：控制面和部署收口
 
@@ -100,9 +99,8 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 ## 参考文档
 
 - [目标架构](architecture/architecture-plan.md)
-- [后端架构](backend-architecture.md)
-- [Web MVP 验收记录](mvp/web-mvp.md)
-- [客户端架构与验收计划](client-development-plan.md)
-- [公网拥塞控制方案](congestion-control.md)
-- [公网压测记录模板](public-test-record.md)
+- [Signaling 架构](architecture/signaling.md)与 [Relay 架构](architecture/relay.md)
+- [客户端架构与验收计划](architecture/clients.md)
+- [公网拥塞控制方案](architecture/congestion-control.md)
+- [公网压测记录模板](testing/public-test-record.md)
 - [Docker 部署方案](deployment/docker.md)

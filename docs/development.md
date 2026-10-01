@@ -1,6 +1,6 @@
 # 开发指南
 
-最后更新：2026-09-18。
+最后更新：2026-10-01。
 
 ## 基础工具
 
@@ -33,6 +33,8 @@ docker compose up --build
 
 本地 Compose 会挂载 `dev-certs/`、`logs/` 和 Signaling registry volume。停止容器不会
 自动删除这些状态；只有显式删除 volume 才会清空 registry。
+Relay stats 使用本地开发 token；管理后台可输入 `local-dev-admin-secret` 查看统计。
+Web Demo 默认不从浏览器直接请求需要 token 的 Relay `/stats`。
 
 ## 分进程启动
 
@@ -44,7 +46,7 @@ npm --prefix apps/admin-console run dev
 ```
 
 四条命令应在独立终端运行。直接启动 Rust 服务时使用默认 localhost 地址和开发
-证书；自定义端点、origin 或 secret 时参照 [配置参考](configuration.md)。
+证书；自定义端点、origin 或 secret 时参照 [Docker 部署](deployment/docker.md#运行时配置)。
 
 ## 常用检查
 
@@ -87,13 +89,19 @@ cargo test --workspace --exclude moqcast-linux
 npm --prefix apps/web-demo run build
 ```
 
-改变 wire 字段、默认策略或版本时，还必须更新 [兼容性](compatibility.md)及对应协议
-文档。只重构 Rust 内部组合结构、保持 flattened JSON 不变时，不提升 schema version。
+改变 wire 字段、默认策略或版本时，还必须更新[信令协议](protocol/signaling.md)、
+[MOQT profile 与媒体对象格式](protocol/moqt-profile.md)中受影响的契约。
+只重构 Rust 内部组合结构、保持 flattened JSON 不变时，不提升 schema version。
+
+后端修改保持入口文件只负责组装，业务进入 Signaling 或 Relay 对应模块；内部状态与 API
+DTO 显式转换，累计计数与采样窗口差值分开处理。新增 HTTP/WebSocket 行为时，至少补一条
+使用生产路由的集成测试。模块边界见 [Signaling 架构](architecture/signaling.md)和
+[Relay 架构](architecture/relay.md)。
 
 ## 平台开发
 
 - Web SDK API 和示例见 [Web SDK](web-sdk.md)；
-- Web 内部职责见 [Web 架构](web-architecture.md)；
+- Web 内部职责见 [Web 架构](architecture/web-demo.md)；
 - Linux 构建和 TOML 配置见 [Linux 客户端](platforms/linux.md)；
 - Android 构建见 [Android 客户端](platforms/android.md)。
 

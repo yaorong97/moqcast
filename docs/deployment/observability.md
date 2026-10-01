@@ -14,7 +14,7 @@
 | Signaling | `GET /metrics` | 无 | Prometheus 文本指标 |
 | Signaling | `GET /v1/admin/overview` | Admin Bearer token | room/stream/Relay 聚合视图 |
 | Relay stats server | `GET /healthz` | 无 | stats HTTP 进程存活 |
-| Relay stats server | `GET /stats` | 无 | 版本化 Relay JSON stats |
+| Relay stats server | `GET /stats` | 配置 token 时要求 `x-moqcast-stats-token`；非 loopback 监听必须配置 token | 版本化 Relay JSON stats |
 
 这些端点的“无鉴权”不表示应公开到互联网。生产环境只应公开必要的 Signaling API，
 `/metrics`、Relay stats 和 readiness 应通过内网、反向代理 ACL、VPN 或监控网络访问。

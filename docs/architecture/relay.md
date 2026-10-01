@@ -270,8 +270,8 @@ cache 另外具有固定对象数和字节上限，超大单对象不会突破�
 
 ## 相关文档
 
-- [配置参考](../configuration.md)
-- [部署与运维](../operations/runbook.md)
-- [后端架构](../backend-architecture.md)
+- [Docker 部署配置](../deployment/docker.md#运行时配置)
+- [部署与运维](../deployment/runbook.md)
+- [Signaling 架构](signaling.md)
 - [MOQT profile](../protocol/moqt-profile.md)
-- [拥塞控制与队列策略](../congestion-control.md)
+- [拥塞控制与队列策略](congestion-control.md)

@@ -166,7 +166,7 @@ Signaling 与 Relay 的连接仅限于两类控制面数据：创建 session 时
 namespace、token 和证书哈希，以及可选的 Relay `/stats` 轮询。二者必须配置相同的
 `MOQCAST_MEDIA_TOKEN_SECRET`，才能让 Relay 接受 Signaling 签发的生产 token。媒体流、
 MOQT 的 `PUBLISH`/`SUBSCRIBE`/`FETCH` 以及慢消费者队列都属于 Relay 数据面；其内部
-实现见 [Relay 架构](../relay/architecture.md)。信令 wire 格式和事件字段见
+实现见 [Relay 架构](relay.md)。信令 wire 格式和事件字段见
 [信令协议](../protocol/signaling.md)。
 
 ## 运行时注意事项

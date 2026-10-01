@@ -18,14 +18,15 @@ docker compose up --build
 
 Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
 `http://127.0.0.1:5174`。
+本地管理后台可输入开发密钥 `local-dev-admin-secret` 查看 Relay 统计。
 
 ## 文档
 
 - [文档总入口](docs/README.md)
 - [开发指南](docs/development.md)
-- [配置参考](docs/configuration.md)
 - [目标架构](docs/architecture/architecture-plan.md)
-- [后端架构](docs/backend-architecture.md)
+- [Signaling 架构](docs/architecture/signaling.md)
+- [Relay 架构](docs/architecture/relay.md)
 - [Web SDK](docs/web-sdk.md)
 - [Docker 部署](docs/deployment/docker.md)
 - [Roadmap](docs/roadmap.md)
@@ -51,7 +52,7 @@ npm --prefix packages/web-sdk ci
 
 ### 公网 Docker Compose
 
-确认 [docker-compose.public.yml](deploy/docker-compose.public.yml) 中的域名、镜像和密钥，并准备 TLS 证书后在仓库根目录启动：
+确认 [docker-compose.public.yml](deploy/docker-compose.public.yml) 中的域名、镜像和媒体密钥，准备 TLS 证书，并设置独立的 `MOQCAST_RELAY_STATS_TOKEN` 环境变量后在仓库根目录启动：
 
 ```bash
 docker compose -f deploy/docker-compose.public.yml up -d

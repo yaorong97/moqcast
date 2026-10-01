@@ -9,8 +9,9 @@ services:
       MOQCAST_MEDIA_CERT_PEM: /certs/moqcast-relay.cert.pem
       MOQCAST_MEDIA_TOKEN_SECRET: ""
       MOQCAST_SESSION_CREATION_SECRET: ""
-      MOQCAST_ADMIN_SECRET: ""
+      MOQCAST_ADMIN_SECRET: local-dev-admin-secret
       MOQCAST_RELAY_STATS_URL: http://relay:4444/stats
+      MOQCAST_RELAY_STATS_TOKEN: local-dev-stats-token
       MOQCAST_RELAY_PRESSURE_URL: http://relay:4444/stats
       MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
       MOQCAST_WEB_ORIGIN: http://127.0.0.1:5173
@@ -30,6 +31,7 @@ services:
     environment:
       MOQCAST_RELAY_ADDR: 0.0.0.0:4443
       MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
+      MOQCAST_RELAY_STATS_TOKEN: local-dev-stats-token
       MOQCAST_RELAY_CERT_PEM: /certs/moqcast-relay.cert.pem
       MOQCAST_RELAY_KEY_PEM: /certs/moqcast-relay.key.pem
       MOQCAST_MEDIA_TOKEN_SECRET: ""
@@ -49,7 +51,7 @@ services:
     environment:
       MOQCAST_SIGNALING_BASE_URL: http://127.0.0.1:8080
       MOQCAST_SIGNALING_WS_URL: ws://127.0.0.1:8080/v1/ws
-      MOQCAST_RELAY_STATS_URL: http://127.0.0.1:4444/stats
+      MOQCAST_RELAY_STATS_URL: ""
     ports:
       - "5173:80/tcp"
     depends_on:

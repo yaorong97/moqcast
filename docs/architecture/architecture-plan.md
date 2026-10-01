@@ -3,7 +3,7 @@
 最后更新：2026-09-18。
 
 本文只描述长期架构方向和边界，不记录任务完成状态。当前实现分别见
-[后端架构](../backend-architecture.md)、[Web 架构](../web-architecture.md)和各平台文档；
+[Signaling 架构](signaling.md)、[Relay 架构](relay.md)、[Web 架构](web-demo.md)和各平台文档；
 交付顺序与未完成事项统一记录在 [Roadmap](../roadmap.md)。
 
 ## 架构原则
@@ -134,8 +134,7 @@ Relay 不解析业务信令，不修改 codec payload，也不决定平台编码
 - Rust wire DTO：`moqcast-core::protocol`；
 - JSON Schema：`schemas/protocol/v1`；
 - Web 类型与 validator：由 Schema 生成；
-- MOQT 子集：[MOQT profile](../protocol/moqt-profile.md)；
-- 媒体 payload：[媒体对象格式](../protocol/object-wire-format.md)；
+- MOQT 子集与媒体 payload：[MOQT profile](../protocol/moqt-profile.md)；
 - 信令：[信令协议](../protocol/signaling.md)。
 
 ## 仓库边界

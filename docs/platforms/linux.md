@@ -1,6 +1,6 @@
 # Linux 原生客户端
 
-最后更新：2026-09-18。
+最后更新：2026-09-29。
 
 本文定义 MoqCast 第一个 Linux 原生客户端落地。它不是把 Web Demo 包进桌面壳，而是验证 Rust 公共客户端层可由 Linux、Android 等原生端复用。
 
@@ -27,41 +27,7 @@ GitHub Actions 和 `.deb` 打包默认固定使用 `linux-x64`，不维护额外
 
 ## Ubuntu `.deb` 打包与发版
 
-原生客户端可打成一个包含观看端和发布端的 Ubuntu `.deb`：
-
-```bash
-sudo apt install -y pkg-config libssl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-# 安装 nfpm 后：
-LINUX_TARGET=linux-x64 sh scripts/release/build-linux-client-deb.sh
-```
-
-产物为 `artifacts/packages/linux-client/out/moqcast-linux-client_<version>_amd64.deb`，安装后包含：
-
-- `/usr/bin/moqcast-linux-watch`
-- `/usr/bin/moqcast-linux-publish`
-- `/etc/moqcast/linux/{watch,publish}.toml.example`
-
-运行时依赖的 GStreamer 基础工具和常用插件由包管理器自动安装；根据摄像头、音频和硬件编码能力，目标主机仍可能需要额外安装厂商插件。
-
-推送与根 `Cargo.toml` 版本匹配的 `v*` tag 时，[Release Ubuntu client](../../.github/workflows/release.yml) 会在 Ubuntu 24.04 构建 amd64 包，并将它上传到 GitHub Release。
-
-### 版本映射
-
-根目录 [Cargo.toml](../../Cargo.toml) 中的 `workspace.package.version` 是所有发布物的唯一版本来源；各 crate 通过 `version.workspace = true` 继承此值。发布流程会校验 Git tag 必须为 `v<该版本>`，不接受手动指定的不同版本。
-
-| Cargo 版本 | Git tag / GitHub Release | Debian 包版本与文件名 | GHCR 镜像 tag |
-| --- | --- | --- | --- |
-| `0.2.0` | `v0.2.0` | `0.2.0` / `moqcast-linux-client_0.2.0_amd64.deb` | `0.2.0` |
-| `0.2.0-rc.1` | `v0.2.0-rc.1` | `0.2.0~rc.1` / `moqcast-linux-client_0.2.0~rc.1_amd64.deb` | `0.2.0-rc.1` |
-
-其中 Debian 使用 `~` 表示预发布版本，确保 `0.2.0~rc.1` 会被包管理器正确判定为低于正式版 `0.2.0`。
-
-手动发版流程：
-
-1. 在 GitHub Actions 里手动运行 [Create release tag](../../.github/workflows/create-release-tag.yml)，选择 `patch`、`minor` 或 `major`。
-2. 或者本地运行 `sh scripts/release/create-release-tag.sh patch --push`。
-3. 两种入口都会在 `main` 上递增根 `Cargo.toml` 的 `workspace.package.version`，更新 `Cargo.lock`，提交 `chore(release): v<version>`，然后推送同名 tag。
-4. Tag workflow 自动校验 tag、发布同版本 GHCR 镜像，并将 amd64 `.deb` 附加到 GitHub Release。
+发布包包含观看端、发布端和示例配置。打包命令、版本映射、Git tag 和 GitHub Release 流程统一见 [发布与制品](../deployment/release.md#ubuntu-客户端-deb)。运行时依赖的 GStreamer 基础工具和常用插件由包管理器安装；摄像头、音频和硬件编码设备可能需要额外的厂商插件。
 
 ## 当前范围
 

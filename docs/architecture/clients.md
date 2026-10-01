@@ -1,9 +1,9 @@
 # 客户端架构与验收计划
 
-最后更新：2026-09-18。
+最后更新：2026-09-29。
 
 本文只定义跨端职责、复用边界和验收矩阵。Web、Linux、Android 的当前完成状态和
-实施优先级以 [Roadmap](roadmap.md) 为准，具体构建操作见各平台文档。
+实施优先级以 [Roadmap](../roadmap.md) 为准，具体构建操作见各平台文档。
 
 ## 目标
 
@@ -46,20 +46,20 @@ Web SDK 的公开入口是 `packages/web-sdk/src/index.ts`，当前由 Web Demo 
 尚未发布独立 `dist` 包。Web Demo 负责 MediaDevices、WebCodecs、AudioWorklet、Canvas、
 页面状态和自动化测试桥。
 
-公开 API、最小发布/观看示例见 [Web SDK](web-sdk.md)，内部模块边界见
-[Web 架构](web-architecture.md)。
+公开 API、最小发布/观看示例见 [Web SDK](../web-sdk.md)，内部模块边界见
+[Web 架构](web-demo.md)。
 
 ## Linux
 
 Linux publisher/watch 使用 GStreamer，并通过 TOML 替换 source、encoder、decoder 和
 sink。协议与发送策略由 `moqcast-client` 提供。发布制品和配置见
-[Linux 客户端](platforms/linux.md)。
+[Linux 客户端](../platforms/linux.md)。
 
 ## Android
 
 Android Kotlin SDK 管理 app 生命周期和平台媒体 API，Rust FFI 复用
 `moqcast-client`。当前只发布 arm64 首版；构建与待验收项见
-[Android 客户端](platforms/android.md)。
+[Android 客户端](../platforms/android.md)。
 
 ## iOS
 
@@ -73,20 +73,19 @@ iOS 尚未实现。开始前应先验证 Swift FFI 与 Rust async 生命周期�
 
 iOS 不应复制 `moqcast-client` 已有的 session、token、MOQT 或拥塞决策。
 
-## 跨端测试矩阵
+## 跨端验收矩阵
 
-| 场景 | Web | Linux | Android | iOS |
+| 场景 | Web 基准端 | Linux | Android | iOS 目标 |
 |---|---|---|---|---|
-| 摄像头视频发布 | 已实现，待固定回归 | 已实现，待实机长稳 | 已实现，待真机 | 未实现 |
-| 麦克风音频发布 | 已实现，待固定回归 | 已实现，待实机长稳 | 已实现，待真机 | 未实现 |
-| 屏幕发布 | 已实现，待固定回归 | 平台等价源可配置 | MediaProjection 未实现 | 未实现 |
-| 视频观看 | 已实现，待固定回归 | 已实现，待实机长稳 | 已实现，待真机 | 未实现 |
-| 音频观看 | 已实现，待固定回归 | 已实现，待实机长稳 | 已实现，待真机 | 未实现 |
-| 关键帧恢复 | 已实现，待弱网校准 | 已实现，待互操作 | 待补完整闭环 | 未实现 |
-| QoE/adaptation | 已实现，待阈值校准 | 已实现基础上报/控制 | 待补完整上报 | 未实现 |
-| 自动重连 | Subscriber 已实现基础恢复 | 已实现退避重建 | 未完成 | 未实现 |
+| 视频发布 | 摄像头采集与回归 | 设备或可配置视频源 | CameraX | AVFoundation |
+| 音频发布 | 麦克风采集与回归 | 设备或可配置音频源 | Android 音频采集 | AVAudioEngine / AudioUnit |
+| 屏幕发布 | 浏览器共享屏幕 | 等价可配置源 | MediaProjection | ReplayKit |
+| 视频与音频观看 | WebCodecs / WebAudio | GStreamer | MediaCodec / AudioTrack | VideoToolbox / 平台音频输出 |
+| 关键帧恢复 | 请求与解码恢复 | 请求与解码恢复 | 请求与解码恢复 | 请求与解码恢复 |
+| QoE / adaptation | 上报与执行建议 | 上报与执行建议 | 上报与执行建议 | 上报与执行建议 |
+| 自动重连 | 发布与观看 | 发布与观看 | 发布与观看 | 发布与观看 |
 
-“已实现”表示代码路径存在，不代表目标设备、真实公网或长时间运行已经验收。
+此表定义验收场景，不表示各端已经通过。当前实现进度见 [Roadmap](../roadmap.md)。
 
 ## 每个平台的最低验收
 
@@ -97,5 +96,5 @@ iOS 不应复制 `moqcast-client` 已有的 session、token、MOQT 或拥塞决�
 5. 执行至少一次 30 分钟长稳和固定弱网模型；
 6. 保存 commit、设备、系统、codec、网络模型和原始结果。
 
-测试方法见 [延迟自动化](testing/latency-automation.md)，结果保存在
+测试方法见 [延迟自动化](../testing/latency-automation.md)，结果保存在
 `docs/testing/results/`。
