@@ -23,13 +23,12 @@ Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
 ## 文档
 
 - [文档总入口](docs/README.md)
-- [开发指南](docs/development.md)
 - [目标架构](docs/architecture/architecture-plan.md)
 - [Signaling 架构](docs/architecture/signaling.md)
 - [Relay 架构](docs/architecture/relay.md)
-- [Web SDK](docs/web-sdk.md)
-- [Docker 部署](docs/deployment/docker.md)
-- [Roadmap](docs/roadmap.md)
+- [服务端部署](docs/deployment/server.md)
+- [Linux 客户端部署](docs/deployment/linux-client.md)
+- [Roadmap](docs/planning/roadmap.md)
 
 ## 协议代码生成
 
@@ -58,10 +57,8 @@ npm --prefix packages/web-sdk ci
 docker compose -f deploy/docker-compose.public.yml up -d
 ```
 
-公网部署细节见 [Docker 部署](docs/deployment/docker.md)，镜像和 `.deb` 版本流程见
-[发布与制品](docs/deployment/release.md)。
+公网部署细节及镜像版本流程见[服务端部署](docs/deployment/server.md)。
 
 ### Ubuntu 客户端
 
-Ubuntu 原生客户端的 `.deb` 发版与安装也在 [发布与制品](docs/deployment/release.md)
-中说明。
+Ubuntu 原生客户端的 `.deb` 发版与安装见 [Linux 客户端部署](docs/deployment/linux-client.md)。

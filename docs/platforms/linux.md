@@ -1,6 +1,6 @@
 # Linux 原生客户端
 
-最后更新：2026-09-29。
+最后更新：2026-10-01。
 
 本文定义 MoqCast 第一个 Linux 原生客户端落地。它不是把 Web Demo 包进桌面壳，而是验证 Rust 公共客户端层可由 Linux、Android 等原生端复用。
 
@@ -27,7 +27,9 @@ GitHub Actions 和 `.deb` 打包默认固定使用 `linux-x64`，不维护额外
 
 ## Ubuntu `.deb` 打包与发版
 
-发布包包含观看端、发布端和示例配置。打包命令、版本映射、Git tag 和 GitHub Release 流程统一见 [发布与制品](../deployment/release.md#ubuntu-客户端-deb)。运行时依赖的 GStreamer 基础工具和常用插件由包管理器安装；摄像头、音频和硬件编码设备可能需要额外的厂商插件。
+发布包包含观看端、发布端和示例配置。打包、安装、版本映射及 GitHub Release 流程见
+[Linux 客户端部署](../deployment/linux-client.md)。运行时依赖的 GStreamer 基础工具和
+常用插件由包管理器安装；摄像头、音频和硬件编码设备可能需要额外的厂商插件。
 
 ## 当前范围
 
@@ -62,7 +64,7 @@ flowchart LR
 - 两个 CLI 在信令或 WebTransport 断开后会重建 session：首次 1 秒、指数退避且最多 10 秒。重新连接时保持 GStreamer 采集 / 播放管线，不伪造平台设备重启。
 - H.264 codec config（SPS/PPS/AVCC 与 Annex-B）协商仍然比较初级；嵌入式产品主线应转到硬件优先的 H.264 + Opus，VP8 仅用于先与 Web MVP 互通。
 
-## Ubuntu 安装
+## 本地构建与媒体依赖
 
 以 Ubuntu 24.04/22.04 `amd64` 为目标：
 
@@ -149,19 +151,5 @@ cargo run -p moqcast-linux --bin moqcast-linux-watch -- \
 
 这里的配置文件里应把 `session.signaling_url`、`tenant_id`、`room_id`、`publisher_id` 改成公网值。若公网入口把信令和 WebTransport 分到不同域名，信令响应中的 `endpoint` 仍是唯一的媒体目标，客户端不会自行猜测 Relay 地址。
 
-## 公共层边界
-
-| 层 | 责任 | 不负责 |
-| --- | --- | --- |
-| `moqcast-core` | 跨端领域模型、session/track/object 类型 | HTTP、QUIC、平台媒体 API |
-| `moqcast-transport` | MOQT request、subgroup 与 application payload 编解码 | socket 生命周期、编解码 |
-| `moqcast-client` | signaling session、token URL、WebTransport、可靠 stream/datagram 选择、Publisher 控制事件解析 | GStreamer、Camera、MediaCodec、渲染、平台编码器重配 |
-| `apps/linux` | CLI、GStreamer 管线、Linux 生命周期 | 重复实现 MoqCast 协议 |
-
-Android 首版已经复用 `moqcast-client`，外层使用 Kotlin/JNI + CameraX/MediaCodec/AudioTrack；不要复制 token、媒体 object、stream/datagram 选择和 signaling 控制事件解析逻辑。
-
-## 下一步顺序
-
-1. 在软件和目标硬件 encoder 上验证 force-key-unit，并把公共 bitrate 决策扩展为各 encoder 的 fps/profile 重配。
-2. 用实机长稳和弱网样本校准现有重排 buffer、A/V 时钟、退避重连和 QoE 指标。
-3. 完善 H.264 SPS/PPS、AVCC/Annex-B 约定；锁定嵌入式 SoC/BSP 后，将 `v4l2src`/vendor encoder 替换为对应零拷贝管线。
+Linux 保留 GStreamer 管线与进程生命周期，复用公共客户端的协议和传输能力；跨端分层
+统一见[客户端架构与跨端验收](../architecture/client.md)，后续工作见 [Roadmap](../planning/roadmap.md)。

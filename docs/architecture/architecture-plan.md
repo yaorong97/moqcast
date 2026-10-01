@@ -4,7 +4,7 @@
 
 本文只描述长期架构方向和边界，不记录任务完成状态。当前实现分别见
 [Signaling 架构](signaling.md)、[Relay 架构](relay.md)、[Web 架构](web-demo.md)和各平台文档；
-交付顺序与未完成事项统一记录在 [Roadmap](../roadmap.md)。
+交付顺序与未完成事项统一记录在 [Roadmap](../planning/roadmap.md)。
 
 ## 架构原则
 

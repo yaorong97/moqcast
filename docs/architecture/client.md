@@ -1,9 +1,9 @@
-# 客户端架构与验收计划
+# 客户端架构与跨端验收
 
-最后更新：2026-09-29。
+最后更新：2026-10-01。
 
 本文只定义跨端职责、复用边界和验收矩阵。Web、Linux、Android 的当前完成状态和
-实施优先级以 [Roadmap](../roadmap.md) 为准，具体构建操作见各平台文档。
+实施优先级以 [Roadmap](../planning/roadmap.md) 为准，具体构建操作见各平台文档。
 
 ## 目标
 
@@ -46,7 +46,7 @@ Web SDK 的公开入口是 `packages/web-sdk/src/index.ts`，当前由 Web Demo 
 尚未发布独立 `dist` 包。Web Demo 负责 MediaDevices、WebCodecs、AudioWorklet、Canvas、
 页面状态和自动化测试桥。
 
-公开 API、最小发布/观看示例见 [Web SDK](../web-sdk.md)，内部模块边界见
+公开 API、最小发布/观看示例见 [Web SDK](../../packages/web-sdk/README.md)，内部模块边界见
 [Web 架构](web-demo.md)。
 
 ## Linux
@@ -85,7 +85,7 @@ iOS 不应复制 `moqcast-client` 已有的 session、token、MOQT 或拥塞决�
 | QoE / adaptation | 上报与执行建议 | 上报与执行建议 | 上报与执行建议 | 上报与执行建议 |
 | 自动重连 | 发布与观看 | 发布与观看 | 发布与观看 | 发布与观看 |
 
-此表定义验收场景，不表示各端已经通过。当前实现进度见 [Roadmap](../roadmap.md)。
+此表定义验收场景，不表示各端已经通过。当前实现进度见 [Roadmap](../planning/roadmap.md)。
 
 ## 每个平台的最低验收
 

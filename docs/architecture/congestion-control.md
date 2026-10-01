@@ -2,7 +2,7 @@
 
 最后更新：2026-09-30。
 
-本文说明单节点媒体链路如何在弱网下保护延迟。项目进度见 [Roadmap](../roadmap.md)，
+本文说明单节点媒体链路如何在弱网下保护延迟。项目进度见 [Roadmap](../planning/roadmap.md)，
 默认阈值以 [版本化拥塞策略](../../schemas/protocol/v1/congestion-policy.default.json) 为准；
 测试步骤与历史结果分别见 [延迟自动化](../testing/latency-automation.md)和
 [公网测试记录](../testing/results/2026-08-16-public.md)。
@@ -55,7 +55,7 @@ slow strike，并在阈值后断开。关键帧和音频尽量保留，但单个
 Publisher 断开时清理其 namespace 的缓存。Relay `/stats` 提供全局、逐 track 和逐
 Subscriber 的 ingest、fanout、队列、丢弃、慢观看者及 datagram/stream 计数。累计
 计数必须先求相邻快照差值，不能直接当作当前压力。队列与统计字段的细节见
-[Relay 架构](relay.md)和[观测接口](../deployment/observability.md)。
+[Relay 架构](relay.md)和[观测接口](../deployment/server.md#观测接口)。
 
 ## 关键帧与服务端反馈
 

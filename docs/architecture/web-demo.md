@@ -1,9 +1,9 @@
 # MoqCast Web 架构
 
-最后更新：2026-09-30。
+最后更新：2026-10-01。
 
 本文说明 `packages/web-sdk` 与 `apps/web-demo` 的职责和数据流。公开 API 与完整示例见
-[Web SDK](../web-sdk.md)，协议行为以[信令协议](../protocol/signaling.md)和
+[Web SDK](../../packages/web-sdk/README.md)，协议行为以[信令协议](../protocol/signaling.md)和
 [MOQT profile](../protocol/moqt-profile.md)为准。
 
 ## 分层与依赖
@@ -35,7 +35,7 @@ Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 `MoqCastBrowserSession` 持有逻辑 session 并懒加载信令和媒体连接；
 `BrowserPublisher` 管理 PUBLISH、alias 与对象发送，`BrowserSubscriber` 管理 SUBSCRIBE、
 joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并向应用返回统一的
-错误分类。具体调用方式见 [Web SDK](../web-sdk.md)。
+错误分类。具体调用方式见 [Web SDK](../../packages/web-sdk/README.md)。
 
 ## Demo 状态与资源所有权
 
@@ -86,4 +86,5 @@ session 下发的 `congestion_policy` 决定过期 delta、队列限制和档位
 - 纯策略优先写成无副作用函数；连接、stream、codec 和设备由 controller 明确拥有。
 - Demo 主要面向 Chrome/Edge 的 WebCodecs 与 WebTransport；其他浏览器需要单独验收。
 
-本地构建、协议生成和 CI 命令统一见 [开发指南](../development.md)。
+本地启动与协议生成见[项目 README](../../README.md)，CI 命令见
+[`ci-check.sh`](../../scripts/release/ci-check.sh)。

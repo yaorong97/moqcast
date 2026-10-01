@@ -1,6 +1,6 @@
 # MoqCast Roadmap
 
-最后更新：2026-09-18。
+最后更新：2026-10-01。
 
 ## 当前进度
 
@@ -50,7 +50,7 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 
 ### 第二阶段：MOQT 互操作
 
-- 以 [MOQT profile](protocol/moqt-profile.md) 为唯一 wire 契约。
+- 以 [MOQT profile](../protocol/moqt-profile.md) 为唯一 wire 契约。
 - 选择一个第三方 draft-18 实现做 publish / subscribe / fetch 冒烟互测，并在测试记录中注明实现名称、版本和提交号。
 - 把互操作用例沉淀成测试：成功响应、拒绝响应、alias 隔离、subgroup、OBJECT_DATAGRAM、FETCH joining。
 - 在协议稳定前，不继续扩大 discovery、namespace subscription、relay-to-relay forwarding 等协议面。
@@ -66,8 +66,11 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 
 - Web Client：已完成 SDK 收口。Web Demo 已通过 `MoqCastBrowserSession`、`BrowserPublisher` 和 `BrowserSubscriber` 处理信令、WebTransport、MOQT 发布 / 订阅、joining FETCH 与对象收发；页面保留采集、WebCodecs、渲染和高级观测面板。尚待真实浏览器端到端与弱网回归。
 - Linux Client：关键帧请求、QoE 上报、退避重连和基础 A/V 时钟已接入。下一优先级是实机长稳和与 Web 连续双向互测，而不是再复制一套协议逻辑。
+  - 在软件和目标硬件 encoder 上验证 force-key-unit，并扩展 fps/profile 重配。
+  - 用实机长稳与弱网样本校准重排 buffer、A/V 时钟、退避重连和 QoE 指标。
+  - 完善 H.264 SPS/PPS、AVCC/Annex-B 约定；确定嵌入式 SoC/BSP 后，接入对应硬件管线。
 - Android：已完成发布/观看首版，下一步做真机互操作、关键帧恢复、QoE/重连和后台网络状态；iOS 继续复用 `moqcast-client` 的 signaling、WebTransport、MOQT 和对象优先级逻辑。
-- 跨端分层与验收矩阵见 [客户端架构与验收计划](architecture/clients.md)。
+- 跨端分层与验收矩阵见 [客户端架构与跨端验收](../architecture/client.md)。
 
 ### 第五阶段：控制面和部署收口
 
@@ -98,9 +101,9 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 
 ## 参考文档
 
-- [目标架构](architecture/architecture-plan.md)
-- [Signaling 架构](architecture/signaling.md)与 [Relay 架构](architecture/relay.md)
-- [客户端架构与验收计划](architecture/clients.md)
-- [公网拥塞控制方案](architecture/congestion-control.md)
-- [公网压测记录模板](testing/public-test-record.md)
-- [Docker 部署方案](deployment/docker.md)
+- [目标架构](../architecture/architecture-plan.md)
+- [Signaling 架构](../architecture/signaling.md)与 [Relay 架构](../architecture/relay.md)
+- [客户端架构与跨端验收](../architecture/client.md)
+- [公网拥塞控制方案](../architecture/congestion-control.md)
+- [公网压测记录模板](../testing/public-test-record.md)
+- [服务端部署](../deployment/server.md)与 [Linux 客户端部署](../deployment/linux-client.md)
