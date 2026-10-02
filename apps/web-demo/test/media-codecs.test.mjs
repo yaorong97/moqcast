@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createClientAppState } from "../src/app/client-state.ts";
 import { MediaCodecsController } from "../src/media/media-codecs.ts";
+import { encodeAudioPayload } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 
 const object = (sequence, keyframe = false, groupId = 1n) => ({
@@ -64,11 +65,105 @@ test("decoder integration waits on missing references, requests recovery and res
   assert.equal(state.codec.video.waitingForKeyframe, false);
   // A late callback from a replaced decoder cannot close the new decoder.
   decoders[0].callbacks.error(new Error("obsolete decoder"));
-  assert.equal(controller.videoDecoder, decoders[1]);
+  assert.equal(decoders[1].closed, false);
+  controller.decodeMediaObject(object(7, false, 2n), Date.now());
+  assert.equal(decoded.at(-1), 7);
   let frameClosed = false;
   decoders[0].callbacks.output({ close() { frameClosed = true; } });
   assert.equal(frameClosed, true);
   controller.resetVideoReception();
   controller.decodeMediaObject(object(0, true), Date.now());
   assert.equal(decoded.at(-1), 0);
+});
+
+function codecOptions(state, overrides = {}) {
+  return {
+    state: () => state, recordDrop() {}, requestKeyframe() {},
+    videoTrack: () => undefined, audioTrack: () => undefined,
+    currentVideoProfile: () => ({ id: "p720_mid", width: 1280, height: 720, fps: 30, bitrateBps: 1_000_000 }),
+    configuredVideoProfileId: () => "p720_mid", sendObject: async () => {},
+    promoteCongestionImmediately() {}, setDecodedVideoFrame() {}, playDecodedAudio() {},
+    scheduleMetricsRender() {}, debugMedia() {}, shouldDebugMedia: () => false, log() {},
+    keyframeIntervalMs: 2000, staleVideoReceiveLatencyMs: 3000,
+    videoDebugLogInterval: 30, audioDebugLogInterval: 50,
+    videoDecoderQueueDropThresholds: { stream_first: 5 },
+    ...overrides,
+  };
+}
+
+test("audio reset preserves video decoding and stop releases both decoder owners", async (t) => {
+  const audioDecoders = [], videoDecoders = [], played = [];
+  class Decoder {
+    decodeQueueSize = 0;
+    closed = false;
+    constructor(callbacks, collection) { this.callbacks = callbacks; collection.push(this); }
+    configure() {}
+    decode(chunk) { assert.equal(this.closed, false); this.lastChunk = chunk; }
+    close() { this.closed = true; }
+  }
+  const Video = class extends Decoder { constructor(callbacks) { super(callbacks, videoDecoders); } };
+  const Audio = class extends Decoder { constructor(callbacks) { super(callbacks, audioDecoders); } };
+  setGlobal(t, "window", { VideoDecoder: Video, AudioDecoder: Audio });
+  setGlobal(t, "VideoDecoder", Video);
+  setGlobal(t, "AudioDecoder", Audio);
+  for (const name of ["EncodedVideoChunk", "EncodedAudioChunk"]) {
+    setGlobal(t, name, class { constructor(init) { Object.assign(this, init); } });
+  }
+  const state = createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" });
+  const controller = new MediaCodecsController(codecOptions(state, { playDecodedAudio: (data) => played.push(data) }));
+  t.after(() => controller.stop());
+  const payload = encodeAudioPayload({ byteLength: 2, copyTo(buffer) { buffer.set([1, 2]); } },
+    { sampleRate: 48000, numberOfChannels: 1 });
+  const audio = (sequence) => ({ ...object(sequence), priority: "audio", payloadKind: "encoded_audio_batch", payload, payloadLen: payload.length });
+  controller.decodeMediaObject(object(0, true), Date.now());
+  controller.decodeMediaObject(audio(0), Date.now());
+  controller.resetAudioReception();
+  assert.equal(audioDecoders[0].closed, true);
+  assert.equal(videoDecoders[0].closed, false);
+  controller.decodeMediaObject(object(1), Date.now());
+  assert.equal(videoDecoders[0].lastChunk.data[0], 1);
+  controller.decodeMediaObject(audio(0), Date.now());
+  let retiredOutputClosed = false;
+  audioDecoders[0].callbacks.output({ close() { retiredOutputClosed = true; } });
+  audioDecoders[0].callbacks.error(new Error("retired"));
+  assert.equal(retiredOutputClosed, true);
+  assert.equal(audioDecoders[1].closed, false);
+  assert.equal(state.codec.audio.decodeErrors, 0);
+  audioDecoders[1].callbacks.output({ sampleRate: 48000 });
+  assert.equal(played.length, 1);
+  await controller.stop();
+  assert.equal(audioDecoders[1].closed, true);
+  assert.equal(videoDecoders[0].closed, true);
+});
+
+test("stopping codecs cancels video capture and closes an encoder even when flush rejects", async (t) => {
+  const events = [];
+  let finishRead;
+  const reader = {
+    read: () => new Promise((resolve) => { finishRead = resolve; }),
+    async cancel() { events.push("cancel"); finishRead({ done: true }); },
+    releaseLock() { events.push("release"); },
+  };
+  class Processor { readable = { getReader: () => reader }; }
+  class Encoder {
+    configure() { events.push("configure"); }
+    reset() { events.push("reset"); }
+    async flush() { events.push("flush"); throw new Error("already stopped"); }
+    close() { events.push("close"); }
+  }
+  setGlobal(t, "window", { VideoEncoder: Encoder, MediaStreamTrackProcessor: Processor });
+  setGlobal(t, "VideoEncoder", Encoder);
+  setGlobal(t, "MediaStreamTrackProcessor", Processor);
+  const state = createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" });
+  state.session.clientState = "publishing";
+  const options = codecOptions(state, { videoTrack: () => ({ kind: "video" }) });
+  const controller = new MediaCodecsController(options);
+  await controller.startVideoEncoder();
+  assert.equal(controller.hasVideoEncoder(), true);
+  assert.equal(controller.configureVideoEncoder(options.currentVideoProfile(), true), true);
+  state.session.clientState = "closed";
+  await controller.stop();
+  assert.equal(controller.hasVideoEncoder(), false);
+  assert.equal(controller.configureVideoEncoder(options.currentVideoProfile(), true), false);
+  assert.deepEqual(events, ["configure", "reset", "configure", "cancel", "release", "flush", "close"]);
 });

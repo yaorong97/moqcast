@@ -3,7 +3,7 @@
 use crate::{
     adaptation::dispatch::publish_adaptation_request,
     adaptation::relay_pressure_policy::{relay_track_pressure, room_for_relay_namespace},
-    admin::relay_stats_service::RelayStatsReading,
+    relay_stats::RelayStatsReading,
     state::AppState,
 };
 use tracing::warn;

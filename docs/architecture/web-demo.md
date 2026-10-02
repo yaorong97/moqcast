@@ -1,6 +1,6 @@
 # MoqCast Web 架构
 
-最后更新：2026-10-01。
+最后更新：2026-10-02。
 
 本文说明 `packages/web-sdk` 与 `apps/web-demo` 的职责和数据流。公开 API 与完整示例见
 [Web SDK](../../packages/web-sdk/README.md)，协议行为以[信令协议](../protocol/signaling.md)和
@@ -58,14 +58,24 @@ joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并�
 |---|---|
 | `session/session-signaling-controller.ts` | session、room catalog、信令事件、QoE/telemetry 发出和 Relay stats 校验 |
 | `media/media-pipeline-controller.ts` | publish、subscribe、stop 的跨模块顺序与退出清理 |
-| `media/media-capture.ts` / `media/media-codecs.ts` | 设备 stream、WebCodecs 编解码和关键帧依赖恢复 |
-| `media/media-transport-controller.ts` | WebTransport 连接、音视频订阅、joining FETCH、统计与重连 |
-| `media/publisher-send-controller.ts` | 有界发送队列、delta 丢弃、拥塞状态和 profile 调整 |
+| `media/media-capture.ts` | 本地预览与设备 stream |
+| `media/media-codecs.ts` | 编解码统一入口、对象分派与停止顺序 |
+| `media/codecs/video-encoder.ts` / `audio-encoder.ts` | 各自的 encoder、采集 reader、编码循环与媒体对象封装 |
+| `media/codecs/video-decoder.ts` / `audio-decoder.ts` | 各自的 decoder、接收缓冲与错误恢复；视频额外维护关键帧依赖和帧时间关联 |
+| `media/media-transport-controller.ts` | 主媒体连接、Publisher、视频订阅、joining FETCH、watchdog 与重连协调 |
+| `media/transport/audio-subscription.ts` | 独立音频订阅、namespace 配对、generation 隔离、重试与无数据恢复 |
+| `media/transport/metrics.ts` | 信令健康探测与当前媒体连接的统计采样；忽略旧连接的异步结果 |
+| `media/publisher-send-controller.ts` | 有界发送队列、音视频独立发送通道、delta 丢弃、关键帧恢复与发送计数 |
+| `media/publisher/adaptation.ts` | 拥塞状态保持、profile 降级/恢复；通过回调协调 encoder、队列与 writer |
+| `media/publisher/rate-control.ts` | 浏览器/Relay 入口统计选择、码率采样间隔与估计历史 |
 | `media/video-renderer.ts` / `media/audio-playback.ts` | 视频帧绘制、AudioWorklet jitter buffer 与播放时钟 |
 | `observability/qoe-telemetry.ts` / `observability/metrics.ts` | QoE、Publisher telemetry、速率和帧率聚合 |
 | `ui/ui-renderer.ts` / `ui/client-config-store.ts` | 页面控件、配置持久化、指标与日志展示 |
 
-状态切片定义在对应行为模块附近，由 `app/client-state.ts` 组合。controller 通过 `main.ts`
+编解码、发送与传输的状态切片和初始值分别放在 `media/codecs/state.ts`、
+`media/publisher/state.ts`、`media/transport/state.ts`，由 `app/client-state.ts` 直接组合；
+各目录的 `types.ts` 定义协作接口。原有三个 controller 文件继续保留调用入口与兼容导出。
+controller 通过 `main.ts`
 注入的回调协作，不直接导入彼此的单例。`app/runtime-scheduler.ts` 统一驱动 health、传输
 统计、QoE 和 UI 更新；`app/test-bridge.ts` 提供 E2E 使用的 `window.MOQCAST_TEST`。
 
@@ -95,6 +105,10 @@ session 下发的 `congestion_policy` 决定过期 delta、队列限制和档位
 - JSON 输入必须先经过生成 validator，不能仅用 TypeScript 断言。
 - 纯策略优先写成无副作用函数；连接、stream、codec 和设备由 controller 明确拥有。
 - Demo 主要面向 Chrome/Edge 的 WebCodecs 与 WebTransport；其他浏览器需要单独验收。
+
+媒体回归测试仍按能力放在 `test/media-codecs.test.mjs`、`test/media-transport.test.mjs`、
+`test/publisher-send.test.mjs` 等文件，覆盖资源释放、旧回调隔离、独立音视频发送、
+码率历史清理及档位切换后的关键帧恢复。
 
 本地启动与协议生成见[项目 README](../../README.md)，CI 命令见
 [`check.sh`](../../scripts/ci/check.sh)。

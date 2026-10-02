@@ -1,15 +1,15 @@
 import { createAudioPlaybackState, type ClientAudioPlaybackState } from "../media/audio-playback";
 import type { ConnectionConfig } from "./client-config";
-import { createMediaCodecState, type ClientCodecState } from "../media/media-codecs";
+import { createMediaCodecState, type ClientCodecState } from "../media/codecs/state";
 import { createMediaCountersState, type ClientMediaCountersState } from "../observability/metrics";
 import { createMediaCaptureState, type ClientCaptureState } from "../media/media-capture";
-import { createMediaTransportState, type ClientTransportState } from "../media/media-transport-controller";
+import { createMediaTransportState, type ClientTransportState } from "../media/transport/state";
 import {
   createPublisherAdaptationState,
   createPublisherSendState,
   type ClientAdaptationState,
   type ClientPublisherSendState,
-} from "../media/publisher-send-controller";
+} from "../media/publisher/state";
 import { createQoeTelemetryState, type ClientTelemetryState } from "../observability/qoe-telemetry";
 import {
   createSessionState,

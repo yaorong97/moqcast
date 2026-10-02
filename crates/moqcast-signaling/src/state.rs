@@ -1,6 +1,6 @@
 use crate::{
     adaptation::qoe_controller::QoeController, admin::admin_api::AdminConfig,
-    admin::relay_stats_service::RelayStatsService, catalog::catalog_service::CatalogService,
+    catalog::catalog_service::CatalogService, relay_stats::RelayStatsService,
     session::auth::SessionCreationAuthConfig, session::session_registry::SessionRegistry,
     session::session_service::SessionService, signaling::event_hub::RoomEventHub,
 };

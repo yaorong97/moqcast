@@ -1,0 +1,234 @@
+import {
+  videoProfileIndex,
+  VIDEO_PROFILES,
+  type VideoProfile,
+  type VideoProfileId,
+} from "../video-profiles";
+import { calculateCongestionState, congestionLabel, congestionRank, desiredVideoProfile,
+  senderControllerDecision, type CongestionRank, type CongestionState, type DropReason,
+  type SenderControllerInput, type SenderControllerDecision } from "../publisher-congestion-policy";
+import type { PublisherSendControllerOptions } from "./types";
+
+type PublisherAdaptationOptions = Pick<PublisherSendControllerOptions,
+  "state" | "congestionPolicy" | "currentVideoProfile" | "hasVideoEncoder" | "configureVideoEncoder" | "log"> & {
+  shedSevereCongestion: (reason: string) => void;
+  requireFreshVideoKeyframe: (track: string, reason: string) => void;
+  discardQueuedVideoDeltas: (reason: DropReason, requireKeyframe: boolean) => void;
+};
+
+/** Applies congestion holds and profile recovery without owning the send queue. */
+export class PublisherAdaptationController {
+  constructor(private readonly options: PublisherAdaptationOptions) {}
+
+  updateCongestionState() {
+    const state = this.options.state();
+    const previous = state.adaptation.congestion.current;
+    const next = calculateCongestionState({
+      transport: state.transport.media.stats,
+      writeP95Ms: state.publisherSend.write.p95Ms,
+      pendingObjects: state.publisherSend.pending.objects,
+      lastObjectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
+    }, this.options.congestionPolicy());
+    const now = performance.now();
+    if (next !== previous) {
+      if (state.adaptation.congestion.candidateState !== next) {
+        state.adaptation.congestion.candidateState = next;
+        state.adaptation.congestion.candidateSince = now;
+      }
+      const candidateAgeMs = now - state.adaptation.congestion.candidateSince;
+      const previousRank = congestionRank(previous);
+      const nextRank = congestionRank(next);
+      const dwellMs = now - state.adaptation.congestion.since;
+      const policy = this.options.congestionPolicy();
+      const requiredHoldMs = nextRank < previousRank
+        ? policy.recovery_hold_ms
+        : policy.promote_hold_ms;
+      if (candidateAgeMs >= requiredHoldMs) {
+        state.adaptation.congestion.current = next;
+        state.adaptation.congestion.since = now;
+        state.adaptation.congestion.transitionCount += 1;
+        state.adaptation.congestion.lastTransitionFrom = previous;
+        state.adaptation.congestion.lastTransitionTo = next;
+        state.adaptation.congestion.lastTransitionAt = now;
+        state.adaptation.congestion.lastTransitionDwellMs = dwellMs;
+        state.adaptation.congestion.candidateState = undefined;
+        this.options.log(
+          `拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)} ` +
+            `(dwell=${Math.round(dwellMs)}ms, transitions=${state.adaptation.congestion.transitionCount})`,
+        );
+        if (next === "severe") {
+          this.options.shedSevereCongestion("local severe congestion");
+        }
+      }
+    } else {
+      state.adaptation.congestion.candidateState = undefined;
+    }
+    this.maybeAdaptVideoProfile();
+  }
+
+  promoteCongestionImmediately(target: CongestionState, reason: string) {
+    const state = this.options.state();
+    if (congestionRank(target) <= congestionRank(state.adaptation.congestion.current)) return;
+    const previous = state.adaptation.congestion.current;
+    const now = performance.now();
+    const dwellMs = now - state.adaptation.congestion.since;
+    state.adaptation.congestion.current = target;
+    state.adaptation.congestion.since = now;
+    state.adaptation.congestion.transitionCount += 1;
+    state.adaptation.congestion.lastTransitionFrom = previous;
+    state.adaptation.congestion.lastTransitionTo = target;
+    state.adaptation.congestion.lastTransitionAt = now;
+    state.adaptation.congestion.lastTransitionDwellMs = dwellMs;
+    state.adaptation.congestion.candidateState = undefined;
+    this.options.log(`拥塞快速止损：${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`);
+    if (target === "severe") {
+      this.options.shedSevereCongestion(reason);
+    }
+    this.maybeAdaptVideoProfile();
+  }
+
+  congestionRank(value: CongestionState): CongestionRank {
+    return congestionRank(value);
+  }
+
+  desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
+    const state = this.options.state();
+    const useRateController = state.adaptation.rateControl.mode === "enforced" &&
+      state.adaptation.rateControl.estimate !== undefined;
+    const baseline = desiredVideoProfile(
+      congestionState,
+      useRateController ? undefined : state.transport.media.stats,
+      this.options.congestionPolicy(),
+    );
+    if (!useRateController) return baseline;
+    const targetBitrate = state.adaptation.rateControl.estimate!.targetBitrateBps;
+    const capacityIndex = VIDEO_PROFILES.findIndex((profile) => profile.bitrateBps <= targetBitrate);
+    const rateIndex = capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex;
+    const baselineIndex = videoProfileIndex(baseline);
+    return VIDEO_PROFILES[Math.max(baselineIndex, rateIndex)]?.id ?? baseline;
+  }
+
+  applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
+    const state = this.options.state();
+    try {
+      const previousProfile = this.options.currentVideoProfile();
+      const now = performance.now();
+      if (!this.options.configureVideoEncoder(profile, reason !== "initial")) return;
+      state.adaptation.profile.current = profile.id;
+      state.adaptation.profile.useConfiguredSettings = false;
+      state.adaptation.profile.since = now;
+      state.adaptation.video.forceNextKeyframe = true;
+      if (reason !== "initial") {
+        this.options.requireFreshVideoKeyframe("camera/main/video", "video profile changed");
+        this.options.discardQueuedVideoDeltas("dependency", false);
+      }
+      state.adaptation.recovery.healthySince = undefined;
+      state.adaptation.recovery.healthyScore = 0;
+      state.adaptation.profile.lastChangeDrops = state.publisherSend.drops.objects;
+      state.adaptation.profile.lastChangePlaybackGaps = state.adaptation.video.decodeGapCount;
+      state.adaptation.profile.lastChangeRemoteAdaptations = state.telemetry.qoe.adaptationRequestsReceived;
+      if (reason !== "initial") {
+        state.adaptation.profile.transitionCount += 1;
+        state.adaptation.profile.lastTransitionFrom = previousProfile.id;
+        state.adaptation.profile.lastTransitionTo = profile.id;
+        state.adaptation.profile.lastTransitionReason = reason;
+        state.adaptation.profile.lastTransitionAt = now;
+        state.adaptation.profile.lastTransitionDwellMs = now - state.adaptation.congestion.since;
+        this.options.log(
+          `视频 profile ${reason === "downgrade" ? "降级" : "升级"}：${previousProfile.label} -> ${profile.label}`,
+        );
+      }
+    } catch (error) {
+      this.options.log(`视频 profile 切换失败：${String(error)}`);
+    }
+  }
+
+  private updateHealthyRecoveryScore(now = performance.now()) {
+    const state = this.options.state();
+    const policy = this.options.congestionPolicy();
+    const healthy =
+      state.adaptation.congestion.current === "normal" &&
+      (state.transport.media.stats?.smoothedRttMs ?? 0) < policy.guarded_rtt_ms &&
+      (state.transport.media.stats?.packetLossPerMille ?? 0) < policy.guarded_loss_per_mille &&
+      (state.transport.media.stats?.ptoCountDelta ?? 0) === 0 &&
+      state.publisherSend.write.p95Ms < policy.guarded_write_p95_ms * 0.6 &&
+      state.publisherSend.pending.objects === 0 &&
+      (state.adaptation.congestion.lastObjectAgeMs ?? 0) < policy.guarded_object_age_ms * 0.5 &&
+      state.publisherSend.drops.objects === state.adaptation.profile.lastChangeDrops &&
+      state.adaptation.video.decodeGapCount === state.adaptation.profile.lastChangePlaybackGaps &&
+      state.telemetry.qoe.adaptationRequestsReceived === state.adaptation.profile.lastChangeRemoteAdaptations;
+
+    if (!healthy) {
+      state.adaptation.recovery.healthySince = undefined;
+      state.adaptation.recovery.healthyScore = 0;
+      return;
+    }
+
+    if (!state.adaptation.recovery.healthySince) {
+      state.adaptation.recovery.healthySince = now;
+    }
+    state.adaptation.recovery.healthyScore = Math.min(100, Math.floor((now - state.adaptation.recovery.healthySince) / 1_000));
+  }
+
+  senderDecision(input: SenderControllerInput): SenderControllerDecision {
+    const state = this.options.state();
+    const profileTarget = this.desiredProfileForCongestion(state.adaptation.congestion.current);
+    return senderControllerDecision(input, {
+      congestion: state.adaptation.congestion.current,
+      pendingObjects: state.publisherSend.pending.objects,
+      deltaTransportMode: state.adaptation.video.deltaTransportMode,
+      profileTarget,
+    }, this.options.congestionPolicy());
+  }
+
+  maybeAdaptVideoProfile() {
+    const state = this.options.state();
+    if (state.session.clientState !== "publishing" || !this.options.hasVideoEncoder()) {
+      return;
+    }
+    if (
+      state.adaptation.profile.useConfiguredSettings &&
+      state.adaptation.congestion.current === "normal" &&
+      state.adaptation.rateControl.mode !== "enforced"
+    ) {
+      return;
+    }
+    const now = performance.now();
+    this.updateHealthyRecoveryScore(now);
+    const policy = this.options.congestionPolicy();
+    if (now - state.adaptation.profile.since < policy.profile_min_switch_interval_ms) {
+      return;
+    }
+
+    const currentIndex = videoProfileIndex(state.adaptation.profile.current);
+    const desiredIndex = videoProfileIndex(
+      this.senderDecision({
+        priority: "metadata",
+        payloadKind: "metadata_json",
+        payloadBytes: 0,
+        maxDatagramSize: Number.POSITIVE_INFINITY,
+        objectAgeMs: 0,
+      }).profileTarget,
+    );
+    if (currentIndex < 0 || desiredIndex < 0 || desiredIndex === currentIndex) {
+      return;
+    }
+
+    const stateAgeMs = now - state.adaptation.congestion.since;
+    const isDowngrade = desiredIndex > currentIndex;
+    const holdMs = isDowngrade ? policy.profile_downgrade_hold_ms : policy.profile_upgrade_hold_ms;
+    if (stateAgeMs < holdMs) {
+      return;
+    }
+    if (!isDowngrade && state.adaptation.recovery.healthyScore < 45) {
+      return;
+    }
+
+    const nextIndex = currentIndex + (isDowngrade ? 1 : -1);
+    const nextProfile = VIDEO_PROFILES[nextIndex];
+    if (!nextProfile) {
+      return;
+    }
+    this.applyVideoProfile(nextProfile, isDowngrade ? "downgrade" : "upgrade");
+  }
+}

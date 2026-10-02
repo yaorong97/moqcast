@@ -52,7 +52,12 @@ Rust 与 TypeScript 不强求相同 API 形状，但必须共享协议 Schema、
 | [`jitter.rs`](../../crates/moqcast-client/src/jitter.rs) | 有界序号重排与缺失对象跳过 |
 | [`reconnect.rs`](../../crates/moqcast-client/src/reconnect.rs) | 重试间隔与退避上限 |
 | [`audio_payload.rs`](../../crates/moqcast-client/src/audio_payload.rs) | MCA1 音频载荷配置与封装、解析 |
-| `session.rs` / `signaling.rs` / `transport.rs` | 会话编排、信令事件和 WebTransport/MOQT 收发 |
+| [`session.rs`](../../crates/moqcast-client/src/session.rs) | 客户端配置、HTTP 会话创建/关闭与连接协调 |
+| [`session/publisher.rs`](../../crates/moqcast-client/src/session/publisher.rs) / [`session/subscriber.rs`](../../crates/moqcast-client/src/session/subscriber.rs) | 发布/订阅会话建立、媒体收发入口、信令交互与会话结束 |
+| [`signaling.rs`](../../crates/moqcast-client/src/signaling.rs) | WebSocket 连接、消息发送和接收 |
+| [`signaling/messages.rs`](../../crates/moqcast-client/src/signaling/messages.rs) | 原生信令事件模型、解析与 wire 类型转换，不依赖 WebSocket I/O |
+| [`transport.rs`](../../crates/moqcast-client/src/transport.rs) | WebTransport 连接配置与 MOQT 握手、控制流管理 |
+| [`transport/publisher.rs`](../../crates/moqcast-client/src/transport/publisher.rs) / [`transport/subscriber.rs`](../../crates/moqcast-client/src/transport/subscriber.rs) | MOQT 发布/订阅、发送指标与策略应用、stream/datagram 接收和 joining FETCH |
 
 单元测试放在对应实现模块内；跨端共用测试向量继续位于仓库根目录 `tests/fixtures/`。
 

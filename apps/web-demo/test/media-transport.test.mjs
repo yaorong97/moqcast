@@ -95,3 +95,38 @@ test("retiring a video connection cannot schedule a second reconnect", async (t)
   assert.equal(value.session.clientState, "connecting_media");
   assert.equal(controller.reconnectTimer, undefined);
 });
+
+test("stats from a retired connection cannot replace the current observation", async (t) => {
+  const { value, controller } = transport(t);
+  let resolveStats;
+  controller.connection = { getStats: () => new Promise((resolve) => { resolveStats = resolve; }) };
+  controller.updateStats();
+  controller.connection = {};
+  controller.updateStats();
+  resolveStats({ bytesSent: 1000 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(value.transport.media.stats, undefined);
+  assert.equal(value.transport.media.statsSupport, "unavailable");
+});
+
+test("an obsolete audio close callback cannot stop its replacement subscription", async (t) => {
+  const { value, controller, browserSession, opened, delivered } = transport(t);
+  let closeOld;
+  const originalOpen = browserSession.openIndependentSubscriber;
+  browserSession.openIndependentSubscriber = async (options) => {
+    const subscriber = await originalOpen(options);
+    if (opened.length === 1) subscriber.connection.transport.closed = new Promise((resolve) => { closeOld = resolve; });
+    return subscriber;
+  };
+  value.catalog.audioTracks = [audioTrack];
+  await controller.updateAudioSubscription();
+  value.catalog.audioTracks = [{ ...audioTrack, track: "microphone/second/audio" }];
+  await controller.updateAudioSubscription();
+  closeOld();
+  await Promise.resolve();
+  assert.equal(opened[0].closed, true);
+  assert.equal(opened[1].closed, false);
+  assert.equal(value.catalog.pairedAudio, "microphone/second/audio");
+  opened[1].options.onObject(media(1));
+  assert.equal(delivered.length, 1);
+});

@@ -27,10 +27,14 @@
 - Web SDK：`session/`、`signaling/`、`transport/`、`publisher/`、`subscriber/`；`index.ts`
   为公开入口，`client.ts` 保留兼容导出。内部模块直接引用所属实现或 `types.ts`，不绕公共入口。
 - Web Demo：`app/`、`session/`、`media/`、`observability/`、`ui/`；`main.ts` 负责组装。
+  `media/codecs/` 按音视频编码/解码管理资源，`media/publisher/` 管理拥塞与码率适配，
+  `media/transport/` 管理独立音频订阅与连接统计；原 controller 保留协调入口。
 - Signaling：`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`runtime/`；
-  `main.rs` 负责组装，`state.rs` 定义共享依赖，内部模块不对其他 crate 暴露。
+  `main.rs` 负责组装，`state.rs` 定义共享依赖；`relay_stats.rs` 为管理 API 与自适应控制共享的统计采集服务，
+  不归属于 `admin/`。内部模块不对其他 crate 暴露。
 - 原生客户端：`media.rs` 保留媒体描述，`sender.rs`、`jitter.rs`、`reconnect.rs`、
-  `audio_payload.rs` 分别管理发送决策、重排缓冲、重连和音频封装，公开导出仍由 `lib.rs` 统一提供。
+  `audio_payload.rs` 分别管理发送决策、重排缓冲、重连和音频封装；`session/` 与 `transport/` 分别按发布/订阅拆分，
+  `signaling/messages.rs` 独立处理事件模型和 wire 转换。公开导出仍由 `lib.rs` 统一提供。
 - Rust 公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
   Signaling 和 Relay 按需直接依赖公共层；服务之间通过协议交互。
 - Web Demo 依赖 Web SDK，SDK 不依赖 Demo；通过 npm workspace 和包导出解析，不维护额外源码 alias。

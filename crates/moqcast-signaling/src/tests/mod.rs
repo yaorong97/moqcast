@@ -1,11 +1,11 @@
 use crate::{
     adaptation::qoe_controller::{QoeController, QoePressure},
-    admin::relay_stats_service::{
-        RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
-    },
     build_router,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::{RoomKey, RoomRegistry},
+    relay_stats::{
+        RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
+    },
     session::session_registry::{SessionRecord, SessionRegistry},
     session::session_service::{SessionService, VideoProfilePolicy},
     signaling::event_hub::RoomEventHub,

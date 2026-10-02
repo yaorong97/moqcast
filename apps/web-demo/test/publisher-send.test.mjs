@@ -153,3 +153,45 @@ test("audio queues discard old packets and severe video recovery preserves queue
   release(); await delay(1);
   assert.equal(value.publisherSend.pending.objects, 0);
 });
+
+test("clearing the publisher resets rate history and Relay ingress baselines", (t) => {
+  const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));
+  value.session.role = "publisher";
+  value.session.response = { namespace: { tenant_id: "test", room_id: "room", publisher_id: "camera" } };
+  const stats = (bytes) => ({ track_stats: [{ namespace: "tenant/test/room/room/publisher/camera", ingested_bytes: bytes }] });
+  value.publisherSend.sent.bytes = 100_000;
+  controller.observeRelayStats(stats(0), 1000);
+  value.publisherSend.sent.bytes = 200_000;
+  controller.observeRelayStats(stats(50_000), 3000);
+  assert.equal(value.adaptation.rateControl.estimate.observedAt, 3000);
+  controller.clearQueue();
+  assert.equal(value.adaptation.rateControl.estimate, undefined);
+  value.publisherSend.sent.bytes = 300_000;
+  controller.observeRelayStats(stats(100_000), 5000);
+  assert.equal(value.adaptation.rateControl.estimate, undefined);
+  controller.observeTransportStats({ timestamp: 5100, estimatedSendRateKbps: 800, atSendCapacity: true });
+  assert.equal(value.adaptation.rateControl.estimate.observedAt, 5100);
+  controller.observeTransportStats({ timestamp: 5200, estimatedSendRateKbps: 500, atSendCapacity: true });
+  assert.equal(value.adaptation.rateControl.estimate.observedAt, 5100);
+});
+
+test("profile adaptation coordinates encoder reconfiguration with writer and keyframe recovery", (t) => {
+  setWindow(t);
+  const value = state();
+  const calls = [];
+  const profile = { id: "p720_low", label: "low", bitrateBps: 600_000 };
+  const controller = new PublisherSendController({
+    state: () => value,
+    currentVideoProfile: () => ({ id: "p720_mid", label: "mid" }),
+    configureVideoEncoder: (next, reset) => { calls.push(["configure", next.id, reset]); return true; },
+    resetReliableTrackWriter: (track) => calls.push(["reset", track]),
+    resetRetiringReliableTrackWriters: () => calls.push(["retire"]),
+    log: noop, scheduleMetricsRender: noop,
+  });
+  controller.applyVideoProfile(profile, "downgrade");
+  assert.deepEqual(calls, [["configure", "p720_low", true], ["reset", "camera/main/video"], ["retire"]]);
+  assert.equal(value.adaptation.profile.current, "p720_low");
+  assert.equal(value.adaptation.video.forceNextKeyframe, true);
+  assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, true);
+  assert.equal(value.adaptation.profile.transitionCount, 1);
+});

@@ -1,6 +1,6 @@
 # Signaling 架构
 
-最后更新：2026-10-01。
+最后更新：2026-10-02。
 
 本文描述 `crates/moqcast-signaling` 中 `moqcast-signaling-server` 的当前实现。它是
 MoqCast 的**控制面**：创建和关闭媒体会话、签发媒体 token、维护房间 track 目录，并在
@@ -16,11 +16,16 @@ Relay。
 - `catalog/`：track 目录、room revision 与持久化；
 - `signaling/`：WebSocket 协议、连接、事件分派与广播；
 - `adaptation/`：QoE、Relay 压力策略与自适应请求；
-- `admin/`：管理 API 与 Relay stats 读模型；
+- `admin/`：管理 API 及其 overview 读模型；
+- `relay_stats.rs`：管理 API 与自适应控制共用的 Relay 统计采集、缓存和差值窗口；
 - `runtime/`：配置、证书、日志指标与进程生命周期；
 - `tests/`：跨模块路由和客户端互操作测试。
 
 这些模块仅在服务二进制内部可见，不增加公共 crate API。
+
+`relay_stats.rs` 由 `main.rs` 创建并启动轮询，经 `AppState` 共享。`admin` 读取缓存，
+`adaptation` 订阅统计更新并应用压力策略；统计服务本身不依赖这两个消费者。
+因此只启用压力控制、未启用管理 API 时，也能复用同一条采集链路。
 
 ## 总体架构
 
@@ -162,7 +167,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/adaptation/qoe_signal.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
 | [`src/adaptation/qoe_controller.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_controller.rs) | 按 `(room, publisher, track)` 聚合 pressure signal；负责样本 TTL、连续坏样本/严重样本判断、最小自适应间隔和 typed suggestion。 |
 | [`src/adaptation/dispatch.rs`](../../crates/moqcast-signaling/src/adaptation/dispatch.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
-| [`src/admin/relay_stats_service.rs`](../../crates/moqcast-signaling/src/admin/relay_stats_service.rs) | Relay `/stats` 的 HTTP 轮询、时效缓存和 watch 更新流；将累计 counters 转为窗口差值，不包含拥塞阈值策略。 |
+| [`src/relay_stats.rs`](../../crates/moqcast-signaling/src/relay_stats.rs) | Relay `/stats` 的 HTTP 轮询、时效缓存和 watch 更新流；将累计 counters 转为窗口差值，不包含拥塞阈值策略。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../crates/moqcast-signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/adaptation/relay_pressure_controller.rs`](../../crates/moqcast-signaling/src/adaptation/relay_pressure_controller.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
 | [`src/runtime/process_lifecycle.rs`](../../crates/moqcast-signaling/src/runtime/process_lifecycle.rs) | 进程级生命周期：响应 Ctrl-C/SIGTERM，并定期回收过期 session 与 QoE 样本。 |
