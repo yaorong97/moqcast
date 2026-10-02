@@ -1,35 +1,29 @@
+import { DEFAULT_CONGESTION_POLICY } from "@moqcast/web-sdk";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import path from "node:path";
-import { AudioReceiveBuffer } from "../src/audio-receive-buffer.ts";
-import { AudioTimestampClock } from "../src/audio-timestamp-clock.ts";
-import { MediaWatchdog } from "../src/media-watchdog.ts";
-import { MediaTransportController } from "../src/media-transport-controller.ts";
-import { PublisherSendController } from "../src/publisher-send-controller.ts";
-import { createClientAppState } from "../src/client-state.ts";
-import { AudioPlayback } from "../src/audio-playback.ts";
-import { SessionSignalingController } from "../src/session-signaling-controller.ts";
-import { BrowserPublisher, DEFAULT_CONGESTION_POLICY } from "../../../packages/web-sdk/src/client.ts";
-import { readMoqtControlMessage } from "../../../packages/web-sdk/src/moqt.ts";
-
-test("retiring a subscription releases its background reader without an unhandled rejection", async () => {
-  let controller;
-  const stream = new ReadableStream({ start(value) { controller = value; } });
-  controller.enqueue(new Uint8Array([1, 0, 0]));
-  assert.deepEqual(await readMoqtControlMessage(stream), new Uint8Array([1, 0, 0]));
-  controller.error(new Error("The session is closed."));
-  await delay(10);
-  assert.equal(stream.locked, false);
-});
+import { AudioReceiveBuffer } from "../src/media/audio-receive-buffer.ts";
+import { AudioTimestampClock } from "../src/media/audio-timestamp-clock.ts";
+import { MediaWatchdog } from "../src/media/media-watchdog.ts";
+import { MediaTransportController } from "../src/media/media-transport-controller.ts";
+import { PublisherSendController } from "../src/media/publisher-send-controller.ts";
+import { createClientAppState } from "../src/app/client-state.ts";
+import { AudioPlayback } from "../src/media/audio-playback.ts";
+import { SessionSignalingController } from "../src/session/session-signaling-controller.ts";
 
 function state() { return createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" }); }
+
 const noop = () => {};
+
 const namespace = { tenant_id: "test", room_id: "room", publisher_id: "publisher" };
+
 const audioTrack = { namespace, track: "microphone/main/audio", kind: "audio", codec: "opus" };
+
 const media = (sequence) => ({ sequence, payload: new Uint8Array([sequence]), payloadLen: 1 });
+
 const header = (priority, sequence = 0n) => ({ priority, sequence, track: priority === "audio" ? "audio" : "video",
   payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk", groupId: 1n, objectId: sequence,
   captureTimestampUs: 1000n, encodeTimestampUs: 1000n, sendTimestampUs: 1000n });
@@ -123,21 +117,6 @@ test("audio queues discard old packets and severe video recovery preserves queue
   assert.equal(controller.queue.length, 0);
   release(); await delay(1);
   assert.equal(value.publisherSend.pending.objects, 0);
-});
-
-test("concurrent audio/video datagrams share one writer without lock errors", async () => {
-  let resolveWrite;
-  const frames = [];
-  const writable = new WritableStream({ async write(frame) { frames.push(frame); if (frames.length === 1) await new Promise((resolve) => { resolveWrite = resolve; }); } });
-  const publisher = new BrowserPublisher({ transport: { datagrams: { maxDatagramSize: 1200, writable } } }, { videoDeltaTransportMode: "datagram_first" });
-  publisher.aliases.set("audio", 0); publisher.aliases.set("video", 1);
-  const audio = publisher.send({ header: header("audio"), payload: new Uint8Array([1]) });
-  const video = publisher.send({ header: header("video_delta"), payload: new Uint8Array([2]) });
-  await delay(1); resolveWrite();
-  await Promise.all([audio, video]);
-  assert.equal(frames.length, 2);
-  assert.equal(writable.locked, true);
-  await publisher.datagramWriter.abort();
 });
 
 function transport(t) {
@@ -254,22 +233,6 @@ test("retiring a video connection cannot schedule a second reconnect", async (t)
   assert.equal(controller.connection, replacement);
   assert.equal(value.session.clientState, "connecting_media");
   assert.equal(controller.reconnectTimer, undefined);
-});
-
-test("datagram timeouts bound outstanding writes and recover once the writer progresses", async () => {
-  let release;
-  const writable = new WritableStream({ async write() { await new Promise((resolve) => { release = resolve; }); } });
-  const publisher = new BrowserPublisher({ transport: { datagrams: { maxDatagramSize: 1200, writable } } }, { writeTimeoutMs: 5 });
-  publisher.aliases.set("audio", 0);
-  const send = () => publisher.send({ header: header("audio"), payload: new Uint8Array([1]) });
-  await assert.rejects(send(), /stalled/);
-  await assert.rejects(send(), /stalled/);
-  await assert.rejects(send(), /queue is full/);
-  assert.equal(publisher.pendingDatagrams, 2);
-  release(); await delay(1); release(); await delay(1);
-  assert.equal(publisher.pendingDatagrams, 0);
-  const recovered = send(); await delay(1); release(); await recovered;
-  await publisher.datagramWriter.abort();
 });
 
 test("capture worklet packetizes PCM on the sample clock, across render quanta", () => {

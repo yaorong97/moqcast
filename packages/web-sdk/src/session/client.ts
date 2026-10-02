@@ -1,0 +1,124 @@
+import {
+  type BrowserClientConfig,
+  type CreateSessionRequest,
+  type SessionResponse,
+} from "../types";
+import { MoqCastClientError } from "../errors";
+import { MoqCastBrowserSession } from "./session";
+import {
+  fetchSignaling,
+  signalingWebSocketSessionUrl,
+} from "../signaling/http";
+import { PROTOCOL_SCHEMA_VERSION } from "../generated/defaults";
+import { validateCreateSessionResponse } from "../generated/validators.js";
+
+export class MoqCastBrowserClient {
+  constructor(private readonly config: BrowserClientConfig) {
+    try {
+      const signaling = new URL(config.signalingBaseUrl);
+      const websocket = new URL(config.signalingWsUrl);
+      if (!/^https?:$/.test(signaling.protocol))
+        throw new Error("signalingBaseUrl must use http(s)");
+      if (!/^wss?:$/.test(websocket.protocol))
+        throw new Error("signalingWsUrl must use ws(s)");
+    } catch (error) {
+      throw new MoqCastClientError("configuration", "无效的信令地址配置", {
+        cause: error,
+      });
+    }
+  }
+
+  async openSession(request: CreateSessionRequest) {
+    const session = await this.createSession(request);
+    return new MoqCastBrowserSession(this, request.role, session);
+  }
+
+  async createSession(request: CreateSessionRequest) {
+    const sessionUrl = `${this.config.signalingBaseUrl}/v1/session`;
+    const response = await fetchSignaling(
+      sessionUrl,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          ...request,
+        }),
+      },
+      "创建信令 session",
+    );
+
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new MoqCastClientError(
+        "http",
+        `session request failed: ${response.status}${detail ? ` ${detail}` : ""}`,
+        { status: response.status },
+      );
+    }
+    try {
+      const raw = (await response.json()) as unknown;
+      if (!validateCreateSessionResponse(raw)) {
+        throw new MoqCastClientError("protocol", "不支持的 session 协议版本");
+      }
+      const session = raw as SessionResponse;
+      return session;
+    } catch (error) {
+      throw new MoqCastClientError(
+        "protocol",
+        "信令 session 响应不是有效 JSON",
+        {
+          cause: error,
+        },
+      );
+    }
+  }
+
+  async closeSession(session: SessionResponse) {
+    const response = await fetchSignaling(
+      `${this.config.signalingBaseUrl}/v1/session/${session.session_id}`,
+      {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+        },
+      },
+      "关闭信令 session",
+    );
+    if (!response.ok && response.status !== 404) {
+      throw new MoqCastClientError(
+        "http",
+        `关闭信令 session 失败：${response.status}`,
+        { status: response.status },
+      );
+    }
+    return response;
+  }
+
+  connectSignalingSocket(session: SessionResponse) {
+    return new WebSocket(
+      signalingWebSocketSessionUrl(this.config.signalingWsUrl, session),
+    );
+  }
+
+  sendSignalingEvent(socket: WebSocket | undefined, event: unknown) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const record =
+      event && typeof event === "object"
+        ? (event as Record<string, unknown>)
+        : {};
+    const { type, ...payload } = record;
+    socket.send(
+      JSON.stringify({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type,
+        payload,
+      }),
+    );
+    return true;
+  }
+}

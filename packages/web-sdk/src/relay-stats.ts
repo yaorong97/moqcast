@@ -1,4 +1,4 @@
-import type { Namespace } from "./client";
+import type { Namespace } from "./types";
 import { namespacePath } from "./media-utils";
 
 export type RelayStatsResponse = {

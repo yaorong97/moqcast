@@ -1,5 +1,5 @@
 import type { DecodedMoqtObject } from "./moqt";
-import type { Namespace } from "./client";
+import type { Namespace } from "./types";
 
 export type EncodedAudioPayloadConfig = {
   codec: string;

@@ -87,9 +87,9 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 |---|---|
 | 公共策略与 Native 速率控制 | [`moqcast-core`](../../crates/moqcast-core/src/lib.rs) |
 | Web 速率统计适配 | [`quic-media-rate-controller.ts`](../../packages/web-sdk/src/quic-media-rate-controller.ts) |
-| Web 发送与档位执行 | [`publisher-send-controller.ts`](../../apps/web-demo/src/publisher-send-controller.ts) |
-| Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../apps/web-demo/src/qoe-telemetry.ts) |
+| Web 发送与档位执行 | [`publisher-send-controller.ts`](../../apps/web-demo/src/media/publisher-send-controller.ts) |
+| Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../apps/web-demo/src/observability/qoe-telemetry.ts) |
 | Relay 队列 | [`media_queue.rs`](../../crates/moqcast-relay/src/node/media_queue.rs) |
 | Relay 统计投影 | [`stats.rs`](../../crates/moqcast-relay/src/node/stats.rs) |
-| Signaling QoE 聚合 | [`qoe_controller.rs`](../../crates/moqcast-signaling/src/server/qoe_controller.rs) |
-| Relay 统计轮询 | [`relay_stats_service.rs`](../../crates/moqcast-signaling/src/server/relay_stats_service.rs) |
+| Signaling QoE 聚合 | [`qoe_controller.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_controller.rs) |
+| Relay 统计轮询 | [`relay_stats_service.rs`](../../crates/moqcast-signaling/src/admin/relay_stats_service.rs) |

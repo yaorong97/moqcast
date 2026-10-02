@@ -1,0 +1,100 @@
+import { BrowserSignalingConnection } from "../signaling/connection";
+import { BrowserMediaConnection } from "../transport/connection";
+import type { MoqCastBrowserClient } from "./client";
+import {
+  type SessionRole,
+  type SessionResponse,
+  type BrowserMediaRole,
+  type BrowserPublisherOptions,
+  type BrowserSubscriberOptions,
+} from "../types";
+import { MoqCastClientError } from "../errors";
+import { BrowserPublisher } from "../publisher/publisher";
+import { BrowserSubscriber } from "../subscriber/subscriber";
+import { mediaDeadline } from "../transport/requests";
+
+/** Session handle exposed to embeddable Web Client components. */
+export class MoqCastBrowserSession {
+  private signaling?: BrowserSignalingConnection;
+  private media?: BrowserMediaConnection;
+  private readonly independentMedia = new Set<BrowserMediaConnection>();
+  private closed = false;
+
+  constructor(
+    readonly client: MoqCastBrowserClient,
+    readonly role: SessionRole,
+    readonly session: SessionResponse,
+  ) {}
+
+  connectSignaling() {
+    if (this.closed) {
+      return Promise.reject(new MoqCastClientError("closed", "session 已关闭"));
+    }
+    if (!this.signaling) {
+      this.signaling = new BrowserSignalingConnection(
+        this.client.connectSignalingSocket(this.session),
+        this.session,
+      );
+    }
+    return this.signaling.ready.then(() => this.signaling!);
+  }
+
+  get signalingConnection() {
+    return this.signaling;
+  }
+
+  connectMedia(role: BrowserMediaRole = this.role) {
+    if (this.closed) {
+      return Promise.reject(new MoqCastClientError("closed", "session 已关闭"));
+    }
+    if (!this.media || this.media.role !== role || this.media.isClosed) {
+      this.media?.close();
+      this.media = new BrowserMediaConnection(this.session, role);
+    }
+    return this.media.ready.then(() => this.media!);
+  }
+
+  async openPublisher(options: BrowserPublisherOptions = {}) {
+    const connection = await this.connectMedia("publisher");
+    return new BrowserPublisher(connection, options);
+  }
+
+  async openSubscriber(options: BrowserSubscriberOptions = {}) {
+    const connection = await this.connectMedia("subscriber");
+    return new BrowserSubscriber(connection, options);
+  }
+
+  /** One-track relay sessions need a separate media connection for paired audio. */
+  async openIndependentSubscriber(options: BrowserSubscriberOptions = {}) {
+    if (this.closed) throw new MoqCastClientError("closed", "session 已关闭");
+    const connection = new BrowserMediaConnection(this.session, "subscriber");
+    this.independentMedia.add(connection);
+    void connection.transport.closed.then(
+      () => this.independentMedia.delete(connection),
+      () => this.independentMedia.delete(connection),
+    );
+    try {
+      await mediaDeadline(connection.ready, () => connection.close());
+      if (this.closed) throw new MoqCastClientError("closed", "session 已关闭");
+      return new BrowserSubscriber(connection, options);
+    } catch (error) {
+      connection.close();
+      this.independentMedia.delete(connection);
+      throw error;
+    }
+  }
+
+  get mediaConnection() {
+    return this.media;
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.media?.close();
+    this.independentMedia.forEach((connection) => connection.close());
+    this.independentMedia.clear();
+    this.signaling?.close(1000, "client closed");
+    return this.client.closeSession(this.session);
+  }
+}

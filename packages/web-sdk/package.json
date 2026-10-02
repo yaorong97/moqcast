@@ -7,7 +7,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "generate:protocol": "node scripts/generate-protocol.mjs"
+    "generate:protocol": "node scripts/generate-protocol.mjs",
+    "build": "tsc --noEmit",
+    "test": "node ../../scripts/test/run-web-tests.mjs packages/web-sdk"
   },
   "exports": {
     ".": {

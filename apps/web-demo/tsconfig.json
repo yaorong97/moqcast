@@ -1,24 +1,7 @@
 {
-  "compilerOptions": {
-    "target": "ES2022",
-    "useDefineForClassFields": true,
-    "module": "ESNext",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "allowJs": false,
-    "skipLibCheck": true,
-    "esModuleInterop": true,
-    "allowSyntheticDefaultImports": true,
-    "strict": true,
-    "forceConsistentCasingInFileNames": true,
-    "moduleResolution": "Bundler",
-    "baseUrl": ".",
-    "paths": {
-      "@moqcast/web-sdk": ["../../packages/web-sdk/src/index.ts"]
-    },
-    "resolveJsonModule": true,
-    "isolatedModules": true,
-    "noEmit": true
-  },
-  "include": ["src", "vite.config.ts"]
+  "extends": "../../tsconfig.base.json",
+  "include": [
+    "src",
+    "vite.config.ts"
+  ]
 }
-

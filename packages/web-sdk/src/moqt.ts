@@ -18,7 +18,7 @@ import {
   type ObjectPriority,
   type PayloadKind,
 } from "./media-protocol";
-import type { Namespace, SessionResponse } from "./client";
+import type { Namespace, SessionResponse } from "./types";
 
 export type EncodedObjectHeader = {
   track: string;

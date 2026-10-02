@@ -15,7 +15,7 @@ SDK 不负责设备采集、WebCodecs 生命周期、播放渲染、页面状态
 
 ## 当前集成方式
 
-SDK 目前是私有源码包，没有独立的 `dist` 发布产物。Web Demo 通过 Vite alias 和 TypeScript paths 直接引用：
+SDK 目前是私有源码包，没有独立的 `dist` 发布产物。根目录 npm workspaces 负责安装和链接，Web Demo 通过包的 `exports` 引用：
 
 ```text
 @moqcast/web-sdk -> packages/web-sdk/src/index.ts
@@ -23,7 +23,7 @@ SDK 目前是私有源码包，没有独立的 `dist` 发布产物。Web Demo �
 
 公开入口重新导出：
 
-- `client.ts`；
+- `client.ts`（兼容入口，实际实现位于 `session/`、`signaling/`、`transport/`、`publisher/` 和 `subscriber/`）；
 - `media-protocol.ts`；
 - `media-utils.ts`；
 - `moqt.ts`；
@@ -365,7 +365,7 @@ SDK 对外抛出 `MoqCastClientError`，稳定错误分类为：
 Rust 是 wire contract 的唯一源定义。修改 `moqcast-core` 协议 DTO 后，在仓库根目录执行：
 
 ```bash
-npm --prefix packages/web-sdk ci
+npm ci
 ./scripts/generate-web-protocol.sh
 ```
 
@@ -378,4 +378,17 @@ moqcast-core
   -> packages/web-sdk/src/generated
 ```
 
-`schemas/protocol/v1` 和 `packages/web-sdk/package-lock.json` 纳入版本管理；`packages/web-sdk/src/generated` 由构建生成，不提交。
+`schemas/protocol/v1` 和根目录 `package-lock.json` 纳入版本管理；`packages/web-sdk/src/generated` 由构建生成，不提交。
+
+## 开发验证
+
+在仓库根目录运行 `npm ci` 后，`npm run build` 生成协议并检查 SDK、构建两个 Web 应用；
+`npm test` 生成协议并执行 SDK 与 Demo 测试。已有生成产物时可单独运行：
+
+```bash
+npm run build --workspace @moqcast/web-sdk
+npm test --workspace @moqcast/web-sdk
+```
+
+SDK 测试位于 `test/`，通过公开包入口导入；跨端速率控制向量位于仓库根目录
+`tests/fixtures/`。SDK 测试不依赖 Demo 的源码或设备 UI。

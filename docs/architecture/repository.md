@@ -1,0 +1,74 @@
+# 仓库结构与开发命令
+
+最后更新：2026-10-01。
+
+## 顶层职责
+
+| 目录 | 放置内容 |
+|---|---|
+| `apps/` | Web Demo、管理后台、Linux 与 Android 平台应用；Android 的 app、SDK 与 FFI 保持在同一个平台工程内 |
+| `crates/` | Rust 公共库与服务端程序；共享领域、传输编解码、原生客户端、日志、Signaling、Relay |
+| `packages/` | 浏览器 SDK 等可复用前端包 |
+| `schemas/` | 版本化机器可读协议；生成与手写资产的规则见其 README |
+| `tools/` | 有独立构建清单的开发工具，例如 Rust Schema 导出器 |
+| `scripts/ci/` | 全仓检查入口 |
+| `scripts/test/` | 共享 Web 测试启动器、跨端及弱网测试编排 |
+| `scripts/release/` | 版本、打包与发布脚本 |
+| `scripts/android/` | Android 原生库构建适配 |
+| `deploy/` | 公网部署配置；根目录 Compose 保留最短本地启动入口 |
+| `tests/fixtures/` | Rust 与 Web 共用的测试向量 |
+| `docs/` | 架构、协议解释、部署、平台、测试方法与规划 |
+
+`target/`、`node_modules/`、`dist/`、SDK 的 `src/generated/`、`.test/` 和开发证书属于
+本地构建或运行产物，不作为源码目录维护。
+
+## 组件内部边界
+
+- Web SDK：`session/`、`signaling/`、`transport/`、`publisher/`、`subscriber/`；`index.ts`
+  为公开入口，`client.ts` 保留兼容导出。内部模块直接引用所属实现或 `types.ts`，不绕公共入口。
+- Web Demo：`app/`、`session/`、`media/`、`observability/`、`ui/`；`main.ts` 负责组装。
+- Signaling：`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`runtime/`；
+  `main.rs` 负责组装，`state.rs` 定义共享依赖，内部模块不对其他 crate 暴露。
+- Rust 公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
+  Signaling 和 Relay 按需直接依赖公共层；服务之间通过协议交互。
+- Web Demo 依赖 Web SDK，SDK 不依赖 Demo；通过 npm workspace 和包导出解析，不维护额外源码 alias。
+
+## 构建与检查
+
+从仓库根目录执行，需要 Node.js 20+ 和项目 Rust 工具链：
+
+```bash
+npm ci
+npm run build
+npm test
+```
+
+`npm run build` 和 `npm test` 会先从 Rust 更新 Schema 并生成 Web 协议代码。
+`npm run build:web` 只检查 SDK 和构建两个 Web 应用，要求生成产物已经存在。
+各包共享根目录 `tsconfig.base.json`，所有 npm 依赖由根目录 `package-lock.json` 锁定。
+
+单独运行一个包时，先执行一次协议生成：
+
+```bash
+npm run generate:protocol
+npm test --workspace @moqcast/web-sdk
+npm run test:media --workspace @moqcast/web-demo
+npm run dev --workspace @moqcast/web-demo
+npm run dev --workspace @moqcast/admin-console
+```
+
+`npm run check`（或 `sh scripts/ci/check.sh`）与 CI 使用同一入口，包含 Rust 格式、测试、
+检查、服务端 release 构建，以及 npm 安装、协议漂移检查、Web 构建和测试。
+Linux GStreamer 客户端仍按平台文档独立构建，不在该通用检查中执行。
+
+Docker 的 Web 构建从已提交的 Schema 生成 SDK，不要求在 Node 构建镜像中安装 Rust。
+
+## 测试归属
+
+SDK 的协议、发布订阅与速率控制测试位于 `packages/web-sdk/test/`；Demo 的状态、
+采集编解码、播放和 controller 测试位于 `apps/web-demo/test/`。
+共享启动器 `scripts/test/run-web-tests.mjs` 自动发现包内 `*.test.mjs`，在临时目录编译、
+执行后清理，并根据脚本位置确定仓库根目录，不依赖调用时的工作目录。
+
+浏览器延迟 E2E、Linux/Web 互操作与 netem 测试需要运行中的服务及对应平台条件，
+通过 `scripts/test/` 显式启动，不混入单元测试入口。

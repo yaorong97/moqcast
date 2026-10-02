@@ -1,0 +1,25 @@
+{
+  "name": "moqcast",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "workspaces": [
+    "packages/web-sdk",
+    "apps/web-demo",
+    "apps/admin-console"
+  ],
+  "scripts": {
+    "generate:protocol": "sh scripts/generate-web-protocol.sh",
+    "build": "npm run generate:protocol && npm run build --workspaces --if-present",
+    "build:web": "npm run build --workspaces --if-present",
+    "pretest": "npm run generate:protocol",
+    "test": "npm run test --workspaces --if-present",
+    "check": "sh scripts/ci/check.sh"
+  },
+  "devDependencies": {
+    "esbuild": "^0.21.5",
+    "typescript": "^5.5.0"
+  }
+}

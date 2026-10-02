@@ -1,5 +1,5 @@
 import type { WebTransportStatsSnapshot } from "./media-utils";
-import type { CongestionPolicy } from "./client";
+import type { CongestionPolicy } from "./types";
 
 export type WebMediaRateControlMode = "off" | "shadow" | "enforced";
 export type MediaRateState = "normal" | "guarded" | "congested" | "severe";

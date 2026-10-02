@@ -1,19 +1,17 @@
 FROM node:22-alpine AS builder
 
 WORKDIR /app
-COPY apps/web-demo/package.json apps/web-demo/package-lock.json apps/web-demo/
-COPY packages/web-sdk/package.json packages/web-sdk/package-lock.json packages/web-sdk/
-
-WORKDIR /app/packages/web-sdk
+COPY package.json package-lock.json tsconfig.base.json ./
+COPY packages/web-sdk/package.json packages/web-sdk/
+COPY apps/web-demo/package.json apps/web-demo/
+COPY apps/admin-console/package.json apps/admin-console/
 RUN npm ci --no-audit --no-fund
-COPY schemas/protocol/v1 /app/schemas/protocol/v1
-COPY packages/web-sdk /app/packages/web-sdk
-RUN npm run generate:protocol
 
-WORKDIR /app/apps/web-demo
-RUN npm ci
-COPY apps/web-demo /app/apps/web-demo
-RUN npm run build
+COPY schemas/protocol/v1 schemas/protocol/v1
+COPY packages/web-sdk packages/web-sdk
+RUN npm run generate:protocol --workspace @moqcast/web-sdk
+COPY apps/web-demo apps/web-demo
+RUN npm run build --workspace @moqcast/web-demo
 
 FROM nginx:1.27-alpine AS runtime
 

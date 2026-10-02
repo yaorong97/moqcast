@@ -1,3 +1,4 @@
+/// <reference path="./webtransport.d.ts" />
 export * from "./client";
 export * from "./media-protocol";
 export * from "./media-utils";

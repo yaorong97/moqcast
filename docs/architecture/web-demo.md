@@ -20,12 +20,17 @@ Rust 定义 wire contract，Schema 是已提交的版本化制品，Web SDK 从 
 运行时 validator。生成目录 `packages/web-sdk/src/generated` 不提交。Web Demo 可依赖
 Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 
-`packages/web-sdk/src/index.ts` 是公开入口。Demo 当前通过 Vite alias 直接编译 SDK
+`packages/web-sdk/src/index.ts` 是公开入口。Demo 通过根目录 npm workspace 链接和包的 `exports` 编译 SDK
 源码，没有独立的 SDK `dist` 发布构建。
 
 | SDK 模块 | 职责 |
 |---|---|
-| `client.ts` | session、WebSocket、WebTransport/MOQT 生命周期及公开 Publisher/Subscriber API |
+| `client.ts` / `index.ts` | 保持兼容的公开导出入口 |
+| `types.ts` / `errors.ts` / `config.ts` / `defaults.ts` | 公共类型、错误、配置工具和默认策略 |
+| `session/` | 浏览器客户端与 session 生命周期 |
+| `signaling/` | HTTP 和 WebSocket 信令连接 |
+| `transport/` | WebTransport/MOQT 连接与请求超时 |
+| `publisher/` / `subscriber/` | 发布、订阅和对象收发 |
 | `moqt.ts` | setup、PUBLISH/SUBSCRIBE/FETCH、subgroup 与 datagram wire 编解码 |
 | `media-protocol.ts` / `media-utils.ts` | 应用媒体元数据、音频封装、时间戳和浏览器统计适配 |
 | `relay-stats.ts` | Relay stats 类型与逐 track 压力归一化 |
@@ -37,6 +42,11 @@ Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并向应用返回统一的
 错误分类。具体调用方式见 [Web SDK](../../packages/web-sdk/README.md)。
 
+## Demo 目录
+
+`src/main.ts` 保留应用组装；`app/` 管理状态、配置、调度和测试桥，`session/` 管理信令，
+`media/` 管理采集、编解码、收发和播放，`observability/` 管理 QoE 与指标，`ui/` 管理页面与日志展示。
+
 ## Demo 状态与资源所有权
 
 `main.ts` 是 composition root：创建唯一的 `ClientAppState`、实例化 controller、注入
@@ -46,18 +56,18 @@ joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并�
 
 | 模块 | 拥有的资源和行为 |
 |---|---|
-| `session-signaling-controller.ts` | session、room catalog、信令事件、QoE/telemetry 发出和 Relay stats 校验 |
-| `media-pipeline-controller.ts` | publish、subscribe、stop 的跨模块顺序与退出清理 |
-| `media-capture.ts` / `media-codecs.ts` | 设备 stream、WebCodecs 编解码和关键帧依赖恢复 |
-| `media-transport-controller.ts` | WebTransport 连接、音视频订阅、joining FETCH、统计与重连 |
-| `publisher-send-controller.ts` | 有界发送队列、delta 丢弃、拥塞状态和 profile 调整 |
-| `video-renderer.ts` / `audio-playback.ts` | 视频帧绘制、AudioWorklet jitter buffer 与播放时钟 |
-| `qoe-telemetry.ts` / `metrics.ts` | QoE、Publisher telemetry、速率和帧率聚合 |
-| `ui-renderer.ts` / `client-config-store.ts` | 页面控件、配置持久化、指标与日志展示 |
+| `session/session-signaling-controller.ts` | session、room catalog、信令事件、QoE/telemetry 发出和 Relay stats 校验 |
+| `media/media-pipeline-controller.ts` | publish、subscribe、stop 的跨模块顺序与退出清理 |
+| `media/media-capture.ts` / `media/media-codecs.ts` | 设备 stream、WebCodecs 编解码和关键帧依赖恢复 |
+| `media/media-transport-controller.ts` | WebTransport 连接、音视频订阅、joining FETCH、统计与重连 |
+| `media/publisher-send-controller.ts` | 有界发送队列、delta 丢弃、拥塞状态和 profile 调整 |
+| `media/video-renderer.ts` / `media/audio-playback.ts` | 视频帧绘制、AudioWorklet jitter buffer 与播放时钟 |
+| `observability/qoe-telemetry.ts` / `observability/metrics.ts` | QoE、Publisher telemetry、速率和帧率聚合 |
+| `ui/ui-renderer.ts` / `ui/client-config-store.ts` | 页面控件、配置持久化、指标与日志展示 |
 
-状态切片定义在对应行为模块附近，由 `client-state.ts` 组合。controller 通过 `main.ts`
-注入的回调协作，不直接导入彼此的单例。`runtime-scheduler.ts` 统一驱动 health、传输
-统计、QoE 和 UI 更新；`test-bridge.ts` 提供 E2E 使用的 `window.MOQCAST_TEST`。
+状态切片定义在对应行为模块附近，由 `app/client-state.ts` 组合。controller 通过 `main.ts`
+注入的回调协作，不直接导入彼此的单例。`app/runtime-scheduler.ts` 统一驱动 health、传输
+统计、QoE 和 UI 更新；`app/test-bridge.ts` 提供 E2E 使用的 `window.MOQCAST_TEST`。
 
 ## 发布与观看
 
@@ -87,4 +97,4 @@ session 下发的 `congestion_policy` 决定过期 delta、队列限制和档位
 - Demo 主要面向 Chrome/Edge 的 WebCodecs 与 WebTransport；其他浏览器需要单独验收。
 
 本地启动与协议生成见[项目 README](../../README.md)，CI 命令见
-[`ci-check.sh`](../../scripts/release/ci-check.sh)。
+[`check.sh`](../../scripts/ci/check.sh)。

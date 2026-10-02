@@ -4,9 +4,9 @@ import {
   type CongestionPolicy,
   type ObjectPriority,
 } from "@moqcast/web-sdk";
-import { AudioPlayback } from "./audio-playback";
-import type { ConnectionConfig } from "./client-config";
-import { ClientConfigStore } from "./client-config-store";
+import { AudioPlayback } from "./media/audio-playback";
+import type { ConnectionConfig } from "./app/client-config";
+import { ClientConfigStore } from "./ui/client-config-store";
 import {
   configuredVideoProfile,
   transportModeLabel,
@@ -16,40 +16,40 @@ import {
   type VideoDeltaTransportMode,
   type VideoProfile,
   type VideoProfileId,
-} from "./video-profiles";
-import { UiRenderer } from "./ui-renderer";
+} from "./media/video-profiles";
+import { UiRenderer } from "./ui/ui-renderer";
 import {
   createClientAppState,
   type ClientAppState,
-} from "./client-state";
+} from "./app/client-state";
 import {
   createClientLogEntry,
   downloadLogs,
   writeConsoleLog,
   type ClientLogLevel,
   type ClientLogSource,
-} from "./client-logs";
-import { MediaCaptureController } from "./media-capture";
-import { MediaCodecsController } from "./media-codecs";
-import { MediaPipelineController } from "./media-pipeline-controller";
-import { MediaTransportController } from "./media-transport-controller";
-import { calculateDerivedMetrics } from "./metrics";
+} from "./ui/client-logs";
+import { MediaCaptureController } from "./media/media-capture";
+import { MediaCodecsController } from "./media/media-codecs";
+import { MediaPipelineController } from "./media/media-pipeline-controller";
+import { MediaTransportController } from "./media/media-transport-controller";
+import { calculateDerivedMetrics } from "./observability/metrics";
 import {
   congestionLabel,
   PublisherSendController,
   type CongestionState,
   type DropReason,
-} from "./publisher-send-controller";
-import { QoeTelemetryController } from "./qoe-telemetry";
-import { SessionSignalingController } from "./session-signaling-controller";
+} from "./media/publisher-send-controller";
+import { QoeTelemetryController } from "./observability/qoe-telemetry";
+import { SessionSignalingController } from "./session/session-signaling-controller";
 import {
   installTestBridge,
   makeMoqCastTestSnapshot,
   type PaintLatencySample,
   type MoqCastTestSnapshot,
-} from "./test-bridge";
-import { VideoRenderer } from "./video-renderer";
-import { RuntimeScheduler } from "./runtime-scheduler";
+} from "./app/test-bridge";
+import { VideoRenderer } from "./media/video-renderer";
+import { RuntimeScheduler } from "./app/runtime-scheduler";
 
 const MAX_TEST_PAINT_SAMPLES = 20_000;
 let testPhase = "unlabeled";

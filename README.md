@@ -23,6 +23,7 @@ Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
 ## 文档
 
 - [文档总入口](docs/README.md)
+- [仓库结构与开发命令](docs/architecture/repository.md)
 - [目标架构](docs/architecture/architecture-plan.md)
 - [Signaling 架构](docs/architecture/signaling.md)
 - [Relay 架构](docs/architecture/relay.md)
@@ -35,7 +36,7 @@ Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
 Rust 是 Web 协议的唯一代码源。生成过程需要 Node.js 20 或更高版本。首次生成前执行：
 
 ```bash
-npm --prefix packages/web-sdk ci
+npm ci
 ```
 
 修改 `moqcast-core` 中的协议类型后，在仓库根目录执行：

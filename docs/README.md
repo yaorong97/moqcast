@@ -19,6 +19,7 @@
 
 | 类别 | 文档 | 维护内容 |
 |---|---|---|
+| 架构 | [仓库结构与开发命令](architecture/repository.md) | 目录职责、依赖方向、构建和测试入口 |
 | 架构 | [目标架构](architecture/architecture-plan.md) | 长期方向，不记录完成状态 |
 | 架构 | [Signaling 架构](architecture/signaling.md) | 控制面模块、目录事务与状态所有权 |
 | 架构 | [Relay 架构](architecture/relay.md) | 媒体面模块、共享队列与回放缓存 |

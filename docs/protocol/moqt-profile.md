@@ -96,7 +96,7 @@ MOQT 只提供 delivery metadata。MoqCast 的 opaque payload 使用 `encoded-fr
 
 视频 payload 是协商后的编码帧字节，当前 Web 使用 VP8，原生客户端也可使用 H.264；
 音频 payload 是 `MCA1` codec config header 加单个 Opus chunk。Relay 不解析或修改 codec
-payload。机器可读字段 registry 见 [media-object-v3.schema.json](media-object-v3.schema.json)。
+payload。机器可读字段 registry 见 [encoded-frame-v3.schema.json](../../schemas/media/encoded-frame-v3.schema.json)。
 
 ## 明确不支持
 
@@ -122,7 +122,7 @@ payload。机器可读字段 registry 见 [media-object-v3.schema.json](media-ob
 ## 当前实现位置
 
 - 协议编解码：[`crates/moqcast-transport/src/moqt.rs`](../../crates/moqcast-transport/src/moqt.rs)
-- 应用 payload schema：[`docs/protocol/media-object-v3.schema.json`](media-object-v3.schema.json)
+- 应用 payload schema：[`schemas/media/encoded-frame-v3.schema.json`](../../schemas/media/encoded-frame-v3.schema.json)
 - 信令协商：[`docs/protocol/signaling.md`](signaling.md)
 
 ## 参考
