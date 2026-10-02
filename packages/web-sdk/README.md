@@ -390,5 +390,6 @@ npm run build --workspace @moqcast/web-sdk
 npm test --workspace @moqcast/web-sdk
 ```
 
-SDK 测试位于 `test/`，通过公开包入口导入；跨端速率控制向量位于仓库根目录
+SDK 测试位于 `test/`，按 `publisher`、`subscriber`、`rate-control`、`transport-stats` 和
+`relay-stats` 拆分，通过公开包入口导入；跨端速率控制向量位于仓库根目录
 `tests/fixtures/`。SDK 测试不依赖 Demo 的源码或设备 UI。

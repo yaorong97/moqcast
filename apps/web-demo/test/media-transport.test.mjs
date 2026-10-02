@@ -1,0 +1,97 @@
+import test from "node:test";
+import { MediaTransportController } from "../src/media/media-transport-controller.ts";
+import assert from "node:assert/strict";
+import { createClientAppState } from "../src/app/client-state.ts";
+
+function state() { return createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" }); }
+
+const noop = () => {};
+
+const namespace = { tenant_id: "test", room_id: "room", publisher_id: "publisher" };
+
+const audioTrack = { namespace, track: "microphone/main/audio", kind: "audio", codec: "opus" };
+
+const media = (sequence) => ({ sequence, payload: new Uint8Array([sequence]), payloadLen: 1 });
+
+function setWindow(t) {
+  const previous = globalThis.window;
+  globalThis.window = { location: { hostname: "localhost", protocol: "http:" }, setTimeout, clearTimeout };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+}
+
+function transport(t) {
+  setWindow(t);
+  const value = state();
+  value.session.clientState = "subscribing";
+  value.session.role = "subscriber";
+  value.session.response = { namespace };
+  const opened = [], delivered = [], requests = [];
+  const browserSession = { async openIndependentSubscriber(options) {
+    const subscriber = { options, closed: false, async subscribeTrack(track) { this.track = track; }, close() { this.closed = true; },
+      connection: { transport: { closed: new Promise(() => {}) } } };
+    opened.push(subscriber); return subscriber;
+  } };
+  const controller = new MediaTransportController({ state: () => value, browserSession: () => browserSession,
+    writeTimeoutMs: () => 1000, resetAudioReception: noop, resetVideoReception: noop,
+    decodeMediaObject: (frame) => delivered.push(frame), requestKeyframe: (reason) => requests.push(reason),
+    render: noop, log: noop, scheduleMetricsRender: noop, markPublisherTracksReady: noop, subscriberReconnectDelayMs: 5 });
+  t.after(() => controller.stopSubscriberTracks());
+  return { value, controller, browserSession, opened, delivered, requests };
+}
+
+test("media transport reports unavailable stats and still emits an observation", () => {
+  const state = { transport: { media: { statsSupport: "unknown" } } };
+  const observations = [];
+  const controller = new MediaTransportController({
+    state: () => state,
+    onStatsUpdated: (stats) => observations.push(stats),
+    scheduleMetricsRender: () => {},
+  });
+  controller.connection = {};
+  controller.updateStats();
+  assert.equal(state.transport.media.statsSupport, "unavailable");
+  assert.deepEqual(observations, [undefined]);
+});
+
+test("paired audio matches publisher namespace and can stop without stopping video", async (t) => {
+  const { value, controller, opened, delivered } = transport(t);
+  value.catalog.audioTracks = [{ ...audioTrack, namespace: { ...namespace, publisher_id: "other" } }];
+  await controller.updateAudioSubscription(); assert.equal(opened.length, 0);
+  value.catalog.audioTracks.push(audioTrack);
+  await controller.updateAudioSubscription();
+  assert.equal(opened[0].track, audioTrack.track);
+  opened[0].options.onObject(media(0)); assert.equal(delivered.length, 1);
+  value.catalog.audioTracks = [];
+  await controller.updateAudioSubscription();
+  assert.equal(opened[0].closed, true);
+  assert.equal(value.session.clientState, "subscribing");
+  opened[0].options.onObject(media(1)); assert.equal(delivered.length, 1);
+});
+
+test("stopping during audio connection setup discards the late connection", async (t) => {
+  const { value, controller, browserSession } = transport(t);
+  value.catalog.audioTracks = [audioTrack];
+  let resolve;
+  const connection = { closed: false, close() { this.closed = true; } };
+  browserSession.openIndependentSubscriber = () => new Promise((accept) => { resolve = accept; });
+  const pending = controller.updateAudioSubscription();
+  controller.stopSubscriberTracks(); resolve(connection); await pending;
+  assert.equal(connection.closed, true);
+  assert.equal(value.catalog.pairedAudio, undefined);
+});
+
+test("retiring a video connection cannot schedule a second reconnect", async (t) => {
+  const { value, controller, browserSession } = transport(t);
+  value.session.clientState = "connecting_media";
+  value.session.response.endpoint = "https://relay.test/moq";
+  const oldTransport = { close() { controller.handleTransportClosed(oldTransport, "retired"); } };
+  controller.connection = oldTransport;
+  controller.subscriber = { close: noop };
+  const replacement = { closed: new Promise(() => {}), close: noop };
+  browserSession.connectMedia = async () => ({ transport: replacement });
+  browserSession.openSubscriber = async () => ({ subscribeTrack: async () => 0, fetchJoining: async () => {}, close: noop });
+  await controller.connectSubscriberTransport();
+  assert.equal(controller.connection, replacement);
+  assert.equal(value.session.clientState, "connecting_media");
+  assert.equal(controller.reconnectTimer, undefined);
+});

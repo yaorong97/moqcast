@@ -1,6 +1,6 @@
 # 客户端架构与跨端验收
 
-最后更新：2026-10-01。
+最后更新：2026-10-02。
 
 本文只定义跨端职责、复用边界和验收矩阵。Web、Linux、Android 的当前完成状态和
 实施优先级以 [Roadmap](../planning/roadmap.md) 为准，具体构建操作见各平台文档。
@@ -39,6 +39,22 @@ Rust 与 TypeScript 不强求相同 API 形状，但必须共享协议 Schema、
 
 编码器重配、强制关键帧和动态分辨率仍由平台外壳执行，公共 SDK 只提供决策和控制
 事件。
+
+## 原生客户端源码组织
+
+`crates/moqcast-client/src/lib.rs` 保持原有 crate 根路径的公开导出；实现模块按职责划分，
+平台调用方继续使用 `moqcast_client::NativeSenderController` 等既有路径。
+
+| 模块 | 职责 |
+|---|---|
+| [`media.rs`](../../crates/moqcast-client/src/media.rs) | 音视频 profile、能力协商、track catalog 与媒体对象构造 |
+| [`sender.rs`](../../crates/moqcast-client/src/sender.rs) | stream/datagram 决策、拥塞策略适配、发送结果与传输反馈 |
+| [`jitter.rs`](../../crates/moqcast-client/src/jitter.rs) | 有界序号重排与缺失对象跳过 |
+| [`reconnect.rs`](../../crates/moqcast-client/src/reconnect.rs) | 重试间隔与退避上限 |
+| [`audio_payload.rs`](../../crates/moqcast-client/src/audio_payload.rs) | MCA1 音频载荷配置与封装、解析 |
+| `session.rs` / `signaling.rs` / `transport.rs` | 会话编排、信令事件和 WebTransport/MOQT 收发 |
+
+单元测试放在对应实现模块内；跨端共用测试向量继续位于仓库根目录 `tests/fixtures/`。
 
 ## Web
 

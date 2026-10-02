@@ -1,6 +1,6 @@
 # 仓库结构与开发命令
 
-最后更新：2026-10-01。
+最后更新：2026-10-02。
 
 ## 顶层职责
 
@@ -29,6 +29,8 @@
 - Web Demo：`app/`、`session/`、`media/`、`observability/`、`ui/`；`main.ts` 负责组装。
 - Signaling：`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`runtime/`；
   `main.rs` 负责组装，`state.rs` 定义共享依赖，内部模块不对其他 crate 暴露。
+- 原生客户端：`media.rs` 保留媒体描述，`sender.rs`、`jitter.rs`、`reconnect.rs`、
+  `audio_payload.rs` 分别管理发送决策、重排缓冲、重连和音频封装，公开导出仍由 `lib.rs` 统一提供。
 - Rust 公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
   Signaling 和 Relay 按需直接依赖公共层；服务之间通过协议交互。
 - Web Demo 依赖 Web SDK，SDK 不依赖 Demo；通过 npm workspace 和包导出解析，不维护额外源码 alias。
@@ -67,6 +69,15 @@ Docker 的 Web 构建从已提交的 Schema 生成 SDK，不要求在 Node 构�
 
 SDK 的协议、发布订阅与速率控制测试位于 `packages/web-sdk/test/`；Demo 的状态、
 采集编解码、播放和 controller 测试位于 `apps/web-demo/test/`。
+测试文件按被测能力命名，保持单层目录：
+
+- SDK：`publisher.test.mjs`、`subscriber.test.mjs`、`rate-control.test.mjs`、
+  `transport-stats.test.mjs`、`relay-stats.test.mjs`。
+- Demo：按音频采集与播放、视频缓冲与帧率控制、编解码、发送、媒体传输、信令和生命周期拆分；
+  `latency-metrics.test.mjs` 单独覆盖延迟统计。
+- `npm test` 自动发现全部测试；`test:media` 显式选择 Demo 媒体与生命周期用例，
+  延迟统计仍可通过 `test:latency-metrics` 单独运行。
+
 共享启动器 `scripts/test/run-web-tests.mjs` 自动发现包内 `*.test.mjs`，在临时目录编译、
 执行后清理，并根据脚本位置确定仓库根目录，不依赖调用时的工作目录。
 
