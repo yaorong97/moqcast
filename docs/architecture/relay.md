@@ -9,7 +9,7 @@ Subscriber，并提供有限的回放缓存与 HTTP 统计接口。Session 创�
 
 ## 边界与入口
 
-二进制入口是 [`main.rs`](../../crates/moqcast-relay/src/node/main.rs)。启动时它会：
+二进制入口是 [`main.rs`](../../crates/moqcast-relay/src/main.rs)。启动时它会：
 
 1. 初始化共享结构化日志；
 2. 解析配置并加载或生成 TLS identity；
@@ -62,24 +62,24 @@ flowchart LR
 
 ## 模块职责
 
-`src/node` 是 Relay 的服务端实现目录；模块仅对这个二进制可见，并不作为 workspace
+`src/` 是 Relay 的服务端实现目录；模块仅对这个二进制可见，并不作为 workspace
 公共库 API 暴露。
 
 | 文件 | 责任 | 关键内容 |
 |---|---|---|
-| [`main.rs`](../../crates/moqcast-relay/src/node/main.rs) | 进程组装与连接分派 | 创建 QUIC endpoint、启动 stats 任务、接受连接、根据 token role 调用 publisher/subscriber handler。 |
-| [`config.rs`](../../crates/moqcast-relay/src/node/config.rs) | 启动配置与 TLS identity | 定义 CLI/environment 参数；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
-| [`connection.rs`](../../crates/moqcast-relay/src/node/connection.rs) | 连接认证与 MOQT 会话基础设施 | 解析 URL token 和可选 `role`；验证 `mct1` token；建立双向 control stream；编码/解码 request 与 control message。 |
-| [`publisher.rs`](../../crates/moqcast-relay/src/node/publisher.rs) | 发布控制与生命周期 | 获取 namespace 发布权；校验 `PUBLISH`、request ID 与 alias；管理 control/stream/datagram 子任务；退出后统一释放发布状态。 |
-| [`publisher_ingest.rs`](../../crates/moqcast-relay/src/node/publisher_ingest.rs) | 发布数据解码 | 接收对象 stream 和 datagram；按 alias 解析 track；转换为 `MediaObject` 后交给 fanout。 |
-| [`subscriber.rs`](../../crates/moqcast-relay/src/node/subscriber.rs) | 实时订阅与发送 | 校验 `SUBSCRIBE`；登记 cursor；驱动 live queue；用本连接的 track alias 编码发送；退出时统一移除订阅。 |
-| [`fetch.rs`](../../crates/moqcast-relay/src/node/fetch.rs) | 授权回放读取 | 校验 `FETCH` 类型、范围和订阅边界；查询 replay cache；编码 `FETCH_OK`、错误和回放对象流。 |
-| [`fanout.rs`](../../crates/moqcast-relay/src/node/fanout.rs) | ingest 提交点与实时分发 | 写入 Relay 时间戳；提交 replay cache；写入同 namespace + track 的共享 `MediaQueue`；将分发结果交给统一统计入口。 |
-| [`media_queue.rs`](../../crates/moqcast-relay/src/node/media_queue.rs) | 共享媒体队列与慢消费者控制 | 每个 namespace/track 一个有界 `MediaQueue`；每个 Subscriber 以独立 cursor 消费；队列满时淘汰 delta 或推进慢 cursor。 |
-| [`replay_cache.rs`](../../crates/moqcast-relay/src/node/replay_cache.rs) | 有界回放缓存 | 缓存每个 namespace/track 最近对象；保存最新关键帧所在 group；按 MOQT Location 范围服务 `FETCH`；输出 replay group 统计。 |
-| [`subscriber_registry.rs`](../../crates/moqcast-relay/src/node/subscriber_registry.rs) | Subscriber 身份与 track 索引 | 维护 subscriber id 主表和 `(namespace, track)` 二级索引；定位共享队列和慢 cursor 对应的连接。 |
-| [`state.rs`](../../crates/moqcast-relay/src/node/state.rs) | 共享状态与生命周期原子操作 | 汇总 replay cache、队列、发布准入、Subscriber registry 和统计；集中执行 Publisher/Subscriber 注册与清理。 |
-| [`stats.rs`](../../crates/moqcast-relay/src/node/stats.rs) | 指标权威写入与 HTTP 投影 | 同时更新全局和逐 track 指标；提供 `/healthz`、`/stats` 和 CORS；组装 `RelayStatsResponse`。 |
+| [`main.rs`](../../crates/moqcast-relay/src/main.rs) | 进程组装与连接分派 | 创建 QUIC endpoint、启动 stats 任务、接受连接、根据 token role 调用 publisher/subscriber handler。 |
+| [`config.rs`](../../crates/moqcast-relay/src/config.rs) | 启动配置与 TLS identity | 定义 CLI/environment 参数；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
+| [`connection.rs`](../../crates/moqcast-relay/src/connection.rs) | 连接认证与 MOQT 会话基础设施 | 解析 URL token 和可选 `role`；验证 `mct1` token；建立双向 control stream；编码/解码 request 与 control message。 |
+| [`publisher.rs`](../../crates/moqcast-relay/src/publisher.rs) | 发布控制与生命周期 | 获取 namespace 发布权；校验 `PUBLISH`、request ID 与 alias；管理 control/stream/datagram 子任务；退出后统一释放发布状态。 |
+| [`publisher_ingest.rs`](../../crates/moqcast-relay/src/publisher_ingest.rs) | 发布数据解码 | 接收对象 stream 和 datagram；按 alias 解析 track；转换为 `MediaObject` 后交给 fanout。 |
+| [`subscriber.rs`](../../crates/moqcast-relay/src/subscriber.rs) | 实时订阅与发送 | 校验 `SUBSCRIBE`；登记 cursor；驱动 live queue；用本连接的 track alias 编码发送；退出时统一移除订阅。 |
+| [`fetch.rs`](../../crates/moqcast-relay/src/fetch.rs) | 授权回放读取 | 校验 `FETCH` 类型、范围和订阅边界；查询 replay cache；编码 `FETCH_OK`、错误和回放对象流。 |
+| [`fanout.rs`](../../crates/moqcast-relay/src/fanout.rs) | ingest 提交点与实时分发 | 写入 Relay 时间戳；提交 replay cache；写入同 namespace + track 的共享 `MediaQueue`；将分发结果交给统一统计入口。 |
+| [`media_queue.rs`](../../crates/moqcast-relay/src/media_queue.rs) | 共享媒体队列与慢消费者控制 | 每个 namespace/track 一个有界 `MediaQueue`；每个 Subscriber 以独立 cursor 消费；队列满时淘汰 delta 或推进慢 cursor。 |
+| [`replay_cache.rs`](../../crates/moqcast-relay/src/replay_cache.rs) | 有界回放缓存 | 缓存每个 namespace/track 最近对象；保存最新关键帧所在 group；按 MOQT Location 范围服务 `FETCH`；输出 replay group 统计。 |
+| [`subscriber_registry.rs`](../../crates/moqcast-relay/src/subscriber_registry.rs) | Subscriber 身份与 track 索引 | 维护 subscriber id 主表和 `(namespace, track)` 二级索引；定位共享队列和慢 cursor 对应的连接。 |
+| [`state.rs`](../../crates/moqcast-relay/src/state.rs) | 共享状态与生命周期原子操作 | 汇总 replay cache、队列、发布准入、Subscriber registry 和统计；集中执行 Publisher/Subscriber 注册与清理。 |
+| [`stats.rs`](../../crates/moqcast-relay/src/stats.rs) | 指标权威写入与 HTTP 投影 | 同时更新全局和逐 track 指标；提供 `/healthz`、`/stats` 和 CORS；组装 `RelayStatsResponse`。 |
 
 ## 连接认证与角色分派
 

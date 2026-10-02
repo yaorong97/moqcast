@@ -64,7 +64,7 @@ Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不�
 
 下表对照本地默认值与公网配置。Signaling/Relay 的环境变量及默认值以
 [Signaling 配置](../../crates/moqcast-signaling/src/runtime/config.rs)和
-[Relay 配置](../../crates/moqcast-relay/src/node/config.rs)为准；本地与公网示例分别见
+[Relay 配置](../../crates/moqcast-relay/src/config.rs)为准；本地与公网示例分别见
 [根目录 Compose](../../docker-compose.yml)和
 [公网 Compose](../../deploy/docker-compose.public.yml)。测试参数见
 [延迟自动化](../testing/latency-automation.md)。
