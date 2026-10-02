@@ -18,7 +18,7 @@ mod subscriber_registry;
 
 use config::{load_or_generate_identity, Args};
 use connection::{establish_moqt_session, AuthenticatedSession};
-use moqcast_observability::init_logging;
+use moqcast_base::logging::init_logging;
 use publisher::handle_publisher;
 use state::{RelayLimits, RelayState};
 use stats::start_stats_server;

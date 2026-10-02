@@ -1144,6 +1144,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moqcast-base"
+version = "0.2.14"
+dependencies = [
+ "time",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "moqcast-client"
 version = "0.2.14"
 dependencies = [
@@ -1192,14 +1200,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moqcast-observability"
-version = "0.2.14"
-dependencies = [
- "time",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "moqcast-protocol-schema"
 version = "0.2.14"
 dependencies = [
@@ -1216,8 +1216,8 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "moqcast-base",
  "moqcast-core",
- "moqcast-observability",
  "moqcast-transport",
  "serde",
  "serde_json",
@@ -1238,9 +1238,9 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "moqcast-base",
  "moqcast-client",
  "moqcast-core",
- "moqcast-observability",
  "reqwest",
  "rustls-pemfile",
  "serde",

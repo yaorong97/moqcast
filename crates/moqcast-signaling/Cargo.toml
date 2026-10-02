@@ -11,7 +11,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
-moqcast-observability = { path = "../moqcast-observability" }
+moqcast-base = { path = "../moqcast-base" }
 reqwest.workspace = true
 rustls-pemfile = "2"
 sha2.workspace = true

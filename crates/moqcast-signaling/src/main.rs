@@ -26,7 +26,7 @@ use admin::admin_api::{admin_overview, AdminConfig};
 use catalog::catalog_service::CatalogService;
 use catalog::room_registry::RoomRegistry;
 use catalog::room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
-use moqcast_observability::init_logging;
+use moqcast_base::logging::init_logging;
 use relay_stats::RelayStatsService;
 use runtime::config::Args;
 use runtime::media_certificate_hash::load_media_certificate_hash;

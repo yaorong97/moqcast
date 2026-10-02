@@ -1,7 +1,7 @@
 [workspace]
 members = [
   "crates/moqcast-core",
-  "crates/moqcast-observability",
+  "crates/moqcast-base",
   "crates/moqcast-transport",
   "crates/moqcast-client",
   "apps/android/native",

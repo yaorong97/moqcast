@@ -7,7 +7,7 @@
 | 目录 | 放置内容 |
 |---|---|
 | `apps/` | Web Demo、管理后台、Linux 与 Android 平台应用；Android 的 app、SDK 与 FFI 保持在同一个平台工程内 |
-| `crates/` | Rust 公共库与服务端程序；共享领域、传输编解码、原生客户端、日志、Signaling、Relay |
+| `crates/` | Rust 公共库与服务端程序；通用基础组件、共享领域、传输编解码、原生客户端、Signaling、Relay |
 | `packages/` | 浏览器 SDK 等可复用前端包 |
 | `schemas/` | 版本化机器可读协议；生成与手写资产的规则见其 README |
 | `tools/` | 有独立构建清单的开发工具，例如 Rust Schema 导出器 |
@@ -35,7 +35,10 @@
 - 原生客户端：`media.rs` 保留媒体描述，`sender.rs`、`jitter.rs`、`reconnect.rs`、
   `audio_payload.rs` 分别管理发送决策、重排缓冲、重连和音频封装；`session/` 与 `transport/` 分别按发布/订阅拆分，
   `signaling/messages.rs` 独立处理事件模型和 wire 转换。公开导出仍由 `lib.rs` 统一提供。
-- Rust 公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
+- `moqcast-base`：供 Rust 客户端与服务端按需使用的公共基础组件，不包含 MOQT 或媒体业务逻辑。
+  当前日志实现在 `src/logging/mod.rs`，调用入口为 `moqcast_base::logging::init_logging`。
+  该 crate 不依赖 `moqcast-core`、`moqcast-transport` 或具体应用；后续基础能力按职责新增模块。
+- Rust 协议与客户端层的公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
   Signaling 和 Relay 按需直接依赖公共层；服务之间通过协议交互。
 - Web Demo 依赖 Web SDK，SDK 不依赖 Demo；通过 npm workspace 和包导出解析，不维护额外源码 alias。
 
