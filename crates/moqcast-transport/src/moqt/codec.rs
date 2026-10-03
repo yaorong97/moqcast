@@ -2,9 +2,6 @@ use super::*;
 use crate::TransportError;
 use moqcast_core::Namespace;
 
-pub(super) const APPLICATION_PAYLOAD_VERSION: u8 = 3;
-pub(super) const APPLICATION_NO_DURATION: u64 = u64::MAX;
-
 pub(super) fn encode_request_common(request: &Request) -> Result<Vec<u8>, TransportError> {
     let mut body = Vec::new();
     varint(request.request_id, &mut body)?;

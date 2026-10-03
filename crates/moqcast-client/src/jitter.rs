@@ -1,6 +1,6 @@
 //! Bounded sequence reordering for native media receivers.
 
-use moqcast_transport::MediaObject;
+use moqcast_transport::media::MediaObject;
 use std::collections::BTreeMap;
 
 /// A bounded sequence reordering buffer for datagram-capable media tracks.

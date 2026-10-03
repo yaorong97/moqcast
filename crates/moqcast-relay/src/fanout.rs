@@ -2,7 +2,7 @@
 
 use super::RelayState;
 use moqcast_core::{Namespace, TrackName};
-use moqcast_transport::MediaObject;
+use moqcast_transport::media::MediaObject;
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -96,7 +96,7 @@ mod tests {
     use super::*;
     use crate::state::{RelayState, SubscriberEntry};
     use moqcast_core::{Namespace, ObjectPriority, TrackName};
-    use moqcast_transport::MediaObject;
+    use moqcast_transport::media::MediaObject;
     use std::{sync::Arc, time::Instant};
 
     fn namespace(room_id: &str, publisher_id: &str) -> Namespace {

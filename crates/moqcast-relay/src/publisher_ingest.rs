@@ -2,7 +2,7 @@
 
 use super::{fanout::ingest_object, RelayState};
 use moqcast_core::{Namespace, TrackName};
-use moqcast_transport::{moqt, MediaObject};
+use moqcast_transport::{media::MediaObject, moqt};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 use tracing::{info, warn};

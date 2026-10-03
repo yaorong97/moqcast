@@ -5,7 +5,7 @@ use moqcast_core::{
     CreateSessionResponse, MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionState,
     MediaRateControlMode, MediaRateEstimate, MediaRatePolicy, SessionRole,
 };
-use moqcast_transport::MediaObject;
+use moqcast_transport::media::MediaObject;
 
 use super::{NativeClient, SessionRequest};
 use crate::{

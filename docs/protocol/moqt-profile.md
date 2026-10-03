@@ -1,6 +1,6 @@
 # MoqCast MOQT Profile 与媒体对象格式
 
-最后更新：2026-10-01。
+最后更新：2026-10-03。
 
 本文定义 MoqCast 使用的 draft-18 子集、track 映射及应用 payload 布局。
 
@@ -121,9 +121,16 @@ payload。机器可读字段 registry 见 [encoded-frame-v3.schema.json](../../s
 
 ## 当前实现位置
 
-- 协议编解码：[`crates/moqcast-transport/src/moqt.rs`](../../crates/moqcast-transport/src/moqt.rs)
+- MOQT 控制消息与对象 framing：[`crates/moqcast-transport/src/moqt.rs`](../../crates/moqcast-transport/src/moqt.rs)
+- 应用 payload v3 编解码：[`media/payload.rs`](../../crates/moqcast-transport/src/media/payload.rs)
+- 媒体对象、优先级与 MOQT 映射：[`media/object.rs`](../../crates/moqcast-transport/src/media/object.rs)
+- Rust 媒体边界与固定字节回归：[`tests/media_wire.rs`](../../crates/moqcast-transport/tests/media_wire.rs)
 - 应用 payload schema：[`schemas/media/encoded-frame-v3.schema.json`](../../schemas/media/encoded-frame-v3.schema.json)
 - 信令协商：[`docs/protocol/signaling.md`](signaling.md)
+
+`media` 可以调用 `moqt` 进行对象映射；`moqt` 不依赖媒体 payload 结构。
+当前 MOQT 模块仍使用 MoqCast profile 的 Namespace/Track 类型与六字段 namespace 约束。
+此次模块拆分不修改 draft、payload version、58 字节头布局或媒体优先级数值。
 
 ## 参考
 

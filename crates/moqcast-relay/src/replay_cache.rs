@@ -1,5 +1,5 @@
 use moqcast_core::{Namespace, ObjectPriority, TrackName};
-use moqcast_transport::MediaObject;
+use moqcast_transport::media::MediaObject;
 use std::{collections::HashMap, sync::Arc};
 
 const MAX_REPLAY_OBJECTS_PER_TRACK: usize = 180;

@@ -1,6 +1,5 @@
-use super::codec::APPLICATION_PAYLOAD_VERSION;
 use super::*;
-use moqcast_core::{Namespace, PayloadKind, TrackName};
+use moqcast_core::{Namespace, TrackName};
 #[test]
 fn publish_and_subgroup_round_trip() {
     let req = Request {
@@ -168,39 +167,6 @@ fn namespace_encoding_is_the_structured_moqcast_shape() {
     let encoded = encode_publish(&request).unwrap();
     let decoded = decode_request(&encoded).unwrap();
     assert_eq!(decoded.1.namespace, namespace);
-}
-
-#[test]
-fn application_payload_uses_versioned_header() {
-    let payload = encode_application_payload(
-        7,
-        11,
-        13,
-        15,
-        17,
-        19,
-        Some(23),
-        PayloadKind::EncodedVideoChunk,
-        &[1, 2, 3],
-    )
-    .unwrap();
-    assert_eq!(payload[0], APPLICATION_PAYLOAD_VERSION);
-    let decoded = decode_application_payload(&payload).unwrap();
-    assert_eq!(decoded.sequence, 7);
-    assert_eq!(decoded.capture_timestamp_us, 11);
-    assert_eq!(decoded.encode_timestamp_us, 13);
-    assert_eq!(decoded.send_timestamp_us, 15);
-    assert_eq!(decoded.relay_ingest_timestamp_us, 17);
-    assert_eq!(decoded.relay_fanout_timestamp_us, 19);
-    assert_eq!(decoded.duration_us, Some(23));
-    assert_eq!(decoded.payload, vec![1, 2, 3]);
-}
-
-#[test]
-fn application_payload_rejects_legacy_versions() {
-    let mut legacy = vec![0_u8; 58];
-    legacy[0] = 2;
-    assert!(decode_application_payload(&legacy).is_err());
 }
 
 #[test]

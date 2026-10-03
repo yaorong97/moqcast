@@ -1,5 +1,5 @@
 use crate::TransportError;
-use moqcast_core::{Namespace, PayloadKind, TrackName};
+use moqcast_core::{Namespace, TrackName};
 
 pub const PUBLISH: u64 = 0x1d;
 pub const SUBSCRIBE: u64 = 0x03;
@@ -121,19 +121,6 @@ pub struct SubgroupObject {
     pub group_id: u64,
     pub object_id: u64,
     pub priority: u8,
-    pub payload: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApplicationPayload {
-    pub sequence: u64,
-    pub capture_timestamp_us: u64,
-    pub encode_timestamp_us: u64,
-    pub send_timestamp_us: u64,
-    pub relay_ingest_timestamp_us: u64,
-    pub relay_fanout_timestamp_us: u64,
-    pub duration_us: Option<u64>,
-    pub payload_kind: PayloadKind,
     pub payload: Vec<u8>,
 }
 

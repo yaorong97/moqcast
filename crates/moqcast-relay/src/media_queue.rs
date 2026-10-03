@@ -1,5 +1,5 @@
 use moqcast_core::ObjectPriority;
-use moqcast_transport::MediaObject;
+use moqcast_transport::media::MediaObject;
 use std::{
     collections::VecDeque,
     sync::{

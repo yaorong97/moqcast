@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use moqcast_core::{Namespace, TrackName};
-use moqcast_transport::{moqt, MediaObject};
+use moqcast_transport::{media::MediaObject, moqt};
 use tokio::sync::mpsc;
 use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, Endpoint};
 

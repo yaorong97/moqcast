@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use moqcast_core::{CreateSessionResponse, SessionRole};
-use moqcast_transport::MediaObject;
+use moqcast_transport::media::MediaObject;
 
 use super::{NativeClient, SessionRequest};
 use crate::{

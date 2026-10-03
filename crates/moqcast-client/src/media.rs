@@ -6,7 +6,7 @@ use moqcast_core::{
     MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, TrackName, VideoCodecCapability,
     CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
 };
-use moqcast_transport::MediaObject;
+use moqcast_transport::media::MediaObject;
 use serde::{Deserialize, Serialize};
 
 use crate::audio_payload::AudioPayloadConfig;

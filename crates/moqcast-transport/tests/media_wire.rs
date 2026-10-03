@@ -1,0 +1,190 @@
+//! Verify the boundary between opaque MOQT framing and MoqCast media semantics.
+
+use moqcast_core::{MediaObjectHeader, MediaObjectTiming, ObjectPriority, PayloadKind, TrackName};
+use moqcast_transport::{
+    media::{decode_application_payload, priority_from_moq, priority_to_moq, MediaObject},
+    moqt, TransportError,
+};
+
+fn media_object() -> MediaObject {
+    MediaObject {
+        header: MediaObjectHeader {
+            track: TrackName("camera/main/video".into()),
+            group_id: 7,
+            object_id: 3,
+            sequence: 0x0102_0304_0506_0708,
+            timing: MediaObjectTiming {
+                capture_timestamp_us: 11,
+                encode_timestamp_us: 13,
+                send_timestamp_us: 15,
+                relay_ingest_timestamp_us: 17,
+                relay_fanout_timestamp_us: 19,
+            },
+            duration_us: Some(23),
+            priority: ObjectPriority::VideoKeyframe,
+            payload_kind: PayloadKind::EncodedVideoChunk,
+        },
+        payload: vec![0, 255, 127],
+    }
+}
+
+fn v3_bytes() -> Vec<u8> {
+    // Fixed encoded-frame-v3 vector: version, kind, sequence, five timestamps,
+    // duration, then codec bytes. Keep independent of the encoder under test.
+    let hex = concat!(
+        "0301",
+        "0102030405060708",
+        "000000000000000b",
+        "000000000000000d",
+        "000000000000000f",
+        "0000000000000011",
+        "0000000000000013",
+        "0000000000000017",
+        "00ff7f"
+    );
+    (0..hex.len())
+        .step_by(2)
+        .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn media_mapping_preserves_v3_bytes_on_stream_datagram_and_fetch() {
+    let media = media_object();
+    // The existing root API remains the very same type.
+    let _: &moqcast_transport::MediaObject = &media;
+    let subgroup = media.to_subgroup(2).unwrap();
+    assert_eq!(subgroup.payload, v3_bytes());
+    assert_eq!(subgroup.priority, 32);
+
+    let wire = moqt::encode_subgroup(&subgroup).unwrap();
+    let mut expected = vec![0x40, 0x50, 2, 7, 32, 3, 61];
+    expected.extend(v3_bytes());
+    assert_eq!(wire, expected);
+    assert_eq!(
+        MediaObject::from_subgroup(
+            media.header.track.clone(),
+            moqt::decode_subgroup(&wire).unwrap()
+        )
+        .unwrap(),
+        media
+    );
+
+    let datagram = media.to_object_datagram(2).unwrap();
+    let wire = moqt::encode_object_datagram(&datagram).unwrap();
+    let mut expected = vec![0, 2, 7, 3, 32];
+    expected.extend(v3_bytes());
+    assert_eq!(wire, expected);
+    assert_eq!(
+        MediaObject::from_object_datagram(
+            media.header.track.clone(),
+            moqt::decode_object_datagram(&wire).unwrap(),
+        )
+        .unwrap(),
+        media
+    );
+
+    let wire = moqt::encode_fetch_stream(4, &[subgroup]).unwrap();
+    let (request_id, mut objects) = moqt::decode_fetch_stream(&wire).unwrap();
+    assert_eq!(request_id, 4);
+    assert_eq!(objects.len(), 1);
+    assert_eq!(
+        MediaObject::from_subgroup(media.header.track.clone(), objects.remove(0)).unwrap(),
+        media
+    );
+}
+
+#[test]
+fn payload_kind_and_unknown_duration_keep_their_wire_values() {
+    for (kind, wire_kind) in [
+        (PayloadKind::EncodedVideoChunk, 1),
+        (PayloadKind::EncodedAudioBatch, 2),
+        (PayloadKind::MetadataJson, 3),
+    ] {
+        let mut media = media_object();
+        media.header.payload_kind = kind;
+        media.header.duration_us = None;
+        let payload = media.to_subgroup(2).unwrap().payload;
+        assert_eq!(payload[1], wire_kind);
+        assert_eq!(&payload[50..58], &[255; 8]);
+        let decoded = decode_application_payload(&payload).unwrap();
+        assert_eq!(decoded.payload_kind, kind);
+        assert_eq!(decoded.duration_us, None);
+        assert_eq!(decoded.payload, media.payload);
+    }
+}
+
+#[test]
+fn moqt_keeps_payloads_opaque_and_media_enforces_its_own_version() {
+    for payload in [vec![0, 255], {
+        let mut old_version = v3_bytes();
+        old_version[0] = 2;
+        old_version
+    }] {
+        let subgroup = moqt::SubgroupObject {
+            track_alias: 2,
+            group_id: 7,
+            object_id: 3,
+            priority: 211,
+            payload: payload.clone(),
+        };
+        let decoded = moqt::decode_subgroup(&moqt::encode_subgroup(&subgroup).unwrap()).unwrap();
+        assert_eq!(decoded, subgroup);
+        let datagram = moqt::ObjectDatagram {
+            track_alias: 2,
+            group_id: 7,
+            object_id: 3,
+            priority: 211,
+            payload,
+        };
+        assert_eq!(
+            moqt::decode_object_datagram(&moqt::encode_object_datagram(&datagram).unwrap())
+                .unwrap(),
+            datagram
+        );
+        assert!(matches!(
+            MediaObject::from_subgroup(TrackName("video".into()), decoded),
+            Err(TransportError::Protocol(_))
+        ));
+    }
+}
+
+#[test]
+fn media_rejects_truncated_headers_and_unknown_payload_kinds() {
+    let mut bytes = v3_bytes();
+    for len in 0..58 {
+        assert!(decode_application_payload(&bytes[..len]).is_err());
+    }
+    bytes[1] = 255;
+    assert!(matches!(
+        decode_application_payload(&bytes),
+        Err(TransportError::Protocol(_))
+    ));
+}
+
+#[test]
+fn media_priorities_keep_their_mapping_and_decode_ranges() {
+    for (kind, wire) in [
+        (ObjectPriority::Audio, 0),
+        (ObjectPriority::VideoKeyframe, 32),
+        (ObjectPriority::Metadata, 64),
+        (ObjectPriority::VideoDelta, 128),
+    ] {
+        assert_eq!(priority_to_moq(kind), wire);
+        assert_eq!(priority_from_moq(wire), kind);
+        let mut media = media_object();
+        media.header.priority = kind;
+        assert_eq!(media.to_subgroup(2).unwrap().priority, wire);
+        assert_eq!(media.to_object_datagram(2).unwrap().priority, wire);
+    }
+    for (wire, kind) in [
+        (15, ObjectPriority::Audio),
+        (16, ObjectPriority::VideoKeyframe),
+        (63, ObjectPriority::VideoKeyframe),
+        (95, ObjectPriority::Metadata),
+        (96, ObjectPriority::VideoDelta),
+        (255, ObjectPriority::VideoDelta),
+    ] {
+        assert_eq!(priority_from_moq(wire), kind);
+    }
+}

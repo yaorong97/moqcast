@@ -1,6 +1,6 @@
 # 客户端架构与跨端验收
 
-最后更新：2026-10-02。
+最后更新：2026-10-03。
 
 本文只定义跨端职责、复用边界和验收矩阵。Web、Linux、Android 的当前完成状态和
 实施优先级以 [Roadmap](../planning/roadmap.md) 为准，具体构建操作见各平台文档。
@@ -17,12 +17,17 @@
 | 层 | 负责 | 不负责 |
 |---|---|---|
 | `moqcast-core` | 领域对象、拥塞策略、版本化 wire DTO | 网络 I/O、平台媒体 API |
-| `moqcast-transport` | WebTransport/QUIC、MOQT profile、payload 编解码 | UI、采集和 codec 生命周期 |
-| `moqcast-client` | 原生 session、信令、publish/subscribe/FETCH、发送策略、typed 控制事件 | GStreamer、CameraX、MediaCodec、VideoToolbox |
+| `moqcast-transport` | MOQT profile wire 编解码、应用媒体 payload 与 MOQT 对象映射 | 网络 I/O、UI、采集和 codec 生命周期 |
+| `moqcast-client` | 原生 session、信令、WebTransport 连接、publish/subscribe/FETCH、发送策略、typed 控制事件 | GStreamer、CameraX、MediaCodec、VideoToolbox |
 | Web SDK | 浏览器 session、信令、WebTransport/MOQT、协议校验 | 设备、WebCodecs、渲染、完整拥塞队列 |
 | 平台外壳 | 权限、设备、codec、播放、平台网络状态 | 自定义 wire contract 或 token 解析 |
 
 Rust 与 TypeScript 不强求相同 API 形状，但必须共享协议 Schema、测试向量和行为语义。
+
+Rust 的 `moqcast_transport::moqt` 只处理控制消息与 opaque object framing；
+`moqcast_transport::media` 处理 encoded-frame-v3、媒体优先级及媒体对象转换。
+客户端与 Relay 从 `media::MediaObject` 引用应用媒体对象，crate 根路径的旧导出继续有效。
+媒体 payload 编解码与优先级函数现归属 `media`，不再从 `moqt` 导出。
 
 ## 公共客户端能力
 

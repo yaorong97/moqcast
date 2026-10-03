@@ -6,7 +6,7 @@ use moqcast_core::{
     MediaCongestionTracker, MediaRateControlMode, MediaRateController, MediaRateEstimate,
     MediaRateObservation, MediaRatePolicy, Namespace, ObjectPriority, TrackName,
 };
-use moqcast_transport::{moqt, MediaObject};
+use moqcast_transport::{media::MediaObject, moqt};
 use std::time::{Duration, Instant};
 use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, Endpoint};
 
