@@ -79,7 +79,7 @@ flowchart LR
 | [`replay_cache.rs`](../../crates/moqcast-relay/src/replay_cache.rs) | 有界回放缓存 | 缓存每个 namespace/track 最近对象；保存最新关键帧所在 group；按 MOQT Location 范围服务 `FETCH`；输出 replay group 统计。 |
 | [`subscriber_registry.rs`](../../crates/moqcast-relay/src/subscriber_registry.rs) | Subscriber 身份与 track 索引 | 维护 subscriber id 主表和 `(namespace, track)` 二级索引；定位共享队列和慢 cursor 对应的连接。 |
 | [`state.rs`](../../crates/moqcast-relay/src/state.rs) | 共享状态与生命周期原子操作 | 汇总 replay cache、队列、发布准入、Subscriber registry 和统计；集中执行 Publisher/Subscriber 注册与清理。 |
-| [`stats/mod.rs`](../../crates/moqcast-relay/src/stats/mod.rs) | 指标权威写入与快照组装 | 更新全局和逐 track 指标，读取 Subscriber/replay 快照并组装 `RelayStatsResponse`；不依赖 HTTP 层。 |
+| [`stats.rs`](../../crates/moqcast-relay/src/stats.rs) | 指标权威写入与快照组装 | 更新全局和逐 track 指标，读取 Subscriber/replay 快照并组装 `RelayStatsResponse`；不依赖 HTTP 层。 |
 | [`stats/http.rs`](../../crates/moqcast-relay/src/stats/http.rs) | 统计 HTTP 接口 | 负责 listener、路由、CORS、访问 token 校验和 JSON 响应。 |
 
 ## 连接认证与角色分派

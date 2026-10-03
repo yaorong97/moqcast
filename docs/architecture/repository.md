@@ -24,6 +24,10 @@
 
 ## 组件内部边界
 
+Rust 模块统一采用同名文件组织：有子模块时使用 `media.rs + media/`，入口文件声明
+子模块并按需导出；没有子模块时只保留 `logging.rs`，需要拆分时再增加同名目录。
+测试模块也遵循此规则，`lib.rs`、`main.rs` 与二进制入口保持各自职责。
+
 - Web SDK：`session/`、`signaling/`、`transport/`、`publisher/`、`subscriber/`；`index.ts`
   为公开入口，`client.ts` 保留兼容导出。`protocol/` 从生成协议派生类型并处理边界转换，
   `media/audio-payload.ts` 和 `transport/stats.ts` 分别拥有音频封装与统计适配。
@@ -32,7 +36,7 @@
   `media/codecs/` 按音视频编码/解码管理资源，`media/publisher/` 管理拥塞与码率适配，
   `media/transport/` 管理独立音频订阅与连接统计；原 controller 保留协调入口。
   `observability/relay-stats.ts` 拥有 Relay 统计拉取与独立状态，track catalog 仅保存目录数据。
-- Relay：`stats/mod.rs` 记录计数并组装快照，`stats/http.rs` 提供 HTTP 接口、鉴权与服务启动。
+- Relay：`stats.rs` 记录计数并组装快照，`stats/http.rs` 提供 HTTP 接口、鉴权与服务启动。
 - Signaling：`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`runtime/`；
   `main.rs` 负责组装，`state.rs` 定义共享依赖；`relay_stats.rs` 为管理 API 与自适应控制共享的统计采集服务，
   不归属于 `admin/`。内部模块不对其他 crate 暴露。
@@ -40,7 +44,7 @@
   `audio_payload.rs` 分别管理发送决策、重排缓冲、重连和音频封装；`session/` 与 `transport/` 分别按发布/订阅拆分，
   `signaling/messages.rs` 独立处理事件模型和 wire 转换。公开导出仍由 `lib.rs` 统一提供。
 - `moqcast-base`：供 Rust 客户端与服务端按需使用的公共基础组件，不包含 MOQT 或媒体业务逻辑。
-  当前日志实现在 `src/logging/mod.rs`，调用入口为 `moqcast_base::logging::init_logging`。
+  当前日志实现在 `src/logging.rs`，调用入口为 `moqcast_base::logging::init_logging`。
   该 crate 不依赖 `moqcast-core`、`moqcast-transport` 或具体应用；后续基础能力按职责新增模块。
 - Rust 协议与客户端层的公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
   Signaling 和 Relay 按需直接依赖公共层；服务之间通过协议交互。

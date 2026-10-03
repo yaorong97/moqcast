@@ -90,6 +90,6 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 | Web 发送与档位执行 | [`publisher-send-controller.ts`](../../apps/web-demo/src/media/publisher-send-controller.ts) |
 | Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../apps/web-demo/src/observability/qoe-telemetry.ts) |
 | Relay 队列 | [`media_queue.rs`](../../crates/moqcast-relay/src/media_queue.rs) |
-| Relay 统计投影 | [`stats/mod.rs`](../../crates/moqcast-relay/src/stats/mod.rs) |
+| Relay 统计投影 | [`stats.rs`](../../crates/moqcast-relay/src/stats.rs) |
 | Signaling QoE 聚合 | [`qoe_controller.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_controller.rs) |
 | Relay 统计轮询 | [`relay_stats.rs`](../../crates/moqcast-signaling/src/relay_stats.rs) |
