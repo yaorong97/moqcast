@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-android-ffi"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "moqcast-client",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-base"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "time",
  "tracing-subscriber",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-client"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1169,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-core"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "base64",
  "hmac",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-linux"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "clap",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-protocol-schema"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "moqcast-core",
  "schemars",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-relay"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "axum",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-signaling"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "axum",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "moqcast-transport"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "moqcast-core",
  "serde",
