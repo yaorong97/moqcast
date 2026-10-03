@@ -79,7 +79,8 @@ flowchart LR
 | [`replay_cache.rs`](../../crates/moqcast-relay/src/replay_cache.rs) | 有界回放缓存 | 缓存每个 namespace/track 最近对象；保存最新关键帧所在 group；按 MOQT Location 范围服务 `FETCH`；输出 replay group 统计。 |
 | [`subscriber_registry.rs`](../../crates/moqcast-relay/src/subscriber_registry.rs) | Subscriber 身份与 track 索引 | 维护 subscriber id 主表和 `(namespace, track)` 二级索引；定位共享队列和慢 cursor 对应的连接。 |
 | [`state.rs`](../../crates/moqcast-relay/src/state.rs) | 共享状态与生命周期原子操作 | 汇总 replay cache、队列、发布准入、Subscriber registry 和统计；集中执行 Publisher/Subscriber 注册与清理。 |
-| [`stats.rs`](../../crates/moqcast-relay/src/stats.rs) | 指标权威写入与 HTTP 投影 | 同时更新全局和逐 track 指标；提供 `/healthz`、`/stats` 和 CORS；组装 `RelayStatsResponse`。 |
+| [`stats/mod.rs`](../../crates/moqcast-relay/src/stats/mod.rs) | 指标权威写入与快照组装 | 更新全局和逐 track 指标，读取 Subscriber/replay 快照并组装 `RelayStatsResponse`；不依赖 HTTP 层。 |
+| [`stats/http.rs`](../../crates/moqcast-relay/src/stats/http.rs) | 统计 HTTP 接口 | 负责 listener、路由、CORS、访问 token 校验和 JSON 响应。 |
 
 ## 连接认证与角色分派
 
@@ -232,7 +233,7 @@ payload；仅在 `FETCH` 需要写入该次发送的 fanout 时间戳时复制�
 
 ## 统计与运维接口
 
-`stats.rs` 先绑定 TCP listener，再启动独立 HTTP task。绑定失败会让 Relay 启动失败，避免
+`stats/http.rs` 先绑定 TCP listener，再启动独立 HTTP task。绑定失败会让 Relay 启动失败，避免
 媒体 endpoint 已提供服务但健康检查和可观测性静默缺失。
 
 | 路径 | 含义 |

@@ -3,11 +3,9 @@ import {
   MOQ_DRAFT_VERSION,
   type MoqCastBrowserClient,
   type MoqCastBrowserSession,
-  type RelayStatsResponse,
   type SessionResponse,
   type SignalingEvent,
   type TrackCatalogEntry,
-  validateRelayStatsResponse,
 } from "@moqcast/web-sdk";
 import {
   connectionNamespace,
@@ -44,8 +42,6 @@ export type ClientTrackCatalogState = {
   selectedTrack: string;
   pairedAudio?: string;
   selectedTrackPublisherId?: string;
-  relayStats?: RelayStatsResponse;
-  relayStatsError?: string;
 };
 
 type SessionSignalingState =
@@ -75,8 +71,6 @@ type SessionSignalingControllerOptions = {
   onAdaptationRequest: (event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>) => void;
   render: () => void;
   scheduleMetricsRender: () => void;
-  updateRelayStats: () => void;
-  onRelayStatsUpdated?: (stats: RelayStatsResponse) => void;
   log: (message: string) => void;
   onAudioTracksChanged: () => void;
   keyframeRequestHoldMs: number;
@@ -101,34 +95,6 @@ export class SessionSignalingController {
 
   get isSignalingOpen() {
     return this.signaling?.isOpen ?? false;
-  }
-
-  async fetchRelayStats() {
-    const state = this.options.state();
-    const relayStatsUrl = this.options.config().relayStatsUrl;
-    if (!relayStatsUrl) {
-      state.catalog.relayStats = undefined;
-      state.catalog.relayStatsError = undefined;
-      this.options.updateRelayStats();
-      return;
-    }
-    try {
-      const response = await fetch(relayStatsUrl, { cache: "no-store" });
-      if (!response.ok) {
-        throw new Error(`stats request failed: ${response.status}`);
-      }
-      const raw = (await response.json()) as unknown;
-      if (!validateRelayStatsResponse(raw)) {
-        throw new Error("unsupported relay stats protocol version");
-      }
-      const stats = raw as RelayStatsResponse;
-      state.catalog.relayStats = stats;
-      state.catalog.relayStatsError = undefined;
-      this.options.onRelayStatsUpdated?.(stats);
-    } catch (error) {
-      state.catalog.relayStatsError = String(error);
-    }
-    this.options.updateRelayStats();
   }
 
   async createSession(role: SessionRole, targetPublisherId?: string) {

@@ -23,7 +23,7 @@ export type ClientViewState = {
 };
 
 export type UiRenderState =
-  Pick<ClientAppState, "session" | "capture" | "audio" | "transport" | "counters" | "codec" | "publisherSend" | "adaptation" | "telemetry" | "view" | "catalog">;
+  Pick<ClientAppState, "session" | "capture" | "audio" | "transport" | "counters" | "codec" | "publisherSend" | "adaptation" | "telemetry" | "view" | "catalog" | "relayStats">;
 
 export function createViewState(): ClientViewState {
   return {
@@ -205,11 +205,11 @@ export class UiRenderer {
 
   updateRelayStats() {
     const state = this.options.state();
-    const stats = state.catalog.relayStats;
+    const stats = state.relayStats.snapshot;
     if (!stats) {
       this.updateText(
         "#relayStatsStatus",
-        this.options.config().relayStatsUrl ? (state.catalog.relayStatsError ? "统计不可用" : "等待统计") : "未配置",
+        this.options.config().relayStatsUrl ? (state.relayStats.error ? "统计不可用" : "等待统计") : "未配置",
       );
       return;
     }

@@ -299,6 +299,22 @@ const policy = session.session.congestion_policy;
 
 `DEFAULT_CONGESTION_POLICY` 由 Rust 默认值生成，保留为具名导出，适合测试、离线策略计算或构造初始状态；它不用于兼容缺少该字段的旧服务端。
 
+## 协议类型与边界转换
+
+协议字段以 `generated/` 中的 Rust Schema 生成类型为准；`protocol/types.ts` 派生 SDK 视图，
+`types.ts` 和包根入口保留原有类型名称。浏览器配置、回调与媒体运行时对象仍由 SDK 定义。
+生成 validator 是类型谓词，验证成功后可直接使用对应 wire 类型。
+
+`parseSessionResponse`、`parseRelayStatsResponse`、`parseServerSignalingMessage` 接受未知 JSON，
+先验证版本和字段，再返回 SDK 视图；不合法的输入抛出 `code: "protocol"` 的错误。
+会话和信令解析将可空字段转成缺省值；会话缺失的 `allowed_video_profiles` 补为空数组。
+信令 envelope 转成 `{ type, ...payload }`，其中 `type` 始终来自 envelope。
+协议版本和能力值跟随生成类型，track 的 `kind` 与 wire 一致为字符串。
+
+部分 Relay 统计字段与 adaptation 附加字段继续在 SDK 视图中保持可选，以兼容本地观测和
+调用方构造对象；网络响应仍需满足生成 validator。`SignalingEvent` 为兼容既有调用方保留
+本地 QoE 事件，服务端入站校验仅接受 server envelope；出站类型可使用 `ClientSignalingEvent`。
+
 ## Relay stats
 
 Relay `/stats` 是版本化 JSON 契约。读取外部 JSON 时先校验：
@@ -306,16 +322,11 @@ Relay `/stats` 是版本化 JSON 契约。读取外部 JSON 时先校验：
 ```ts
 import {
   relayPressureForTrack,
-  validateRelayStatsResponse,
-  type RelayStatsResponse,
+  parseRelayStatsResponse,
 } from "@moqcast/web-sdk";
 
 const raw: unknown = await response.json();
-if (!validateRelayStatsResponse(raw)) {
-  throw new Error("unsupported relay stats protocol");
-}
-
-const stats = raw as RelayStatsResponse;
+const stats = parseRelayStatsResponse(raw);
 const pressure = relayPressureForTrack(
   stats,
   "camera/main/video",
@@ -327,7 +338,9 @@ const pressure = relayPressureForTrack(
 
 ## Media helpers
 
-`media-utils.ts` 提供：
+工具仍由包根入口导出，`media-utils.ts` 保留兼容导出。
+音频封装实现归属 `media/audio-payload.ts`，浏览器网络与 WebTransport 统计归属
+`transport/stats.ts`；时间戳、namespace 和调试辅助保留在 `media-utils.ts`。包括：
 
 - `encodeAudioPayload()` / `decodeAudioPayload()`；
 - `wallClockTimestampUs()` / `latencySinceCaptureMs()`；
@@ -390,6 +403,8 @@ npm run build --workspace @moqcast/web-sdk
 npm test --workspace @moqcast/web-sdk
 ```
 
-SDK 测试位于 `test/`，按 `publisher`、`subscriber`、`rate-control`、`transport-stats` 和
+SDK 测试位于 `test/`，按 `protocol`、`publisher`、`subscriber`、`rate-control`、`transport-stats` 和
 `relay-stats` 拆分，通过公开包入口导入；跨端速率控制向量位于仓库根目录
 `tests/fixtures/`。SDK 测试不依赖 Demo 的源码或设备 UI。
+
+`test/protocol-types.ts` 随 `npm run build` 执行编译期协议兼容检查。

@@ -40,7 +40,7 @@ export type ClientTelemetryState = {
 };
 
 type QoeTelemetryState =
-  Pick<ClientAppState, "session" | "codec" | "audio" | "transport" | "catalog" | "view" | "telemetry" | "adaptation" | "publisherSend">;
+  Pick<ClientAppState, "session" | "codec" | "audio" | "transport" | "catalog" | "relayStats" | "view" | "telemetry" | "adaptation" | "publisherSend">;
 
 export function createQoeTelemetryState(): ClientTelemetryState {
   return {
@@ -337,7 +337,7 @@ export class QoeTelemetryController {
   private relayPressureForSelectedTrack() {
     const state = this.options.state();
     return relayPressureForTrack(
-      state.catalog.relayStats,
+      state.relayStats.snapshot,
       state.catalog.selectedTrack,
       this.selectedTrackEntry()?.namespace,
     );

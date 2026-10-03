@@ -1,6 +1,6 @@
 # 仓库结构与开发命令
 
-最后更新：2026-10-02。
+最后更新：2026-10-03。
 
 ## 顶层职责
 
@@ -25,10 +25,14 @@
 ## 组件内部边界
 
 - Web SDK：`session/`、`signaling/`、`transport/`、`publisher/`、`subscriber/`；`index.ts`
-  为公开入口，`client.ts` 保留兼容导出。内部模块直接引用所属实现或 `types.ts`，不绕公共入口。
+  为公开入口，`client.ts` 保留兼容导出。`protocol/` 从生成协议派生类型并处理边界转换，
+  `media/audio-payload.ts` 和 `transport/stats.ts` 分别拥有音频封装与统计适配。
+  内部模块直接引用所属实现或 `types.ts`，不绕公共入口。
 - Web Demo：`app/`、`session/`、`media/`、`observability/`、`ui/`；`main.ts` 负责组装。
   `media/codecs/` 按音视频编码/解码管理资源，`media/publisher/` 管理拥塞与码率适配，
   `media/transport/` 管理独立音频订阅与连接统计；原 controller 保留协调入口。
+  `observability/relay-stats.ts` 拥有 Relay 统计拉取与独立状态，track catalog 仅保存目录数据。
+- Relay：`stats/mod.rs` 记录计数并组装快照，`stats/http.rs` 提供 HTTP 接口、鉴权与服务启动。
 - Signaling：`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`runtime/`；
   `main.rs` 负责组装，`state.rs` 定义共享依赖；`relay_stats.rs` 为管理 API 与自适应控制共享的统计采集服务，
   不归属于 `admin/`。内部模块不对其他 crate 暴露。
@@ -79,9 +83,10 @@ SDK 的协议、发布订阅与速率控制测试位于 `packages/web-sdk/test/`
 测试文件按被测能力命名，保持单层目录：
 
 - SDK：`publisher.test.mjs`、`subscriber.test.mjs`、`rate-control.test.mjs`、
-  `transport-stats.test.mjs`、`relay-stats.test.mjs`。
+  `transport-stats.test.mjs`、`relay-stats.test.mjs`、`protocol.test.mjs`。
+  `protocol-types.ts` 随 SDK 构建检查生成类型派生、类型谓词与调用方兼容约定。
 - Demo：按音频采集与播放、视频缓冲与帧率控制、编解码、发送、媒体传输、信令和生命周期拆分；
-  `latency-metrics.test.mjs` 单独覆盖延迟统计。
+  `relay-stats.test.mjs` 覆盖独立观测状态，`latency-metrics.test.mjs` 单独覆盖延迟统计。
 - `npm test` 自动发现全部测试；`test:media` 显式选择 Demo 媒体与生命周期用例，
   延迟统计仍可通过 `test:latency-metrics` 单独运行。
 

@@ -1,3 +1,4 @@
+import { RelayStatsController } from "./observability/relay-stats";
 import "./styles.css";
 import {
   type EncodedObjectHeader,
@@ -154,6 +155,13 @@ mediaCodecs = new MediaCodecsController({
   videoDecoderQueueDropThresholds: VIDEO_DECODER_QUEUE_DROP_THRESHOLDS,
 });
 
+const relayStats = new RelayStatsController({
+  state: () => state.relayStats,
+  url: () => configStore.current.relayStatsUrl,
+  render: updateRelayStats,
+  onStatsUpdated: (stats) => publisherSendController.observeRelayStats(stats),
+});
+
 sessionSignaling = new SessionSignalingController({
   state: () => state,
   browserClient: () => configStore.browserClient,
@@ -164,8 +172,6 @@ sessionSignaling = new SessionSignalingController({
   onAdaptationRequest: (event) => qoeTelemetry.handleAdaptationRequest(event),
   render,
   scheduleMetricsRender,
-  updateRelayStats,
-  onRelayStatsUpdated: (stats) => publisherSendController.observeRelayStats(stats),
   log,
   onAudioTracksChanged: () => { void mediaTransport.updateAudioSubscription(); },
   keyframeRequestHoldMs: KEYFRAME_REQUEST_HOLD_MS,
@@ -418,7 +424,7 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
     if (!options.silent) {
       log("推流 / 拉流配置已保存。");
     }
-    void sessionSignaling.fetchRelayStats();
+    void relayStats.fetch();
     render();
   } catch (error) {
     log(`配置保存失败：${String(error)}`);
@@ -447,11 +453,11 @@ window.MOQCAST_TEST = installTestBridge<MoqCastTestSnapshot, PaintLatencySample,
 
 render();
 void mediaTransport.probeSignalingHealth(configStore.current.signalingBaseUrl);
-void sessionSignaling.fetchRelayStats();
+void relayStats.fetch();
 const runtimeScheduler = new RuntimeScheduler({
   tick: () => {
     void mediaTransport.probeSignalingHealth(configStore.current.signalingBaseUrl);
-    void sessionSignaling.fetchRelayStats();
+    void relayStats.fetch();
     mediaTransport.updateStats();
     qoeTelemetry.maybeSendQoeReport();
     qoeTelemetry.maybeSendPublisherTelemetry();

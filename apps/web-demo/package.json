@@ -10,7 +10,7 @@
     "test:latency-metrics": "node --test test/latency-metrics.test.mjs",
     "test:latency-e2e": "node test/latency-e2e.mjs",
     "analyze:latency": "node test/analyze-latency-samples.mjs",
-    "test:media": "node ../../scripts/test/run-web-tests.mjs apps/web-demo audio-capture.test.mjs audio-playback.test.mjs client-lifecycle.test.mjs media-codecs.test.mjs media-transport.test.mjs media-watchdog.test.mjs publisher-send.test.mjs session-signaling.test.mjs video-frame-pacer.test.mjs video-receive-buffer.test.mjs",
+    "test:media": "node ../../scripts/test/run-web-tests.mjs apps/web-demo audio-capture.test.mjs audio-playback.test.mjs client-lifecycle.test.mjs media-codecs.test.mjs media-transport.test.mjs media-watchdog.test.mjs publisher-send.test.mjs relay-stats.test.mjs session-signaling.test.mjs video-frame-pacer.test.mjs video-receive-buffer.test.mjs",
     "test": "node ../../scripts/test/run-web-tests.mjs apps/web-demo"
   },
   "dependencies": {

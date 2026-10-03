@@ -1,7 +1,9 @@
 /// <reference path="./webtransport.d.ts" />
 export * from "./client";
 export * from "./media-protocol";
-export * from "./media-utils";
+export { wallClockTimestampUs, latencySinceCaptureMs, namespacePath, hexPrefix, mediaObjectDebugSummary } from "./media-utils";
+export * from "./media/audio-payload";
+export * from "./transport/stats";
 export * from "./moqt";
 export * from "./quic-media-rate-controller";
 export * from "./relay-stats";
@@ -19,3 +21,4 @@ export type {
   ServerSignalingMessage as ProtocolServerSignalingMessage,
   RelayStatsResponse as ProtocolRelayStatsResponse,
 } from "./generated";
+export { parseSessionResponse, parseRelayStatsResponse, parseServerSignalingMessage } from "./protocol/decoders";

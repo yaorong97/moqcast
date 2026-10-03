@@ -1,10 +1,9 @@
 import {
   type SignalingEventHandler,
   type SessionResponse,
-  type SignalingEvent,
 } from "../types";
 import { MoqCastClientError } from "../errors";
-import { validateServerSignalingMessage } from "../generated/validators.js";
+import { parseServerSignalingMessage } from "../protocol/decoders";
 import { PROTOCOL_SCHEMA_VERSION } from "../generated/defaults";
 
 /** A small, lifecycle-aware WebSocket wrapper suitable for UI components. */
@@ -40,23 +39,8 @@ export class BrowserSignalingConnection {
         if (typeof event.data !== "string") return;
         try {
           const raw = JSON.parse(event.data) as unknown;
-          if (!validateServerSignalingMessage(raw)) {
-            throw new Error("missing event type");
-          }
-          const message = raw as {
-            schema_version: number;
-            type: string;
-            payload: Record<string, unknown>;
-          };
-          const payload =
-            message.payload && typeof message.payload === "object"
-              ? message.payload
-              : {};
-          for (const handler of this.eventHandlers)
-            handler(
-              { type: message.type, ...payload } as SignalingEvent,
-              event.data,
-            );
+          const message = parseServerSignalingMessage(raw);
+          for (const handler of this.eventHandlers) handler(message, event.data);
         } catch (error) {
           for (const handler of this.errorHandlers) {
             handler(

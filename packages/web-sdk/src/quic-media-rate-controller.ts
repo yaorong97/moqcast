@@ -1,4 +1,4 @@
-import type { WebTransportStatsSnapshot } from "./media-utils";
+import type { WebTransportStatsSnapshot } from "./transport/stats";
 import type { CongestionPolicy } from "./types";
 
 export type WebMediaRateControlMode = "off" | "shadow" | "enforced";

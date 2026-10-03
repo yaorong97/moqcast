@@ -97,7 +97,7 @@ async function main() {
     `${schemas
       .map(
         ([, typeName]) =>
-          `export function validate${typeName}(value: unknown): boolean;`,
+          `export function validate${typeName}(value: unknown): value is import("./index").${typeName};`,
       )
       .join("\n")}\n`,
   );

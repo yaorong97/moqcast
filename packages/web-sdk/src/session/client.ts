@@ -10,7 +10,7 @@ import {
   signalingWebSocketSessionUrl,
 } from "../signaling/http";
 import { PROTOCOL_SCHEMA_VERSION } from "../generated/defaults";
-import { validateCreateSessionResponse } from "../generated/validators.js";
+import { parseSessionResponse } from "../protocol/decoders";
 
 export class MoqCastBrowserClient {
   constructor(private readonly config: BrowserClientConfig) {
@@ -60,11 +60,7 @@ export class MoqCastBrowserClient {
     }
     try {
       const raw = (await response.json()) as unknown;
-      if (!validateCreateSessionResponse(raw)) {
-        throw new MoqCastClientError("protocol", "不支持的 session 协议版本");
-      }
-      const session = raw as SessionResponse;
-      return session;
+      return parseSessionResponse(raw);
     } catch (error) {
       throw new MoqCastClientError(
         "protocol",

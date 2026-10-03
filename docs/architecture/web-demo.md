@@ -1,6 +1,6 @@
 # MoqCast Web 架构
 
-最后更新：2026-10-02。
+最后更新：2026-10-03。
 
 本文说明 `packages/web-sdk` 与 `apps/web-demo` 的职责和数据流。公开 API 与完整示例见
 [Web SDK](../../packages/web-sdk/README.md)，协议行为以[信令协议](../protocol/signaling.md)和
@@ -26,13 +26,16 @@ Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 | SDK 模块 | 职责 |
 |---|---|
 | `client.ts` / `index.ts` | 保持兼容的公开导出入口 |
-| `types.ts` / `errors.ts` / `config.ts` / `defaults.ts` | 公共类型、错误、配置工具和默认策略 |
+| `types.ts` / `errors.ts` / `config.ts` / `defaults.ts` | 浏览器运行时类型、协议类型兼容导出、错误、配置工具和默认策略 |
+| `protocol/types.ts` / `protocol/decoders.ts` | 从生成 wire DTO 派生 SDK 类型；统一验证、可空字段转换及信令事件展开 |
 | `session/` | 浏览器客户端与 session 生命周期 |
 | `signaling/` | HTTP 和 WebSocket 信令连接 |
 | `transport/` | WebTransport/MOQT 连接与请求超时 |
 | `publisher/` / `subscriber/` | 发布、订阅和对象收发 |
 | `moqt.ts` | setup、PUBLISH/SUBSCRIBE/FETCH、subgroup 与 datagram wire 编解码 |
-| `media-protocol.ts` / `media-utils.ts` | 应用媒体元数据、音频封装、时间戳和浏览器统计适配 |
+| `media-protocol.ts` / `media-utils.ts` | 应用媒体元数据、时间戳、namespace 与调试辅助；`media-utils.ts` 保留旧工具导出 |
+| `media/audio-payload.ts` | MCA1 音频封装与解析 |
+| `transport/stats.ts` | 浏览器网络信息、WebTransport 统计采样与窗口差值 |
 | `relay-stats.ts` | Relay stats 类型与逐 track 压力归一化 |
 | `quic-media-rate-controller.ts` | WebTransport 可见统计到实验性媒体码率建议 |
 | `generated/` | Schema 类型、validator、协议版本和默认拥塞策略 |
@@ -41,6 +44,11 @@ Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 `BrowserPublisher` 管理 PUBLISH、alias 与对象发送，`BrowserSubscriber` 管理 SUBSCRIBE、
 joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并向应用返回统一的
 错误分类。具体调用方式见 [Web SDK](../../packages/web-sdk/README.md)。
+
+SDK 的协议字段来源是 `generated/`。`protocol/types.ts` 仅定义 SDK 视图和明确的兼容差异：
+可空值转换为缺省值、缺失的 `allowed_video_profiles` 转为空数组、部分统计观测和 adaptation
+附加字段保持可选。生成 validator 同时提供 TypeScript 类型谓词；SDK 视图的可选性不会放宽
+网络响应的校验。服务端信令 envelope 在校验后转换成既有的扁平事件，未知扩展字段按同样规则处理。
 
 ## Demo 目录
 
@@ -56,7 +64,7 @@ joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并�
 
 | 模块 | 拥有的资源和行为 |
 |---|---|
-| `session/session-signaling-controller.ts` | session、room catalog、信令事件、QoE/telemetry 发出和 Relay stats 校验 |
+| `session/session-signaling-controller.ts` | session、room catalog、信令事件及 QoE/telemetry 发出 |
 | `media/media-pipeline-controller.ts` | publish、subscribe、stop 的跨模块顺序与退出清理 |
 | `media/media-capture.ts` | 本地预览与设备 stream |
 | `media/media-codecs.ts` | 编解码统一入口、对象分派与停止顺序 |
@@ -69,11 +77,13 @@ joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并�
 | `media/publisher/adaptation.ts` | 拥塞状态保持、profile 降级/恢复；通过回调协调 encoder、队列与 writer |
 | `media/publisher/rate-control.ts` | 浏览器/Relay 入口统计选择、码率采样间隔与估计历史 |
 | `media/video-renderer.ts` / `media/audio-playback.ts` | 视频帧绘制、AudioWorklet jitter buffer 与播放时钟 |
+| `observability/relay-stats.ts` | Relay 统计 HTTP 拉取、协议校验、快照和错误状态；通过回调提供码率控制观测 |
 | `observability/qoe-telemetry.ts` / `observability/metrics.ts` | QoE、Publisher telemetry、速率和帧率聚合 |
 | `ui/ui-renderer.ts` / `ui/client-config-store.ts` | 页面控件、配置持久化、指标与日志展示 |
 
 编解码、发送与传输的状态切片和初始值分别放在 `media/codecs/state.ts`、
 `media/publisher/state.ts`、`media/transport/state.ts`，由 `app/client-state.ts` 直接组合；
+`state.relayStats` 独立保存 Relay 统计快照与错误，不属于 session 或 track catalog。
 各目录的 `types.ts` 定义协作接口。原有三个 controller 文件继续保留调用入口与兼容导出。
 controller 通过 `main.ts`
 注入的回调协作，不直接导入彼此的单例。`app/runtime-scheduler.ts` 统一驱动 health、传输

@@ -1,74 +1,8 @@
 import type { Namespace } from "./types";
 import { namespacePath } from "./media-utils";
 
-export type RelayStatsResponse = {
-  schema_version: number;
-  publisher_connections: number;
-  subscriber_connections: number;
-  active_publishers: number;
-  active_subscribers: number;
-  ingested_objects: number;
-  ingested_bytes: number;
-  fanout_objects: number;
-  fanout_bytes: number;
-  replay_objects: number;
-  replay_bytes: number;
-  dropped_subscribers: number;
-  queued_fanout_objects?: number;
-  subscriber_queue_dropped_delta?: number;
-  subscriber_queue_dropped_non_delta?: number;
-  slow_subscribers?: number;
-  slow_subscriber_disconnects?: number;
-  ingested_datagram_objects?: number;
-  ingested_datagram_bytes?: number;
-  fanout_datagram_objects?: number;
-  fanout_datagram_send_failures?: number;
-  fanout_stream_objects?: number;
-  track_stats?: RelayTrackStats[];
-  subscriber_stats?: RelaySubscriberStats[];
-  replay_groups: RelayReplayGroupStats[];
-};
-
-export type RelayTrackStats = {
-  namespace: string;
-  track: string;
-  ingested_objects: number;
-  ingested_bytes: number;
-  fanout_objects: number;
-  fanout_bytes: number;
-  queued_fanout_objects: number;
-  subscriber_queue_dropped_delta: number;
-  subscriber_queue_dropped_non_delta: number;
-  slow_subscribers: number;
-  ingested_datagram_objects?: number;
-  ingested_datagram_bytes?: number;
-  fanout_datagram_objects?: number;
-  fanout_datagram_send_failures?: number;
-  fanout_stream_objects?: number;
-};
-
-export type RelaySubscriberStats = {
-  subscriber_id: number;
-  namespace: string;
-  track: string;
-  connected_seconds: number;
-  queued_objects: number;
-  queued_bytes: number;
-  slow_strikes: number;
-  total_queued_objects: number;
-  dropped_delta: number;
-  dropped_non_delta: number;
-  slow_events: number;
-  closed: boolean;
-};
-
-export type RelayReplayGroupStats = {
-  namespace: string;
-  track: string;
-  group_id: number;
-  objects: number;
-  payload_bytes: number;
-};
+import type { RelayStatsResponse } from "./protocol/types";
+export type { RelayStatsResponse, RelayTrackStats, RelaySubscriberStats, RelayReplayGroupStats } from "./protocol/types";
 
 export type RelayPressure = {
   trackDroppedDelta: number;

@@ -1,3 +1,4 @@
+import { createRelayStatsState, type ClientRelayStatsState } from "../observability/relay-stats";
 import { createAudioPlaybackState, type ClientAudioPlaybackState } from "../media/audio-playback";
 import type { ConnectionConfig } from "./client-config";
 import { createMediaCodecState, type ClientCodecState } from "../media/codecs/state";
@@ -35,6 +36,7 @@ export type ClientAppState = {
   telemetry: ClientTelemetryState;
   view: ClientViewState;
   catalog: ClientTrackCatalogState;
+  relayStats: ClientRelayStatsState;
 };
 
 export function createClientAppState(
@@ -54,5 +56,6 @@ export function createClientAppState(
     telemetry: createQoeTelemetryState(),
     view: createViewState(),
     catalog: createTrackCatalogState(),
+    relayStats: createRelayStatsState(),
   };
 }
