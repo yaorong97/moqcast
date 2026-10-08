@@ -152,3 +152,59 @@ pub fn decode_subgroup_prefix(input: &[u8]) -> Result<(SubgroupObject, usize), T
         c.offset,
     ))
 }
+
+/// Appends opaque object framing without allocating or copying its payload.
+/// The caller must append exactly `payload_len` bytes after this header.
+pub fn append_subgroup_header(
+    output: &mut Vec<u8>,
+    track_alias: u64,
+    group_id: u64,
+    object_id: u64,
+    priority: u8,
+    payload_len: usize,
+) -> Result<(), TransportError> {
+    varint(SUBGROUP_HEADER_BASE, output)?;
+    varint(track_alias, output)?;
+    varint(group_id, output)?;
+    output.push(priority);
+    varint(object_id, output)?;
+    varint(payload_len as u64, output)
+}
+
+/// Appends a datagram header; the caller supplies the trailing opaque payload.
+pub fn append_object_datagram_header(
+    output: &mut Vec<u8>,
+    track_alias: u64,
+    group_id: u64,
+    object_id: u64,
+    priority: u8,
+) -> Result<(), TransportError> {
+    varint(OBJECT_DATAGRAM, output)?;
+    varint(track_alias, output)?;
+    varint(group_id, output)?;
+    varint(object_id, output)?;
+    output.push(priority);
+    Ok(())
+}
+
+/// Starts a FETCH stream. Object headers and opaque payloads follow.
+pub fn append_fetch_header(output: &mut Vec<u8>, request_id: u64) -> Result<(), TransportError> {
+    varint(FETCH_HEADER, output)?;
+    varint(request_id, output)
+}
+
+/// Appends an explicit FETCH object header without copying its payload.
+pub fn append_fetch_object_header(
+    output: &mut Vec<u8>,
+    group_id: u64,
+    object_id: u64,
+    priority: u8,
+    payload_len: usize,
+) -> Result<(), TransportError> {
+    varint(0x1f, output)?;
+    varint(group_id, output)?;
+    varint(object_id, output)?;
+    varint(object_id, output)?;
+    output.push(priority);
+    varint(payload_len as u64, output)
+}

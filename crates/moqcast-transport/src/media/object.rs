@@ -34,6 +34,75 @@ pub struct MediaObject {
 }
 
 impl MediaObject {
+    /// Encodes directly into the final wire buffer, copying codec bytes only once.
+    pub fn encode_subgroup(&self, track_alias: u64) -> Result<Vec<u8>, TransportError> {
+        let len = super::payload::application_payload_len(self.payload.len())?;
+        let mut output = Vec::with_capacity(41 + len);
+        moqt::append_subgroup_header(
+            &mut output,
+            track_alias,
+            self.header.group_id,
+            self.header.object_id,
+            priority_to_moq(self.header.priority),
+            len,
+        )?;
+        self.append_payload(&mut output, self.header.timing.relay_fanout_timestamp_us)?;
+        Ok(output)
+    }
+
+    /// Encodes directly into the final datagram buffer.
+    pub fn encode_object_datagram(&self, track_alias: u64) -> Result<Vec<u8>, TransportError> {
+        let len = super::payload::application_payload_len(self.payload.len())?;
+        let mut output = Vec::with_capacity(33 + len);
+        moqt::append_object_datagram_header(
+            &mut output,
+            track_alias,
+            self.header.group_id,
+            self.header.object_id,
+            priority_to_moq(self.header.priority),
+        )?;
+        self.append_payload(&mut output, self.header.timing.relay_fanout_timestamp_us)?;
+        Ok(output)
+    }
+
+    /// Appends a FETCH object with updated fanout timing without cloning its payload.
+    pub fn append_fetch_object(
+        &self,
+        output: &mut Vec<u8>,
+        fanout_timestamp_us: u64,
+    ) -> Result<(), TransportError> {
+        let len = super::payload::application_payload_len(self.payload.len())?;
+        output.reserve(41 + len);
+        moqt::append_fetch_object_header(
+            output,
+            self.header.group_id,
+            self.header.object_id,
+            priority_to_moq(self.header.priority),
+            len,
+        )?;
+        self.append_payload(output, fanout_timestamp_us)
+    }
+
+    fn append_payload(
+        &self,
+        output: &mut Vec<u8>,
+        fanout_timestamp_us: u64,
+    ) -> Result<(), TransportError> {
+        let timing = &self.header.timing;
+        super::payload::append_application_payload(
+            output,
+            self.header.sequence,
+            timing.capture_timestamp_us,
+            timing.encode_timestamp_us,
+            timing.send_timestamp_us,
+            timing.relay_ingest_timestamp_us,
+            fanout_timestamp_us,
+            self.header.duration_us,
+            self.header.payload_kind,
+            &self.payload,
+        )
+    }
+
     pub fn to_subgroup(&self, track_alias: u64) -> Result<moqt::SubgroupObject, TransportError> {
         Ok(moqt::SubgroupObject {
             track_alias,

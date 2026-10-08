@@ -251,9 +251,7 @@ impl Publisher {
             update.decision,
         );
         let datagram = if decision.prefer_datagram {
-            Some(moqt::encode_object_datagram(
-                &object.to_object_datagram(alias)?,
-            )?)
+            Some(object.encode_object_datagram(alias)?)
         } else {
             None
         };
@@ -270,7 +268,7 @@ impl Publisher {
             });
         }
         let started = Instant::now();
-        let bytes = moqt::encode_subgroup(&object.to_subgroup(alias)?)?;
+        let bytes = object.encode_subgroup(alias)?;
         if !self.subgroup_streams.contains_key(&track) {
             self.subgroup_streams
                 .insert(track.clone(), self.connection.open_uni().await?.await?);

@@ -180,13 +180,9 @@ pub(super) async fn handle_subscriber(
         let priority = object.header.priority;
         let datagram = object.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch;
         let frame_result = if datagram {
-            object
-                .to_object_datagram(track_alias)
-                .and_then(|object| moqt::encode_object_datagram(&object))
+            object.encode_object_datagram(track_alias)
         } else {
-            object
-                .to_subgroup(track_alias)
-                .and_then(|group| moqt::encode_subgroup(&group))
+            object.encode_subgroup(track_alias)
         };
         let Ok(frame): Result<Vec<u8>, _> = frame_result else {
             continue;

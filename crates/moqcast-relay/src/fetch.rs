@@ -186,15 +186,11 @@ pub(super) async fn handle_fetch_request(
     };
     response.write_all(&moqt::encode_fetch_ok(&end)?).await?;
     response.finish().await?;
-    let fetched = objects
-        .into_iter()
-        .filter_map(|object| {
-            let mut object = (*object).clone();
-            object.header.timing.relay_fanout_timestamp_us = unix_timestamp_us();
-            object.to_subgroup(0).ok()
-        })
-        .collect::<Vec<_>>();
-    let bytes = moqt::encode_fetch_stream(request_id, &fetched)?;
+    let mut bytes = Vec::new();
+    moqt::append_fetch_header(&mut bytes, request_id)?;
+    for object in objects {
+        object.append_fetch_object(&mut bytes, unix_timestamp_us())?;
+    }
     let mut stream = connection.open_uni().await?.await?;
     stream.write_all(&bytes).await?;
     stream.finish().await?;

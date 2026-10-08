@@ -28,6 +28,7 @@ pub(super) async fn run_stream_ingest(
             }
         };
         let mut buffer = Vec::new();
+        let mut buffer_start = 0usize;
         let mut read_buffer = vec![0_u8; 16 * 1024];
         loop {
             let read = match stream.read(&mut read_buffer).await {
@@ -40,16 +41,19 @@ pub(super) async fn run_stream_ingest(
             };
             buffer.extend_from_slice(&read_buffer[..read]);
             loop {
-                let (subgroup, consumed) = match moqt::decode_subgroup_prefix(&buffer) {
+                let (subgroup, consumed) = match moqt::decode_subgroup_prefix(
+                    &buffer[buffer_start..],
+                ) {
                     Ok(decoded) => decoded,
                     Err(moqcast_transport::TransportError::IncompleteFrame) => break,
                     Err(error) => {
                         warn!(%error, bytes = buffer.len(), "failed to decode publisher subgroup");
                         buffer.clear();
+                        buffer_start = 0;
                         break;
                     }
                 };
-                buffer.drain(..consumed);
+                buffer_start += consumed;
                 let Some(track) = aliases.lock().await.get(&subgroup.track_alias).cloned() else {
                     warn!(
                         track_alias = subgroup.track_alias,
@@ -76,7 +80,11 @@ pub(super) async fn run_stream_ingest(
                     last_log_at = Instant::now();
                 }
             }
-            if buffer.len() > 16 * 1024 * 1024 {
+            if buffer_start >= 64 * 1024 || buffer_start * 2 >= buffer.len() {
+                buffer.drain(..buffer_start);
+                buffer_start = 0;
+            }
+            if buffer.len().saturating_sub(buffer_start) > 16 * 1024 * 1024 {
                 warn!(
                     bytes = buffer.len(),
                     "publisher uni stream buffer exceeded limit"

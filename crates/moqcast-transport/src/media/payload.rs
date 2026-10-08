@@ -34,10 +34,43 @@ pub fn encode_application_payload(
     payload_kind: PayloadKind,
     payload: &[u8],
 ) -> Result<Vec<u8>, TransportError> {
-    if payload.len() > MAX_PAYLOAD_LEN {
-        return Err(TransportError::PayloadTooLarge(payload.len()));
+    let mut output = Vec::with_capacity(application_payload_len(payload.len())?);
+    append_application_payload(
+        &mut output,
+        sequence,
+        capture_timestamp_us,
+        encode_timestamp_us,
+        send_timestamp_us,
+        relay_ingest_timestamp_us,
+        relay_fanout_timestamp_us,
+        duration_us,
+        payload_kind,
+        payload,
+    )?;
+    Ok(output)
+}
+
+pub(super) fn application_payload_len(payload_len: usize) -> Result<usize, TransportError> {
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(TransportError::PayloadTooLarge(payload_len));
     }
-    let mut output = Vec::with_capacity(58 + payload.len());
+    Ok(58 + payload_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_application_payload(
+    output: &mut Vec<u8>,
+    sequence: u64,
+    capture_timestamp_us: u64,
+    encode_timestamp_us: u64,
+    send_timestamp_us: u64,
+    relay_ingest_timestamp_us: u64,
+    relay_fanout_timestamp_us: u64,
+    duration_us: Option<u64>,
+    payload_kind: PayloadKind,
+    payload: &[u8],
+) -> Result<(), TransportError> {
+    application_payload_len(payload.len())?;
     output.push(APPLICATION_PAYLOAD_VERSION);
     output.push(payload_kind_to_wire(payload_kind));
     output.extend_from_slice(&sequence.to_be_bytes());
@@ -48,7 +81,7 @@ pub fn encode_application_payload(
     output.extend_from_slice(&relay_fanout_timestamp_us.to_be_bytes());
     output.extend_from_slice(&duration_us.unwrap_or(APPLICATION_NO_DURATION).to_be_bytes());
     output.extend_from_slice(payload);
-    Ok(output)
+    Ok(())
 }
 
 pub fn decode_application_payload(input: &[u8]) -> Result<ApplicationPayload, TransportError> {
