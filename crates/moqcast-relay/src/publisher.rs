@@ -5,7 +5,7 @@ use super::{
     publisher_ingest::{run_datagram_ingest, run_stream_ingest},
     RelayState,
 };
-use moqcast_core::{Namespace, TrackName};
+use moqcast_core::Namespace;
 use moqcast_transport::moqt;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;

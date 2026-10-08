@@ -94,6 +94,10 @@ pub extern "C" fn moqcast_android_sdk_version() -> *const c_char {
 }
 
 /// Frees an error string returned by this crate.
+///
+/// # Safety
+/// A non-null `value` must be an unmodified error string returned by this crate,
+/// and must not have been freed already.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_free_string(value: *mut c_char) {
     if !value.is_null() {
@@ -103,6 +107,11 @@ pub unsafe extern "C" fn moqcast_android_free_string(value: *mut c_char) {
 
 /// Creates a publisher from a JSON config. Returns null on failure and writes
 /// a human-readable error to `error_out` (owned by the caller after return).
+///
+/// # Safety
+/// Non-null `config_json` must point to a readable NUL-terminated string for
+/// the duration of the call. Non-null `error_out` must be aligned, writable,
+/// and exclusively accessible; free returned errors with `moqcast_android_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_publisher_create(
     config_json: *const c_char,
@@ -188,6 +197,13 @@ pub unsafe extern "C" fn moqcast_android_publisher_create(
 }
 
 /// Sends one encoded Opus packet wrapped in the shared MCA1 audio payload.
+///
+/// # Safety
+/// Non-null `publisher` must be a live handle from this crate, exclusively
+/// accessible for this call. Non-null `payload` must reference `payload_len`
+/// readable bytes in one allocation for the call, with length at most `isize::MAX`.
+/// Non-null `error_out` must be aligned, writable, and exclusively accessible;
+/// free returned errors with `moqcast_android_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_publisher_send_audio(
     publisher: *mut AndroidPublisher,
@@ -248,6 +264,13 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_audio(
 }
 
 /// Sends one encoded video frame. `keyframe` starts a new MOQT group.
+///
+/// # Safety
+/// Non-null `publisher` must be a live handle from this crate, exclusively
+/// accessible for this call. Non-null `payload` must reference `payload_len`
+/// readable bytes in one allocation for the call, with length at most `isize::MAX`.
+/// Non-null `error_out` must be aligned, writable, and exclusively accessible;
+/// free returned errors with `moqcast_android_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_publisher_send_video(
     publisher: *mut AndroidPublisher,
@@ -305,6 +328,10 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_video(
 /// Returns the shared SDK's latest recommended video bitrate, or zero before
 /// the first media-rate observation. Android owns whether to apply this to
 /// MediaCodec, so the default behavior remains shadow-only.
+///
+/// # Safety
+/// Non-null `publisher` must be a live, aligned handle returned by this crate.
+/// It must not be mutated or freed during this call.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_publisher_media_rate_target_bps(
     publisher: *const AndroidPublisher,
@@ -318,6 +345,10 @@ pub unsafe extern "C" fn moqcast_android_publisher_media_rate_target_bps(
 
 /// Updates the SDK with the bitrate Android actually applied to MediaCodec.
 /// This keeps later capacity probes relative to the encoder's real target.
+///
+/// # Safety
+/// Non-null `publisher` must be a live handle returned by this crate and
+/// exclusively accessible for the duration of this call.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_publisher_set_video_bitrate_bps(
     publisher: *mut AndroidPublisher,
@@ -330,6 +361,10 @@ pub unsafe extern "C" fn moqcast_android_publisher_set_video_bitrate_bps(
     }
 }
 
+///
+/// # Safety
+/// Non-null `publisher` must be a live handle returned by this crate with
+/// exclusive ownership. This call consumes it; it must never be used again.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_publisher_finish(publisher: *mut AndroidPublisher) {
     if publisher.is_null() {
@@ -387,6 +422,11 @@ fn default_video_bitrate() -> u32 {
     2_000_000
 }
 
+///
+/// # Safety
+/// Non-null `config_json` must point to a readable NUL-terminated string for
+/// the duration of the call. Non-null `error_out` must be aligned, writable,
+/// and exclusively accessible; free returned errors with `moqcast_android_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_subscriber_create(
     config_json: *const c_char,
@@ -450,6 +490,12 @@ pub unsafe extern "C" fn moqcast_android_subscriber_create(
     }
 }
 
+///
+/// # Safety
+/// Non-null `subscriber` must be a live handle from this crate, exclusively
+/// accessible for this call. Non-null `output` and `error_out` must be aligned,
+/// writable, and exclusively accessible. Release any previous output payload
+/// before reuse, and free returned errors with `moqcast_android_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_subscriber_next(
     subscriber: *mut AndroidSubscriber,
@@ -504,6 +550,12 @@ pub unsafe extern "C" fn moqcast_android_subscriber_next(
 }
 
 /// Ask the publisher for a fresh keyframe so a newly joined decoder can start promptly.
+///
+/// # Safety
+/// Non-null `subscriber` must be a live handle from this crate, exclusively
+/// accessible for this call. Non-null `track` and `reason` must point to readable
+/// NUL-terminated strings for the call. Non-null `error_out` must be aligned,
+/// writable, and exclusively accessible; free errors with `moqcast_android_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_subscriber_request_keyframe(
     subscriber: *mut AndroidSubscriber,
@@ -556,6 +608,11 @@ pub unsafe extern "C" fn moqcast_android_subscriber_request_keyframe(
     }
 }
 
+///
+/// # Safety
+/// Non-null `object` must point to an initialized, aligned, exclusively
+/// accessible object returned by `moqcast_android_subscriber_next`. Its payload
+/// and length must be unmodified, and no other owner may free that payload.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_media_object_free(object: *mut AndroidMediaObject) {
     if object.is_null() {
@@ -573,6 +630,10 @@ pub unsafe extern "C" fn moqcast_android_media_object_free(object: *mut AndroidM
     object.payload_len = 0;
 }
 
+///
+/// # Safety
+/// Non-null `subscriber` must be a live handle returned by this crate with
+/// exclusive ownership. This call consumes it; it must never be used again.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_subscriber_finish(subscriber: *mut AndroidSubscriber) {
     if subscriber.is_null() {

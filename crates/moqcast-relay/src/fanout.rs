@@ -1,7 +1,7 @@
 //! Media ingest commit point and live fanout coordination.
 
 use super::RelayState;
-use moqcast_core::{Namespace, TrackName};
+use moqcast_core::Namespace;
 use moqcast_transport::media::MediaObject;
 use std::{
     sync::Arc,

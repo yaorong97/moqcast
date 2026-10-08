@@ -161,10 +161,10 @@ impl MediaQueue {
             }
         }
         while exceeds_limits(&inner, object.payload.len()) {
-            if !remove_oldest_delta(&mut inner, &cursors, &mut result) {
-                if !remove_front_for_pressure(&mut inner, &cursors, &mut result) {
-                    break;
-                }
+            if !remove_oldest_delta(&mut inner, &cursors, &mut result)
+                && !remove_front_for_pressure(&mut inner, &cursors, &mut result)
+            {
+                break;
             }
         }
         let active_cursors = active_cursors
@@ -342,9 +342,11 @@ fn remove_front_for_pressure(
     cursors: &[Arc<SubscriberCursor>],
     result: &mut QueuePushResult,
 ) -> bool {
-    (!inner.frames.is_empty())
-        .then(|| remove_at(inner, 0, cursors, result, true))
-        .unwrap_or(false)
+    if !inner.frames.is_empty() {
+        remove_at(inner, 0, cursors, result, true)
+    } else {
+        false
+    }
 }
 fn remove_at(
     inner: &mut MediaQueueInner,

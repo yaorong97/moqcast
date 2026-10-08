@@ -141,13 +141,14 @@ impl Default for MediaRatePolicy {
 
 impl MediaRatePolicy {
     pub fn from_congestion_policy(congestion_policy: MediaCongestionPolicy) -> Self {
-        let mut policy = Self::default();
-        policy.guarded_queue_delay_ms = congestion_policy.thresholds.guarded_queue_delay_ms;
-        policy.congested_queue_delay_ms = congestion_policy.thresholds.congested_queue_delay_ms;
-        policy.severe_queue_delay_ms = congestion_policy.thresholds.severe_queue_delay_ms;
-        policy.congested_pto_count = congestion_policy.thresholds.rate_congested_pto_count;
-        policy.severe_pto_count = congestion_policy.thresholds.rate_severe_pto_count;
-        policy
+        Self {
+            guarded_queue_delay_ms: congestion_policy.thresholds.guarded_queue_delay_ms,
+            congested_queue_delay_ms: congestion_policy.thresholds.congested_queue_delay_ms,
+            severe_queue_delay_ms: congestion_policy.thresholds.severe_queue_delay_ms,
+            congested_pto_count: congestion_policy.thresholds.rate_congested_pto_count,
+            severe_pto_count: congestion_policy.thresholds.rate_severe_pto_count,
+            ..Self::default()
+        }
     }
 
     /// Uses the shared defaults while respecting a platform encoder's nominal

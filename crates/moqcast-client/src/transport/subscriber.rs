@@ -162,9 +162,7 @@ async fn request_joining_fetch(connection: Connection, request_id: u64, joining_
     if request.finish().await.is_err() {
         return;
     }
-    if moqt::decode_fetch_ok(&read_all_stream(&mut response).await.unwrap_or_default()).is_err() {
-        return;
-    }
+    let _ = moqt::decode_fetch_ok(&read_all_stream(&mut response).await.unwrap_or_default());
 }
 async fn read_all_stream(stream: &mut wtransport::stream::RecvStream) -> Result<Vec<u8>> {
     let mut output = Vec::new();

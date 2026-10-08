@@ -64,10 +64,7 @@ impl NativeMediaJitterBuffer {
 
     fn drain_ready(&mut self, force: bool) -> Vec<MediaObject> {
         let mut ready = Vec::new();
-        loop {
-            let Some(expected) = self.expected_sequence else {
-                break;
-            };
+        while let Some(expected) = self.expected_sequence {
             if let Some(object) = self.pending.remove(&expected) {
                 self.expected_sequence = Some(expected.saturating_add(1));
                 ready.push(object);

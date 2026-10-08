@@ -219,9 +219,7 @@ impl Publisher {
         let rate_sample_due = self.media_rate_control_mode != MediaRateControlMode::Off
             && self
                 .last_media_rate_observation_at
-                .map_or(true, |previous| {
-                    now.duration_since(previous) >= Duration::from_secs(1)
-                });
+                .is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(1));
         if rate_sample_due {
             self.last_media_rate_observation_at = Some(now);
             self.latest_media_rate_estimate =

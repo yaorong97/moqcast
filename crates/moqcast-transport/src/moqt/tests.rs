@@ -66,7 +66,8 @@ fn setup_and_object_datagram_round_trip() {
         payload: vec![1, 2],
     };
     assert_eq!(
-        decode_fetch_stream(&encode_fetch_stream(2, &[fetch_object.clone()]).unwrap()).unwrap(),
+        decode_fetch_stream(&encode_fetch_stream(2, std::slice::from_ref(&fetch_object)).unwrap())
+            .unwrap(),
         (2, vec![fetch_object])
     );
 }

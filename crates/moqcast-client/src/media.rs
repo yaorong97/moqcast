@@ -153,6 +153,8 @@ pub fn track_catalog_entries(
     video.chain(audio).collect()
 }
 
+// Preserve the public constructor's field-oriented API for native callers.
+#[allow(clippy::too_many_arguments)]
 pub fn media_object(
     track: impl Into<String>,
     group_id: u64,
