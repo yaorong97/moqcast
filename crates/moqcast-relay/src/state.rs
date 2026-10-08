@@ -197,10 +197,14 @@ impl RelayState {
         namespace: &Namespace,
         track: &TrackName,
     ) -> Option<Arc<MediaQueue>> {
-        self.subscribers
+        // The queue registry is the authoritative hot-path index. Looking up
+        // through SubscriberRegistry made every ingested media object contend
+        // with subscriber control-plane operations on the global registry lock.
+        self.media_queues
             .lock()
             .await
-            .queue_for_track(namespace, track)
+            .get(&track_key(namespace, track))
+            .cloned()
     }
 
     pub(super) async fn subscriber_ids_for_cursors(

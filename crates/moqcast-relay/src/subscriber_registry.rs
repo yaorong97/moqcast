@@ -75,18 +75,6 @@ impl SubscriberRegistry {
             .collect()
     }
 
-    pub(super) fn queue_for_track(
-        &self,
-        namespace: &Namespace,
-        track: &TrackName,
-    ) -> Option<Arc<MediaQueue>> {
-        self.by_track
-            .get(&track_key(namespace, track))?
-            .iter()
-            .find_map(|subscriber_id| self.by_id.get(subscriber_id))
-            .map(|subscriber| Arc::clone(&subscriber.queue))
-    }
-
     pub(super) fn ids_for_cursors(
         &self,
         namespace: &Namespace,
