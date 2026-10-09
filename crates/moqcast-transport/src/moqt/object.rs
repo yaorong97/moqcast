@@ -5,7 +5,7 @@ use crate::TransportError;
 #[derive(Default)]
 pub struct IncrementalSubgroupDecoder {
     buffer: Vec<u8>,
-    offset: usize,
+    frame_len: Option<usize>,
 }
 
 impl IncrementalSubgroupDecoder {
@@ -14,37 +14,80 @@ impl IncrementalSubgroupDecoder {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<(SubgroupObject, usize)>, TransportError> {
-        self.buffer.extend_from_slice(bytes);
+        self.push_with(bytes, |object| SubgroupObject {
+            track_alias: object.track_alias,
+            group_id: object.group_id,
+            object_id: object.object_id,
+            priority: object.priority,
+            payload: object.payload.to_vec(),
+        })
+    }
+
+    /// Converts a borrowed wire object before the backing buffer is reused.
+    /// Media consumers can decode directly into their final payload allocation.
+    pub fn push_with<T>(
+        &mut self,
+        mut bytes: &[u8],
+        mut convert: impl FnMut(SubgroupObjectRef<'_>) -> T,
+    ) -> Result<Vec<(T, usize)>, TransportError> {
         let mut decoded = Vec::new();
-        loop {
-            match decode_subgroup_prefix(&self.buffer[self.offset..]) {
-                Ok((object, consumed)) => {
-                    self.offset += consumed;
-                    decoded.push((object, consumed));
-                }
-                Err(TransportError::IncompleteFrame) => break,
-                Err(error) => {
-                    self.clear();
-                    return Err(error);
+        while !bytes.is_empty() {
+            if self.buffer.is_empty() {
+                match subgroup_frame_len(bytes) {
+                    Ok(len) if bytes.len() >= len => {
+                        let (object, consumed) = decode_subgroup_prefix_ref(&bytes[..len])?;
+                        decoded.push((convert(object), consumed));
+                        bytes = &bytes[len..];
+                        continue;
+                    }
+                    Ok(len) => {
+                        // Reserve once, before copying any payload. Reuse this
+                        // allocation for subsequent fragmented objects.
+                        self.buffer.reserve_exact(len);
+                        self.frame_len = Some(len);
+                    }
+                    Err(TransportError::IncompleteFrame) => {}
+                    Err(error) => {
+                        self.clear();
+                        return Err(error);
+                    }
                 }
             }
-        }
-        if self.offset >= 64 * 1024 || self.offset.saturating_mul(2) >= self.buffer.len() {
-            self.buffer.drain(..self.offset);
-            self.offset = 0;
-        }
-        if self.buffer.len().saturating_sub(self.offset) > 16 * 1024 * 1024 {
-            self.clear();
-            return Err(TransportError::Protocol(
-                "subgroup stream exceeds 16 MiB".into(),
-            ));
+            if self.frame_len.is_none() {
+                // Only a fragmented header takes this byte-at-a-time path
+                // (at most five QUIC varints plus the priority byte).
+                self.buffer.push(bytes[0]);
+                bytes = &bytes[1..];
+                match subgroup_frame_len(&self.buffer) {
+                    Ok(len) => {
+                        self.buffer.reserve_exact(len - self.buffer.len());
+                        self.frame_len = Some(len);
+                    }
+                    Err(TransportError::IncompleteFrame) => continue,
+                    Err(error) => {
+                        self.clear();
+                        return Err(error);
+                    }
+                }
+            }
+            let len = self.frame_len.expect("complete subgroup header");
+            let take = (len - self.buffer.len()).min(bytes.len());
+            self.buffer.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buffer.len() == len {
+                let (object, consumed) = decode_subgroup_prefix_ref(&self.buffer)?;
+                decoded.push((convert(object), consumed));
+                // Never append the next object's bytes to this buffer, so
+                // clearing it requires no tail compaction or payload move.
+                self.clear();
+            }
         }
         Ok(decoded)
     }
 
     pub fn clear(&mut self) {
         self.buffer.clear();
-        self.offset = 0;
+        self.frame_len = None;
     }
 }
 
@@ -173,7 +216,37 @@ pub fn decode_subgroup(input: &[u8]) -> Result<SubgroupObject, TransportError> {
     Ok(object)
 }
 
+/// A payload view valid only while its input buffer is borrowed.
+#[derive(Debug, Clone, Copy)]
+pub struct SubgroupObjectRef<'a> {
+    pub track_alias: u64,
+    pub group_id: u64,
+    pub object_id: u64,
+    pub priority: u8,
+    pub payload: &'a [u8],
+}
+
 pub fn decode_subgroup_prefix(input: &[u8]) -> Result<(SubgroupObject, usize), TransportError> {
+    let (object, consumed) = decode_subgroup_prefix_ref(input)?;
+    Ok((SubgroupObject {
+        track_alias: object.track_alias,
+        group_id: object.group_id,
+        object_id: object.object_id,
+        priority: object.priority,
+        payload: object.payload.to_vec(),
+    }, consumed))
+}
+
+const MAX_SUBGROUP_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+fn subgroup_frame_len(input: &[u8]) -> Result<usize, TransportError> {
+    let (_, header_len, payload_len) = decode_subgroup_header(input)?;
+    header_len.checked_add(payload_len)
+        .filter(|len| *len <= MAX_SUBGROUP_FRAME_LEN)
+        .ok_or_else(|| TransportError::Protocol("subgroup stream exceeds 16 MiB".into()))
+}
+
+fn decode_subgroup_header(input: &[u8]) -> Result<(SubgroupObjectRef<'_>, usize, usize), TransportError> {
     let mut c = VarintCursor::new(input);
     let stream_type = c.varint()?;
     if stream_type != SUBGROUP_HEADER_BASE {
@@ -185,18 +258,23 @@ pub fn decode_subgroup_prefix(input: &[u8]) -> Result<(SubgroupObject, usize), T
     let group_id = c.varint()?;
     let priority = c.byte()?;
     let object_id = c.varint()?;
-    let payload_len = c.varint()? as usize;
-    let payload = c.bytes_len(payload_len)?.to_vec();
-    Ok((
-        SubgroupObject {
-            track_alias,
-            group_id,
-            object_id,
-            priority,
-            payload,
-        },
-        c.offset,
-    ))
+    let payload_len = usize::try_from(c.varint()?)
+        .map_err(|_| TransportError::Protocol("subgroup payload length overflow".into()))?;
+    Ok((SubgroupObjectRef {
+        track_alias,
+        group_id,
+        object_id,
+        priority,
+        payload: &[],
+    }, c.offset, payload_len))
+}
+
+fn decode_subgroup_prefix_ref(input: &[u8]) -> Result<(SubgroupObjectRef<'_>, usize), TransportError> {
+    let (mut object, header_len, payload_len) = decode_subgroup_header(input)?;
+    let end = header_len.checked_add(payload_len)
+        .ok_or_else(|| TransportError::Protocol("subgroup payload length overflow".into()))?;
+    object.payload = input.get(header_len..end).ok_or(TransportError::IncompleteFrame)?;
+    Ok((object, end))
 }
 
 /// Appends opaque object framing without allocating or copying its payload.
@@ -253,4 +331,77 @@ pub fn append_fetch_object_header(
     varint(object_id, output)?;
     output.push(priority);
     varint(payload_len as u64, output)
+}
+
+#[cfg(test)]
+mod incremental_buffer_tests {
+    use super::*;
+
+    fn wire(payload_len: usize) -> Vec<u8> {
+        encode_subgroup(&SubgroupObject {
+            track_alias: 300,
+            group_id: 70000,
+            object_id: 4,
+            priority: 32,
+            payload: vec![7; payload_len],
+        }).unwrap()
+    }
+
+    #[test]
+    fn fragmented_payload_reserves_once_and_reuses_allocation() {
+        let wire = wire(120_000);
+        let mut decoder = IncrementalSubgroupDecoder::new();
+        assert!(decoder.push(&wire[..64]).unwrap().is_empty());
+        let capacity = decoder.buffer.capacity();
+        let ptr = decoder.buffer.as_ptr();
+        assert!(capacity >= wire.len());
+        let mut decoded = Vec::new();
+        for chunk in wire[64..].chunks(4096) {
+            decoded.extend(decoder.push(chunk).unwrap());
+            assert_eq!(decoder.buffer.capacity(), capacity);
+            assert_eq!(decoder.buffer.as_ptr(), ptr);
+        }
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].1, wire.len());
+        assert_eq!(decoded[0].0.payload, vec![7; 120_000]);
+        assert!(decoder.buffer.is_empty());
+        assert!(decoder.push(&wire[..64]).unwrap().is_empty());
+        assert_eq!(decoder.buffer.as_ptr(), ptr);
+        assert_eq!(decoder.buffer.capacity(), capacity);
+    }
+
+    #[test]
+    fn next_complete_frame_borrows_input_after_fragment_completion() {
+        let wire = wire(120_000);
+        let mut decoder = IncrementalSubgroupDecoder::new();
+        assert!(decoder.push(&wire[..wire.len() - 3]).unwrap().is_empty());
+        let input = [&wire[wire.len() - 3..], wire.as_slice()].concat();
+        let mut count = 0;
+        let decoded = decoder.push_with(&input, |object| {
+            count += 1;
+            if count == 2 {
+                assert_eq!(object.payload.as_ptr(), input[3 + wire.len() - 120_000..].as_ptr());
+            }
+            object.payload.len()
+        }).unwrap();
+        assert_eq!(decoded, vec![(120_000, wire.len()); 2]);
+        assert!(decoder.buffer.is_empty());
+    }
+
+    #[test]
+    fn oversized_announced_frame_is_rejected_before_payload_allocation() {
+        let mut header = Vec::new();
+        append_subgroup_header(&mut header, 1, 0, 0, 32, MAX_SUBGROUP_FRAME_LEN).unwrap();
+        let mut decoder = IncrementalSubgroupDecoder::new();
+        assert!(decoder.push(&header).is_err());
+        assert_eq!(decoder.buffer.capacity(), 0);
+        assert!(decoder.frame_len.is_none());
+        // Also exercise a varint/header split across reads and recovery.
+        for byte in &header[..header.len() - 1] {
+            assert!(decoder.push(&[*byte]).unwrap().is_empty());
+        }
+        assert!(decoder.push(&header[header.len() - 1..]).is_err());
+        assert!(decoder.buffer.capacity() < 128);
+        assert_eq!(decoder.push(&wire(3)).unwrap().len(), 1);
+    }
 }

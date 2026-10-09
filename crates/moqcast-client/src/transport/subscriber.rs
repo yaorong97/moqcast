@@ -104,14 +104,14 @@ async fn receive_media(
             if fetch_stream {
                 continue;
             }
-            let Ok(subgroups) = decoder.push(&read_buffer[..read]) else {
+            let Ok(subgroups) = decoder.push_with(&read_buffer[..read], |subgroup| {
+                (subgroup.track_alias == alias)
+                    .then(|| MediaObject::from_subgroup_ref(track.clone(), subgroup))
+            }) else {
                 continue;
             };
-            for (subgroup, _) in subgroups {
-                if subgroup.track_alias != alias {
-                    continue;
-                }
-                let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
+            for (object, _) in subgroups {
+                let Some(Ok(object)) = object else {
                     continue;
                 };
                 if sender.send(object).await.is_err() {

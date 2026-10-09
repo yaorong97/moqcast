@@ -127,7 +127,21 @@ impl MediaObject {
         track: TrackName,
         subgroup: moqt::SubgroupObject,
     ) -> Result<Self, TransportError> {
-        let application = decode_application_payload(&subgroup.payload)?;
+        Self::from_subgroup_ref(track, moqt::SubgroupObjectRef {
+            track_alias: subgroup.track_alias,
+            group_id: subgroup.group_id,
+            object_id: subgroup.object_id,
+            priority: subgroup.priority,
+            payload: &subgroup.payload,
+        })
+    }
+
+    /// Decodes directly from the stream buffer, allocating codec bytes once.
+    pub fn from_subgroup_ref(
+        track: TrackName,
+        subgroup: moqt::SubgroupObjectRef<'_>,
+    ) -> Result<Self, TransportError> {
+        let application = decode_application_payload(subgroup.payload)?;
         Ok(Self {
             header: MediaObjectHeader {
                 track,

@@ -38,22 +38,30 @@ pub(super) async fn run_stream_ingest(
                     break;
                 }
             };
-            let subgroups = match decoder.push(&read_buffer[..read]) {
+            let aliases_guard = aliases.lock().await;
+            let subgroups = decoder.push_with(&read_buffer[..read], |subgroup| {
+                let object = aliases_guard.get(&subgroup.track_alias).map(|track| {
+                    MediaObject::from_subgroup_ref(track.clone(), subgroup)
+                });
+                (subgroup.track_alias, object)
+            });
+            drop(aliases_guard);
+            let subgroups = match subgroups {
                 Ok(subgroups) => subgroups,
                 Err(error) => {
                     warn!(%error, "failed to decode publisher subgroup");
                     continue;
                 }
             };
-            for (subgroup, consumed) in subgroups {
-                let Some(track) = aliases.lock().await.get(&subgroup.track_alias).cloned() else {
+            for ((track_alias, object), consumed) in subgroups {
+                let Some(object) = object else {
                     warn!(
-                        track_alias = subgroup.track_alias,
+                        track_alias,
                         "dropping MOQT subgroup with unknown track alias"
                     );
                     continue;
                 };
-                let object = MediaObject::from_subgroup(track, subgroup)?;
+                let object = object?;
                 total_bytes += consumed;
                 interval_bytes += consumed;
                 ingest_object(&state, &namespace, object, consumed).await;

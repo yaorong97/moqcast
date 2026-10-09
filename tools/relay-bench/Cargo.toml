@@ -1,0 +1,28 @@
+[package]
+name = "moqcast-relay-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+moqcast-core = { path = "../../crates/moqcast-core" }
+moqcast-transport = { path = "../../crates/moqcast-transport" }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+wtransport.workspace = true
+
+[[bin]]
+name = "relay-queue-bench"
+path = "src/bin/relay-queue-bench.rs"
+
+[[bin]]
+name = "relay-e2e-bench"
+path = "src/bin/relay-e2e-bench.rs"

@@ -9,6 +9,7 @@ members = [
   "crates/moqcast-relay",
   "apps/linux",
   "tools/protocol-schema",
+  "tools/relay-bench",
 ]
 resolver = "2"
 
@@ -21,6 +22,7 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 anyhow = "1"
+bytes = "1"
 axum = { version = "0.7", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
