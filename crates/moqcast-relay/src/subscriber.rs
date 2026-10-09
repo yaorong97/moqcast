@@ -208,14 +208,6 @@ pub(super) async fn handle_subscriber(
                 continue;
             }
             if priority == ObjectPriority::VideoKeyframe {
-                if let Some(mut previous_stream) = stream.take() {
-                    // A keyframe starts a self-contained GOP. For live playback,
-                    // bytes from the previous reliable stream are stale once the
-                    // replacement GOP exists, so reset them instead of letting
-                    // QUIC deliver old media ahead of the new keyframe.
-                    let _ = previous_stream
-                        .reset(wtransport::VarInt::from_u32(SUBSCRIBER_STREAM_RESET_CODE));
-                }
                 waiting_for_keyframe = false;
             }
             if stream.is_none() {

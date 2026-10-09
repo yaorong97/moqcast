@@ -2,6 +2,52 @@ use super::codec::*;
 use super::*;
 use crate::TransportError;
 
+#[derive(Default)]
+pub struct IncrementalSubgroupDecoder {
+    buffer: Vec<u8>,
+    offset: usize,
+}
+
+impl IncrementalSubgroupDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<(SubgroupObject, usize)>, TransportError> {
+        self.buffer.extend_from_slice(bytes);
+        let mut decoded = Vec::new();
+        loop {
+            match decode_subgroup_prefix(&self.buffer[self.offset..]) {
+                Ok((object, consumed)) => {
+                    self.offset += consumed;
+                    decoded.push((object, consumed));
+                }
+                Err(TransportError::IncompleteFrame) => break,
+                Err(error) => {
+                    self.clear();
+                    return Err(error);
+                }
+            }
+        }
+        if self.offset >= 64 * 1024 || self.offset.saturating_mul(2) >= self.buffer.len() {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
+        }
+        if self.buffer.len().saturating_sub(self.offset) > 16 * 1024 * 1024 {
+            self.clear();
+            return Err(TransportError::Protocol(
+                "subgroup stream exceeds 16 MiB".into(),
+            ));
+        }
+        Ok(decoded)
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.offset = 0;
+    }
+}
+
 /// Serializes a cached group on one standard draft-18 FETCH stream. Every
 /// object is encoded explicitly; subsequent objects can still be decoded
 /// independently of the previous object's optional fields.

@@ -88,11 +88,29 @@ async fn receive_media(
         let Ok(mut stream) = connection.accept_uni().await else {
             break;
         };
-        let Ok(bytes) = read_all_stream(&mut stream).await else {
-            continue;
-        };
-        if let Ok((_, objects)) = moqt::decode_fetch_stream(&bytes) {
-            for subgroup in objects {
+        let mut decoder = moqt::IncrementalSubgroupDecoder::new();
+        let mut fetch_buffer = Vec::new();
+        let mut read_buffer = vec![0u8; 16 * 1024];
+        let mut fetch_stream = false;
+        let mut mode_known = false;
+        while let Ok(Some(read)) = stream.read(&mut read_buffer).await {
+            if !mode_known {
+                fetch_buffer.extend_from_slice(&read_buffer[..read]);
+            }
+            if !mode_known && !fetch_buffer.is_empty() {
+                fetch_stream = fetch_buffer[0] == moqt::FETCH_HEADER as u8;
+                mode_known = true;
+            }
+            if fetch_stream {
+                continue;
+            }
+            let Ok(subgroups) = decoder.push(&read_buffer[..read]) else {
+                continue;
+            };
+            for (subgroup, _) in subgroups {
+                if subgroup.track_alias != alias {
+                    continue;
+                }
                 let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
                     continue;
                 };
@@ -100,18 +118,17 @@ async fn receive_media(
                     return;
                 }
             }
-        } else {
-            let Ok(subgroup) = moqt::decode_subgroup(&bytes) else {
-                continue;
-            };
-            if subgroup.track_alias != alias {
-                continue;
-            }
-            let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
-                continue;
-            };
-            if sender.send(object).await.is_err() {
-                return;
+        }
+        if fetch_stream {
+            if let Ok((_, objects)) = moqt::decode_fetch_stream(&fetch_buffer) {
+                for subgroup in objects {
+                    let Ok(object) = MediaObject::from_subgroup(track.clone(), subgroup) else {
+                        continue;
+                    };
+                    if sender.send(object).await.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }

@@ -27,8 +27,7 @@ pub(super) async fn run_stream_ingest(
                 break;
             }
         };
-        let mut buffer = Vec::new();
-        let mut buffer_start = 0usize;
+        let mut decoder = moqt::IncrementalSubgroupDecoder::new();
         let mut read_buffer = vec![0_u8; 16 * 1024];
         loop {
             let read = match stream.read(&mut read_buffer).await {
@@ -39,21 +38,14 @@ pub(super) async fn run_stream_ingest(
                     break;
                 }
             };
-            buffer.extend_from_slice(&read_buffer[..read]);
-            loop {
-                let (subgroup, consumed) = match moqt::decode_subgroup_prefix(
-                    &buffer[buffer_start..],
-                ) {
-                    Ok(decoded) => decoded,
-                    Err(moqcast_transport::TransportError::IncompleteFrame) => break,
-                    Err(error) => {
-                        warn!(%error, bytes = buffer.len(), "failed to decode publisher subgroup");
-                        buffer.clear();
-                        buffer_start = 0;
-                        break;
-                    }
-                };
-                buffer_start += consumed;
+            let subgroups = match decoder.push(&read_buffer[..read]) {
+                Ok(subgroups) => subgroups,
+                Err(error) => {
+                    warn!(%error, "failed to decode publisher subgroup");
+                    continue;
+                }
+            };
+            for (subgroup, consumed) in subgroups {
                 let Some(track) = aliases.lock().await.get(&subgroup.track_alias).cloned() else {
                     warn!(
                         track_alias = subgroup.track_alias,
@@ -61,7 +53,7 @@ pub(super) async fn run_stream_ingest(
                     );
                     continue;
                 };
-                let object = MediaObject::from_subgroup(track.clone(), subgroup)?;
+                let object = MediaObject::from_subgroup(track, subgroup)?;
                 total_bytes += consumed;
                 interval_bytes += consumed;
                 ingest_object(&state, &namespace, object, consumed).await;
@@ -79,17 +71,6 @@ pub(super) async fn run_stream_ingest(
                     interval_bytes = 0;
                     last_log_at = Instant::now();
                 }
-            }
-            if buffer_start >= 64 * 1024 || buffer_start * 2 >= buffer.len() {
-                buffer.drain(..buffer_start);
-                buffer_start = 0;
-            }
-            if buffer.len().saturating_sub(buffer_start) > 16 * 1024 * 1024 {
-                warn!(
-                    bytes = buffer.len(),
-                    "publisher uni stream buffer exceeded limit"
-                );
-                break;
             }
         }
     }
