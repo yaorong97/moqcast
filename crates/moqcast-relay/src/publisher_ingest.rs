@@ -40,9 +40,9 @@ pub(super) async fn run_stream_ingest(
             };
             let aliases_guard = aliases.lock().await;
             let subgroups = decoder.push_with(&read_buffer[..read], |subgroup| {
-                let object = aliases_guard.get(&subgroup.track_alias).map(|track| {
-                    MediaObject::from_subgroup_ref(track.clone(), subgroup)
-                });
+                let object = aliases_guard
+                    .get(&subgroup.track_alias)
+                    .map(|track| MediaObject::from_subgroup_ref(track.clone(), subgroup));
                 (subgroup.track_alias, object)
             });
             drop(aliases_guard);

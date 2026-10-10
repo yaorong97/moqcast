@@ -359,10 +359,12 @@ mod tests {
     async fn disconnected_subscribers_release_idle_queues_and_streams() -> anyhow::Result<()> {
         timeout(Duration::from_secs(15), async {
             let identity = Identity::self_signed(["localhost", "127.0.0.1"])?;
-            let server = Arc::new(Endpoint::server(ServerConfig::builder()
-                .with_bind_address("127.0.0.1:0".parse()?)
-                .with_identity(identity)
-                .build())?);
+            let server = Arc::new(Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address("127.0.0.1:0".parse()?)
+                    .with_identity(identity)
+                    .build(),
+            )?);
             let state = Arc::new(RelayState::default());
             // Repeat on the same Relay state, including a connection with an
             // open media stream. No new publication may be needed for cleanup.
@@ -381,38 +383,57 @@ mod tests {
                     let control = establish_moqt_session(&connection).await?;
                     handle_subscriber(connection, server_state, server_namespace, control).await
                 });
-                let client = Endpoint::client(ClientConfig::builder()
-                    .with_bind_default().with_no_cert_validation().build())?;
-                let connection = client.connect(format!("https://{}/moq", server.local_addr()?)).await?;
+                let client = Endpoint::client(
+                    ClientConfig::builder()
+                        .with_bind_default()
+                        .with_no_cert_validation()
+                        .build(),
+                )?;
+                let connection = client
+                    .connect(format!("https://{}/moq", server.local_addr()?))
+                    .await?;
                 let _control = establish_moqt_session(&connection).await?;
                 let (mut request, mut response) = connection.open_bi().await?.await?;
-                request.write_all(&moqt::encode_subscribe(&moqt::Request {
-                    request_id: 0,
-                    namespace: namespace.clone(),
-                    track: track.clone(),
-                    track_alias: None,
-                    parameters: Vec::new(),
-                    track_properties: Vec::new(),
-                })?).await?;
+                request
+                    .write_all(&moqt::encode_subscribe(&moqt::Request {
+                        request_id: 0,
+                        namespace: namespace.clone(),
+                        track: track.clone(),
+                        track_alias: None,
+                        parameters: Vec::new(),
+                        track_properties: Vec::new(),
+                    })?)
+                    .await?;
                 let alias = moqt::decode_subscribe_ok(&read_control_message(&mut response).await?)?;
                 assert_eq!(state.stats.lock().await.active_subscribers, 1);
                 let (queue, cursor) = {
                     let entries = state.subscribers.lock().await.for_track(&namespace, &track);
                     assert_eq!(entries.len(), 1);
-                    (Arc::downgrade(&entries[0].1.queue), Arc::downgrade(&entries[0].1.cursor))
+                    (
+                        Arc::downgrade(&entries[0].1.queue),
+                        Arc::downgrade(&entries[0].1.cursor),
+                    )
                 };
                 if with_media {
                     let object = Arc::new(MediaObject {
                         header: MediaObjectHeader {
-                            track: track.clone(), group_id: 0, object_id: 0, sequence: 0,
-                            timing: MediaObjectTiming::legacy(0), duration_us: None,
+                            track: track.clone(),
+                            group_id: 0,
+                            object_id: 0,
+                            sequence: 0,
+                            timing: MediaObjectTiming::legacy(0),
+                            duration_us: None,
                             priority: ObjectPriority::VideoKeyframe,
                             payload_kind: PayloadKind::EncodedVideoChunk,
                         },
                         payload: vec![7; 120_000],
                     });
                     let expected = object.encode_subgroup(alias)?;
-                    queue.upgrade().expect("registered queue").push(object).await;
+                    queue
+                        .upgrade()
+                        .expect("registered queue")
+                        .push(object)
+                        .await;
                     let mut media_stream = connection.accept_uni().await?;
                     let mut received = vec![0; expected.len()];
                     media_stream.read_exact(&mut received).await?;
@@ -430,6 +451,7 @@ mod tests {
             }
             server.close(wtransport::VarInt::from_u32(0), b"test complete");
             Ok::<_, anyhow::Error>(())
-        }).await?
+        })
+        .await?
     }
 }

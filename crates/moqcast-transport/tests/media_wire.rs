@@ -198,12 +198,20 @@ fn incremental_media_decode_handles_every_split_and_coalesced_objects() {
         let mut decoder = moqt::IncrementalSubgroupDecoder::new();
         let mut decoded = Vec::new();
         for chunk in [&joined[..split], &joined[split..]] {
-            decoded.extend(decoder.push_with(chunk, |subgroup| {
-                assert_eq!(subgroup.track_alias, 300);
-                MediaObject::from_subgroup_ref(media.header.track.clone(), subgroup).unwrap()
-            }).unwrap());
+            decoded.extend(
+                decoder
+                    .push_with(chunk, |subgroup| {
+                        assert_eq!(subgroup.track_alias, 300);
+                        MediaObject::from_subgroup_ref(media.header.track.clone(), subgroup)
+                            .unwrap()
+                    })
+                    .unwrap(),
+            );
         }
-        assert_eq!(decoded, vec![(media.clone(), wire.len()), (media.clone(), wire.len())]);
+        assert_eq!(
+            decoded,
+            vec![(media.clone(), wire.len()), (media.clone(), wire.len())]
+        );
     }
 }
 
@@ -216,9 +224,13 @@ fn incremental_media_decode_handles_large_fragmented_payloads_and_buffer_reuse()
     let mut decoder = moqt::IncrementalSubgroupDecoder::new();
     let mut decoded = Vec::new();
     for chunk in joined.chunks(16_384) {
-        decoded.extend(decoder.push_with(chunk, |subgroup| {
-            MediaObject::from_subgroup_ref(media.header.track.clone(), subgroup).unwrap()
-        }).unwrap());
+        decoded.extend(
+            decoder
+                .push_with(chunk, |subgroup| {
+                    MediaObject::from_subgroup_ref(media.header.track.clone(), subgroup).unwrap()
+                })
+                .unwrap(),
+        );
     }
     assert_eq!(decoded, vec![(media, wire.len()); 3]);
     assert!(decoder.push(&[]).unwrap().is_empty());
@@ -229,11 +241,13 @@ fn incremental_complete_object_borrows_input_and_recovers_after_protocol_error()
     let media = media_object();
     let wire = media.encode_subgroup(1).unwrap();
     let mut decoder = moqt::IncrementalSubgroupDecoder::new();
-    let decoded = decoder.push_with(&wire, |subgroup| {
-        let offset = wire.len() - subgroup.payload.len();
-        assert_eq!(subgroup.payload.as_ptr(), wire[offset..].as_ptr());
-        MediaObject::from_subgroup_ref(media.header.track.clone(), subgroup).unwrap()
-    }).unwrap();
+    let decoded = decoder
+        .push_with(&wire, |subgroup| {
+            let offset = wire.len() - subgroup.payload.len();
+            assert_eq!(subgroup.payload.as_ptr(), wire[offset..].as_ptr());
+            MediaObject::from_subgroup_ref(media.header.track.clone(), subgroup).unwrap()
+        })
+        .unwrap();
     assert_eq!(decoded, vec![(media, wire.len())]);
     assert!(decoder.push(&[0]).is_err());
     assert_eq!(decoder.push(&wire).unwrap().len(), 1);

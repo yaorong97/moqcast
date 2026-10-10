@@ -64,14 +64,17 @@ impl SharedMedia {
     // The standalone queue benchmark deliberately does not encode wire data.
     #[allow(dead_code)]
     pub(super) fn wire_frame(&self) -> Result<&Bytes, &moqcast_transport::TransportError> {
-        self.wire.get_or_init(|| {
-            let encoded = if self.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch {
-                self.object.encode_object_datagram(LIVE_TRACK_ALIAS)
-            } else {
-                self.object.encode_subgroup(LIVE_TRACK_ALIAS)
-            };
-            encoded.map(Bytes::from)
-        }).as_ref()
+        self.wire
+            .get_or_init(|| {
+                let encoded =
+                    if self.header.payload_kind == moqcast_core::PayloadKind::EncodedAudioBatch {
+                        self.object.encode_object_datagram(LIVE_TRACK_ALIAS)
+                    } else {
+                        self.object.encode_subgroup(LIVE_TRACK_ALIAS)
+                    };
+                encoded.map(Bytes::from)
+            })
+            .as_ref()
     }
 }
 
@@ -168,7 +171,10 @@ impl MediaQueue {
         let priority = object.header.priority;
         if object.payload.len() > MEDIA_QUEUE_MAX_BYTES {
             result.queued = 0;
-            for cursor in cursors.iter().filter(|cursor| !cursor.closed.load(Ordering::Relaxed)) {
+            for cursor in cursors
+                .iter()
+                .filter(|cursor| !cursor.closed.load(Ordering::Relaxed))
+            {
                 let (delta, non_delta) = cursor.record_dropped_object(priority);
                 result.dropped_delta += delta;
                 result.dropped_non_delta += non_delta;
@@ -200,10 +206,16 @@ impl MediaQueue {
         inner.bytes = inner.bytes.saturating_add(object.payload.len());
         inner.frames.push_back(QueuedMedia {
             sequence,
-            object: Arc::new(SharedMedia { object, wire: OnceLock::new() }),
+            object: Arc::new(SharedMedia {
+                object,
+                wire: OnceLock::new(),
+            }),
             enqueued_at: Instant::now(),
         });
-        for cursor in cursors.iter().filter(|cursor| !cursor.closed.load(Ordering::Relaxed)) {
+        for cursor in cursors
+            .iter()
+            .filter(|cursor| !cursor.closed.load(Ordering::Relaxed))
+        {
             cursor.total_queued_objects.fetch_add(1, Ordering::Relaxed);
             result.queued += 1;
         }
@@ -397,7 +409,9 @@ fn remove_at(
                 if cursor.record_slow() {
                     cursor.closed.store(true, Ordering::Relaxed);
                     let next = cursor.next_sequence.load(Ordering::Relaxed);
-                    result.abandoned_on_close += inner.frames.iter()
+                    result.abandoned_on_close += inner
+                        .frames
+                        .iter()
                         .filter(|pending| pending.sequence >= next)
                         .count() as u64;
                     result.disconnects.push(Arc::clone(cursor));
@@ -510,7 +524,10 @@ mod tests {
 
     #[tokio::test]
     async fn subscribers_share_wire_encoding_for_streams_and_datagrams() {
-        for kind in [PayloadKind::EncodedVideoChunk, PayloadKind::EncodedAudioBatch] {
+        for kind in [
+            PayloadKind::EncodedVideoChunk,
+            PayloadKind::EncodedAudioBatch,
+        ] {
             let queue = MediaQueue::new();
             let first = queue.subscribe().await;
             let second = queue.subscribe().await;
@@ -527,7 +544,10 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &second));
             assert!(first.wire.get().is_none());
             assert_eq!(first.wire_frame().unwrap().as_ref(), expected.as_slice());
-            assert_eq!(first.wire_frame().unwrap().as_ptr(), second.wire_frame().unwrap().as_ptr());
+            assert_eq!(
+                first.wire_frame().unwrap().as_ptr(),
+                second.wire_frame().unwrap().as_ptr()
+            );
         }
     }
 
@@ -550,7 +570,6 @@ mod tests {
         assert_eq!(inner.bytes, 0);
     }
 
-
     #[tokio::test]
     async fn owned_wire_buffer_survives_queue_and_object_release() {
         let queue = MediaQueue::new();
@@ -570,5 +589,4 @@ mod tests {
         assert_eq!(tail.as_ptr(), wire[1..].as_ptr());
         assert_eq!(wire.as_ref(), expected.as_slice());
     }
-
 }

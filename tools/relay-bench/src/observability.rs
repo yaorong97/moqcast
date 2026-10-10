@@ -1,6 +1,11 @@
 //! Local Linux /proc sampling. Unsupported or unavailable counters remain null.
 use serde_json::{json, Value};
-use std::{fs, sync::mpsc, thread, time::{Duration, Instant}};
+use std::{
+    fs,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 pub struct Histogram {
     buckets: [u64; 65],
@@ -10,26 +15,41 @@ pub struct Histogram {
 }
 impl Default for Histogram {
     fn default() -> Self {
-        Self { buckets: [0; 65], count: 0, sum: 0, max: 0 }
+        Self {
+            buckets: [0; 65],
+            count: 0,
+            sum: 0,
+            max: 0,
+        }
     }
 }
 impl Histogram {
     pub fn record(&mut self, elapsed: Duration) {
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let bucket = if us == 0 { 0 } else { (64 - us.leading_zeros()) as usize };
+        let bucket = if us == 0 {
+            0
+        } else {
+            (64 - us.leading_zeros()) as usize
+        };
         self.buckets[bucket] += 1;
         self.count += 1;
         self.sum += us as u128;
         self.max = self.max.max(us);
     }
     fn percentile(&self, percent: u64) -> Option<u64> {
-        if self.count == 0 { return None; }
+        if self.count == 0 {
+            return None;
+        }
         let rank = (self.count as u128 * percent as u128).div_ceil(100);
         let mut count = 0u128;
         for (index, n) in self.buckets.iter().enumerate() {
             count += *n as u128;
             if count >= rank {
-                return Some(if index == 64 { u64::MAX } else { (1u64 << index) - 1 });
+                return Some(if index == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << index) - 1
+                });
             }
         }
         None
@@ -51,35 +71,63 @@ struct Process {
     rss_bytes: Option<u64>,
 }
 fn process(pid: u32) -> Option<Process> {
-    if !cfg!(target_os = "linux") { return None; }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // comm can contain spaces and parentheses. Fields following it start at 3.
     let fields: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     let number = |i: usize| fields.get(i)?.parse::<u64>().ok();
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok();
-    let rss_bytes = status.as_deref().and_then(|s| s.lines()
-        .find(|line| line.starts_with("VmRSS:"))?
-        .split_whitespace().nth(1)?.parse::<u64>().ok()).map(|n| n * 1024);
-    Some(Process { user_ticks: number(11)?, system_ticks: number(12)?, identity: number(19)?, rss_bytes })
+    let rss_bytes = status
+        .as_deref()
+        .and_then(|s| {
+            s.lines()
+                .find(|line| line.starts_with("VmRSS:"))?
+                .split_whitespace()
+                .nth(1)?
+                .parse::<u64>()
+                .ok()
+        })
+        .map(|n| n * 1024);
+    Some(Process {
+        user_ticks: number(11)?,
+        system_ticks: number(12)?,
+        identity: number(19)?,
+        rss_bytes,
+    })
 }
 fn network(interface: &str) -> Option<[u64; 6]> {
-    if !cfg!(target_os = "linux") { return None; }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let data = fs::read_to_string("/proc/net/dev").ok()?;
     parse_network(&data, interface)
 }
 fn parse_network(data: &str, interface: &str) -> Option<[u64; 6]> {
     for line in data.lines() {
-        let Some((name, fields)) = line.split_once(':') else { continue };
+        let Some((name, fields)) = line.split_once(':') else {
+            continue;
+        };
         if name.trim() == interface {
             let fields: Vec<_> = fields.split_whitespace().collect();
             let number = |i: usize| fields.get(i)?.parse::<u64>().ok();
-            return Some([number(0)?, number(1)?, number(3)?, number(8)?, number(9)?, number(11)?]);
+            return Some([
+                number(0)?,
+                number(1)?,
+                number(3)?,
+                number(8)?,
+                number(9)?,
+                number(11)?,
+            ]);
         }
     }
     None
 }
 fn udp_counters() -> Option<std::collections::BTreeMap<String, u64>> {
-    if !cfg!(target_os = "linux") { return None; }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let data = fs::read_to_string("/proc/net/snmp").ok()?;
     parse_udp_counters(&data)
 }
@@ -87,19 +135,36 @@ fn parse_udp_counters(data: &str) -> Option<std::collections::BTreeMap<String, u
     let mut lines = data.lines().filter(|line| line.starts_with("Udp:"));
     let keys: Vec<_> = lines.next()?.split_whitespace().skip(1).collect();
     let values: Vec<_> = lines.next()?.split_whitespace().skip(1).collect();
-    if keys.is_empty() || keys.len() != values.len() { return None; }
-    keys.into_iter().zip(values).map(|(key, value)| Some((key.to_owned(), value.parse().ok()?))).collect()
+    if keys.is_empty() || keys.len() != values.len() {
+        return None;
+    }
+    keys.into_iter()
+        .zip(values)
+        .map(|(key, value)| Some((key.to_owned(), value.parse().ok()?)))
+        .collect()
 }
 
-fn process_report(pid: u32, start: Option<Process>, end: Option<Process>,
-    peak: Option<u64>, hz: Option<f64>, elapsed: f64) -> Value {
+fn process_report(
+    pid: u32,
+    start: Option<Process>,
+    end: Option<Process>,
+    peak: Option<u64>,
+    hz: Option<f64>,
+    elapsed: f64,
+) -> Value {
     let cpu_parts = start.as_ref().zip(end.as_ref()).and_then(|(a, b)| {
-        if a.identity != b.identity { return None; }
+        if a.identity != b.identity {
+            return None;
+        }
         let hz = hz.filter(|hz| hz.is_finite() && *hz > 0.0)?;
-        if !elapsed.is_finite() || elapsed <= 0.0 { return None; }
+        if !elapsed.is_finite() || elapsed <= 0.0 {
+            return None;
+        }
         let scale = 100.0 / hz / elapsed;
-        Some((b.user_ticks.checked_sub(a.user_ticks)? as f64 * scale,
-            b.system_ticks.checked_sub(a.system_ticks)? as f64 * scale))
+        Some((
+            b.user_ticks.checked_sub(a.user_ticks)? as f64 * scale,
+            b.system_ticks.checked_sub(a.system_ticks)? as f64 * scale,
+        ))
     });
     json!({
         "pid": pid, "cpu_percent_one_core": cpu_parts.map(|(u, s)| u + s),
@@ -118,12 +183,17 @@ pub struct Monitor {
 impl Monitor {
     pub fn start(relay_pid: Option<u32>, interface: Option<String>) -> Self {
         let hz = if cfg!(target_os = "linux") {
-            std::process::Command::new("getconf").arg("CLK_TCK").output().ok()
+            std::process::Command::new("getconf")
+                .arg("CLK_TCK")
+                .output()
+                .ok()
                 .filter(|o| o.status.success())
                 .and_then(|o| String::from_utf8(o.stdout).ok())
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .filter(|n| n.is_finite() && *n > 0.0)
-        } else { None };
+        } else {
+            None
+        };
         let pid = std::process::id();
         let initial = process(pid);
         let relay_initial = relay_pid.and_then(process);
@@ -137,14 +207,19 @@ impl Monitor {
             let mut peak = initial.as_ref().and_then(|p| p.rss_bytes);
             let mut relay_peak = relay_initial.as_ref().and_then(|p| p.rss_bytes);
             loop {
-                let stopped = !matches!(receiver.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Timeout));
+                let stopped = !matches!(
+                    receiver.recv_timeout(Duration::from_secs(1)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
                 thread_cpu.sample(pid);
                 if let (Some(pid), Some(cpu)) = (relay_pid, relay_thread_cpu.as_mut()) {
                     cpu.sample(pid);
                 }
                 peak = peak.max(process(pid).and_then(|p| p.rss_bytes));
                 relay_peak = relay_peak.max(relay_pid.and_then(process).and_then(|p| p.rss_bytes));
-                if stopped { break; }
+                if stopped {
+                    break;
+                }
             }
             let end = process(pid);
             let relay_end = relay_pid.and_then(process);
@@ -159,8 +234,12 @@ impl Monitor {
                     "note": "all UDP traffic in this network namespace; same-host Relay included only if it shares this namespace; counters overlap (e.g. InErrors/RcvbufErrors)" })
             });
             let seconds = started.elapsed().as_secs_f64();
-            let delta = net_initial.zip(net_end).and_then(|(a, b)|
-                b.into_iter().zip(a).map(|(end, start)| end.checked_sub(start)).collect::<Option<Vec<_>>>());
+            let delta = net_initial.zip(net_end).and_then(|(a, b)| {
+                b.into_iter()
+                    .zip(a)
+                    .map(|(end, start)| end.checked_sub(start))
+                    .collect::<Option<Vec<_>>>()
+            });
             json!({
                 "platform": std::env::consts::OS, "source": "linux_proc",
                 "window": "publishing_only", "sample_interval_ms": 1000,
@@ -187,7 +266,9 @@ impl Monitor {
     }
     pub fn finish(self) -> Value {
         let _ = self.stop.send(());
-        self.worker.join().unwrap_or_else(|_| json!({"error": "resource monitor failed"}))
+        self.worker
+            .join()
+            .unwrap_or_else(|_| json!({"error": "resource monitor failed"}))
     }
 }
 
@@ -200,7 +281,10 @@ struct ThreadCpu {
 impl ThreadCpu {
     fn new(pid: u32) -> Self {
         let mut result = Self {
-            baseline: Default::default(), totals: Default::default(), reads: 0, errors: 0,
+            baseline: Default::default(),
+            totals: Default::default(),
+            reads: 0,
+            errors: 0,
         };
         result.sample(pid);
         result
@@ -219,16 +303,24 @@ impl ThreadCpu {
                 let name = prefix.split_once('(')?.1.to_owned();
                 let fields: Vec<_> = rest.split_whitespace().collect();
                 let number = |i: usize| fields.get(i)?.parse::<u64>().ok();
-                Some(((tid, number(19)?), name, number(11)?.checked_add(number(12)?)?))
+                Some((
+                    (tid, number(19)?),
+                    name,
+                    number(11)?.checked_add(number(12)?)?,
+                ))
             })();
             if let Some((key, name, ticks)) = parsed {
                 // New threads start at zero; initial threads get a baseline.
                 let previous = self.baseline.insert(key, ticks);
-                let delta = previous.map_or_else(|| if self.reads == 1 { 0 } else { ticks },
-                    |old| ticks.saturating_sub(old));
+                let delta = previous.map_or_else(
+                    || if self.reads == 1 { 0 } else { ticks },
+                    |old| ticks.saturating_sub(old),
+                );
                 let entry = self.totals.entry(key).or_insert((name, 0));
                 entry.1 += delta;
-            } else { self.errors += 1; }
+            } else {
+                self.errors += 1;
+            }
         }
     }
     fn report(&self, hz: Option<f64>, seconds: f64) -> Value {
@@ -265,23 +357,51 @@ mod tests {
         assert_eq!(counters["OutDatagrams"], 90);
         assert_eq!(counters["RcvbufErrors"], 4);
         assert_eq!(counters["InErrors"], 6);
-        for malformed in ["Udp: A B\nUdp: 1", "Udp: A\nUdp: 1 2", "Udp: A\nUdp: invalid", "Udp:\nUdp:"] {
+        for malformed in [
+            "Udp: A B\nUdp: 1",
+            "Udp: A\nUdp: 1 2",
+            "Udp: A\nUdp: invalid",
+            "Udp:\nUdp:",
+        ] {
             assert!(parse_udp_counters(malformed).is_none());
         }
     }
 
     fn snapshot(user_ticks: u64, system_ticks: u64, identity: u64) -> Process {
-        Process { user_ticks, system_ticks, identity, rss_bytes: None }
+        Process {
+            user_ticks,
+            system_ticks,
+            identity,
+            rss_bytes: None,
+        }
     }
 
     #[test]
     fn process_cpu_splits_user_system_and_rejects_reused_pid() {
-        let report = process_report(1, Some(snapshot(100, 50, 7)), Some(snapshot(400, 150, 7)), None, Some(100.0), 2.0);
+        let report = process_report(
+            1,
+            Some(snapshot(100, 50, 7)),
+            Some(snapshot(400, 150, 7)),
+            None,
+            Some(100.0),
+            2.0,
+        );
         assert_eq!(report["user_cpu_percent_one_core"], 150.0);
         assert_eq!(report["system_cpu_percent_one_core"], 50.0);
         assert_eq!(report["cpu_percent_one_core"], 200.0);
-        for (end, elapsed) in [(snapshot(400, 150, 8), 2.0), (snapshot(90, 150, 7), 2.0), (snapshot(400, 150, 7), 0.0)] {
-            let report = process_report(1, Some(snapshot(100, 50, 7)), Some(end), None, Some(100.0), elapsed);
+        for (end, elapsed) in [
+            (snapshot(400, 150, 8), 2.0),
+            (snapshot(90, 150, 7), 2.0),
+            (snapshot(400, 150, 7), 0.0),
+        ] {
+            let report = process_report(
+                1,
+                Some(snapshot(100, 50, 7)),
+                Some(end),
+                None,
+                Some(100.0),
+                elapsed,
+            );
             assert!(report["cpu_percent_one_core"].is_null());
         }
     }

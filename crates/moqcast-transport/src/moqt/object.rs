@@ -228,25 +228,31 @@ pub struct SubgroupObjectRef<'a> {
 
 pub fn decode_subgroup_prefix(input: &[u8]) -> Result<(SubgroupObject, usize), TransportError> {
     let (object, consumed) = decode_subgroup_prefix_ref(input)?;
-    Ok((SubgroupObject {
-        track_alias: object.track_alias,
-        group_id: object.group_id,
-        object_id: object.object_id,
-        priority: object.priority,
-        payload: object.payload.to_vec(),
-    }, consumed))
+    Ok((
+        SubgroupObject {
+            track_alias: object.track_alias,
+            group_id: object.group_id,
+            object_id: object.object_id,
+            priority: object.priority,
+            payload: object.payload.to_vec(),
+        },
+        consumed,
+    ))
 }
 
 const MAX_SUBGROUP_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 fn subgroup_frame_len(input: &[u8]) -> Result<usize, TransportError> {
     let (_, header_len, payload_len) = decode_subgroup_header(input)?;
-    header_len.checked_add(payload_len)
+    header_len
+        .checked_add(payload_len)
         .filter(|len| *len <= MAX_SUBGROUP_FRAME_LEN)
         .ok_or_else(|| TransportError::Protocol("subgroup stream exceeds 16 MiB".into()))
 }
 
-fn decode_subgroup_header(input: &[u8]) -> Result<(SubgroupObjectRef<'_>, usize, usize), TransportError> {
+fn decode_subgroup_header(
+    input: &[u8],
+) -> Result<(SubgroupObjectRef<'_>, usize, usize), TransportError> {
     let mut c = VarintCursor::new(input);
     let stream_type = c.varint()?;
     if stream_type != SUBGROUP_HEADER_BASE {
@@ -260,20 +266,29 @@ fn decode_subgroup_header(input: &[u8]) -> Result<(SubgroupObjectRef<'_>, usize,
     let object_id = c.varint()?;
     let payload_len = usize::try_from(c.varint()?)
         .map_err(|_| TransportError::Protocol("subgroup payload length overflow".into()))?;
-    Ok((SubgroupObjectRef {
-        track_alias,
-        group_id,
-        object_id,
-        priority,
-        payload: &[],
-    }, c.offset, payload_len))
+    Ok((
+        SubgroupObjectRef {
+            track_alias,
+            group_id,
+            object_id,
+            priority,
+            payload: &[],
+        },
+        c.offset,
+        payload_len,
+    ))
 }
 
-fn decode_subgroup_prefix_ref(input: &[u8]) -> Result<(SubgroupObjectRef<'_>, usize), TransportError> {
+fn decode_subgroup_prefix_ref(
+    input: &[u8],
+) -> Result<(SubgroupObjectRef<'_>, usize), TransportError> {
     let (mut object, header_len, payload_len) = decode_subgroup_header(input)?;
-    let end = header_len.checked_add(payload_len)
+    let end = header_len
+        .checked_add(payload_len)
         .ok_or_else(|| TransportError::Protocol("subgroup payload length overflow".into()))?;
-    object.payload = input.get(header_len..end).ok_or(TransportError::IncompleteFrame)?;
+    object.payload = input
+        .get(header_len..end)
+        .ok_or(TransportError::IncompleteFrame)?;
     Ok((object, end))
 }
 
@@ -344,7 +359,8 @@ mod incremental_buffer_tests {
             object_id: 4,
             priority: 32,
             payload: vec![7; payload_len],
-        }).unwrap()
+        })
+        .unwrap()
     }
 
     #[test]
@@ -377,13 +393,18 @@ mod incremental_buffer_tests {
         assert!(decoder.push(&wire[..wire.len() - 3]).unwrap().is_empty());
         let input = [&wire[wire.len() - 3..], wire.as_slice()].concat();
         let mut count = 0;
-        let decoded = decoder.push_with(&input, |object| {
-            count += 1;
-            if count == 2 {
-                assert_eq!(object.payload.as_ptr(), input[3 + wire.len() - 120_000..].as_ptr());
-            }
-            object.payload.len()
-        }).unwrap();
+        let decoded = decoder
+            .push_with(&input, |object| {
+                count += 1;
+                if count == 2 {
+                    assert_eq!(
+                        object.payload.as_ptr(),
+                        input[3 + wire.len() - 120_000..].as_ptr()
+                    );
+                }
+                object.payload.len()
+            })
+            .unwrap();
         assert_eq!(decoded, vec![(120_000, wire.len()); 2]);
         assert!(decoder.buffer.is_empty());
     }

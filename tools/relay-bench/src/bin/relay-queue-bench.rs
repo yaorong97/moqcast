@@ -163,9 +163,14 @@ async fn main() {
     println!("closed_subscribers={closed_subscribers}");
     println!("abandoned_on_close_objects={abandoned}");
     println!("not_offered_after_close_objects={not_offered}");
-    println!("unaccounted_objects={}", expected as i128 - accounted as i128);
-    println!("drop_counter_difference={}", dropped as i128
-        - cursor_dropped_delta as i128 - cursor_dropped_non_delta as i128);
+    println!(
+        "unaccounted_objects={}",
+        expected as i128 - accounted as i128
+    );
+    println!(
+        "drop_counter_difference={}",
+        dropped as i128 - cursor_dropped_delta as i128 - cursor_dropped_non_delta as i128
+    );
     push_latency.print("queue_push");
     schedule_lateness.print("publisher_schedule_lateness");
     println!("duration_seconds={elapsed:.2}");
@@ -213,7 +218,6 @@ async fn main() {
     );
 }
 
-
 // Fixed-memory logarithmic histogram: reported percentiles are bucket upper
 // bounds in microseconds. Push includes lock wait and queue work, not allocation.
 struct Histogram {
@@ -225,14 +229,23 @@ struct Histogram {
 
 impl Default for Histogram {
     fn default() -> Self {
-        Self { buckets: [0; 65], count: 0, total_us: 0, max_us: 0 }
+        Self {
+            buckets: [0; 65],
+            count: 0,
+            total_us: 0,
+            max_us: 0,
+        }
     }
 }
 
 impl Histogram {
     fn record(&mut self, elapsed: Duration) {
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let bucket = if us == 0 { 0 } else { (64 - us.leading_zeros()) as usize };
+        let bucket = if us == 0 {
+            0
+        } else {
+            (64 - us.leading_zeros()) as usize
+        };
         self.buckets[bucket] += 1;
         self.count += 1;
         self.total_us += us as u128;
@@ -240,13 +253,19 @@ impl Histogram {
     }
 
     fn percentile(&self, percent: u64) -> u64 {
-        if self.count == 0 { return 0; }
+        if self.count == 0 {
+            return 0;
+        }
         let rank = (self.count as u128 * percent as u128).div_ceil(100);
         let mut cumulative = 0u128;
         for (index, count) in self.buckets.iter().enumerate() {
             cumulative += *count as u128;
             if cumulative >= rank {
-                return if index == 64 { u64::MAX } else { (1u64 << index) - 1 };
+                return if index == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << index) - 1
+                };
             }
         }
         self.max_us
@@ -257,6 +276,9 @@ impl Histogram {
             println!("{name}_p{percent}_upper_us={}", self.percentile(percent));
         }
         println!("{name}_max_us={}", self.max_us);
-        println!("{name}_mean_us={:.2}", self.total_us as f64 / self.count.max(1) as f64);
+        println!(
+            "{name}_mean_us={:.2}",
+            self.total_us as f64 / self.count.max(1) as f64
+        );
     }
 }

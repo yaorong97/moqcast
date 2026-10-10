@@ -1,6 +1,12 @@
 //! Optional external perf recording. Does not change host permissions.
 use serde_json::{json, Value};
-use std::{fs::{self, File}, path::Path, process::{Child, Command, Stdio}, time::{Duration, Instant}, thread};
+use std::{
+    fs::{self, File},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 pub struct Recording {
     child: Option<Child>,
@@ -13,14 +19,36 @@ impl Recording {
         let result = (|| -> std::io::Result<Child> {
             fs::create_dir_all(&directory)?;
             let log = File::create(directory.join("perf.log"))?;
-            Command::new("perf").args(["record", "-F", "99", "-e", "cpu-clock",
-                "--call-graph", "dwarf,8192", "-p", &pid.to_string(), "-o"])
+            Command::new("perf")
+                .args([
+                    "record",
+                    "-F",
+                    "99",
+                    "-e",
+                    "cpu-clock",
+                    "--call-graph",
+                    "dwarf,8192",
+                    "-p",
+                    &pid.to_string(),
+                    "-o",
+                ])
                 .arg(directory.join("perf.data"))
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).spawn()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(log)
+                .spawn()
         })();
         match result {
-            Ok(child) => Self { child: Some(child), directory, error: None },
-            Err(error) => Self { child: None, directory, error: Some(error.to_string()) },
+            Ok(child) => Self {
+                child: Some(child),
+                directory,
+                error: None,
+            },
+            Err(error) => Self {
+                child: None,
+                directory,
+                error: Some(error.to_string()),
+            },
         }
     }
     pub fn finish(mut self) -> Value {
@@ -30,13 +58,21 @@ impl Recording {
                 Ok(Some(exit)) => status = Some(exit),
                 Ok(None) => {
                     // SIGINT lets perf flush its data and build-id metadata.
-                    let _ = Command::new("kill").args(["-INT", &child.id().to_string()])
-                        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    let _ = Command::new("kill")
+                        .args(["-INT", &child.id().to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                     let deadline = Instant::now() + Duration::from_secs(5);
                     loop {
                         match child.try_wait() {
-                            Ok(Some(exit)) => { status = Some(exit); break; }
-                            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                            Ok(Some(exit)) => {
+                                status = Some(exit);
+                                break;
+                            }
+                            Ok(None) if Instant::now() < deadline => {
+                                thread::sleep(Duration::from_millis(20))
+                            }
                             _ => {
                                 let _ = child.kill();
                                 let _ = child.wait();

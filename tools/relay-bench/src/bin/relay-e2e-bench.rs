@@ -1,13 +1,29 @@
 //! Real Relay data-plane load generator; no signaling or codec required.
-use moqcast_relay_bench::{observability::{Histogram, Monitor}, profiling, quic::QuicMonitor};
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use moqcast_core::{dev_media_token, sign_media_token, MediaTokenClaims, Namespace, RoomId,
-    UserId, SessionRole, TrackName, MediaObjectHeader, MediaObjectTiming, ObjectPriority, PayloadKind};
-use moqcast_transport::{moqt, media::MediaObject};
-use std::{sync::{Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-use tokio::{task::JoinSet, time::{timeout, sleep, sleep_until}};
-use wtransport::{ClientConfig, Connection, Endpoint, endpoint::endpoint_side::Client, stream::{RecvStream, SendStream}};
+use moqcast_core::{
+    dev_media_token, sign_media_token, MediaObjectHeader, MediaObjectTiming, MediaTokenClaims,
+    Namespace, ObjectPriority, PayloadKind, RoomId, SessionRole, TrackName, UserId,
+};
+use moqcast_relay_bench::{
+    observability::{Histogram, Monitor},
+    profiling,
+    quic::QuicMonitor,
+};
+use moqcast_transport::{media::MediaObject, moqt};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, sleep_until, timeout},
+};
+use wtransport::{
+    endpoint::endpoint_side::Client,
+    stream::{RecvStream, SendStream},
+    ClientConfig, Connection, Endpoint,
+};
 
 #[derive(Parser)]
 struct Args {
@@ -76,51 +92,97 @@ async fn control(stream: &mut RecvStream) -> Result<Vec<u8>> {
 
 fn client_endpoint(args: &Args) -> Result<Arc<Endpoint<Client>>> {
     let config = if args.insecure {
-        ClientConfig::builder().with_bind_default().with_no_cert_validation().build()
+        ClientConfig::builder()
+            .with_bind_default()
+            .with_no_cert_validation()
+            .build()
     } else {
-        ClientConfig::builder().with_bind_default().with_native_certs().build()
+        ClientConfig::builder()
+            .with_bind_default()
+            .with_native_certs()
+            .build()
     };
     Ok(Arc::new(Endpoint::client(config)?))
 }
 
-async fn connect(args: &Args, namespace: &Namespace, role: SessionRole, endpoint: Arc<Endpoint<Client>>) -> Result<Session> {
+async fn connect(
+    args: &Args,
+    namespace: &Namespace,
+    role: SessionRole,
+    endpoint: Arc<Endpoint<Client>>,
+) -> Result<Session> {
     let id = uuid::Uuid::new_v4();
     let token = if let Some(secret) = &args.token_secret {
-        sign_media_token(&MediaTokenClaims {
-            session_id: id, role, tenant_id: namespace.tenant_id.clone(),
-            room_id: namespace.room_id.0.clone(), publisher_id: namespace.publisher_id.0.clone(),
-            exp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()
-                + args.duration_seconds + args.drain_seconds + 3600,
-        }, secret)?
-    } else { dev_media_token(id, role, namespace) };
+        sign_media_token(
+            &MediaTokenClaims {
+                session_id: id,
+                role,
+                tenant_id: namespace.tenant_id.clone(),
+                room_id: namespace.room_id.0.clone(),
+                publisher_id: namespace.publisher_id.0.clone(),
+                exp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()
+                    + args.duration_seconds
+                    + args.drain_seconds
+                    + 3600,
+            },
+            secret,
+        )?
+    } else {
+        dev_media_token(id, role, namespace)
+    };
     let mut url = reqwest::Url::parse(&args.relay)?;
     url.query_pairs_mut().append_pair("token", &token);
     let subscriber = matches!(role, SessionRole::Subscriber);
-    if subscriber { url.query_pairs_mut().append_pair("role", "subscriber"); }
+    if subscriber {
+        url.query_pairs_mut().append_pair("role", "subscriber");
+    }
     // Avoid including the URL with credentials in error output.
-    let connection = endpoint.connect(url.as_str()).await
+    let connection = endpoint
+        .connect(url.as_str())
+        .await
         .map_err(|_| anyhow::anyhow!("WebTransport connection failed"))?;
     let mut control_send = connection.open_uni().await?.await?;
-    control_send.write_all(&moqt::encode_setup(&moqt::Setup {
-        implementation: "moqcast-relay-bench".into(),
-    })?).await?;
+    control_send
+        .write_all(&moqt::encode_setup(&moqt::Setup {
+            implementation: "moqcast-relay-bench".into(),
+        })?)
+        .await?;
     let mut control_recv = connection.accept_uni().await?;
     moqt::decode_setup(&control(&mut control_recv).await?)?;
     let (mut request, mut response) = connection.open_bi().await?.await?;
     let descriptor = moqt::Request {
-        request_id: 0, namespace: namespace.clone(), track: TrackName("bench/video".into()),
+        request_id: 0,
+        namespace: namespace.clone(),
+        track: TrackName("bench/video".into()),
         track_alias: if subscriber { None } else { Some(0) },
-        parameters: Vec::new(), track_properties: Vec::new(),
+        parameters: Vec::new(),
+        track_properties: Vec::new(),
     };
-    let bytes = if subscriber { moqt::encode_subscribe(&descriptor)? }
-        else { moqt::encode_publish(&descriptor)? };
+    let bytes = if subscriber {
+        moqt::encode_subscribe(&descriptor)?
+    } else {
+        moqt::encode_publish(&descriptor)?
+    };
     request.write_all(&bytes).await?;
-    if subscriber { request.finish().await?; }
+    if subscriber {
+        request.finish().await?;
+    }
     let reply = control(&mut response).await?;
-    let alias = if subscriber { moqt::decode_subscribe_ok(&reply)? }
-        else { moqt::decode_publish_ok(&reply)?; 0 };
-    Ok(Session { endpoint, connection, _control_send: control_send,
-        _control_recv: control_recv, _request: request, _response: response, alias })
+    let alias = if subscriber {
+        moqt::decode_subscribe_ok(&reply)?
+    } else {
+        moqt::decode_publish_ok(&reply)?;
+        0
+    };
+    Ok(Session {
+        endpoint,
+        connection,
+        _control_send: control_send,
+        _control_recv: control_recv,
+        _request: request,
+        _response: response,
+        alias,
+    })
 }
 
 #[derive(Default, serde::Serialize)]
@@ -142,16 +204,28 @@ struct Metrics {
 impl Metrics {
     fn percentile_ms(&self, percent: u64) -> Option<usize> {
         let count: u64 = self.latency.iter().sum();
-        if count == 0 { return None; }
+        if count == 0 {
+            return None;
+        }
         let rank = (count * percent).div_ceil(100);
         let mut sum = 0;
-        self.latency.iter().position(|n| { sum += n; sum >= rank })
+        self.latency.iter().position(|n| {
+            sum += n;
+            sum >= rank
+        })
     }
 }
 
-async fn receive(session: Arc<Session>, metrics: Arc<Mutex<Metrics>>, clock: Instant, delay: Duration) {
+async fn receive(
+    session: Arc<Session>,
+    metrics: Arc<Mutex<Metrics>>,
+    clock: Instant,
+    delay: Duration,
+) {
     loop {
-        let Ok(mut stream) = session.connection.accept_uni().await else { break };
+        let Ok(mut stream) = session.connection.accept_uni().await else {
+            break;
+        };
         metrics.lock().unwrap().streams_opened += 1;
         let mut decoder = moqt::IncrementalSubgroupDecoder::new();
         let mut buffer = [0; 16384];
@@ -159,7 +233,10 @@ async fn receive(session: Arc<Session>, metrics: Arc<Mutex<Metrics>>, clock: Ins
             let read = match stream.read(&mut buffer).await {
                 Ok(Some(n)) => n,
                 Ok(None) => break,
-                Err(_) => { metrics.lock().unwrap().stream_errors += 1; break; }
+                Err(_) => {
+                    metrics.lock().unwrap().stream_errors += 1;
+                    break;
+                }
             };
             let objects = match decoder.push_with(&buffer[..read], |subgroup| {
                 (subgroup.track_alias == session.alias).then(|| {
@@ -167,17 +244,25 @@ async fn receive(session: Arc<Session>, metrics: Arc<Mutex<Metrics>>, clock: Ins
                 })
             }) {
                 Ok(objects) => objects,
-                Err(_) => { metrics.lock().unwrap().invalid_objects += 1; break; }
+                Err(_) => {
+                    metrics.lock().unwrap().invalid_objects += 1;
+                    break;
+                }
             };
             for (object, _) in objects {
                 let object = match object {
                     Some(Ok(object)) => object,
-                    _ => { metrics.lock().unwrap().invalid_objects += 1; continue; }
+                    _ => {
+                        metrics.lock().unwrap().invalid_objects += 1;
+                        continue;
+                    }
                 };
                 let now_us = clock.elapsed().as_micros() as u64;
                 {
                     let mut m = metrics.lock().unwrap();
-                    if m.last_sequence.is_some_and(|last| object.header.sequence <= last) {
+                    if m.last_sequence
+                        .is_some_and(|last| object.header.sequence <= last)
+                    {
                         m.duplicates_or_reordered += 1;
                     } else {
                         let expected = m.last_sequence.map_or(0, |last| last.saturating_add(1));
@@ -187,11 +272,14 @@ async fn receive(session: Arc<Session>, metrics: Arc<Mutex<Metrics>>, clock: Ins
                         m.received += 1;
                         m.payload_bytes += object.payload.len() as u64;
                         m.first_frame_ms.get_or_insert(now_us as f64 / 1000.0);
-                        let latency_ms = now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
+                        let latency_ms =
+                            now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
                         m.latency[latency_ms.min(60000) as usize] += 1;
                     }
                 }
-                if !delay.is_zero() { sleep(delay).await; }
+                if !delay.is_zero() {
+                    sleep(delay).await;
+                }
             }
         }
     }
@@ -200,35 +288,95 @@ async fn receive(session: Arc<Session>, metrics: Arc<Mutex<Metrics>>, clock: Ins
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    ensure!(args.subscribers > 0 && args.slow_subscribers <= args.subscribers, "invalid subscriber counts");
-    ensure!(args.fps > 0 && args.fps <= 1000000 && args.duration_seconds > 0
-        && args.keyframe_interval > 0, "invalid duration/fps/keyframe interval");
-    ensure!((1..=1024 * 1024).contains(&args.payload_bytes), "payload must be 1..1048576 bytes");
-    let namespace = Namespace { tenant_id: "bench".into(),
-        room_id: RoomId(uuid::Uuid::new_v4().to_string()), publisher_id: UserId("publisher".into()) };
-    ensure!(args.subscriber_endpoints <= args.subscribers, "subscriber endpoint count cannot exceed subscribers");
-    let endpoint_count = if args.subscriber_endpoints == 0 { args.subscribers } else { args.subscriber_endpoints };
-    let endpoints = (0..endpoint_count).map(|_| client_endpoint(&args)).collect::<Result<Vec<_>>>()?;
-    let publisher = timeout(Duration::from_secs(15), connect(&args, &namespace, SessionRole::Publisher, client_endpoint(&args)?))
-        .await.context("publisher setup timeout")??;
+    ensure!(
+        args.subscribers > 0 && args.slow_subscribers <= args.subscribers,
+        "invalid subscriber counts"
+    );
+    ensure!(
+        args.fps > 0
+            && args.fps <= 1000000
+            && args.duration_seconds > 0
+            && args.keyframe_interval > 0,
+        "invalid duration/fps/keyframe interval"
+    );
+    ensure!(
+        (1..=1024 * 1024).contains(&args.payload_bytes),
+        "payload must be 1..1048576 bytes"
+    );
+    let namespace = Namespace {
+        tenant_id: "bench".into(),
+        room_id: RoomId(uuid::Uuid::new_v4().to_string()),
+        publisher_id: UserId("publisher".into()),
+    };
+    ensure!(
+        args.subscriber_endpoints <= args.subscribers,
+        "subscriber endpoint count cannot exceed subscribers"
+    );
+    let endpoint_count = if args.subscriber_endpoints == 0 {
+        args.subscribers
+    } else {
+        args.subscriber_endpoints
+    };
+    let endpoints = (0..endpoint_count)
+        .map(|_| client_endpoint(&args))
+        .collect::<Result<Vec<_>>>()?;
+    let publisher = timeout(
+        Duration::from_secs(15),
+        connect(
+            &args,
+            &namespace,
+            SessionRole::Publisher,
+            client_endpoint(&args)?,
+        ),
+    )
+    .await
+    .context("publisher setup timeout")??;
     let mut sessions = Vec::new();
     for index in 0..args.subscribers {
-        sessions.push(timeout(Duration::from_secs(15), connect(&args, &namespace, SessionRole::Subscriber, Arc::clone(&endpoints[index % endpoint_count])))
-            .await.with_context(|| format!("subscriber {index} setup timeout"))??);
+        sessions.push(
+            timeout(
+                Duration::from_secs(15),
+                connect(
+                    &args,
+                    &namespace,
+                    SessionRole::Subscriber,
+                    Arc::clone(&endpoints[index % endpoint_count]),
+                ),
+            )
+            .await
+            .with_context(|| format!("subscriber {index} setup timeout"))??,
+        );
     }
     eprintln!("Publisher and {} subscribers ready", sessions.len());
-    let mut stream = timeout(Duration::from_secs(10), async { Ok::<_, anyhow::Error>(publisher.connection.open_uni().await?.await?) })
-        .await??;
-    let recordings: Vec<_> = args.perf_dir.as_ref().map(|dir| {
-        let mut recordings = vec![profiling::Recording::start(dir, "load-generator", std::process::id())];
-        if let Some(pid) = args.relay_pid {
-            recordings.push(profiling::Recording::start(dir, "relay", pid));
-        }
-        recordings
-    }).unwrap_or_default();
-    let quic = QuicMonitor::start(std::iter::once(("publisher".into(), publisher.connection.clone()))
-        .chain(sessions.iter().enumerate().map(|(i, s)| (format!("subscriber/{i}"), s.connection.clone())))
-        .collect());
+    let mut stream = timeout(Duration::from_secs(10), async {
+        Ok::<_, anyhow::Error>(publisher.connection.open_uni().await?.await?)
+    })
+    .await??;
+    let recordings: Vec<_> = args
+        .perf_dir
+        .as_ref()
+        .map(|dir| {
+            let mut recordings = vec![profiling::Recording::start(
+                dir,
+                "load-generator",
+                std::process::id(),
+            )];
+            if let Some(pid) = args.relay_pid {
+                recordings.push(profiling::Recording::start(dir, "relay", pid));
+            }
+            recordings
+        })
+        .unwrap_or_default();
+    let quic = QuicMonitor::start(
+        std::iter::once(("publisher".into(), publisher.connection.clone()))
+            .chain(
+                sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (format!("subscriber/{i}"), s.connection.clone())),
+            )
+            .collect(),
+    );
     let resources = Monitor::start(args.relay_pid, args.network_interface.clone());
     let clock = Instant::now();
     let mut tasks = JoinSet::new();
@@ -237,10 +385,22 @@ async fn main() -> Result<()> {
     // are aborted at the measurement deadline.
     let sessions: Vec<_> = sessions.into_iter().map(Arc::new).collect();
     for (index, session) in sessions.iter().cloned().enumerate() {
-        let metrics = Arc::new(Mutex::new(Metrics { latency: vec![0; 60001], ..Metrics::default() }));
+        let metrics = Arc::new(Mutex::new(Metrics {
+            latency: vec![0; 60001],
+            ..Metrics::default()
+        }));
         reports.push(Arc::clone(&metrics));
-        let delay = if index < args.slow_subscribers { args.subscriber_delay_ms } else { 0 };
-        tasks.spawn(receive(session, metrics, clock, Duration::from_millis(delay)));
+        let delay = if index < args.slow_subscribers {
+            args.subscriber_delay_ms
+        } else {
+            0
+        };
+        tasks.spawn(receive(
+            session,
+            metrics,
+            clock,
+            Duration::from_millis(delay),
+        ));
     }
     let mut sent = 0u64;
     let mut wire_bytes = 0u64;
@@ -254,14 +414,20 @@ async fn main() -> Result<()> {
         schedule_lateness.record(Instant::now().saturating_duration_since(scheduled));
         let object = MediaObject {
             header: MediaObjectHeader {
-                track: TrackName("bench/video".into()), group_id: sent / args.keyframe_interval,
-                object_id: sent % args.keyframe_interval, sequence: sent,
+                track: TrackName("bench/video".into()),
+                group_id: sent / args.keyframe_interval,
+                object_id: sent % args.keyframe_interval,
+                sequence: sent,
                 timing: MediaObjectTiming::legacy(clock.elapsed().as_micros() as u64),
                 duration_us: Some(1000000 / args.fps),
-                priority: if sent.is_multiple_of(args.keyframe_interval) { ObjectPriority::VideoKeyframe }
-                    else { ObjectPriority::VideoDelta },
+                priority: if sent.is_multiple_of(args.keyframe_interval) {
+                    ObjectPriority::VideoKeyframe
+                } else {
+                    ObjectPriority::VideoDelta
+                },
                 payload_kind: PayloadKind::EncodedVideoChunk,
-            }, payload: vec![0x5a; args.payload_bytes],
+            },
+            payload: vec![0x5a; args.payload_bytes],
         };
         let encode_started = Instant::now();
         let bytes = object.encode_subgroup(0)?;
@@ -270,8 +436,14 @@ async fn main() -> Result<()> {
         let write_result = timeout(Duration::from_secs(5), stream.write_all(&bytes)).await;
         write_latency.record(write_started.elapsed());
         match write_result {
-            Ok(Ok(())) => { sent += 1; wire_bytes += bytes.len() as u64; }
-            _ => { send_error = Some("publisher write failed or timed out"); break; }
+            Ok(Ok(())) => {
+                sent += 1;
+                wire_bytes += bytes.len() as u64;
+            }
+            _ => {
+                send_error = Some("publisher write failed or timed out");
+                break;
+            }
         }
         let next = Duration::from_secs_f64(sent as f64 / args.fps as f64).min(duration);
         sleep_until((clock + next).into()).await;
@@ -297,13 +469,17 @@ async fn main() -> Result<()> {
     for endpoint in &endpoints {
         endpoint.close(close_code, close_reason);
         let endpoint = Arc::clone(endpoint);
-        shutdown_tasks.spawn(async move { endpoint.wait_idle().await; });
+        shutdown_tasks.spawn(async move {
+            endpoint.wait_idle().await;
+        });
     }
     let shutdown_started = Instant::now();
     let shutdown_complete = timeout(Duration::from_secs(5), async {
         while shutdown_tasks.join_next().await.is_some() {}
         publisher.endpoint.wait_idle().await;
-    }).await.is_ok();
+    })
+    .await
+    .is_ok();
     shutdown_tasks.abort_all();
     while shutdown_tasks.join_next().await.is_some() {}
     let shutdown_report = serde_json::json!({
@@ -314,12 +490,17 @@ async fn main() -> Result<()> {
         "note": "local QUIC shutdown only; Relay registry cleanup must be checked via Relay stats",
     });
     let mut received = 0u64;
-    let mut aggregate = Metrics { latency: vec![0; 60001], ..Metrics::default() };
+    let mut aggregate = Metrics {
+        latency: vec![0; 60001],
+        ..Metrics::default()
+    };
     let mut subscribers = Vec::new();
     for (index, metrics) in reports.iter().enumerate() {
         let m = metrics.lock().unwrap();
         received += m.received;
-        for (a, b) in aggregate.latency.iter_mut().zip(&m.latency) { *a += *b; }
+        for (a, b) in aggregate.latency.iter_mut().zip(&m.latency) {
+            *a += *b;
+        }
         subscribers.push(serde_json::json!({
             "index": index, "slow": index < args.slow_subscribers, "metrics": &*m,
             "missing_at_deadline": sent.saturating_sub(m.received),
@@ -358,9 +539,14 @@ async fn main() -> Result<()> {
         "send_error": send_error, "subscribers": subscribers,
     });
     let json = serde_json::to_string_pretty(&report)?;
-    if let Some(path) = &args.output { std::fs::write(path, &json)?; }
+    if let Some(path) = &args.output {
+        std::fs::write(path, &json)?;
+    }
     println!("{json}");
-    ensure!(send_error.is_none(), "publisher did not finish successfully");
+    ensure!(
+        send_error.is_none(),
+        "publisher did not finish successfully"
+    );
     ensure!(received > 0, "no media received");
     Ok(())
 }
