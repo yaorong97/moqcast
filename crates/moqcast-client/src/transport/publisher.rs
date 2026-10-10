@@ -32,7 +32,7 @@ impl NativeConnection {
             aliases: std::collections::HashMap::new(),
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
-            subgroup_streams: std::collections::HashMap::new(),
+            subgroup_stream_counts: std::collections::HashMap::new(),
             congestion_tracker: MediaCongestionTracker::new(0),
             congestion_clock: Instant::now(),
             transport_baseline: None,
@@ -64,7 +64,7 @@ pub struct Publisher {
     aliases: std::collections::HashMap<TrackName, u64>,
     request_ids: moqt::RequestIdAllocator,
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
-    subgroup_streams: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
+    subgroup_stream_counts: std::collections::HashMap<TrackName, u64>,
     congestion_tracker: MediaCongestionTracker,
     congestion_clock: Instant,
     transport_baseline: Option<(u64, u64)>,
@@ -269,16 +269,25 @@ impl Publisher {
         }
         let started = Instant::now();
         let bytes = object.encode_subgroup(alias)?;
-        if !self.subgroup_streams.contains_key(&track) {
-            self.subgroup_streams
-                .insert(track.clone(), self.connection.open_uni().await?.await?);
+        let mut stream = self.connection.open_uni().await?.await?;
+        // Count every opened stream, including ones subsequently reset.
+        *self.subgroup_stream_counts.entry(track).or_default() += 1;
+        let result = async {
+            stream
+                .write_all(&bytes)
+                .await
+                .context("write MOQT subgroup object")?;
+            stream
+                .finish()
+                .await
+                .context("finish MOQT subgroup object")?;
+            Ok::<_, anyhow::Error>(())
         }
-        self.subgroup_streams
-            .get_mut(&track)
-            .expect("subgroup stream is inserted above")
-            .write_all(&bytes)
-            .await
-            .context("write MOQT subgroup object")?;
+        .await;
+        if result.is_err() {
+            let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+        }
+        result?;
         self.record_write_sample(started.elapsed());
         Ok(NativePublishOutcome::Sent {
             transport: NativeObjectTransport::Stream {
@@ -313,26 +322,111 @@ impl Publisher {
         Ok(())
     }
     pub async fn finish(&mut self) -> Result<()> {
-        for stream in self.subgroup_streams.values_mut() {
-            stream
-                .finish()
-                .await
-                .context("finish MOQT subgroup stream")?;
-        }
         for (track, request) in &mut self.requests {
             let done = moqt::encode_publish_done(&moqt::PublishDone {
                 status_code: moqt::PUBLISH_DONE_TRACK_ENDED,
-                stream_count: u64::from(self.subgroup_streams.contains_key(track)),
+                stream_count: self.subgroup_stream_counts.get(track).copied().unwrap_or(0),
                 reason: "publisher finished".into(),
             })?;
             request.write_all(&done).await?;
             request.finish().await?;
         }
         self.requests.clear();
-        self.subgroup_streams.clear();
+        self.subgroup_stream_counts.clear();
         Ok(())
     }
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
         &self.endpoint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moqcast_core::{MediaObjectHeader, MediaObjectTiming, PayloadKind, RoomId, UserId};
+    use wtransport::{ClientConfig, Identity, ServerConfig};
+
+    #[tokio::test]
+    async fn each_object_finishes_its_own_stream_and_publish_done_counts_them() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address("127.0.0.1:0".parse()?)
+                    .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
+                    .build(),
+            )?;
+            let endpoint = Endpoint::client(
+                ClientConfig::builder()
+                    .with_bind_default()
+                    .with_no_cert_validation()
+                    .build(),
+            )?;
+            let url = format!("https://{}/moq", server.local_addr()?);
+            let (connection, peer) = tokio::try_join!(
+                async { Ok::<_, anyhow::Error>(endpoint.connect(url).await?) },
+                async { Ok::<_, anyhow::Error>(server.accept().await.await?.accept().await?) },
+            )?;
+            let (control_streams, peer_control) = tokio::try_join!(
+                super::super::establish_moqt_session(&connection),
+                super::super::establish_moqt_session(&peer),
+            )?;
+            let native = NativeConnection {
+                connection,
+                endpoint,
+                control_streams,
+            };
+            let mut publisher = native
+                .into_publisher(
+                    Namespace {
+                        tenant_id: "test".into(),
+                        room_id: RoomId("two-fin".into()),
+                        publisher_id: UserId("publisher".into()),
+                    },
+                    NativeSenderController::new(crate::NativeSenderControllerConfig::default()),
+                )
+                .await?;
+            let receiver = tokio::spawn(async move {
+                let _control = peer_control;
+                let (mut response, mut request) = peer.accept_bi().await?;
+                let _publish = read_control_message(&mut request).await?;
+                response.write_all(&moqt::encode_publish_ok()?).await?;
+                for sequence in 0..2 {
+                    let mut stream = peer.accept_uni().await?;
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0; 4096];
+                    while let Some(read) = stream.read(&mut buffer).await? {
+                        bytes.extend_from_slice(&buffer[..read]);
+                    }
+                    let object = moqt::decode_subgroup(&bytes)?;
+                    assert_eq!(object.object_id, sequence);
+                }
+                let done = moqt::decode_publish_done(&read_control_message(&mut request).await?)?;
+                assert_eq!(done.stream_count, 2);
+                let mut byte = [0];
+                assert!(request.read(&mut byte).await?.is_none());
+                Ok::<_, anyhow::Error>(())
+            });
+            for sequence in 0..2 {
+                publisher
+                    .send(&MediaObject {
+                        header: MediaObjectHeader {
+                            track: TrackName("video".into()),
+                            group_id: 1,
+                            object_id: sequence,
+                            sequence,
+                            timing: MediaObjectTiming::legacy(0),
+                            duration_us: None,
+                            priority: ObjectPriority::VideoKeyframe,
+                            payload_kind: PayloadKind::EncodedVideoChunk,
+                        },
+                        payload: vec![42; 40_000],
+                    })
+                    .await?;
+            }
+            publisher.finish().await?;
+            receiver.await??;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 }

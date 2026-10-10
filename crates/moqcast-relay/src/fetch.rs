@@ -5,14 +5,43 @@ use moqcast_core::{Namespace, TrackName};
 use moqcast_transport::moqt;
 use std::sync::Arc;
 
+/// Fixed joining boundary captured at subscription establishment. Cached
+/// objects may still be evicted; this context never pins historical payloads.
+pub(super) struct JoiningFetchContext {
+    pub(super) request_id: u64,
+    pub(super) namespace: Namespace,
+    pub(super) track: TrackName,
+    pub(super) largest: Option<(u64, u64)>,
+}
+
+impl JoiningFetchContext {
+    pub(super) async fn capture(
+        state: &RelayState,
+        request_id: u64,
+        namespace: Namespace,
+        track: TrackName,
+    ) -> Self {
+        let cache = state.replay_cache.lock().await;
+        let largest = cache.largest_location(&namespace, &track);
+        Self {
+            request_id,
+            namespace,
+            track,
+            largest,
+        }
+    }
+}
+
 pub(super) async fn handle_fetch_request(
     connection: &wtransport::Connection,
     state: &Arc<RelayState>,
-    subscription_namespace: &Namespace,
-    subscription_track: &TrackName,
+    joining: &JoiningFetchContext,
     response: &mut wtransport::stream::SendStream,
     fetch: moqt::Fetch,
 ) -> anyhow::Result<()> {
+    let subscription_namespace = &joining.namespace;
+    let subscription_track = &joining.track;
+    let is_joining = !matches!(&fetch, moqt::Fetch::Standalone { .. });
     let (request_id, namespace, track, start, requested_end) = match fetch {
         moqt::Fetch::Standalone {
             request_id,
@@ -46,7 +75,7 @@ pub(super) async fn handle_fetch_request(
                 )
                 .await;
             }
-            if joining_request_id != 0 {
+            if joining_request_id != joining.request_id {
                 return send_fetch_error(
                     response,
                     moqt::REQUEST_ERROR_INVALID_JOINING_REQUEST_ID,
@@ -54,11 +83,7 @@ pub(super) async fn handle_fetch_request(
                 )
                 .await;
             }
-            let latest = state
-                .replay_cache
-                .lock()
-                .await
-                .largest_location(subscription_namespace, subscription_track);
+            let latest = joining.largest;
             let Some((group_id, object_id)) = latest else {
                 return send_fetch_error(
                     response,
@@ -96,7 +121,7 @@ pub(super) async fn handle_fetch_request(
                 )
                 .await;
             }
-            if joining_request_id != 0 {
+            if joining_request_id != joining.request_id {
                 return send_fetch_error(
                     response,
                     moqt::REQUEST_ERROR_INVALID_JOINING_REQUEST_ID,
@@ -104,11 +129,7 @@ pub(super) async fn handle_fetch_request(
                 )
                 .await;
             }
-            let latest = state
-                .replay_cache
-                .lock()
-                .await
-                .largest_location(subscription_namespace, subscription_track);
+            let latest = joining.largest;
             let Some((group_id, object_id)) = latest else {
                 return send_fetch_error(
                     response,
@@ -149,7 +170,11 @@ pub(super) async fn handle_fetch_request(
                 (start.group_id, start.object_id),
                 (requested_end.group_id, requested_end.object_id),
             ),
-            replay_cache.largest_location(&namespace, &track),
+            if is_joining {
+                joining.largest
+            } else {
+                replay_cache.largest_location(&namespace, &track)
+            },
         )
     };
     let Some((largest_group_id, largest_object_id)) = largest else {

@@ -2,10 +2,21 @@ use super::codec::*;
 use super::*;
 use crate::TransportError;
 
+/// Decodes exactly one object per subgroup stream. Completion and failure are
+/// terminal: use a new decoder for another stream, and call `finish` at EOF.
 #[derive(Default)]
 pub struct IncrementalSubgroupDecoder {
     buffer: Vec<u8>,
     frame_len: Option<usize>,
+    state: SubgroupDecoderState,
+}
+
+#[derive(Default)]
+enum SubgroupDecoderState {
+    #[default]
+    Pending,
+    Completed,
+    Failed,
 }
 
 impl IncrementalSubgroupDecoder {
@@ -23,34 +34,42 @@ impl IncrementalSubgroupDecoder {
         })
     }
 
-    /// Converts a borrowed wire object before the backing buffer is reused.
-    /// Media consumers can decode directly into their final payload allocation.
+    /// Converts the single borrowed wire object without an intermediate payload
+    /// allocation. A complete object borrows `bytes`; fragmented input borrows
+    /// the decoder's buffer. The callback is not invoked if this push contains
+    /// trailing bytes. Call `finish` at EOF to validate the entire stream.
     pub fn push_with<T>(
         &mut self,
         mut bytes: &[u8],
         mut convert: impl FnMut(SubgroupObjectRef<'_>) -> T,
     ) -> Result<Vec<(T, usize)>, TransportError> {
-        let mut decoded = Vec::new();
+        match self.state {
+            SubgroupDecoderState::Failed => return Err(Self::failed_error()),
+            SubgroupDecoderState::Completed if bytes.is_empty() => return Ok(Vec::new()),
+            SubgroupDecoderState::Completed => return self.fail(Self::trailing_error()),
+            SubgroupDecoderState::Pending => {}
+        }
         while !bytes.is_empty() {
             if self.buffer.is_empty() {
                 match subgroup_frame_len(bytes) {
                     Ok(len) if bytes.len() >= len => {
-                        let (object, consumed) = decode_subgroup_prefix_ref(&bytes[..len])?;
-                        decoded.push((convert(object), consumed));
-                        bytes = &bytes[len..];
-                        continue;
+                        if bytes.len() != len {
+                            return self.fail(Self::trailing_error());
+                        }
+                        let (object, consumed) = match decode_subgroup_prefix_ref(bytes) {
+                            Ok(decoded) => decoded,
+                            Err(error) => return self.fail(error),
+                        };
+                        self.state = SubgroupDecoderState::Completed;
+                        return Ok(vec![(convert(object), consumed)]);
                     }
                     Ok(len) => {
-                        // Reserve once, before copying any payload. Reuse this
-                        // allocation for subsequent fragmented objects.
+                        // Reserve once, before copying any payload.
                         self.buffer.reserve_exact(len);
                         self.frame_len = Some(len);
                     }
                     Err(TransportError::IncompleteFrame) => {}
-                    Err(error) => {
-                        self.clear();
-                        return Err(error);
-                    }
+                    Err(error) => return self.fail(error),
                 }
             }
             if self.frame_len.is_none() {
@@ -64,10 +83,7 @@ impl IncrementalSubgroupDecoder {
                         self.frame_len = Some(len);
                     }
                     Err(TransportError::IncompleteFrame) => continue,
-                    Err(error) => {
-                        self.clear();
-                        return Err(error);
-                    }
+                    Err(error) => return self.fail(error),
                 }
             }
             let len = self.frame_len.expect("complete subgroup header");
@@ -75,19 +91,61 @@ impl IncrementalSubgroupDecoder {
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if self.buffer.len() == len {
-                let (object, consumed) = decode_subgroup_prefix_ref(&self.buffer)?;
-                decoded.push((convert(object), consumed));
-                // Never append the next object's bytes to this buffer, so
-                // clearing it requires no tail compaction or payload move.
-                self.clear();
+                if !bytes.is_empty() {
+                    return self.fail(Self::trailing_error());
+                }
+                let (object, consumed) = match decode_subgroup_prefix_ref(&self.buffer) {
+                    Ok(decoded) => decoded,
+                    Err(error) => return self.fail(error),
+                };
+                self.state = SubgroupDecoderState::Completed;
+                let decoded = convert(object);
+                self.clear_buffer();
+                return Ok(vec![(decoded, consumed)]);
             }
         }
-        Ok(decoded)
+        Ok(Vec::new())
     }
 
+    /// Validates EOF after exactly one complete object. Empty streams and
+    /// truncated headers or payloads fail permanently. Successful calls are
+    /// idempotent; any later nonempty push still fails as trailing data.
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        match self.state {
+            SubgroupDecoderState::Completed => Ok(()),
+            SubgroupDecoderState::Failed => Err(Self::failed_error()),
+            SubgroupDecoderState::Pending => self.fail(TransportError::IncompleteFrame),
+        }
+    }
+
+    /// Discards buffered bytes without resetting terminal state. Clearing an
+    /// incomplete stream cancels it permanently; create a new decoder to retry.
     pub fn clear(&mut self) {
+        if matches!(self.state, SubgroupDecoderState::Pending) {
+            self.state = SubgroupDecoderState::Failed;
+        }
+        self.clear_buffer();
+    }
+
+    fn clear_buffer(&mut self) {
         self.buffer.clear();
         self.frame_len = None;
+    }
+
+    fn fail<T>(&mut self, error: TransportError) -> Result<T, TransportError> {
+        self.state = SubgroupDecoderState::Failed;
+        self.clear_buffer();
+        Err(error)
+    }
+
+    fn failed_error() -> TransportError {
+        TransportError::Protocol("subgroup decoder has failed".into())
+    }
+
+    fn trailing_error() -> TransportError {
+        TransportError::Protocol(
+            "this MOQT subset permits exactly one object per subgroup stream".into(),
+        )
     }
 }
 
@@ -364,7 +422,7 @@ mod incremental_buffer_tests {
     }
 
     #[test]
-    fn fragmented_payload_reserves_once_and_reuses_allocation() {
+    fn fragmented_payload_reserves_once_without_reallocation() {
         let wire = wire(120_000);
         let mut decoder = IncrementalSubgroupDecoder::new();
         assert!(decoder.push(&wire[..64]).unwrap().is_empty());
@@ -381,32 +439,46 @@ mod incremental_buffer_tests {
         assert_eq!(decoded[0].1, wire.len());
         assert_eq!(decoded[0].0.payload, vec![7; 120_000]);
         assert!(decoder.buffer.is_empty());
-        assert!(decoder.push(&wire[..64]).unwrap().is_empty());
+        assert!(decoder.finish().is_ok());
+        assert!(decoder.push(&wire[..64]).is_err());
         assert_eq!(decoder.buffer.as_ptr(), ptr);
         assert_eq!(decoder.buffer.capacity(), capacity);
     }
 
     #[test]
-    fn next_complete_frame_borrows_input_after_fragment_completion() {
+    fn complete_frame_borrows_input_without_buffer_allocation() {
         let wire = wire(120_000);
         let mut decoder = IncrementalSubgroupDecoder::new();
-        assert!(decoder.push(&wire[..wire.len() - 3]).unwrap().is_empty());
-        let input = [&wire[wire.len() - 3..], wire.as_slice()].concat();
-        let mut count = 0;
         let decoded = decoder
-            .push_with(&input, |object| {
-                count += 1;
-                if count == 2 {
-                    assert_eq!(
-                        object.payload.as_ptr(),
-                        input[3 + wire.len() - 120_000..].as_ptr()
-                    );
-                }
+            .push_with(&wire, |object| {
+                assert_eq!(
+                    object.payload.as_ptr(),
+                    wire[wire.len() - 120_000..].as_ptr()
+                );
                 object.payload.len()
             })
             .unwrap();
-        assert_eq!(decoded, vec![(120_000, wire.len()); 2]);
+        assert_eq!(decoded, vec![(120_000, wire.len())]);
+        assert_eq!(decoder.buffer.capacity(), 0);
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn fragmented_frame_conversion_borrows_buffer() {
+        let wire = wire(120_000);
+        let mut decoder = IncrementalSubgroupDecoder::new();
+        assert!(decoder.push(&wire[..64]).unwrap().is_empty());
+        let ptr = decoder.buffer.as_ptr();
+        let payload_offset = wire.len() - 120_000;
+        let decoded = decoder
+            .push_with(&wire[64..], |object| {
+                assert_eq!(object.payload.as_ptr(), ptr.wrapping_add(payload_offset));
+                object.payload.len()
+            })
+            .unwrap();
+        assert_eq!(decoded, vec![(120_000, wire.len())]);
         assert!(decoder.buffer.is_empty());
+        decoder.finish().unwrap();
     }
 
     #[test]
@@ -417,12 +489,16 @@ mod incremental_buffer_tests {
         assert!(decoder.push(&header).is_err());
         assert_eq!(decoder.buffer.capacity(), 0);
         assert!(decoder.frame_len.is_none());
-        // Also exercise a varint/header split across reads and recovery.
+        assert!(decoder.push(&wire(3)).is_err());
+        assert!(decoder.finish().is_err());
+        // Also exercise a varint/header split across reads on a new stream.
+        let mut decoder = IncrementalSubgroupDecoder::new();
         for byte in &header[..header.len() - 1] {
             assert!(decoder.push(&[*byte]).unwrap().is_empty());
         }
         assert!(decoder.push(&header[header.len() - 1..]).is_err());
         assert!(decoder.buffer.capacity() < 128);
-        assert_eq!(decoder.push(&wire(3)).unwrap().len(), 1);
+        assert!(decoder.push(&wire(3)).is_err());
+        assert!(decoder.finish().is_err());
     }
 }

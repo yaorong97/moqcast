@@ -2,7 +2,7 @@
 
 use super::{
     connection::{read_request, read_stream_to_end, MoqtControlStreams},
-    fetch::{handle_fetch_request, send_fetch_error},
+    fetch::{handle_fetch_request, send_fetch_error, JoiningFetchContext},
     RelayState,
 };
 use moqcast_core::{Namespace, ObjectPriority, TrackName};
@@ -87,6 +87,12 @@ pub(super) async fn handle_subscriber(
         response.finish().await?;
         anyhow::bail!("relay subscriber limit reached");
     };
+    // No global commit gate: the queue registration/cache capture boundary
+    // may overlap live ingest. This snapshot fixes the joining replay boundary,
+    // not GOP selection or live/replay deduplication.
+    let joining_context =
+        JoiningFetchContext::capture(&state, request.request_id, namespace.clone(), track.clone())
+            .await;
     let queue = Arc::clone(&subscriber.queue);
     let cursor = Arc::clone(&subscriber.cursor);
     let subscribe_ok = match moqt::encode_subscribe_ok(track_alias) {
@@ -118,8 +124,6 @@ pub(super) async fn handle_subscriber(
     // FETCH therefore cannot race with another accept_bi() consumer.
     let fetch_connection = connection.clone();
     let fetch_catalog = Arc::clone(&state);
-    let fetch_namespace = namespace.clone();
-    let fetch_track = track.clone();
     let fetch_request_ids = Arc::new(Mutex::new(std::collections::HashSet::from([
         request.request_id
     ])));
@@ -157,8 +161,7 @@ pub(super) async fn handle_subscriber(
                     let _ = handle_fetch_request(
                         &fetch_connection,
                         &fetch_catalog,
-                        &fetch_namespace,
-                        &fetch_track,
+                        &joining_context,
                         &mut response,
                         fetch,
                     )
@@ -219,39 +222,23 @@ pub(super) async fn handle_subscriber(
                     if priority == ObjectPriority::VideoKeyframe {
                         waiting_for_keyframe = false;
                     }
-                    if stream.is_none() {
-                        stream = match connection.open_uni().await {
-                            Ok(opening) => match opening.await {
-                                Ok(stream) => {
-                                    sent_streams += 1;
-                                    Some(stream)
-                                }
-                                Err(error) => {
-                                    warn!(subscriber_id, %error, "subscriber stream open failed");
-                                    break;
-                                }
-                            },
-                            Err(error) => {
-                                warn!(subscriber_id, %error, "subscriber stream open failed");
-                                break;
-                            }
-                        };
-                    }
-                    let write_result = {
-                        let Some(active_stream) = stream.as_mut() else {
-                            break;
-                        };
-                        timeout(
-                            SUBSCRIBER_STREAM_WRITE_TIMEOUT,
-                            // The WebTransport stream header was written by open_uni.
-                            // Hand Quinn a shared owner instead of copying a byte slice.
-                            // On timeout a partial write is discarded by the reset below.
-                            active_stream.quic_stream_mut().write_chunk(frame.clone()),
-                        )
-                        .await
-                    };
+                    // One latency budget covers opening, writing and FIN. Keep
+                    // the stream outside the future so timeout can reset it.
+                    let write_result = timeout(SUBSCRIBER_STREAM_WRITE_TIMEOUT, async {
+                        let opened = connection.open_uni().await?.await?;
+                        sent_streams += 1;
+                        stream = Some(opened);
+                        let active_stream = stream.as_mut().expect("opened stream");
+                        // Shared owner goes directly to Quinn, without a payload copy.
+                        active_stream.quic_stream_mut().write_chunk(frame.clone()).await?;
+                        active_stream.finish().await?;
+                        Ok::<_, anyhow::Error>(())
+                    }).await;
                     match write_result {
-                        Ok(Ok(())) => continue,
+                        Ok(Ok(())) => {
+                            stream.take();
+                            continue;
+                        },
                         Ok(Err(error)) => {
                             warn!(
                                 subscriber_id,
@@ -368,13 +355,31 @@ mod tests {
             let state = Arc::new(RelayState::default());
             // Repeat on the same Relay state, including a connection with an
             // open media stream. No new publication may be needed for cleanup.
-            for with_media in [false, true, false] {
+            for (iteration, with_media) in [false, true, false].into_iter().enumerate() {
                 let namespace = Namespace {
                     tenant_id: "test".into(),
-                    room_id: RoomId("disconnect".into()),
+                    room_id: RoomId(format!("disconnect-{iteration}")),
                     publisher_id: UserId("publisher".into()),
                 };
                 let track = TrackName("video".into());
+                let cached_object = Arc::new(MediaObject {
+                    header: MediaObjectHeader {
+                        track: track.clone(),
+                        group_id: 2,
+                        object_id: 0,
+                        sequence: 0,
+                        timing: MediaObjectTiming::legacy(0),
+                        duration_us: None,
+                        priority: ObjectPriority::VideoKeyframe,
+                        payload_kind: PayloadKind::EncodedVideoChunk,
+                    },
+                    payload: vec![8; 40_000],
+                });
+                state
+                    .replay_cache
+                    .lock()
+                    .await
+                    .ingest_object(&namespace, Arc::clone(&cached_object));
                 let server_endpoint = Arc::clone(&server);
                 let server_state = Arc::clone(&state);
                 let server_namespace = namespace.clone();
@@ -396,7 +401,7 @@ mod tests {
                 let (mut request, mut response) = connection.open_bi().await?.await?;
                 request
                     .write_all(&moqt::encode_subscribe(&moqt::Request {
-                        request_id: 0,
+                        request_id: 6,
                         namespace: namespace.clone(),
                         track: track.clone(),
                         track_alias: None,
@@ -406,6 +411,73 @@ mod tests {
                     .await?;
                 let alias = moqt::decode_subscribe_ok(&read_control_message(&mut response).await?)?;
                 assert_eq!(state.stats.lock().await.active_subscribers, 1);
+                // Mutate the cache only after SUBSCRIBE_OK. Joining FETCH must
+                // use request 6 and the fixed subscription snapshot, not latest.
+                let mut newer = (*cached_object).clone();
+                newer.header.group_id = 9;
+                state
+                    .replay_cache
+                    .lock()
+                    .await
+                    .ingest_object(&namespace, Arc::new(newer));
+                let (mut fetch_request, mut fetch_response) = connection.open_bi().await?.await?;
+                fetch_request
+                    .write_all(&moqt::encode_joining_fetch(&moqt::JoiningFetch {
+                        request_id: 8,
+                        joining_request_id: 6,
+                        joining_start_groups: 0,
+                    })?)
+                    .await?;
+                fetch_request.finish().await?;
+                let fetch_ok =
+                    moqt::decode_fetch_ok(&read_control_message(&mut fetch_response).await?)?;
+                assert_eq!(fetch_ok.end_group_id, 2);
+                let mut fetch_stream = connection.accept_uni().await?;
+                let fetch_bytes = read_stream_to_end(&mut fetch_stream).await?;
+                assert!(fetch_bytes.len() > 16 * 1024);
+                let (fetch_id, objects) = moqt::decode_fetch_stream(&fetch_bytes)?;
+                assert_eq!(fetch_id, 8);
+                assert_eq!(objects.len(), 1);
+                assert_eq!(objects[0].group_id, 2);
+                let (mut absolute_request, mut absolute_response) =
+                    connection.open_bi().await?.await?;
+                absolute_request
+                    .write_all(&moqt::encode_fetch(&moqt::Fetch::AbsoluteJoining {
+                        request_id: 10,
+                        joining_request_id: 6,
+                        joining_start_group: 2,
+                        parameters: Vec::new(),
+                    })?)
+                    .await?;
+                absolute_request.finish().await?;
+                assert_eq!(
+                    moqt::decode_fetch_ok(&read_control_message(&mut absolute_response).await?)?
+                        .end_group_id,
+                    2
+                );
+                let mut absolute_stream = connection.accept_uni().await?;
+                let (_, absolute_objects) =
+                    moqt::decode_fetch_stream(&read_stream_to_end(&mut absolute_stream).await?)?;
+                assert_eq!(absolute_objects.len(), 1);
+                assert_eq!(absolute_objects[0].group_id, 2);
+                let (mut invalid_request, mut invalid_response) =
+                    connection.open_bi().await?.await?;
+                invalid_request
+                    .write_all(&moqt::encode_joining_fetch(&moqt::JoiningFetch {
+                        request_id: 12,
+                        joining_request_id: 0,
+                        joining_start_groups: 0,
+                    })?)
+                    .await?;
+                invalid_request.finish().await?;
+                assert_eq!(
+                    read_control_message(&mut invalid_response).await?,
+                    moqt::encode_request_error(&moqt::RequestError {
+                        code: moqt::REQUEST_ERROR_INVALID_JOINING_REQUEST_ID,
+                        retry_interval: 0,
+                        reason: "unknown joining subscription".into(),
+                    })?
+                );
                 let (queue, cursor) = {
                     let entries = state.subscribers.lock().await.for_track(&namespace, &track);
                     assert_eq!(entries.len(), 1);
@@ -429,15 +501,18 @@ mod tests {
                         payload: vec![7; 120_000],
                     });
                     let expected = object.encode_subgroup(alias)?;
-                    queue
-                        .upgrade()
-                        .expect("registered queue")
-                        .push(object)
-                        .await;
-                    let mut media_stream = connection.accept_uni().await?;
-                    let mut received = vec![0; expected.len()];
-                    media_stream.read_exact(&mut received).await?;
-                    assert_eq!(received, expected);
+                    for _ in 0..2 {
+                        queue
+                            .upgrade()
+                            .expect("registered queue")
+                            .push(Arc::clone(&object))
+                            .await;
+                        let mut media_stream = connection.accept_uni().await?;
+                        let received = read_stream_to_end(&mut media_stream).await?;
+                        // read_stream_to_end requires normal FIN, not just bytes.
+                        assert_eq!(received, expected);
+                        assert_eq!(moqt::decode_subgroup(&received)?.track_alias, alias);
+                    }
                 }
                 connection.close(wtransport::VarInt::from_u32(0), b"test complete");
                 // In the old implementation this times out on queue.pop().

@@ -1,6 +1,6 @@
 # MoqCast MOQT Profile 与媒体对象格式
 
-最后更新：2026-10-03。
+最后更新：2026-10-10。
 
 本文定义 MoqCast 使用的 draft-18 子集、track 映射及应用 payload 布局。
 
@@ -70,11 +70,35 @@ SUBGROUP_HEADER(track_alias, group_id, subgroup_id=0, publisher_priority)
   Opaque Application Payload
 ```
 
+每条 live subgroup stream 必须仅包含一个完整对象并以正常 FIN 结束。接收端在验证 FIN 后
+才交付该对象；第二个 subgroup header、尾随字节、截断 EOF 或 reset 均不能当作合法对象。
+单流错误不阻塞其他流，接收端采用有上限的并行 reader。`PUBLISH_DONE.stream_count` 统计
+该 track 实际打开的媒体 stream（包括随后 reset 的流），不计 datagram 和 FETCH stream。
+
+这是恢复既有 profile 契约，不改变 schema、draft 或 payload version；此前在长期 stream 上
+串联完整 subgroup header 的实现不提供兼容模式。发布端、Relay 和订阅端应同步升级，
+不依赖新旧实现混合部署。第三方互通仍须单独验证。
+
 音频优先使用标准 `OBJECT_DATAGRAM`，视频关键帧使用可靠 subgroup stream；视频 delta
 默认 stream-first，可切换 datagram-first 对照，datagram 不可用或过大时回退到 stream。
 没有自定义 datagram 格式或 object framing。
 一个编码视频帧或音频 packet 对应一个媒体 object；视频关键帧开启新 group，后续 delta
 属于该 group。
+
+## joining FETCH 的当前边界
+
+relative / absolute joining FETCH 必须引用当前连接实际建立的 SUBSCRIBE request ID，
+不假定它为 0。Relay 在订阅建立期间保存 joining location 快照，后续 FETCH 不再随
+新到达的 live 对象扩大 joining 终点；没有快照时返回 range error。Web 在分配后续
+FETCH ID 时保留原订阅 ID，各请求 ID 不复用。
+
+FETCH 仍是一条包含多个对象的历史 stream，不受 live stream 的单对象约束；原生接收
+端跨读取块完整累计，在正常 FIN 后解码，并限制累计大小为 16 MiB。
+
+固定 joining 快照不等于缓存与 live queue 原子衔接：目前缓存更新和 cursor 注册不是
+同一事务，注册竞争下仍可能有重复或间隙；快照范围也可能在请求前被缓存淘汰。
+现有缓存是有界对象窗口，不保证每个回放范围均保留完整可解码 GOP。严格衔接与完整
+GOP 缓存策略属于后续工作，客户端仍需按序号去重并在缺失依赖时请求关键帧。
 
 ## 应用 payload v3
 

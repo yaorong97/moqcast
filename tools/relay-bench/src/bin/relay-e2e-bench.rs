@@ -229,10 +229,21 @@ async fn receive(
         metrics.lock().unwrap().streams_opened += 1;
         let mut decoder = moqt::IncrementalSubgroupDecoder::new();
         let mut buffer = [0; 16384];
+        let mut pending = None;
         loop {
             let read = match stream.read(&mut buffer).await {
                 Ok(Some(n)) => n,
-                Ok(None) => break,
+                Ok(None) => {
+                    if decoder.finish().is_err() {
+                        metrics.lock().unwrap().invalid_objects += 1;
+                    } else if let Some(object) = pending.take() {
+                        record_received(&metrics, &object, clock);
+                        if !delay.is_zero() {
+                            sleep(delay).await;
+                        }
+                    }
+                    break;
+                }
                 Err(_) => {
                     metrics.lock().unwrap().stream_errors += 1;
                     break;
@@ -257,32 +268,30 @@ async fn receive(
                         continue;
                     }
                 };
-                let now_us = clock.elapsed().as_micros() as u64;
-                {
-                    let mut m = metrics.lock().unwrap();
-                    if m.last_sequence
-                        .is_some_and(|last| object.header.sequence <= last)
-                    {
-                        m.duplicates_or_reordered += 1;
-                    } else {
-                        let expected = m.last_sequence.map_or(0, |last| last.saturating_add(1));
-                        m.sequence_gap_objects += object.header.sequence.saturating_sub(expected);
-                        m.first_sequence.get_or_insert(object.header.sequence);
-                        m.last_sequence = Some(object.header.sequence);
-                        m.received += 1;
-                        m.payload_bytes += object.payload.len() as u64;
-                        m.first_frame_ms.get_or_insert(now_us as f64 / 1000.0);
-                        let latency_ms =
-                            now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
-                        m.latency[latency_ms.min(60000) as usize] += 1;
-                    }
-                }
-                if !delay.is_zero() {
-                    sleep(delay).await;
-                }
+                pending = Some(object);
             }
         }
     }
+}
+
+fn record_received(metrics: &Mutex<Metrics>, object: &MediaObject, clock: Instant) {
+    let now_us = clock.elapsed().as_micros() as u64;
+    let mut m = metrics.lock().unwrap();
+    if m.last_sequence
+        .is_some_and(|last| object.header.sequence <= last)
+    {
+        m.duplicates_or_reordered += 1;
+        return;
+    }
+    let expected = m.last_sequence.map_or(0, |last| last.saturating_add(1));
+    m.sequence_gap_objects += object.header.sequence.saturating_sub(expected);
+    m.first_sequence.get_or_insert(object.header.sequence);
+    m.last_sequence = Some(object.header.sequence);
+    m.received += 1;
+    m.payload_bytes += object.payload.len() as u64;
+    m.first_frame_ms.get_or_insert(now_us as f64 / 1000.0);
+    let latency_ms = now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
+    m.latency[latency_ms.min(60000) as usize] += 1;
 }
 
 #[tokio::main]
@@ -348,10 +357,6 @@ async fn main() -> Result<()> {
         );
     }
     eprintln!("Publisher and {} subscribers ready", sessions.len());
-    let mut stream = timeout(Duration::from_secs(10), async {
-        Ok::<_, anyhow::Error>(publisher.connection.open_uni().await?.await?)
-    })
-    .await??;
     let recordings: Vec<_> = args
         .perf_dir
         .as_ref()
@@ -433,7 +438,13 @@ async fn main() -> Result<()> {
         let bytes = object.encode_subgroup(0)?;
         encode_latency.record(encode_started.elapsed());
         let write_started = Instant::now();
-        let write_result = timeout(Duration::from_secs(5), stream.write_all(&bytes)).await;
+        let write_result = timeout(Duration::from_secs(5), async {
+            let mut stream = publisher.connection.open_uni().await?.await?;
+            stream.write_all(&bytes).await?;
+            stream.finish().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
         write_latency.record(write_started.elapsed());
         match write_result {
             Ok(Ok(())) => {
@@ -526,7 +537,7 @@ async fn main() -> Result<()> {
         "subscriber_endpoint_mode": if args.subscriber_endpoints == 0 { "per_subscriber" } else { "shared_pool" },
         "cpu_profiles": profiling_report,
         "shutdown": shutdown_report,
-        "mode": "video_stream", "namespace": namespace.as_moq_path(),
+        "mode": "video_stream", "stream_framing": "one_object_per_stream", "namespace": namespace.as_moq_path(),
         "publisher_connected": true, "subscribers_connected": reports.len(),
         "publish_seconds": publish_seconds, "drain_seconds": args.drain_seconds,
         "objects_sent": sent, "objects_received": received,

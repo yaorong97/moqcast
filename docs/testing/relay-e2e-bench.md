@@ -1,8 +1,10 @@
 # Relay QUIC 压测
 
 此工具直接连接已经启动的 Relay，不依赖 Signaling、摄像头或 GStreamer。
-使用合成视频对象、真实 WebTransport/MOQT 握手、长期可靠视频 stream。
+使用合成视频对象、真实 WebTransport/MOQT 握手，每个可靠视频对象独占一个 uni stream，写完后发送 FIN。
+接收端验证完整对象及正常 FIN 后才计入接收量，不接受在一条 live stream 上串联完整 subgroup header。
 复用 transport 编解码与增量解析器，独立生成固定负载，不启用客户端自适应降码率。
+旧版长期 stream 的报告与当前逐对象 stream 的开流、发送耗时及资源指标不能直接作为同口径基线比较。
 
 启动开发 Relay（另一个终端）：
 
@@ -54,7 +56,7 @@ JSON 报告包括每个订阅者的接收量、首次收到帧的时间、延迟
 延迟包含发布端对象构造、编码、网络、Relay 和接收解析，不包含真实视频编解码。
 分位数是 1ms 桶的下界，60000ms 桶含所有更大的延迟；没有样本时为 null。
 
-objects_sent 表示发布端 write_all 成功，不代表 Relay 已确认接收。
+objects_sent 表示发布端对象 stream 的 write_all 和 finish 成功，不代表 Relay 已确认接收。
 missing_at_deadline 包含 Relay 淘汰、网络故障和截止时仍在途的数据，
 不能直接解释为 UDP 丢包率。接收速率包含 drain 窗口，不能直接除以发布时长
 当作稳态出口带宽。payload 是共享的合成内容，不模拟真实关键帧大小分布。
@@ -107,7 +109,7 @@ done
 
 报告新增：
 - target_fps / target_objects / target_fps_achievement_percent：目标速率与完成比例。
-- publisher_write_latency：每次 write_all 的耗时，包含背压等待及调度；
+- publisher_write_latency：每个对象从开流、write_all 到 finish 的完整发送耗时，包含开流等待、背压及调度；
   包括失败或超时的尝试，不等于对端 ACK 或独立的 Relay 耗时。
 - publisher_encode_latency：MOQT 编码耗时，不含构造原始 payload。
 - publisher_schedule_lateness：相对目标发送时间的落后量，持续过载时可能累积。
