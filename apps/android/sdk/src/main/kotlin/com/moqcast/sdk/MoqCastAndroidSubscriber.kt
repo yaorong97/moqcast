@@ -1,7 +1,9 @@
 package com.moqcast.sdk
 
 /** Blocking subscriber facade; call [next] from a dedicated worker thread. */
-class MoqCastAndroidSubscriber private constructor(private var handle: Long) : AutoCloseable {
+class MoqCastAndroidSubscriber private constructor(handle: Long) : AutoCloseable {
+    private val lifetime = SubscriberLifetime(handle, ::nativeCancel, ::nativeFinish)
+
     companion object {
         init { System.loadLibrary("moqcast_android_jni") }
         @JvmStatic
@@ -17,11 +19,10 @@ class MoqCastAndroidSubscriber private constructor(private var handle: Long) : A
     }
 
     @Throws(MoqCastException::class)
-    fun next(): MediaObject? {
-        check(handle != 0L) { "subscriber is closed" }
+    fun next(): MediaObject? = lifetime.call { handle ->
         val output = MediaObject()
         val error = NativeError()
-        return when (nativeNext(handle, output, error)) {
+        when (nativeNext(handle, output, error)) {
             1 -> output
             0 -> null
             else -> throw MoqCastException(error.message ?: "failed to receive media")
@@ -29,21 +30,23 @@ class MoqCastAndroidSubscriber private constructor(private var handle: Long) : A
     }
 
     @Throws(MoqCastException::class)
-    fun requestKeyframe(track: String = "camera/main/video", reason: String = "android_viewer_start") {
-        check(handle != 0L) { "subscriber is closed" }
+    fun requestKeyframe(track: String = "camera/main/video", reason: String = "android_viewer_start") = lifetime.call { handle ->
         val error = NativeError()
         if (!nativeRequestKeyframe(handle, track, reason, error)) {
             throw MoqCastException(error.message ?: "failed to request keyframe")
         }
     }
 
-    override fun close() {
-        if (handle != 0L) {
-            nativeFinish(handle)
-            handle = 0L
-        }
-    }
+    /** Nonblocking signal; can safely overlap a reader call. */
+    fun cancel() = lifetime.cancel()
 
+    /** Rejects new calls, cancels active calls and schedules unique background finish. */
+    override fun close() = lifetime.close()
+
+    /** Wait for native reclamation on a worker, never the UI thread. */
+    fun awaitClosed() = lifetime.awaitClosed()
+
+    private external fun nativeCancel(handle: Long)
     private external fun nativeNext(handle: Long, output: MediaObject, error: NativeError): Int
     private external fun nativeRequestKeyframe(handle: Long, track: String, reason: String, error: NativeError): Boolean
     private external fun nativeFinish(handle: Long)

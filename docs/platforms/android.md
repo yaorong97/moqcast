@@ -53,6 +53,18 @@ gradle :app:assembleDebug
 3. 权限拒绝、前后台切换、熄屏和网络切换；
 4. 首帧、长稳播放、音画同步和断线恢复；
 5. 关键帧请求、拥塞降级和 QoE 上报。
+6. 连接中取消、无媒体时停止、连续启停、Activity 销毁和初始化失败时的资源释放。
+
+Subscriber 关闭采用取消与释放分离：UI 发起 cancel/close，工作线程退出 native 调用后，
+最后一个调用租约安排后台唯一 finish。App 的 decoder/audio renderer 由观看 worker
+统一释放。host Rust 取消测试和 Kotlin fake-native 生命周期测试分别覆盖取消与句柄
+门控；它们不替代 JNI 构建、设备上的无 ANR 和平台资源回收验收。
+
+Kotlin 生命周期单测可在完整工具链环境运行：
+
+```bash
+gradle -p apps/android :sdk:testDebugUnitTest
+```
 
 Kotlin API 说明见 [`apps/android/sdk/README.md`](../../apps/android/sdk/README.md)，示例
 应用和 Intent 参数见 [`apps/android/README.md`](../../apps/android/README.md)。

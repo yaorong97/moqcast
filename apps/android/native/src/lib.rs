@@ -14,8 +14,11 @@ use moqcast_core::{ObjectPriority, PayloadKind};
 use reqwest::Url;
 use serde::Deserialize;
 use std::ffi::{c_char, CStr, CString};
+use std::future::Future;
 use std::ptr;
+use std::time::Duration;
 use tokio::runtime::Runtime;
+use tokio::sync::{watch, Mutex};
 
 #[derive(Debug, Deserialize)]
 struct PublisherConfig {
@@ -68,7 +71,24 @@ pub struct AndroidPublisher {
 
 pub struct AndroidSubscriber {
     runtime: Runtime,
-    session: Option<NativeSubscriberSession>,
+    session: Mutex<Option<NativeSubscriberSession>>,
+    cancelled: watch::Sender<bool>,
+}
+
+// The watch value never returns to false. A fresh receiver sees cancellation
+// even when cancel happened before a call started, unlike a notification permit.
+async fn until_cancelled<T>(
+    mut cancelled: watch::Receiver<bool>,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    if *cancelled.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|value| *value) => None,
+        result = operation => Some(result),
+    }
 }
 
 #[repr(C)]
@@ -476,7 +496,8 @@ pub unsafe extern "C" fn moqcast_android_subscriber_create(
         ))?;
         Ok(AndroidSubscriber {
             runtime,
-            session: Some(session),
+            session: Mutex::new(Some(session)),
+            cancelled: watch::channel(false).0,
         })
     })();
     match result {
@@ -492,8 +513,9 @@ pub unsafe extern "C" fn moqcast_android_subscriber_create(
 
 ///
 /// # Safety
-/// Non-null `subscriber` must be a live handle from this crate, exclusively
-/// accessible for this call. Non-null `output` and `error_out` must be aligned,
+/// Non-null `subscriber` must be a live, aligned handle from this crate; shared
+/// next/keyframe/cancel calls may overlap, but finish must not run until ALL
+/// calls return. Non-null `output` and `error_out` must be aligned,
 /// writable, and exclusively accessible. Release any previous output payload
 /// before reuse, and free returned errors with `moqcast_android_free_string`.
 #[no_mangle]
@@ -508,14 +530,18 @@ pub unsafe extern "C" fn moqcast_android_subscriber_next(
         }
         return 0;
     }
-    let subscriber = &mut *subscriber;
-    let Some(session) = subscriber.session.as_mut() else {
-        if !error_out.is_null() {
-            *error_out = error_ptr("subscriber is closed");
-        }
-        return 0;
-    };
-    let result = subscriber.runtime.block_on(session.next());
+    let subscriber = &*subscriber;
+    let result =
+        subscriber
+            .runtime
+            .block_on(until_cancelled(subscriber.cancelled.subscribe(), async {
+                let mut guard = subscriber.session.lock().await;
+                match guard.as_mut() {
+                    Some(session) => session.next().await,
+                    None => Ok(None),
+                }
+            }));
+    let Some(result) = result else { return 0 };
     match result {
         Ok(Some(media)) => {
             let (kind, object) = match media {
@@ -525,10 +551,9 @@ pub unsafe extern "C" fn moqcast_android_subscriber_next(
             let timestamp_us = object.header.timing.capture_timestamp_us;
             let duration_us = object.header.duration_us.unwrap_or(0);
             let keyframe = object.header.priority == ObjectPriority::VideoKeyframe;
-            let mut payload = object.payload;
-            let ptr = payload.as_mut_ptr();
+            let payload = object.payload.into_boxed_slice();
             let len = payload.len();
-            std::mem::forget(payload);
+            let ptr = Box::into_raw(payload).cast::<u8>();
             *output = AndroidMediaObject {
                 kind,
                 payload: ptr,
@@ -552,8 +577,9 @@ pub unsafe extern "C" fn moqcast_android_subscriber_next(
 /// Ask the publisher for a fresh keyframe so a newly joined decoder can start promptly.
 ///
 /// # Safety
-/// Non-null `subscriber` must be a live handle from this crate, exclusively
-/// accessible for this call. Non-null `track` and `reason` must point to readable
+/// Non-null `subscriber` must be a live, aligned handle from this crate; shared
+/// next/keyframe/cancel calls may overlap, but finish must not run until ALL
+/// calls return. Non-null `track` and `reason` must point to readable
 /// NUL-terminated strings for the call. Non-null `error_out` must be aligned,
 /// writable, and exclusively accessible; free errors with `moqcast_android_free_string`.
 #[no_mangle]
@@ -569,13 +595,7 @@ pub unsafe extern "C" fn moqcast_android_subscriber_request_keyframe(
         }
         return 0;
     }
-    let subscriber = &mut *subscriber;
-    let Some(session) = subscriber.session.as_mut() else {
-        if !error_out.is_null() {
-            *error_out = error_ptr("subscriber is closed");
-        }
-        return 0;
-    };
+    let subscriber = &*subscriber;
     let track = match CStr::from_ptr(track).to_str() {
         Ok(value) => value.to_owned(),
         Err(error) => {
@@ -594,17 +614,25 @@ pub unsafe extern "C" fn moqcast_android_subscriber_request_keyframe(
             return 0;
         }
     };
-    match subscriber
-        .runtime
-        .block_on(session.request_keyframe(&track, &reason))
-    {
-        Ok(()) => 1,
-        Err(error) => {
+    let result =
+        subscriber
+            .runtime
+            .block_on(until_cancelled(subscriber.cancelled.subscribe(), async {
+                let mut guard = subscriber.session.lock().await;
+                match guard.as_mut() {
+                    Some(session) => session.request_keyframe(&track, &reason).await,
+                    None => anyhow::bail!("subscriber is closed"),
+                }
+            }));
+    match result {
+        Some(Ok(())) => 1,
+        Some(Err(error)) => {
             if !error_out.is_null() {
                 *error_out = error_ptr(error);
             }
             0
         }
+        None => 0,
     }
 }
 
@@ -620,27 +648,148 @@ pub unsafe extern "C" fn moqcast_android_media_object_free(object: *mut AndroidM
     }
     let object = &mut *object;
     if !object.payload.is_null() {
-        drop(Vec::from_raw_parts(
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
             object.payload,
             object.payload_len,
-            object.payload_len,
-        ));
+        )));
     }
     object.payload = ptr::null_mut();
     object.payload_len = 0;
 }
 
+/// Signals cancellation without waiting for the session lock or entering Tokio.
+/// Idempotent; all current and future next/keyframe calls will stop.
 ///
 /// # Safety
-/// Non-null `subscriber` must be a live handle returned by this crate with
-/// exclusive ownership. This call consumes it; it must never be used again.
+/// A non-null handle must be live and aligned. May overlap next, keyframe and
+/// cancel calls, but must not overlap finish or any handle deallocation.
+#[no_mangle]
+pub unsafe extern "C" fn moqcast_android_subscriber_cancel(subscriber: *const AndroidSubscriber) {
+    if let Some(subscriber) = subscriber.as_ref() {
+        subscriber.cancelled.send_replace(true);
+    }
+}
+
+/// Consumes the handle once; graceful session shutdown is bounded to two seconds
+/// and runtime shutdown to one second. Call on a background thread.
+///
+/// # Safety
+/// Non-null `subscriber` must be a live, aligned handle with exclusive ownership.
+/// ALL next/keyframe/cancel calls must have returned and no new calls may start.
+/// This call consumes it exactly once; it must never be used again.
 #[no_mangle]
 pub unsafe extern "C" fn moqcast_android_subscriber_finish(subscriber: *mut AndroidSubscriber) {
     if subscriber.is_null() {
         return;
     }
-    let mut subscriber = Box::from_raw(subscriber);
-    if let Some(session) = subscriber.session.take() {
-        let _ = subscriber.runtime.block_on(session.finish());
+    let AndroidSubscriber {
+        runtime,
+        session,
+        cancelled,
+    } = *Box::from_raw(subscriber);
+    cancelled.send_replace(true);
+    if let Some(session) = session.into_inner() {
+        let _ = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), session.finish()).await
+        });
+    }
+    runtime.shutdown_timeout(Duration::from_secs(1));
+}
+
+#[cfg(test)]
+mod subscriber_cancel_tests {
+    use super::*;
+
+    #[test]
+    fn ffi_cancel_can_overlap_next_and_keyframe_without_session_lock() {
+        let subscriber = AndroidSubscriber {
+            runtime: Runtime::new().unwrap(),
+            session: Mutex::new(None),
+            cancelled: watch::channel(false).0,
+        };
+        // Hold the lock: neither call can complete until cancellation wins.
+        let held = subscriber.session.blocking_lock();
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                let mut output = AndroidMediaObject {
+                    kind: 0,
+                    payload: ptr::null_mut(),
+                    payload_len: 0,
+                    timestamp_us: 0,
+                    duration_us: 0,
+                    keyframe: false,
+                };
+                unsafe {
+                    moqcast_android_subscriber_next(
+                        (&subscriber as *const AndroidSubscriber).cast_mut(),
+                        &mut output,
+                        ptr::null_mut(),
+                    )
+                }
+            });
+            let keyframe = scope.spawn(|| {
+                let track = CString::new("camera/main/video").unwrap();
+                let reason = CString::new("test").unwrap();
+                unsafe {
+                    moqcast_android_subscriber_request_keyframe(
+                        (&subscriber as *const AndroidSubscriber).cast_mut(),
+                        track.as_ptr(),
+                        reason.as_ptr(),
+                        ptr::null_mut(),
+                    )
+                }
+            });
+            unsafe { moqcast_android_subscriber_cancel(&subscriber) };
+            assert_eq!(next.join().unwrap(), 0);
+            assert_eq!(keyframe.join().unwrap(), 0);
+        });
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_next_is_sticky() {
+        let (cancel, _) = watch::channel(false);
+        cancel.send_replace(true);
+        for _ in 0..2 {
+            assert_eq!(
+                until_cancelled(cancel.subscribe(), async { 42 }).await,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_receive_and_keyframe_waits() {
+        for _ in 0..2 {
+            let (cancel, _) = watch::channel(false);
+            let wait = until_cancelled(cancel.subscribe(), std::future::pending::<()>());
+            let signal = async {
+                tokio::task::yield_now().await;
+                cancel.send_replace(true);
+            };
+            let (result, _) =
+                tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(wait, signal) })
+                    .await
+                    .unwrap();
+            assert!(result.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_session_lock_acquisition() {
+        let session = Mutex::new(());
+        let held = session.lock().await;
+        let (cancel, _) = watch::channel(false);
+        let wait = until_cancelled(cancel.subscribe(), session.lock());
+        let signal = async {
+            tokio::task::yield_now().await;
+            cancel.send_replace(true);
+        };
+        let (result, _) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(wait, signal) })
+                .await
+                .unwrap();
+        assert!(result.is_none());
+        drop(held);
     }
 }

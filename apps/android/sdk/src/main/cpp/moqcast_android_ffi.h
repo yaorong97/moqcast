@@ -12,3 +12,5 @@ JNIEXPORT jlong JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeCrea
 JNIEXPORT jint JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeNext(JNIEnv*, jobject, jlong, jobject, jobject);
 JNIEXPORT jboolean JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeRequestKeyframe(JNIEnv*, jobject, jlong, jstring, jstring, jobject);
 JNIEXPORT void JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeFinish(JNIEnv*, jobject, jlong);
+
+JNIEXPORT void JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeCancel(JNIEnv*, jobject, jlong);

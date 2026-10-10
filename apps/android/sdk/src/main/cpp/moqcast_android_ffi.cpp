@@ -29,6 +29,8 @@ int32_t moqcast_android_subscriber_next(
 void moqcast_android_media_object_free(AndroidMediaObject* object);
 int32_t moqcast_android_subscriber_request_keyframe(
     void* subscriber, const char* track, const char* reason, char** error_out);
+// Shared next/keyframe/cancel may overlap. Finish requires all calls returned.
+void moqcast_android_subscriber_cancel(const void* subscriber);
 void moqcast_android_subscriber_finish(void* subscriber);
 void moqcast_android_free_string(char* value);
 }
@@ -168,4 +170,9 @@ JNIEXPORT jboolean JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeR
 JNIEXPORT void JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeFinish(
     JNIEnv*, jobject, jlong handle) {
     if (handle) moqcast_android_subscriber_finish(reinterpret_cast<void*>(handle));
+}
+
+JNIEXPORT void JNICALL Java_com_moqcast_sdk_MoqCastAndroidSubscriber_nativeCancel(
+    JNIEnv*, jobject, jlong handle) {
+    if (handle) moqcast_android_subscriber_cancel(reinterpret_cast<const void*>(handle));
 }

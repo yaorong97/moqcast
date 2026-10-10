@@ -16,23 +16,28 @@ class OpusAudioRenderer(sampleRate: Int = 48_000, channels: Int = 2) : AutoClose
     private var released = false
 
     init {
-        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, channels)
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
-        codec.configure(format, null, null, 0)
-        val min = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        track = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-            .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(channelMask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(min.coerceAtLeast(sampleRate * channels / 5 * 2))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        try {
+            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, channels)
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
+            codec.configure(format, null, null, 0)
+            val min = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+            track = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(channelMask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(min.coerceAtLeast(sampleRate * channels / 5 * 2))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        } catch (error: Throwable) {
+            runCatching { codec.release() }
+            throw error
+        }
     }
 
     fun start() {
         check(!released) { "audio renderer is released" }
         codec.start()
-        track.play()
         started = true
+        track.play()
     }
 
     @Synchronized
@@ -66,7 +71,7 @@ class OpusAudioRenderer(sampleRate: Int = 48_000, channels: Int = 2) : AutoClose
             runCatching { track.pause() }
             runCatching { track.flush() }
         }
-        track.release()
+        runCatching { track.release() }
         if (started) runCatching { codec.stop() }
         codec.release()
         started = false

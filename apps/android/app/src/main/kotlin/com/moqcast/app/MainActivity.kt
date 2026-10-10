@@ -30,10 +30,32 @@ class MainActivity : ComponentActivity() {
     private var encoder: H264Encoder? = null
     private var audio: OpusAudioCapture? = null
     @Volatile private var running = false
-    private var subscriber: MoqCastAndroidSubscriber? = null
-    private var decoder: H264Decoder? = null
-    private var audioRenderer: OpusAudioRenderer? = null
-    @Volatile private var viewing = false
+    private val viewingExecutor = Executors.newSingleThreadExecutor()
+    private var viewingContext: ViewingContext? = null // UI-thread owned, including STARTING
+    private var viewingGeneration = 0L
+    private var destroyed = false
+
+    private class ViewingContext(val generation: Long) {
+        private val lock = Any()
+        @Volatile var cancelled = false
+            private set
+        private var session: MoqCastAndroidSubscriber? = null
+
+        fun attach(value: MoqCastAndroidSubscriber): Boolean {
+            val accepted = synchronized(lock) {
+                if (cancelled) false else { session = value; true }
+            }
+            if (!accepted) value.cancel()
+            return accepted
+        }
+
+        fun cancel() {
+            val current = synchronized(lock) { cancelled = true; session }
+            current?.cancel()
+        }
+
+        fun detach() { synchronized(lock) { session = null } }
+    }
     private lateinit var videoSurface: SurfaceView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,7 +77,7 @@ class MainActivity : ComponentActivity() {
         }
         val watch = Button(this).apply {
             text = "观看发布者"
-            setOnClickListener { if (viewing) stopViewing() else startViewing() }
+            setOnClickListener { if (viewingContext != null) stopViewing() else startViewing() }
         }
 
         setContentView(LinearLayout(this).apply {
@@ -69,6 +91,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startPublishing() {
+        if (viewingContext != null) { status.text = "状态：请等待观看任务停止"; return }
         if (!hasPermissions()) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), permissionRequest)
             return
@@ -144,41 +167,81 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startViewing() {
+        if (destroyed || viewingContext != null) return
         if (running) { status.text = "状态：请先停止发布"; return }
+        // Install STARTING before connect is submitted. Stop can cancel a late connection.
+        val context = ViewingContext(++viewingGeneration)
+        viewingContext = context
         status.text = "状态：观看连接中"
         videoSurface.visibility = View.VISIBLE
-        cameraExecutor.execute {
+        val surface = videoSurface.holder.surface
+        viewingExecutor.execute {
+            var session: MoqCastAndroidSubscriber? = null
+            var h264: H264Decoder? = null
+            var opus: OpusAudioRenderer? = null
+            var failure: Throwable? = null
             try {
-                val config = subscriberConfig()
-                val session = MoqCastAndroidSubscriber.connect(config)
-                runCatching { session.requestKeyframe(config.videoTrack, "android_viewer_start") }
-                if (!videoSurface.holder.surface.isValid) error("视频渲染 Surface 尚未就绪，请重试")
-                val h264 = H264Decoder(videoSurface.holder.surface, config.videoWidth, config.videoHeight)
-                h264.start()
-                val opus = if (config.audioTrack != null) OpusAudioRenderer(config.audioSampleRate, config.audioChannels).also { it.start() } else null
-                subscriber = session; decoder = h264; audioRenderer = opus; viewing = true
-                runOnUiThread { status.text = "状态：观看中（${config.videoWidth}x${config.videoHeight}）" }
-                while (viewing) {
-                    val media = session.next() ?: break
-                    if (media.kind == 1) h264.decode(media.payload, media.timestampUs, media.keyframe)
-                    else if (media.kind == 2) opus?.decode(media.payload, media.timestampUs)
+                if (!context.cancelled) {
+                    val config = subscriberConfig()
+                    val connected = MoqCastAndroidSubscriber.connect(config)
+                    session = connected
+                    if (context.attach(connected)) {
+                        runCatching { connected.requestKeyframe(config.videoTrack, "android_viewer_start") }
+                        if (!context.cancelled) {
+                            if (!surface.isValid) error("视频渲染 Surface 尚未就绪，请重试")
+                            val video = H264Decoder(surface, config.videoWidth, config.videoHeight)
+                            h264 = video // Record ownership before start can throw.
+                            video.start()
+                            if (!context.cancelled && config.audioTrack != null) {
+                                val renderer = OpusAudioRenderer(config.audioSampleRate, config.audioChannels)
+                                opus = renderer
+                                renderer.start()
+                            }
+                            runOnUiThread {
+                                if (!destroyed && viewingContext === context && !context.cancelled) {
+                                    status.text = "状态：观看中（${config.videoWidth}x${config.videoHeight}）"
+                                }
+                            }
+                            while (!context.cancelled) {
+                                val media = connected.next() ?: break
+                                if (context.cancelled) break
+                                if (media.kind == 1) video.decode(media.payload, media.timestampUs, media.keyframe)
+                                else if (media.kind == 2) opus?.decode(media.payload, media.timestampUs)
+                            }
+                        }
+                    }
                 }
             } catch (error: Throwable) {
-                if (viewing) runOnUiThread { status.text = "状态：观看错误：${error.message ?: error.javaClass.simpleName}" }
+                failure = error
             } finally {
-                viewing = false
-                audioRenderer?.close(); audioRenderer = null
-                decoder?.close(); decoder = null
-                subscriber?.close(); subscriber = null
-                runOnUiThread { videoSurface.visibility = View.GONE }
+                // Only this worker owns resource closure, including partially started resources.
+                runCatching { opus?.close() }
+                runCatching { h264?.close() }
+                session?.let {
+                    runCatching { it.close() }
+                    // Prevent restart until background native finish actually completes.
+                    it.awaitClosed()
+                }
+                context.detach()
+                val error = failure
+                runOnUiThread {
+                    if (viewingContext === context) {
+                        viewingContext = null
+                        if (!destroyed) {
+                            videoSurface.visibility = View.GONE
+                            status.text = if (!context.cancelled && error != null) {
+                                "状态：观看错误：${error.message ?: error.javaClass.simpleName}"
+                            } else "状态：已停止观看"
+                        }
+                    }
+                }
             }
         }
     }
 
     private fun stopViewing() {
-        viewing = false
-        subscriber?.close()
-        status.text = "状态：已停止观看"
+        viewingContext?.cancel()
+        status.text = "状态：正在停止观看"
     }
 
     private fun publisherConfig() = PublisherConfig(
@@ -214,6 +277,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        viewingContext?.cancel()
         running = false
         publisher?.close()
         publisher = null
@@ -221,10 +286,8 @@ class MainActivity : ComponentActivity() {
         audio = null
         encoder?.close()
         encoder = null
-        viewing = false
-        subscriber?.close(); subscriber = null
-        audioRenderer?.close(); audioRenderer = null
-        decoder?.close(); decoder = null
+        // Do not queue cancellation behind next, interrupt readers, or close their resources here.
+        viewingExecutor.shutdown()
         cameraExecutor.shutdownNow()
         super.onDestroy()
     }

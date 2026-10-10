@@ -13,8 +13,13 @@ class H264Decoder(surface: Surface, width: Int, height: Int) : AutoCloseable {
     private var waitingForKeyframe = true
 
     init {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-        codec.configure(format, surface, null, 0)
+        try {
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            codec.configure(format, surface, null, 0)
+        } catch (error: Throwable) {
+            runCatching { codec.release() }
+            throw error
+        }
     }
 
     fun start() {

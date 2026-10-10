@@ -34,3 +34,7 @@ android {
 tasks.named("preBuild") {
     dependsOn(rootProject.tasks.named("buildAndroidNative"))
 }
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}
