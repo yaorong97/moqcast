@@ -93,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
                     ) {
                         Ok(session) => session,
                         Err(error) => {
-                            warn!(%error, path = request.path(), "rejecting WebTransport session");
+                            log_rejected_session(request.path(), &error);
                             return;
                         }
                     };
@@ -114,6 +114,14 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+fn diagnostic_path(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or("")
+}
+
+fn log_rejected_session(path: &str, error: &anyhow::Error) {
+    warn!(%error, path = diagnostic_path(path), "rejecting WebTransport session");
+}
+
 async fn handle_connection(
     connection: wtransport::Connection,
     state: Arc<RelayState>,
@@ -130,4 +138,69 @@ async fn handle_connection(
     }
 
     handle_publisher(connection, state, session.token.namespace, control_streams).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+
+    #[test]
+    fn diagnostic_paths_exclude_all_query_and_fragment_data() {
+        for input in [
+            "/moq",
+            "/moq?token=secret",
+            "/moq?role=subscriber&token=secret",
+            "/moq?token=first&token=second",
+            "/moq?%74oken=encoded%2Dsecret",
+            "/moq?token=&broken=%ZZ",
+            "/moq#token=secret",
+            "/moq#fragment?token=secret",
+        ] {
+            assert_eq!(diagnostic_path(input), "/moq");
+        }
+    }
+
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rejected_session_log_does_not_contain_media_credentials() {
+        let namespace = moqcast_core::Namespace {
+            tenant_id: "tenant".into(),
+            room_id: moqcast_core::RoomId("room".into()),
+            publisher_id: moqcast_core::UserId("publisher".into()),
+        };
+        let token =
+            moqcast_core::dev_media_token(uuid::Uuid::new_v4(), SessionRole::Publisher, &namespace);
+        let encoded_token = token.replace(':', "%3A");
+        let path = format!("/moq?role=subscriber&token={encoded_token}#private-fragment");
+        let error = AuthenticatedSession::parse(&path, None).unwrap_err();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer_output = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || LogWriter(Arc::clone(&writer_output)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_rejected_session(&path, &error));
+        let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("rejecting WebTransport session"));
+        assert!(log.contains("/moq"));
+        assert!(!log.contains(&token));
+        assert!(!log.contains(&encoded_token));
+        assert!(!log.contains("token="));
+        assert!(!log.contains("private-fragment"));
+    }
 }
