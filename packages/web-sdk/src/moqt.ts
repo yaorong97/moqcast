@@ -362,12 +362,20 @@ export function decodeFetchOk(bytes: Uint8Array) {
   if (cursor.value !== 0n || cursor.offset !== end) throw new Error("不支持带参数的 MOQT FETCH_OK");
 }
 
-export async function requestJoiningFetch(transport: WebTransport, requestId: number, joiningRequestId: number) {
+export async function requestJoiningFetch(
+  transport: WebTransport,
+  requestId: number,
+  joiningRequestId: number,
+) {
   const request = await transport.createBidirectionalStream();
   const writer = request.writable.getWriter();
-  await writer.write(encodeJoiningFetch(requestId, joiningRequestId));
-  await writer.close();
-  decodeFetchOk(await readCompleteStream(request.readable));
+  try {
+    await writer.write(encodeJoiningFetch(requestId, joiningRequestId));
+    await writer.close();
+    decodeFetchOk(await readCompleteStream(request.readable));
+  } finally {
+    writer.releaseLock();
+  }
 }
 
 export async function readSubscribeOk(stream: ReadableStream<Uint8Array>) {
@@ -447,13 +455,20 @@ async function drainSubscriptionResponse(
 export async function readCompleteStream(stream: ReadableStream<Uint8Array>) {
   const reader = stream.getReader();
   let bytes: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytes = appendBytes(bytes, new Uint8Array(value));
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return bytes;
+      if (bytes.byteLength + value.byteLength > 16 * 1024 * 1024)
+        throw new Error("MOQT stream exceeds 16 MiB limit");
+      bytes = appendBytes(bytes, new Uint8Array(value));
+    }
+  } catch (error) {
+    void reader.cancel(error).catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
-  reader.releaseLock();
-  return bytes;
 }
 
 export function decodeRequestError(bytes: Uint8Array) {

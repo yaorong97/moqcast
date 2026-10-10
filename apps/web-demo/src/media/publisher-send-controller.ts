@@ -159,9 +159,8 @@ export class PublisherSendController {
       this.removeQueuedMediaAt(index, "pending_limit");
     }
     if (priority === "video_keyframe") {
-      // Give every GOP its own reliable stream so a new keyframe is not ordered
-      // behind the previous GOP. Under congestion/recovery, reset that preceding
-      // stream as well so its unacknowledged bytes become obsolete.
+      // Each reliable object owns its stream. Recovery can still cancel
+      // obsolete in-flight objects before sending a fresh keyframe.
       const discardPreviousStream =
         state.adaptation.video.dropDeltasUntilKeyframe ||
         congestionRank(state.adaptation.congestion.current) >= 2 ||
@@ -170,8 +169,6 @@ export class PublisherSendController {
       if (discardPreviousStream) {
         this.resetReliableTrackWriter(header.track, "superseded by a recovery keyframe");
         this.resetRetiringReliableTrackWriters("superseded by a recovery keyframe");
-      } else {
-        this.finishReliableTrackWriter(header.track);
       }
       this.discardQueuedVideoDeltas("dependency", false);
       this.makeRoomForProtectedMedia();
@@ -245,10 +242,6 @@ export class PublisherSendController {
 
   private resetRetiringReliableTrackWriters(reason: string) {
     this.options.resetRetiringReliableTrackWriters(reason);
-  }
-
-  private finishReliableTrackWriter(track: string) {
-    this.options.finishReliableTrackWriter(track);
   }
 
   private removeQueuedMediaAt(index: number, reason: DropReason, requireKeyframe = true) {

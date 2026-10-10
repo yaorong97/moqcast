@@ -76,3 +76,293 @@ test("retiring a subscription releases its background reader without an unhandle
   await delay(10);
   assert.equal(stream.locked, false);
 });
+
+for (const kind of [
+  "second-header",
+  "tail",
+  "truncated",
+  "empty",
+  "reset-after-object",
+]) {
+  test(`live ${kind} produces zero callbacks and releases reader`, async () => {
+    const frame = wireFrame();
+    const output = [];
+    const stream = new ReadableStream({
+      start(c) {
+        if (kind === "second-header")
+          c.enqueue(new Uint8Array([...frame, ...wireFrame(1)]));
+        if (kind === "tail") {
+          c.enqueue(frame);
+          c.enqueue(new Uint8Array([0]));
+        }
+        if (kind === "truncated") c.enqueue(frame.slice(0, -1));
+        if (kind === "reset-after-object") {
+          c.enqueue(frame);
+          return;
+        }
+        c.close();
+      },
+    });
+    const subscriber = new BrowserSubscriber(
+      {},
+      { onObject: (value) => output.push(value) },
+    );
+    subscriber.alias = 0;
+    if (kind === "reset-after-object") {
+      let controller;
+      const reset = new ReadableStream({
+        start(c) {
+          controller = c;
+          c.enqueue(frame);
+        },
+      });
+      const pending = subscriber.readStream(reset);
+      await delay(1);
+      assert.deepEqual(output, []);
+      controller.error(new Error("reset"));
+      await assert.rejects(pending);
+      assert.equal(reset.locked, false);
+    } else await assert.rejects(subscriber.readStream(stream));
+    assert.deepEqual(output, []);
+    assert.equal(stream.locked, false);
+  });
+}
+
+test("live waits for FIN before committing one object", async () => {
+  let controller;
+  const output = [];
+  const stream = new ReadableStream({
+    start(c) {
+      controller = c;
+      c.enqueue(wireFrame());
+    },
+  });
+  const subscriber = new BrowserSubscriber(
+    {},
+    { onObject: (value) => output.push(value) },
+  );
+  subscriber.alias = 0;
+  const pending = subscriber.readStream(stream);
+  await delay(1);
+  assert.equal(output.length, 0);
+  controller.close();
+  await pending;
+  assert.equal(output.length, 1);
+  assert.equal(stream.locked, false);
+});
+
+test("parallel reader cap pauses accept and close cancels all tracked readers", async () => {
+  let cancelled = 0;
+  const streams = Array.from(
+    { length: 40 },
+    () =>
+      new ReadableStream({
+        cancel() {
+          cancelled++;
+        },
+      }),
+  );
+  let inputCancelled = 0,
+    datagramCancelled = 0;
+  const incoming = new ReadableStream({
+    start(c) {
+      streams.forEach((stream) => c.enqueue(stream));
+    },
+    cancel() {
+      inputCancelled++;
+    },
+  });
+  const datagrams = new ReadableStream({
+    cancel() {
+      datagramCancelled++;
+    },
+  });
+  const subscriber = new BrowserSubscriber({
+    transport: {
+      datagrams: { readable: datagrams },
+      incomingUnidirectionalStreams: incoming,
+    },
+    close() {},
+  });
+  subscriber.startReaders();
+  await delay(10);
+  assert.equal(streams.filter((stream) => stream.locked).length, 32);
+  subscriber.close();
+  await delay(10);
+  assert.equal(cancelled, 32);
+  assert.equal(inputCancelled, 1);
+  assert.equal(datagramCancelled, 1);
+  assert.equal(
+    streams.some((stream) => stream.locked),
+    false,
+  );
+  assert.equal(incoming.locked, false);
+  assert.equal(datagrams.locked, false);
+  assert.equal(subscriber.streamTasks.size, 0);
+});
+
+test("FETCH multiple objects survive arbitrary chunks without live single-object restriction", async () => {
+  // FETCH_HEADER/request id; each object is flags/group/subgroup/object/priority/length/app.
+  const { readVarint, writeVarint } = await import("@moqcast/web-sdk");
+  const bytes = [0x05, 2];
+  for (let sequence = 0; sequence < 2; sequence++) {
+    const frame = wireFrame(sequence);
+    let cursor = readVarint(frame, 0);
+    cursor = readVarint(frame, cursor.offset);
+    cursor = readVarint(frame, cursor.offset);
+    const priority = frame[cursor.offset++];
+    const id = readVarint(frame, cursor.offset);
+    const length = readVarint(frame, id.offset);
+    bytes.push(0x1f, 1, 0, sequence, priority);
+    writeVarint(length.value, bytes);
+    bytes.push(...frame.slice(length.offset));
+  }
+  const output = [];
+  const subscriber = new BrowserSubscriber(
+    {},
+    { onObject: (value) => output.push(value.sequence) },
+  );
+  const stream = new ReadableStream({
+    start(c) {
+      for (const byte of bytes) c.enqueue(new Uint8Array([byte]));
+      c.close();
+    },
+  });
+  await subscriber.readStream(stream);
+  assert.deepEqual(output, [0, 1]);
+  assert.equal(stream.locked, false);
+});
+
+test("oversize stream is cancelled without callbacks", async () => {
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(new Uint8Array(16 * 1024 * 1024 + 1));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const output = [];
+  const subscriber = new BrowserSubscriber(
+    {},
+    { onObject: (value) => output.push(value) },
+  );
+  await assert.rejects(subscriber.readStream(stream), /16 MiB/);
+  assert.equal(cancelled, true);
+  assert.equal(stream.locked, false);
+  assert.deepEqual(output, []);
+});
+
+test("concurrent and repeated FETCH reserve unique ids before opening and preserve subscription id", async () => {
+  const { readVarint } = await import("@moqcast/web-sdk");
+  const opens = [],
+    requests = [];
+  const subscriber = new BrowserSubscriber({
+    transport: {
+      createBidirectionalStream() {
+        return new Promise((resolve) => opens.push(resolve));
+      },
+    },
+  });
+  subscriber.subscriptionId = 8;
+  subscriber.requestId = 10;
+  const first = subscriber.fetchJoining(),
+    second = subscriber.fetchJoining();
+  const request = () => ({
+    writable: new WritableStream({
+      write(bytes) {
+        let id = readVarint(bytes, 0);
+        id = readVarint(bytes, id.offset + 2);
+        const type = readVarint(bytes, id.offset);
+        const joining = readVarint(bytes, type.offset);
+        requests.push([Number(id.value), Number(joining.value)]);
+      },
+    }),
+    readable: new ReadableStream({
+      start(c) {
+        c.enqueue(new Uint8Array([0x18, 0, 4, 0, 0, 0, 0]));
+        c.close();
+      },
+    }),
+  });
+  opens[1](request());
+  opens[0](request());
+  await Promise.all([first, second]);
+  const third = subscriber.fetchJoining();
+  opens[2](request());
+  await third;
+  assert.deepEqual(requests, [
+    [12, 8],
+    [10, 8],
+    [14, 8],
+  ]);
+  assert.equal(subscriber.subscribeRequestId, 8);
+});
+
+test("readCompleteStream accumulates chunks, releases on reset and rejects oversize", async () => {
+  const { readCompleteStream } = await import("../src/moqt.ts");
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(new Uint8Array(17000));
+      c.enqueue(new Uint8Array([1, 2]));
+      c.close();
+    },
+  });
+  assert.equal((await readCompleteStream(stream)).length, 17002);
+  assert.equal(stream.locked, false);
+  for (const oversized of [false, true]) {
+    const bad = new ReadableStream({
+      start(c) {
+        if (oversized) c.enqueue(new Uint8Array(16 * 1024 * 1024 + 1));
+        else c.error(new Error("reset"));
+      },
+    });
+    await assert.rejects(readCompleteStream(bad));
+    assert.equal(bad.locked, false);
+  }
+});
+
+test("close cancels object awaiting FIN without callback", async () => {
+  let cancelled = 0;
+  const output = [];
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(wireFrame());
+    },
+    cancel() {
+      cancelled++;
+    },
+  });
+  const subscriber = new BrowserSubscriber(
+    { close() {} },
+    { onObject: (object) => output.push(object) },
+  );
+  subscriber.alias = 0;
+  const pending = subscriber.readStream(stream);
+  await delay(1);
+  subscriber.close();
+  await pending;
+  assert.equal(cancelled, 1);
+  assert.equal(stream.locked, false);
+  assert.deepEqual(output, []);
+});
+
+test("second live header in later chunk invalidates whole stream", async () => {
+  const output = [];
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(wireFrame());
+      c.enqueue(wireFrame(1));
+      c.close();
+    },
+  });
+  const subscriber = new BrowserSubscriber(
+    {},
+    { onObject: (object) => output.push(object) },
+  );
+  subscriber.alias = 0;
+  await assert.rejects(subscriber.readStream(stream), /trailing bytes/);
+  assert.deepEqual(output, []);
+  assert.equal(stream.locked, false);
+});

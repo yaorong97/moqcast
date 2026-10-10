@@ -180,7 +180,11 @@ type BrowserSendResult = {
 };
 ```
 
-上层可用 `resetReliableTrackWriter()`、`finishReliableTrackWriter()` 和 `resetRetiringReliableTrackWriters()` 控制可靠 track stream 的切换与清理。
+每个可靠对象独占一个 uni stream，发送完成后关闭 writer 并释放锁，不按 track 或 GOP 复用 stream。
+`resetReliableTrackWriter()` 取消该 track 的在途对象（包括仍等待开流的发送）；
+`resetRetiringReliableTrackWriters()` 取消正在结束的对象 writer。`finishReliableTrackWriter()`
+保留兼容入口，但不再负责 GOP 换流，也不会提前截断在途对象。
+`close()` 阻止新发送并清理在途操作；`PUBLISH_DONE.stream_count` 使用实际打开的媒体流数。
 
 SDK 只实现单次发送和 writer 生命周期。pending queue、对象过期、latest-delta-wins、profile 降级和严重拥塞清理属于上层 sender controller。
 

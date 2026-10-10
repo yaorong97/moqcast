@@ -20,6 +20,14 @@ import {
 } from "../media-protocol";
 import { nextRequestId } from "../transport/requests";
 
+type InflightObject = {
+  track: string;
+  writer?: WritableStreamDefaultWriter<Uint8Array>;
+  cancelled: boolean;
+  retiring: boolean;
+  cancel: (reason: string) => void;
+};
+
 /** MOQT publisher API: track announcement, object transport and graceful finish. */
 export class BrowserPublisher {
   private readonly aliases = new Map<string, number>();
@@ -27,14 +35,16 @@ export class BrowserPublisher {
     string,
     WritableStreamDefaultWriter<Uint8Array>
   >();
-  private readonly subgroupWriters = new Map<
-    string,
-    WritableStreamDefaultWriter<Uint8Array>
-  >();
-  private readonly retiringSubgroupWriters = new Set<
-    WritableStreamDefaultWriter<Uint8Array>
-  >();
-  private readonly subgroupTracks = new Set<string>();
+  private readonly inflight = new Set<InflightObject>();
+  private readonly pendingSends = new Set<{
+    track: string;
+    cancel: (reason: string) => void;
+  }>();
+  private readonly reliableLifecycles = new Set<Promise<void>>();
+  private readonly streamCounts = new Map<string, number>();
+  private closePromise?: Promise<void>;
+  private readonly publishing = new Map<string, Promise<number>>();
+  private nextAlias = 0;
   private datagramWriter?: WritableStreamDefaultWriter<Uint8Array>;
   private pendingDatagrams = 0;
   private requestId = 0;
@@ -53,35 +63,118 @@ export class BrowserPublisher {
     if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
     const existing = this.aliases.get(track);
     if (existing !== undefined) return existing;
-    const alias = this.aliases.size;
+    const pending = this.publishing.get(track);
+    if (pending) return pending;
+    const request = this.publishTrackRequest(track);
+    this.publishing.set(track, request);
+    try {
+      return await request;
+    } finally {
+      this.publishing.delete(track);
+    }
+  }
+
+  private async publishTrackRequest(track: string) {
+    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    const existing = this.aliases.get(track);
+    if (existing !== undefined) return existing;
+    const alias = this.nextAlias++;
+    const requestId = nextRequestId(this.requestId);
+    this.requestId += 2;
     const request = await this.connection.transport.createBidirectionalStream();
     const writer = request.writable.getWriter();
-    await writer.write(
-      encodeRequest(
-        MOQ_PUBLISH,
-        nextRequestId(this.requestId),
-        this.connection.session.namespace,
-        track,
-        alias,
-      ),
-    );
-    this.requestId += 2;
-    const response = await readMoqtControlMessage(request.readable);
-    if (response[0] === undefined)
-      throw new MoqCastClientError("protocol", "MOQT PUBLISH 响应为空");
-    const responseType = readVarint(response, 0).value;
-    if (responseType === BigInt(MOQ_REQUEST_ERROR))
-      throw new MoqCastClientError("protocol", "MOQT PUBLISH 被 Relay 拒绝");
-    if (responseType !== BigInt(MOQ_REQUEST_OK))
-      throw new MoqCastClientError("protocol", "Relay 未返回 MOQT PUBLISH_OK");
-    this.aliases.set(track, alias);
-    this.publishRequests.set(track, writer);
-    return alias;
+    try {
+      if (this.closed)
+        throw new MoqCastClientError("closed", "publisher 已关闭");
+      await writer.write(
+        encodeRequest(
+          MOQ_PUBLISH,
+          requestId,
+          this.connection.session.namespace,
+          track,
+          alias,
+        ),
+      );
+      const response = await readMoqtControlMessage(request.readable);
+      if (response[0] === undefined)
+        throw new MoqCastClientError("protocol", "MOQT PUBLISH 响应为空");
+      const responseType = readVarint(response, 0).value;
+      if (responseType === BigInt(MOQ_REQUEST_ERROR))
+        throw new MoqCastClientError("protocol", "MOQT PUBLISH 被 Relay 拒绝");
+      if (responseType !== BigInt(MOQ_REQUEST_OK))
+        throw new MoqCastClientError(
+          "protocol",
+          "Relay 未返回 MOQT PUBLISH_OK",
+        );
+      if (this.closed)
+        throw new MoqCastClientError("closed", "publisher 已关闭");
+      this.aliases.set(track, alias);
+      this.publishRequests.set(track, writer);
+      return alias;
+    } catch (error) {
+      this.abortWriter(writer, "publish request failed");
+      throw error;
+    }
   }
 
   async send(object: BrowserMediaObject) {
     if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    let cancelled = false;
+    let rejectCancellation!: (error: Error) => void;
+    const cancellation = new Promise<never>((_, reject) => {
+      rejectCancellation = reject;
+    });
+    const gate = {
+      track: object.header.track,
+      cancel: (reason: string) => {
+        cancelled = true;
+        rejectCancellation(new MoqCastClientError("network", reason));
+      },
+    };
+    this.pendingSends.add(gate);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (this.options.writeTimeoutMs !== undefined) {
+      timer = setTimeout(
+        () =>
+          gate.cancel(
+            `media writer stalled: reliable media write exceeded ${this.options.writeTimeoutMs}ms`,
+          ),
+        this.options.writeTimeoutMs,
+      );
+    }
+    try {
+      return await Promise.race([
+        this.sendObject(
+          object,
+          () => cancelled,
+          () => {
+            if (timer !== undefined) clearTimeout(timer);
+          },
+        ),
+        cancellation,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      this.pendingSends.delete(gate);
+    }
+  }
+
+  private async sendObject(
+    object: BrowserMediaObject,
+    cancelled: () => boolean,
+    published: () => void,
+  ) {
+    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    const generation = this.trackGenerations.get(object.header.track) ?? 0;
+    const startedAt = Date.now();
     const alias = await this.publishTrack(object.header.track);
+    if (
+      this.closed ||
+      cancelled() ||
+      generation !== (this.trackGenerations.get(object.header.track) ?? 0)
+    )
+      throw new MoqCastClientError("closed", "media send cancelled");
+    published();
     const sendHeader = {
       ...object.header,
       sendTimestampUs: BigInt(Date.now()) * 1000n,
@@ -107,24 +200,20 @@ export class BrowserPublisher {
         fallbackToStream: false,
         wireBytes: frame.byteLength,
       };
+      if (this.closed || cancelled())
+        throw new MoqCastClientError("closed", "media send cancelled");
       this.options.onSend?.(result);
       return result;
     }
-    let writer = this.subgroupWriters.get(object.header.track);
-    if (!writer) {
-      writer = (
-        await this.connection.transport.createUnidirectionalStream()
-      ).getWriter();
-      this.subgroupWriters.set(object.header.track, writer);
-      this.subgroupTracks.add(object.header.track);
-    }
     const frame = encodeMoqtSubgroup(sendHeader, alias, object.payload);
-    await this.writeReliableFrame(object.header.track, writer, frame);
+    await this.sendReliableObject(object.header.track, frame, startedAt);
     const result = {
       transport: "stream" as const,
       fallbackToStream: useDatagram,
       wireBytes: frame.byteLength,
     };
+    if (this.closed || cancelled())
+      throw new MoqCastClientError("closed", "media send cancelled");
     this.options.onSend?.(result);
     return result;
   }
@@ -164,103 +253,182 @@ export class BrowserPublisher {
     }
   }
 
+  private readonly trackGenerations = new Map<string, number>();
+
   resetReliableTrackWriter(track: string, reason: string) {
-    const writer = this.subgroupWriters.get(track);
-    if (!writer) return;
-    this.subgroupWriters.delete(track);
-    void writer.abort(reason).catch(() => undefined);
-  }
-
-  resetRetiringReliableTrackWriters(reason: string) {
-    const writers = [...this.retiringSubgroupWriters];
-    this.retiringSubgroupWriters.clear();
-    writers.forEach((writer) => {
-      void writer.abort(reason).catch(() => undefined);
-    });
-  }
-
-  finishReliableTrackWriter(track: string) {
-    const writer = this.subgroupWriters.get(track);
-    if (!writer) return;
-    this.subgroupWriters.delete(track);
-    this.retiringSubgroupWriters.add(writer);
-    void writer
-      .close()
-      .catch(() => undefined)
-      .finally(() => this.retiringSubgroupWriters.delete(writer));
-  }
-
-  private async writeReliableFrame(
-    track: string,
-    writer: WritableStreamDefaultWriter<Uint8Array>,
-    frame: Uint8Array,
-  ) {
-    const timeoutMs = this.options.writeTimeoutMs;
-    let timeoutId: number | undefined;
-    try {
-      if (timeoutMs === undefined) {
-        await writer.write(frame);
-        return;
-      }
-      await new Promise<void>((resolve, reject) => {
-        timeoutId = window.setTimeout(
-          () =>
-            reject(
-              new MoqCastClientError(
-                "network",
-                `reliable media write exceeded ${timeoutMs}ms`,
-              ),
-            ),
-          timeoutMs,
-        );
-        writer.write(frame).then(resolve, reject);
-      });
-    } catch (error) {
-      if (this.subgroupWriters.get(track) === writer) {
-        this.subgroupWriters.delete(track);
-      }
-      void writer
-        .abort("reliable media write exceeded live latency budget")
-        .catch(() => undefined);
-      throw error;
-    } finally {
-      if (timeoutId !== undefined) {
-        window.clearTimeout(timeoutId);
-      }
+    this.trackGenerations.set(
+      track,
+      (this.trackGenerations.get(track) ?? 0) + 1,
+    );
+    for (const send of this.pendingSends) {
+      if (send.track === track) send.cancel(reason);
+    }
+    for (const operation of this.inflight) {
+      if (operation.track === track) operation.cancel(reason);
     }
   }
 
-  async close() {
-    if (this.closed) return;
-    this.closed = true;
-    void this.datagramWriter?.abort("publisher closed").catch(() => undefined);
-    await Promise.allSettled(
-      [
-        ...this.subgroupWriters.values(),
-        ...this.retiringSubgroupWriters.values(),
-      ].map((writer) => writer.close()),
-    );
-    this.subgroupWriters.clear();
-    this.retiringSubgroupWriters.clear();
-    const reason = new TextEncoder().encode("publisher finished");
-    await Promise.allSettled(
-      [...this.publishRequests.entries()].map(async ([track, writer]) => {
-        const body: number[] = [];
-        writeVarint(2n, body);
-        writeVarint(this.subgroupTracks.has(track) ? 1n : 0n, body);
-        writeVarint(BigInt(reason.byteLength), body);
-        body.push(...reason);
-        await writer.write(
-          new Uint8Array([
-            MOQ_PUBLISH_DONE,
-            body.length >> 8,
-            body.length & 0xff,
-            ...body,
-          ]),
-        );
+  resetRetiringReliableTrackWriters(reason: string) {
+    for (const operation of this.inflight) {
+      if (operation.retiring) operation.cancel(reason);
+    }
+  }
+
+  finishReliableTrackWriter(track: string) {
+    // Retirement changes cancellation scope, never the write/FIN ordering.
+    for (const operation of this.inflight) {
+      if (operation.track === track) operation.retiring = true;
+    }
+  }
+
+  private async sendReliableObject(
+    track: string,
+    frame: Uint8Array,
+    startedAt: number,
+  ) {
+    let rejectCancellation!: (error: Error) => void;
+    const cancellation = new Promise<never>((_, reject) => {
+      rejectCancellation = reject;
+    });
+    const operation: InflightObject = {
+      track,
+      cancelled: false,
+      retiring: false,
+      cancel: (reason) => {
+        if (operation.cancelled) return;
+        operation.cancelled = true;
+        rejectCancellation(new MoqCastClientError("network", reason));
+        if (operation.writer) this.abortWriter(operation.writer, reason);
+      },
+    };
+    this.inflight.add(operation);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = this.options.writeTimeoutMs;
+    if (timeout !== undefined) {
+      timer = setTimeout(
+        () => operation.cancel(`reliable media write exceeded ${timeout}ms`),
+        Math.max(0, timeout - (Date.now() - startedAt)),
+      );
+    }
+    const lifecycle = (async () => {
+      const stream =
+        await this.connection.transport.createUnidirectionalStream();
+      this.streamCounts.set(track, (this.streamCounts.get(track) ?? 0) + 1);
+      const writer = stream.getWriter();
+      operation.writer = writer;
+      if (operation.cancelled || this.closed) {
+        this.abortWriter(writer, "media send cancelled while opening");
+        throw new MoqCastClientError("closed", "media send cancelled");
+      }
+      try {
+        await writer.write(frame);
+        if (operation.cancelled || this.closed)
+          throw new Error("media send cancelled");
         await writer.close();
-      }),
+      } catch (error) {
+        if (!operation.cancelled)
+          this.abortWriter(writer, "media object failed");
+        throw error;
+      } finally {
+        if (!operation.cancelled) {
+          try {
+            writer.releaseLock();
+          } catch {
+            /* Failure cleanup already released it. */
+          }
+        }
+      }
+    })();
+    this.reliableLifecycles.add(lifecycle);
+    void lifecycle.then(
+      () => this.reliableLifecycles.delete(lifecycle),
+      () => this.reliableLifecycles.delete(lifecycle),
     );
-    this.connection.close();
+    try {
+      await Promise.race([lifecycle, cancellation]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      this.inflight.delete(operation);
+    }
+  }
+
+  private abortWriter(
+    writer: WritableStreamDefaultWriter<Uint8Array>,
+    reason: string,
+  ) {
+    void writer.abort(reason).catch(() => undefined);
+    // releaseLock is synchronous even when the underlying sink is stalled.
+    try {
+      writer.releaseLock();
+    } catch {
+      /* Already released by its lifecycle. */
+    }
+  }
+
+  close() {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
+    for (const send of this.pendingSends) send.cancel("publisher closed");
+    for (const operation of this.inflight) operation.cancel("publisher closed");
+    if (this.datagramWriter)
+      this.abortWriter(this.datagramWriter, "publisher closed");
+    this.closePromise = this.finishPublishRequests();
+    return this.closePromise;
+  }
+
+  private async finishPublishRequests() {
+    // Give already-opening streams a bounded chance to resolve and be counted
+    // before PUBLISH_DONE. A transport open that resolves after connection close
+    // is still counted locally and immediately aborted by its object identity.
+    let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+    if (this.reliableLifecycles.size) {
+      try {
+        await Promise.race([
+          Promise.allSettled(this.reliableLifecycles),
+          new Promise<void>((resolve) => {
+            cleanupTimer = setTimeout(
+              resolve,
+              this.options.writeTimeoutMs ?? 250,
+            );
+          }),
+        ]);
+      } finally {
+        if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
+      }
+    }
+    const reason = new TextEncoder().encode("publisher finished");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const writers = [...this.publishRequests.values()];
+    try {
+      await Promise.race([
+        Promise.allSettled(
+          [...this.publishRequests.entries()].map(async ([track, writer]) => {
+            const body: number[] = [];
+            writeVarint(2n, body);
+            writeVarint(BigInt(this.streamCounts.get(track) ?? 0), body);
+            writeVarint(BigInt(reason.byteLength), body);
+            body.push(...reason);
+            await writer.write(
+              new Uint8Array([
+                MOQ_PUBLISH_DONE,
+                body.length >> 8,
+                body.length & 0xff,
+                ...body,
+              ]),
+            );
+            await writer.close();
+          }),
+        ),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, this.options.writeTimeoutMs ?? 250);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      for (const writer of writers)
+        this.abortWriter(writer, "publisher closed");
+      this.publishRequests.clear();
+      this.connection.close();
+    }
   }
 }

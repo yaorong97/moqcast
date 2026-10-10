@@ -195,3 +195,27 @@ test("profile adaptation coordinates encoder reconfiguration with writer and key
   assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, true);
   assert.equal(value.adaptation.profile.transitionCount, 1);
 });
+
+test("normal keyframes do not rotate GOP writers; recovery still cancels obsolete objects", async (t) => {
+  const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));
+  const resets = [];
+  controller.options.finishReliableTrackWriter = () =>
+    assert.fail("normal keyframe must not rotate a GOP stream");
+  controller.options.resetReliableTrackWriter = (track) => resets.push(track);
+  await controller.sendObject(
+    header("video_keyframe"),
+    new Uint8Array([1]),
+    "video_keyframe",
+  );
+  await controller.waitForIdle();
+  assert.deepEqual(resets, []);
+  value.adaptation.video.dropDeltasUntilKeyframe = true;
+  await controller.sendObject(
+    header("video_keyframe", 1n),
+    new Uint8Array([1]),
+    "video_keyframe",
+  );
+  await controller.waitForIdle();
+  assert.deepEqual(resets, ["video"]);
+  assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, false);
+});
