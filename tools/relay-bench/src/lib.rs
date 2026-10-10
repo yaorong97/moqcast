@@ -2,3 +2,4 @@
 
 pub mod observability;
 pub mod profiling;
+pub mod quic;

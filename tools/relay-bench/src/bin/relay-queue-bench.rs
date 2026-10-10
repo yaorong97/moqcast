@@ -91,7 +91,7 @@ async fn main() {
     let mut schedule_lateness = Histogram::default();
     while Instant::now() < deadline {
         schedule_lateness.record(Instant::now().saturating_duration_since(next_frame_at));
-        let priority = if sent % args.keyframe_interval.max(1) == 0 {
+        let priority = if sent.is_multiple_of(args.keyframe_interval.max(1)) {
             ObjectPriority::VideoKeyframe
         } else {
             ObjectPriority::VideoDelta

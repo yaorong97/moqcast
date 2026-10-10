@@ -45,7 +45,8 @@ impl Histogram {
 }
 
 struct Process {
-    ticks: u64,
+    user_ticks: u64,
+    system_ticks: u64,
     identity: u64,
     rss_bytes: Option<u64>,
 }
@@ -59,28 +60,51 @@ fn process(pid: u32) -> Option<Process> {
     let rss_bytes = status.as_deref().and_then(|s| s.lines()
         .find(|line| line.starts_with("VmRSS:"))?
         .split_whitespace().nth(1)?.parse::<u64>().ok()).map(|n| n * 1024);
-    Some(Process { ticks: number(11)?.checked_add(number(12)?)?, identity: number(19)?, rss_bytes })
+    Some(Process { user_ticks: number(11)?, system_ticks: number(12)?, identity: number(19)?, rss_bytes })
 }
-fn network(interface: &str) -> Option<(u64, u64)> {
+fn network(interface: &str) -> Option<[u64; 6]> {
     if !cfg!(target_os = "linux") { return None; }
     let data = fs::read_to_string("/proc/net/dev").ok()?;
+    parse_network(&data, interface)
+}
+fn parse_network(data: &str, interface: &str) -> Option<[u64; 6]> {
     for line in data.lines() {
         let Some((name, fields)) = line.split_once(':') else { continue };
         if name.trim() == interface {
             let fields: Vec<_> = fields.split_whitespace().collect();
-            return Some((fields.first()?.parse().ok()?, fields.get(8)?.parse().ok()?));
+            let number = |i: usize| fields.get(i)?.parse::<u64>().ok();
+            return Some([number(0)?, number(1)?, number(3)?, number(8)?, number(9)?, number(11)?]);
         }
     }
     None
 }
+fn udp_counters() -> Option<std::collections::BTreeMap<String, u64>> {
+    if !cfg!(target_os = "linux") { return None; }
+    let data = fs::read_to_string("/proc/net/snmp").ok()?;
+    parse_udp_counters(&data)
+}
+fn parse_udp_counters(data: &str) -> Option<std::collections::BTreeMap<String, u64>> {
+    let mut lines = data.lines().filter(|line| line.starts_with("Udp:"));
+    let keys: Vec<_> = lines.next()?.split_whitespace().skip(1).collect();
+    let values: Vec<_> = lines.next()?.split_whitespace().skip(1).collect();
+    if keys.is_empty() || keys.len() != values.len() { return None; }
+    keys.into_iter().zip(values).map(|(key, value)| Some((key.to_owned(), value.parse().ok()?))).collect()
+}
+
 fn process_report(pid: u32, start: Option<Process>, end: Option<Process>,
     peak: Option<u64>, hz: Option<f64>, elapsed: f64) -> Value {
-    let cpu = start.as_ref().zip(end.as_ref()).and_then(|(a, b)| {
+    let cpu_parts = start.as_ref().zip(end.as_ref()).and_then(|(a, b)| {
         if a.identity != b.identity { return None; }
-        Some(b.ticks.checked_sub(a.ticks)? as f64 / hz? / elapsed * 100.0)
+        let hz = hz.filter(|hz| hz.is_finite() && *hz > 0.0)?;
+        if !elapsed.is_finite() || elapsed <= 0.0 { return None; }
+        let scale = 100.0 / hz / elapsed;
+        Some((b.user_ticks.checked_sub(a.user_ticks)? as f64 * scale,
+            b.system_ticks.checked_sub(a.system_ticks)? as f64 * scale))
     });
     json!({
-        "pid": pid, "cpu_percent_one_core": cpu,
+        "pid": pid, "cpu_percent_one_core": cpu_parts.map(|(u, s)| u + s),
+        "user_cpu_percent_one_core": cpu_parts.map(|(u, _)| u),
+        "system_cpu_percent_one_core": cpu_parts.map(|(_, s)| s),
         "rss_start_bytes": start.and_then(|p| p.rss_bytes),
         "rss_end_bytes": end.and_then(|p| p.rss_bytes),
         "rss_sampled_peak_bytes": peak,
@@ -104,6 +128,7 @@ impl Monitor {
         let initial = process(pid);
         let relay_initial = relay_pid.and_then(process);
         let net_initial = interface.as_deref().and_then(network);
+        let udp_initial = udp_counters();
         let mut thread_cpu = ThreadCpu::new(pid);
         let mut relay_thread_cpu = relay_pid.map(ThreadCpu::new);
         let started = Instant::now();
@@ -126,9 +151,16 @@ impl Monitor {
             peak = peak.max(end.as_ref().and_then(|p| p.rss_bytes));
             relay_peak = relay_peak.max(relay_end.as_ref().and_then(|p| p.rss_bytes));
             let net_end = interface.as_deref().and_then(network);
+            let udp_report = udp_initial.zip(udp_counters()).map(|(a, b)| {
+                let delta: std::collections::BTreeMap<_, _> = b.iter().map(|(key, value)| {
+                    (key.clone(), a.get(key).and_then(|old| value.checked_sub(*old)))
+                }).collect();
+                json!({ "scope": "load_generator_network_namespace", "window": "publishing_only", "counters": delta,
+                    "note": "all UDP traffic in this network namespace; same-host Relay included only if it shares this namespace; counters overlap (e.g. InErrors/RcvbufErrors)" })
+            });
             let seconds = started.elapsed().as_secs_f64();
             let delta = net_initial.zip(net_end).and_then(|(a, b)|
-                Some((b.0.checked_sub(a.0)?, b.1.checked_sub(a.1)?)));
+                b.into_iter().zip(a).map(|(end, start)| end.checked_sub(start)).collect::<Option<Vec<_>>>());
             json!({
                 "platform": std::env::consts::OS, "source": "linux_proc",
                 "window": "publishing_only", "sample_interval_ms": 1000,
@@ -137,10 +169,15 @@ impl Monitor {
                 "relay": relay_pid.map(|p| process_report(p, relay_initial, relay_end, relay_peak, hz, seconds)),
                 "network": interface.map(|name| json!({
                     "interface": name, "scope": "whole_local_interface",
-                    "rx_bytes": delta.map(|d| d.0), "tx_bytes": delta.map(|d| d.1),
-                    "rx_mbps": delta.map(|d| d.0 as f64 * 8.0 / seconds / 1e6),
-                    "tx_mbps": delta.map(|d| d.1 as f64 * 8.0 / seconds / 1e6),
+                    "rx_bytes": delta.as_ref().map(|d| d[0]), "tx_bytes": delta.as_ref().map(|d| d[3]),
+                    "rx_packets": delta.as_ref().map(|d| d[1]),
+                    "rx_drops": delta.as_ref().map(|d| d[2]),
+                    "tx_packets": delta.as_ref().map(|d| d[4]),
+                    "tx_drops": delta.as_ref().map(|d| d[5]),
+                    "rx_mbps": delta.as_ref().map(|d| d[0] as f64 * 8.0 / seconds / 1e6),
+                    "tx_mbps": delta.as_ref().map(|d| d[3] as f64 * 8.0 / seconds / 1e6),
                 })),
+                "udp_namespace": udp_report,
                 "load_generator_threads": thread_cpu.report(hz, seconds),
                 "relay_threads": relay_thread_cpu.map(|cpu| cpu.report(hz, seconds)),
                 "note": "null means unconfigured, unsupported or unavailable; RSS peak is sampled; CPU 100% = one core",
@@ -206,5 +243,46 @@ impl ThreadCpu {
             })).collect::<Vec<_>>(),
             "note": "top 32 by observed CPU; exited threads may lose CPU since last sample; threads between scans can be missed",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_network_columns_separate_packets_errors_and_drops() {
+        let data = "Inter-| Receive | Transmit\n lo: 1000 10 2 3 0 0 0 0 2000 20 4 5 0 0 0 0\n";
+        assert_eq!(parse_network(data, "lo"), Some([1000, 10, 3, 2000, 20, 5]));
+        assert_eq!(parse_network(data, "eth0"), None);
+        assert_eq!(parse_network("lo: 1000 10", "lo"), None);
+    }
+
+    #[test]
+    fn udp_headers_determine_counter_names_and_reject_incomplete_rows() {
+        let data = "Ip: InReceives\nIp: 123\nUdp: OutDatagrams RcvbufErrors InErrors\nUdp: 90 4 6\nUdpLite: InDatagrams\nUdpLite: 0\n";
+        let counters = parse_udp_counters(data).unwrap();
+        assert_eq!(counters["OutDatagrams"], 90);
+        assert_eq!(counters["RcvbufErrors"], 4);
+        assert_eq!(counters["InErrors"], 6);
+        for malformed in ["Udp: A B\nUdp: 1", "Udp: A\nUdp: 1 2", "Udp: A\nUdp: invalid", "Udp:\nUdp:"] {
+            assert!(parse_udp_counters(malformed).is_none());
+        }
+    }
+
+    fn snapshot(user_ticks: u64, system_ticks: u64, identity: u64) -> Process {
+        Process { user_ticks, system_ticks, identity, rss_bytes: None }
+    }
+
+    #[test]
+    fn process_cpu_splits_user_system_and_rejects_reused_pid() {
+        let report = process_report(1, Some(snapshot(100, 50, 7)), Some(snapshot(400, 150, 7)), None, Some(100.0), 2.0);
+        assert_eq!(report["user_cpu_percent_one_core"], 150.0);
+        assert_eq!(report["system_cpu_percent_one_core"], 50.0);
+        assert_eq!(report["cpu_percent_one_core"], 200.0);
+        for (end, elapsed) in [(snapshot(400, 150, 8), 2.0), (snapshot(90, 150, 7), 2.0), (snapshot(400, 150, 7), 0.0)] {
+            let report = process_report(1, Some(snapshot(100, 50, 7)), Some(end), None, Some(100.0), elapsed);
+            assert!(report["cpu_percent_one_core"].is_null());
+        }
     }
 }

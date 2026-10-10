@@ -1,5 +1,5 @@
 //! Real Relay data-plane load generator; no signaling or codec required.
-use moqcast_relay_bench::{observability::{Histogram, Monitor}, profiling};
+use moqcast_relay_bench::{observability::{Histogram, Monitor}, profiling, quic::QuicMonitor};
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use moqcast_core::{dev_media_token, sign_media_token, MediaTokenClaims, Namespace, RoomId,
@@ -19,6 +19,9 @@ struct Args {
     token_secret: Option<String>,
     #[arg(long, default_value_t = 10)]
     subscribers: usize,
+    /// Subscriber endpoint pool size; 0 preserves one endpoint per subscriber.
+    #[arg(long, default_value_t = 0)]
+    subscriber_endpoints: usize,
     #[arg(long, default_value_t = 0)]
     slow_subscribers: usize,
     #[arg(long, default_value_t = 0)]
@@ -47,7 +50,7 @@ struct Args {
 }
 
 struct Session {
-    endpoint: Endpoint<Client>,
+    endpoint: Arc<Endpoint<Client>>,
     connection: Connection,
     _control_send: SendStream,
     _control_recv: RecvStream,
@@ -71,7 +74,16 @@ async fn control(stream: &mut RecvStream) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn connect(args: &Args, namespace: &Namespace, role: SessionRole) -> Result<Session> {
+fn client_endpoint(args: &Args) -> Result<Arc<Endpoint<Client>>> {
+    let config = if args.insecure {
+        ClientConfig::builder().with_bind_default().with_no_cert_validation().build()
+    } else {
+        ClientConfig::builder().with_bind_default().with_native_certs().build()
+    };
+    Ok(Arc::new(Endpoint::client(config)?))
+}
+
+async fn connect(args: &Args, namespace: &Namespace, role: SessionRole, endpoint: Arc<Endpoint<Client>>) -> Result<Session> {
     let id = uuid::Uuid::new_v4();
     let token = if let Some(secret) = &args.token_secret {
         sign_media_token(&MediaTokenClaims {
@@ -85,12 +97,6 @@ async fn connect(args: &Args, namespace: &Namespace, role: SessionRole) -> Resul
     url.query_pairs_mut().append_pair("token", &token);
     let subscriber = matches!(role, SessionRole::Subscriber);
     if subscriber { url.query_pairs_mut().append_pair("role", "subscriber"); }
-    let config = if args.insecure {
-        ClientConfig::builder().with_bind_default().with_no_cert_validation().build()
-    } else {
-        ClientConfig::builder().with_bind_default().with_native_certs().build()
-    };
-    let endpoint = Endpoint::client(config)?;
     // Avoid including the URL with credentials in error output.
     let connection = endpoint.connect(url.as_str()).await
         .map_err(|_| anyhow::anyhow!("WebTransport connection failed"))?;
@@ -126,8 +132,9 @@ struct Metrics {
     stream_errors: u64,
     streams_opened: u64,
     first_frame_ms: Option<f64>,
-    #[serde(skip)]
+    first_sequence: Option<u64>,
     last_sequence: Option<u64>,
+    sequence_gap_objects: u64,
     // Fixed-size millisecond histogram, final bucket includes >= 60 seconds.
     #[serde(skip)]
     latency: Vec<u64>,
@@ -173,6 +180,9 @@ async fn receive(session: Arc<Session>, metrics: Arc<Mutex<Metrics>>, clock: Ins
                     if m.last_sequence.is_some_and(|last| object.header.sequence <= last) {
                         m.duplicates_or_reordered += 1;
                     } else {
+                        let expected = m.last_sequence.map_or(0, |last| last.saturating_add(1));
+                        m.sequence_gap_objects += object.header.sequence.saturating_sub(expected);
+                        m.first_sequence.get_or_insert(object.header.sequence);
                         m.last_sequence = Some(object.header.sequence);
                         m.received += 1;
                         m.payload_bytes += object.payload.len() as u64;
@@ -196,11 +206,14 @@ async fn main() -> Result<()> {
     ensure!((1..=1024 * 1024).contains(&args.payload_bytes), "payload must be 1..1048576 bytes");
     let namespace = Namespace { tenant_id: "bench".into(),
         room_id: RoomId(uuid::Uuid::new_v4().to_string()), publisher_id: UserId("publisher".into()) };
-    let publisher = timeout(Duration::from_secs(15), connect(&args, &namespace, SessionRole::Publisher))
+    ensure!(args.subscriber_endpoints <= args.subscribers, "subscriber endpoint count cannot exceed subscribers");
+    let endpoint_count = if args.subscriber_endpoints == 0 { args.subscribers } else { args.subscriber_endpoints };
+    let endpoints = (0..endpoint_count).map(|_| client_endpoint(&args)).collect::<Result<Vec<_>>>()?;
+    let publisher = timeout(Duration::from_secs(15), connect(&args, &namespace, SessionRole::Publisher, client_endpoint(&args)?))
         .await.context("publisher setup timeout")??;
     let mut sessions = Vec::new();
     for index in 0..args.subscribers {
-        sessions.push(timeout(Duration::from_secs(15), connect(&args, &namespace, SessionRole::Subscriber))
+        sessions.push(timeout(Duration::from_secs(15), connect(&args, &namespace, SessionRole::Subscriber, Arc::clone(&endpoints[index % endpoint_count])))
             .await.with_context(|| format!("subscriber {index} setup timeout"))??);
     }
     eprintln!("Publisher and {} subscribers ready", sessions.len());
@@ -213,6 +226,9 @@ async fn main() -> Result<()> {
         }
         recordings
     }).unwrap_or_default();
+    let quic = QuicMonitor::start(std::iter::once(("publisher".into(), publisher.connection.clone()))
+        .chain(sessions.iter().enumerate().map(|(i, s)| (format!("subscriber/{i}"), s.connection.clone())))
+        .collect());
     let resources = Monitor::start(args.relay_pid, args.network_interface.clone());
     let clock = Instant::now();
     let mut tasks = JoinSet::new();
@@ -262,6 +278,7 @@ async fn main() -> Result<()> {
     }
     let publish_seconds = clock.elapsed().as_secs_f64();
     let resource_report = resources.finish();
+    let quic_report = quic.finish();
     // Keep publisher ownership alive while subscribers drain.
     sleep(Duration::from_secs(args.drain_seconds)).await;
     tasks.abort_all();
@@ -271,16 +288,16 @@ async fn main() -> Result<()> {
     let close_reason = b"benchmark complete";
     for session in &sessions {
         session.connection.close(close_code, close_reason);
-        session.endpoint.close(close_code, close_reason);
     }
     publisher.connection.close(close_code, close_reason);
     publisher.endpoint.close(close_code, close_reason);
     // Give CONNECTION_CLOSE packets and local QUIC drain timers time to finish.
     // Wait concurrently so shutdown duration does not grow per subscriber.
     let mut shutdown_tasks = JoinSet::new();
-    for session in &sessions {
-        let session = Arc::clone(session);
-        shutdown_tasks.spawn(async move { session.endpoint.wait_idle().await; });
+    for endpoint in &endpoints {
+        endpoint.close(close_code, close_reason);
+        let endpoint = Arc::clone(endpoint);
+        shutdown_tasks.spawn(async move { endpoint.wait_idle().await; });
     }
     let shutdown_started = Instant::now();
     let shutdown_complete = timeout(Duration::from_secs(5), async {
@@ -291,6 +308,7 @@ async fn main() -> Result<()> {
     while shutdown_tasks.join_next().await.is_some() {}
     let shutdown_report = serde_json::json!({
         "connections_closed": sessions.len() + 1,
+        "endpoints_closed": endpoints.len() + 1,
         "local_endpoints_idle": shutdown_complete,
         "elapsed_seconds": shutdown_started.elapsed().as_secs_f64(),
         "note": "local QUIC shutdown only; Relay registry cleanup must be checked via Relay stats",
@@ -322,6 +340,9 @@ async fn main() -> Result<()> {
         "publisher_encode_latency": encode_latency.report(),
         "publisher_schedule_lateness": schedule_lateness.report(),
         "resources": resource_report,
+        "quic": quic_report,
+        "subscriber_endpoints": endpoint_count,
+        "subscriber_endpoint_mode": if args.subscriber_endpoints == 0 { "per_subscriber" } else { "shared_pool" },
         "cpu_profiles": profiling_report,
         "shutdown": shutdown_report,
         "mode": "video_stream", "namespace": namespace.as_moq_path(),

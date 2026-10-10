@@ -28,6 +28,7 @@ MOQCAST_BENCH_TOKEN_SECRET 为相同密钥。否则使用开发 token。
 排空窗口结束后，工具停止接收统计，明确关闭全部订阅连接和发布连接，
 并并发等待本地 endpoint 退出，最多 5 秒。此步骤不计入发布窗口的 CPU 和网络统计，
 也不延长媒体接收截止时间。JSON 的 `shutdown.connections_closed` 是已发起关闭的连接数，
+`shutdown.endpoints_closed` 是关闭的独立 endpoint 数（含发布端），
 `shutdown.local_endpoints_idle` 表示本地 QUIC endpoint 是否在期限内完成关闭，
 不代表 Relay 的注册表已完成回收。
 
@@ -47,6 +48,8 @@ MOQCAST_BENCH_TOKEN_SECRET 为相同密钥。否则使用开发 token。
 
 JSON 报告包括每个订阅者的接收量、首次收到帧的时间、延迟分位数、
 重复/乱序计数、协议错误、stream 错误及 stream 数量。
+每个订阅者的 `first_sequence` / `last_sequence` 显示接收范围；
+`sequence_gap_objects` 统计首帧前及接收范围内的序号缺口，不含末帧之后尚未收到的对象。
 发布端与接收端在同一测试进程，延迟使用该进程单调时钟，不使用 Relay 时钟。
 延迟包含发布端对象构造、编码、网络、Relay 和接收解析，不包含真实视频编解码。
 分位数是 1ms 桶的下界，60000ms 桶含所有更大的延迟；没有样本时为 null。
@@ -57,7 +60,37 @@ missing_at_deadline 包含 Relay 淘汰、网络故障和截止时仍在途的�
 当作稳态出口带宽。payload 是共享的合成内容，不模拟真实关键帧大小分布。
 
 当前只测视频可靠 stream，不覆盖音频 datagram、joining FETCH、
-真实解码恢复、CPU/RSS 采样；请结合 Relay stats 与系统监控。
+真实解码恢复；请结合 Relay stats 与系统监控。
+
+## 订阅端 endpoint 池
+
+`--subscriber-endpoints 0`（默认）维持每个订阅者独立 endpoint，方便对比旧报告。
+设置为 1、4、8 等正数时，订阅连接按轮询分配到指定数量的 endpoint；
+每个 endpoint 复用一个 UDP socket，发布者仍使用独立 endpoint。
+连接、加密状态和媒体 stream 仍然彼此独立，只减少压测端的 endpoint/socket 开销。
+池大小不能超过订阅者数。JSON 的 `subscriber_endpoints` 为实际数量，
+`subscriber_endpoint_mode` 标识默认模式或共享池。
+
+同机测试先对比 0、1、4、8；单个 endpoint 也可能因集中收包而成为瓶颈。
+保持 Relay、负载、排空时间一致，每组重复运行，先关闭 perf 避免采样干扰。
+例如测试 600 个订阅者（将 PID 替换为实际 Relay 进程）：
+
+```sh
+cargo build --release -p moqcast-relay-bench --bin relay-e2e-bench
+
+for endpoints in 0 1 4 8; do
+  target/release/relay-e2e-bench \
+    --relay https://127.0.0.1:4443/moq --insecure \
+    --duration-seconds 30 --fps 30 --payload-bytes 120000 \
+    --subscribers 600 --subscriber-endpoints "$endpoints" \
+    --keyframe-interval 30 --drain-seconds 3 \
+    --relay-pid 12345 --network-interface lo \
+    --output "/tmp/relay-e2e600-endpoints-${endpoints}.json"
+done
+```
+
+比较发送目标完成率、接收缺口、P99 延迟，以及发生器/Relay CPU。
+若发生器 CPU 明显降低、发送更稳定，才说明复用对这组负载有帮助。
 
 ## 发布端与系统资源指标
 
@@ -82,12 +115,40 @@ missing_at_deadline 包含 Relay 淘汰、网络故障和截止时仍在途的�
   mean_us / max_us 为实际样本值。单位均为微秒。
 - resources.load_generator / relay：发布窗口 CPU 平均值、起止 RSS、
   每秒采样 RSS 峰值。CPU 100% 表示占用一个核心，多线程可超过 100%。
+- user_cpu_percent_one_core / system_cpu_percent_one_core：分别为进程用户态/内核态 CPU，
+  两者相加等于 cpu_percent_one_core；不含全部系统软中断开销。
 - resources.network：指定本地接口的收发字节增量与 Mbps，包含其他进程流量，
   不是该测试专属流量；不要相加回环接口的 RX/TX 作为单向吞吐。
+- resources.network 的 rx_packets / tx_packets、rx_drops / tx_drops：接口包数与丢弃增量。
+- resources.udp_namespace.counters：Linux `/proc/net/snmp` UDP 计数增量，
+  包含 InErrors、RcvbufErrors、SndbufErrors 等；覆盖发生器所在网络命名空间的全部 UDP，
+  同机 Relay 仅在同一命名空间时纳入。InErrors 与 RcvbufErrors 等有重叠，不能直接相加。
 - Linux /proc 不可用、未配置参数或进程已退出时，相应值为 null。
   采样峰值可能漏掉一秒内的短暂内存峰值。
 
 测试时应分别看压测进程和 Relay 的 CPU，避免把发生器饱和当作 Relay 上限。
+
+## QUIC 指标
+
+默认每秒采集一次 Quinn 连接统计，建连完成后建立计数基线，发布结束时停止采样。
+窗口边界存在采样启动/停止开销，不包含此前累计的建连计数或后续排空阶段。
+每次采样会读取每个连接的统计，增加少量观测开销；RTT/cwnd 极值仅为采样值。
+`quic.publisher` 是发布者连接，`quic.connections` 包含发布者及各订阅者，
+`quic.subscriber_counters_total` 汇总订阅连接的计数增量。
+
+- counters：UDP 收发字节/报文、Quinn I/O 操作数、ACK 帧、发送包丢失及拥塞事件。
+  `lost_packets` / `lost_bytes` 是本地发送端判定的丢失，不能作为准确重传量。
+- rtt_sampled_mean_ms / rtt_sampled_max_ms / rtt_end_ms：采样 RTT。
+- cwnd_min_bytes / cwnd_max_bytes / cwnd_end_bytes、mtu_end_bytes：本地发送端拥塞窗口和 MTU。
+- tx/rx_data_blocked_frames、tx/rx_stream_data_blocked_frames：连接/stream 流控阻塞提示帧。
+  rx 表示收到对端报告，tx 表示本地报告；零提示帧不代表没有背压。
+- udp_tx/rx_datagrams_per_quinn_io：报文数与 Quinn I/O 操作数之比，
+  不能直接当作系统调用批量大小，也不能单凭此值判断 GSO/GRO 是否启用。
+
+这些是压测端视角：发布连接的 cwnd/loss 描述发布者到 Relay 的发送；
+订阅连接的 cwnd/loss 描述订阅者本地的 ACK/控制发送，不是 Relay 的媒体发送窗口。
+订阅连接收到的 rx_*_blocked_frames 可提示 Relay 受接收窗口限制，
+但完整定位 Relay 出口的拥塞/发送等待仍需 Relay 侧统计或 perf。
 
 ## 线程热点与 CPU 调用栈
 
