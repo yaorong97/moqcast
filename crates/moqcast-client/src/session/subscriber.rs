@@ -104,11 +104,16 @@ impl NativeSubscriberSession {
         match self.audio.as_mut() {
             Some(audio) => {
                 tokio::select! {
-                    object = self.video.next() => Ok(object.map(ReceivedMediaObject::Video)),
-                    object = audio.next() => Ok(object.map(ReceivedMediaObject::Audio)),
+                    object = self.video.next() => Ok(object.map(|o| ReceivedMediaObject::Video(MediaObject::from_object(moqcast_core::TrackName("video".into()),o)))),
+                    object = audio.next() => Ok(object.map(|o| ReceivedMediaObject::Audio(MediaObject::from_object(moqcast_core::TrackName("audio".into()),o)))),
                 }
             }
-            None => Ok(self.video.next().await.map(ReceivedMediaObject::Video)),
+            None => Ok(self.video.next().await.map(|o| {
+                ReceivedMediaObject::Video(MediaObject::from_object(
+                    moqcast_core::TrackName("video".into()),
+                    o,
+                ))
+            })),
         }
     }
 

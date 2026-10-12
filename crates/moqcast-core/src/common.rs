@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MOQ_DRAFT_VERSION: &str = "draft-18";
 /// Capability value used by clients carrying encoded media objects.
-pub const ENCODED_FRAME_OBJECT_FORMAT: &str = "encoded-frame-v3";
+pub const OPAQUE_OBJECT_FORMAT: &str = "opaque";
 /// The only application media mapping this workspace currently supports.
 pub const CURRENT_MEDIA_PROTOCOL_CAPABILITY: &str = "moqt";
 

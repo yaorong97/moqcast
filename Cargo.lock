@@ -1240,6 +1240,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "moqcast-client",
  "moqcast-core",
  "moqcast-transport",
  "reqwest",

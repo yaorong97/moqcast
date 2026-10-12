@@ -143,17 +143,15 @@ async fn connect(
         .map_err(|_| anyhow::anyhow!("WebTransport connection failed"))?;
     let mut control_send = connection.open_uni().await?.await?;
     control_send
-        .write_all(&moqt::encode_setup(&moqt::Setup {
-            implementation: "moqcast-relay-bench".into(),
-        })?)
+        .write_all(&moqt::encode_setup("moqcast-relay-bench")?)
         .await?;
     let mut control_recv = connection.accept_uni().await?;
     moqt::decode_setup(&control(&mut control_recv).await?)?;
     let (mut request, mut response) = connection.open_bi().await?.await?;
     let descriptor = moqt::Request {
         request_id: 0,
-        namespace: namespace.clone(),
-        track: TrackName("bench/video".into()),
+        namespace: moqt::business_namespace(namespace),
+        track: b"bench/video".to_vec(),
         track_alias: if subscriber { None } else { Some(0) },
         parameters: Vec::new(),
         track_properties: Vec::new(),
@@ -169,9 +167,9 @@ async fn connect(
     }
     let reply = control(&mut response).await?;
     let alias = if subscriber {
-        moqt::decode_subscribe_ok(&reply)?
+        moqt::decode_subscribe_ok(&reply)?.0
     } else {
-        moqt::decode_publish_ok(&reply)?;
+        moqt::decode_request_ok(&reply)?;
         0
     };
     Ok(Session {
@@ -227,7 +225,7 @@ async fn receive(
             break;
         };
         metrics.lock().unwrap().streams_opened += 1;
-        let mut decoder = moqt::IncrementalSubgroupDecoder::new();
+        let mut decoder = moqt::SubgroupReader::new(moqt::Limits::default());
         let mut buffer = [0; 16384];
         let mut pending = None;
         loop {
@@ -249,26 +247,21 @@ async fn receive(
                     break;
                 }
             };
-            let objects = match decoder.push_with(&buffer[..read], |subgroup| {
-                (subgroup.track_alias == session.alias).then(|| {
-                    MediaObject::from_subgroup_ref(TrackName("bench/video".into()), subgroup)
-                })
-            }) {
+            let objects = match decoder.push(&buffer[..read]) {
                 Ok(objects) => objects,
                 Err(_) => {
                     metrics.lock().unwrap().invalid_objects += 1;
                     break;
                 }
             };
-            for (object, _) in objects {
-                let object = match object {
-                    Some(Ok(object)) => object,
-                    _ => {
-                        metrics.lock().unwrap().invalid_objects += 1;
-                        continue;
-                    }
-                };
-                pending = Some(object);
+            if decoder.header().map(|h| h.track_alias) != Some(session.alias) {
+                continue;
+            }
+            for object in objects {
+                pending = Some(MediaObject::from_object(
+                    TrackName("bench/video".into()),
+                    object,
+                ));
             }
         }
     }

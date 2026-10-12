@@ -27,8 +27,8 @@ use moqcast_core::protocol::{
     RelayPressure, ReportContext, TrackEvent, VideoQoe,
 };
 use moqcast_core::{
-    CreateSessionRequest, CreateSessionResponse, SessionRole, ENCODED_FRAME_OBJECT_FORMAT,
-    MOQ_DRAFT_VERSION,
+    CreateSessionRequest, CreateSessionResponse, SessionRole, MOQ_DRAFT_VERSION,
+    OPAQUE_OBJECT_FORMAT,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -235,7 +235,7 @@ pub(crate) fn valid_session_request() -> CreateSessionRequest {
         capabilities: moqcast_core::ClientCapabilities {
             transports: vec!["webtransport".to_string()],
             moq_draft: MOQ_DRAFT_VERSION.to_string(),
-            object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+            object_formats: vec![OPAQUE_OBJECT_FORMAT.to_string()],
             media_protocols: vec![moqcast_core::CURRENT_MEDIA_PROTOCOL],
             video_codecs: vec![moqcast_core::VideoCodecCapability {
                 codec: "vp8".to_string(),

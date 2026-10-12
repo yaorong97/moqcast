@@ -571,8 +571,8 @@ pub(crate) mod linux {
         let candidates = default_video_encoder_candidates(codec)?;
         candidates
             .iter()
-            .find(|factory| gst::ElementFactory::find(*factory).is_some())
-            .map(|factory| (*factory).to_string())
+            .find(|factory| gst::ElementFactory::find(factory).is_some())
+            .map(|factory| factory.to_string())
             .ok_or_else(|| {
                 anyhow!(
                     "no installed encoder for {codec}; checked {}",
@@ -612,7 +612,7 @@ pub(crate) mod linux {
                 encoder.set_property("deadline", 1_i64);
             }
             "h264" if factory == "x264enc" => {
-                encoder.set_property("bitrate", (encoding.bitrate_bps / 1_000) as u32);
+                encoder.set_property("bitrate", encoding.bitrate_bps / 1_000);
                 encoder.set_property("key-int-max", encoding.fps as i32);
                 encoder.set_property_from_str("tune", "zerolatency");
                 encoder.set_property_from_str("speed-preset", "ultrafast");
@@ -796,18 +796,16 @@ pub(crate) mod linux {
                         eprintln!("GStreamer {label} EOS");
                         break;
                     }
-                    MessageView::StateChanged(state) => {
+                    MessageView::StateChanged(state)
                         if state
                             .src()
-                            .map(|source| source.type_().name() == "GstPipeline")
-                            .unwrap_or(false)
-                        {
-                            println!(
-                                "GStreamer {label} state {:?} -> {:?}",
-                                state.old(),
-                                state.current()
-                            );
-                        }
+                            .is_some_and(|source| source.type_().name() == "GstPipeline") =>
+                    {
+                        println!(
+                            "GStreamer {label} state {:?} -> {:?}",
+                            state.old(),
+                            state.current()
+                        );
                     }
                     _ => {}
                 }
@@ -823,7 +821,7 @@ pub(crate) mod linux {
     }
 
     fn should_debug_media(sequence: u64, interval: u64) -> bool {
-        sequence < 5 || sequence % interval == 0
+        sequence < 5 || (interval != 0 && sequence.is_multiple_of(interval))
     }
 
     fn hex_prefix(bytes: &[u8]) -> String {

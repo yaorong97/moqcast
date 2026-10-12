@@ -2,21 +2,8 @@
 
 use moqcast_core::{
     MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
-    MediaCongestionTracker, MediaRateTransportSignals, MediaTransportSignals, ObjectPriority,
-    PayloadKind,
+    MediaCongestionTracker, MediaTransportSignals, ObjectPriority, PayloadKind,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub(crate) fn object_age_ms(capture_timestamp_us: u64) -> u64 {
-    if capture_timestamp_us == 0 {
-        return 0;
-    }
-    let now_us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_micros() as u64)
-        .unwrap_or(capture_timestamp_us);
-    now_us.saturating_sub(capture_timestamp_us) / 1_000
-}
 
 pub(crate) fn packet_loss_per_mille(
     previous: Option<(u64, u64)>,
@@ -28,18 +15,6 @@ pub(crate) fn packet_loss_per_mille(
         let lost_delta = lost.saturating_sub(previous_lost);
         (sent_delta > 0).then(|| (lost_delta.saturating_mul(1_000) / sent_delta).min(1_000) as u16)
     })
-}
-
-pub(crate) fn percentile_ms(values: &[u64], quantile: f64) -> u64 {
-    if values.is_empty() {
-        return 0;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let index = ((sorted.len() as f64 * quantile).ceil() as usize)
-        .saturating_sub(1)
-        .min(sorted.len() - 1);
-    sorted[index]
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -154,25 +129,6 @@ impl NativeSenderController {
     ) -> moqcast_core::MediaCongestionUpdate {
         tracker.observe(&self.policy, now_ms, signals, transport)
     }
-
-    pub(crate) fn decide_with_media_decision(
-        &self,
-        priority: ObjectPriority,
-        payload_kind: PayloadKind,
-        payload_bytes: usize,
-        max_datagram_size: usize,
-        congestion: MediaCongestionDecision,
-    ) -> NativeSenderControllerDecision {
-        let prefer_datagram = payload_kind == PayloadKind::EncodedAudioBatch
-            || (priority == ObjectPriority::VideoDelta
-                && self.config.video_delta_transport_mode
-                    == VideoDeltaTransportMode::DatagramFirst);
-        NativeSenderControllerDecision {
-            prefer_datagram,
-            fallback_to_stream: prefer_datagram && payload_bytes > max_datagram_size,
-            congestion,
-        }
-    }
 }
 
 pub type NativeCongestionState = MediaCongestionState;
@@ -224,24 +180,6 @@ impl NativeTransportMetrics {
             packet_loss_per_mille: self.packet_loss_per_mille,
             estimated_send_rate_kbps: None,
             pto_count: self.pto_count.unwrap_or_default(),
-        }
-    }
-
-    pub(crate) fn rate_signals(self) -> MediaRateTransportSignals {
-        MediaRateTransportSignals {
-            packet_loss_per_mille: self.packet_loss_per_mille,
-            queue_delay_ms: self.queue_delay_ms,
-            pto_count: self.pto_count,
-            acknowledged_goodput_kbps: self.acknowledged_goodput_kbps,
-            at_send_capacity: self.at_send_capacity,
-            estimated_send_rate_kbps: self
-                .at_send_capacity
-                .is_some_and(|at_capacity| at_capacity)
-                .then_some(self.send_rate_kbps)
-                .flatten(),
-            congestion_window_bytes: self.congestion_window_bytes,
-            congestion_events: self.congestion_events,
-            ..MediaRateTransportSignals::default()
         }
     }
 }

@@ -1,8 +1,8 @@
 use moqcast_core::{
     dev_media_token, sign_media_token, CreateSessionRequest, CreateSessionResponse,
     MediaCongestionPolicy, MediaProtocolVersion, MediaTokenClaims, MediaTokenError, Namespace,
-    SelectedCapabilities, VideoCodecCapability, CURRENT_MEDIA_PROTOCOL,
-    ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION, PROTOCOL_SCHEMA_VERSION,
+    SelectedCapabilities, VideoCodecCapability, CURRENT_MEDIA_PROTOCOL, MOQ_DRAFT_VERSION,
+    OPAQUE_OBJECT_FORMAT, PROTOCOL_SCHEMA_VERSION,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -69,7 +69,7 @@ impl SessionService {
             selected: SelectedCapabilities {
                 transport: "webtransport".to_string(),
                 moq_draft: MOQ_DRAFT_VERSION.to_string(),
-                object_format: ENCODED_FRAME_OBJECT_FORMAT.to_string(),
+                object_format: OPAQUE_OBJECT_FORMAT.to_string(),
                 media_protocol: select_media_protocol(&request.capabilities.media_protocols),
                 video_codec: allowed_video_profiles
                     .first()
@@ -230,7 +230,7 @@ mod tests {
                 capabilities: moqcast_core::ClientCapabilities {
                     transports: vec!["webtransport".to_string()],
                     moq_draft: MOQ_DRAFT_VERSION.to_string(),
-                    object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+                    object_formats: vec![OPAQUE_OBJECT_FORMAT.to_string()],
                     media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
                     video_codecs: vec![
                         VideoCodecCapability {

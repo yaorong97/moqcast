@@ -16,7 +16,7 @@ use axum::{
 };
 use moqcast_core::{
     is_valid_namespace_component, CreateSessionRequest, CreateSessionResponse,
-    CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+    CURRENT_MEDIA_PROTOCOL, MOQ_DRAFT_VERSION, OPAQUE_OBJECT_FORMAT,
 };
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -97,7 +97,7 @@ pub(crate) fn validate_session_request(request: &CreateSessionRequest) -> Result
         || !capabilities
             .object_formats
             .iter()
-            .any(|value| value == ENCODED_FRAME_OBJECT_FORMAT)
+            .any(|value| value == OPAQUE_OBJECT_FORMAT)
         || (!capabilities.media_protocols.is_empty()
             && !capabilities
                 .media_protocols

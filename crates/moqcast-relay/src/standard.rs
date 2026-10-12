@@ -1,0 +1,1688 @@
+//! An isolated draft-18 relay: tuple names, properties and payloads are opaque.
+//! There is deliberately no opaque decode or legacy cache bridge.
+mod storage;
+
+use crate::state::RelayLimits;
+use moqcast_core::{Namespace, SessionRole};
+use moqcast_transport::moqt::{self as wire, protocol as p};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use storage::{Event, Key, Publication, Stored, Subscription, TrackSnapshot};
+use tokio::{
+    sync::{mpsc, Notify},
+    task::JoinSet,
+};
+use wtransport::{
+    stream::{RecvStream, SendStream},
+    Connection, VarInt,
+};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SESSION_REQUESTS: usize = 4096;
+const MAX_CONCURRENT_REQUESTS: usize = 128;
+const MAX_OBJECT_STREAMS: usize = 128;
+
+pub(super) struct StandardRelayState {
+    inner: Mutex<storage::Registry>,
+    limits: RelayLimits,
+    changed: Notify,
+    fetch_slots: Arc<tokio::sync::Semaphore>,
+    stats: Mutex<moqcast_core::protocol::RelayStatsResponse>,
+}
+impl StandardRelayState {
+    pub(super) fn snapshot(&self) -> moqcast_core::protocol::RelayStatsResponse {
+        let registry = self.inner.lock().unwrap();
+        let mut result = self.stats.lock().unwrap().clone();
+        result.schema_version = moqcast_core::PROTOCOL_SCHEMA_VERSION;
+        result.active_publishers = registry.active_publishers();
+        result.active_subscribers = registry.active_subscribers();
+        result
+    }
+
+    pub(super) fn with_limits(limits: RelayLimits) -> Self {
+        Self {
+            inner: Mutex::new(storage::Registry::default()),
+            stats: Mutex::new(moqcast_core::protocol::RelayStatsResponse::default()),
+            limits,
+            changed: Notify::new(),
+            fetch_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        }
+    }
+}
+impl Default for StandardRelayState {
+    fn default() -> Self {
+        Self::with_limits(RelayLimits::default())
+    }
+}
+
+struct Session {
+    connection: Connection,
+    state: Arc<StandardRelayState>,
+    namespace: wire::Namespace,
+    role: SessionRole,
+    id: uuid::Uuid,
+    requests: Mutex<HashSet<u64>>,
+    aliases: Mutex<HashMap<u64, (Key, uuid::Uuid)>>,
+    retired_aliases: Mutex<HashSet<u64>>,
+    subscriptions: Mutex<HashMap<u64, Joining>>,
+    next_alias: std::sync::atomic::AtomicU64,
+    fetches: std::sync::atomic::AtomicUsize,
+}
+#[derive(Clone)]
+struct Joining {
+    key: Key,
+    location: Option<wire::Location>,
+    forward: bool,
+}
+impl Session {
+    fn request_id(&self, id: u64) -> anyhow::Result<()> {
+        let mut ids = self.requests.lock().unwrap();
+        if id & 1 != 0 || !ids.insert(id) {
+            self.connection
+                .close(VarInt::from_u32(4), b"invalid request ID");
+            anyhow::bail!("invalid request ID")
+        }
+        if ids.len() > MAX_SESSION_REQUESTS {
+            self.connection
+                .close(VarInt::from_u32(3), b"request ID budget exhausted");
+            anyhow::bail!("request ID budget exhausted")
+        }
+        Ok(())
+    }
+    fn authorize(&self, key: &Key, publish: bool) -> bool {
+        key.namespace == self.namespace && (!publish || matches!(self.role, SessionRole::Publisher))
+    }
+    fn close_protocol(&self, reason: &'static str) {
+        self.connection
+            .close(VarInt::from_u32(3), reason.as_bytes())
+    }
+}
+
+/// SETUP is established here using standard vi64, never the legacy QUIC-varint codec.
+pub(super) async fn handle_standard_connection(
+    connection: Connection,
+    state: Arc<StandardRelayState>,
+    namespace: Namespace,
+    role: SessionRole,
+) -> anyhow::Result<()> {
+    {
+        let mut stats = state.stats.lock().unwrap();
+        match role {
+            SessionRole::Publisher => stats.publisher_connections += 1,
+            SessionRole::Subscriber => stats.subscriber_connections += 1,
+        }
+    }
+    let mut control_send = connection.open_uni().await?.await?;
+    control_send
+        .write_all(&p::encode_setup("moqcast-relay/standard-draft-18")?)
+        .await?;
+    let mut control_recv = tokio::time::timeout(IO_TIMEOUT, connection.accept_uni()).await??;
+    let setup = tokio::time::timeout(IO_TIMEOUT, read_control(&mut control_recv)).await??;
+    p::decode_setup(&setup)?;
+    let mut control_messages = ControlReader::spawn(control_recv);
+    let session = Arc::new(Session {
+        connection: connection.clone(),
+        state,
+        namespace: p::business_namespace(&namespace),
+        role,
+        id: uuid::Uuid::new_v4(),
+        requests: Mutex::new(HashSet::new()),
+        aliases: Mutex::new(HashMap::new()),
+        retired_aliases: Mutex::new(HashSet::new()),
+        subscriptions: Mutex::new(HashMap::new()),
+        next_alias: std::sync::atomic::AtomicU64::new(0),
+        fetches: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut requests = JoinSet::new();
+    let mut objects = JoinSet::new();
+    let result=async {loop {
+        tokio::select! {
+            _=connection.closed()=>break Ok(()),
+            stopped=control_send.stopped()=>break Err(anyhow::anyhow!("standard control send stopped: {stopped}")),
+            extra=control_messages.next()=>{match extra {Ok(bytes)=>{if p::decode_control_type(&bytes)?==0x132b3e28 {continue}session.close_protocol("unsupported control stream message");break Err(anyhow::anyhow!("unexpected standard control message"))},Err(error)=>break Err(error)}},
+            stream=connection.accept_bi()=>{let(send,recv)=stream?;if requests.len()>=MAX_CONCURRENT_REQUESTS {let mut send=send;let _=send.reset(VarInt::from_u32(9));recv.stop(VarInt::from_u32(9));continue}let session=session.clone();requests.spawn(async move {if let Err(error)=handle_request(session.clone(),send,recv).await {tracing::debug!(%error,"standard request ended");}});},
+            stream=connection.accept_uni()=>{let recv=stream?;if objects.len()>=MAX_OBJECT_STREAMS {recv.stop(VarInt::from_u32(9));continue}let session=session.clone();objects.spawn(async move {if let Err(error)=receive_objects(session.clone(),recv).await {if error.downcast_ref::<wtransport::error::StreamReadError>().is_none(){session.close_protocol("invalid object stream");}tracing::debug!(%error,"standard object stream failed");}});},
+            datagram=connection.receive_datagram()=>{let datagram=datagram?;let decoded=wire::Datagram::decode(datagram.as_ref(),wire::Limits::default())?;ingest_datagram(&session,decoded)?;},
+            Some(_)=requests.join_next(),if !requests.is_empty()=>{},
+            Some(_)=objects.join_next(),if !objects.is_empty()=>{},
+        }
+    }}.await;
+    requests.abort_all();
+    objects.abort_all();
+    while requests.join_next().await.is_some() {}
+    while objects.join_next().await.is_some() {}
+    // Cancellation guards in each request remove owned publications/subscriptions.
+    connection.close(VarInt::from_u32(0), b"standard session ended");
+    result
+}
+
+// Each framing reader owns its stream in one persistent task. Cancelling a
+// select branch never discards a partially-read type, length or message body.
+struct ControlReader {
+    messages: mpsc::Receiver<anyhow::Result<Vec<u8>>>,
+    task: tokio::task::AbortHandle,
+}
+impl ControlReader {
+    fn spawn(mut stream: RecvStream) -> Self {
+        let (tx, messages) = mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            loop {
+                let result = read_control(&mut stream).await;
+                let failed = result.is_err();
+                if tx.send(result).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            messages,
+            task: task.abort_handle(),
+        }
+    }
+    async fn next(&mut self) -> anyhow::Result<Vec<u8>> {
+        self.messages
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(anyhow::anyhow!("control reader ended")))
+    }
+}
+impl Drop for ControlReader {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_int(stream: &mut RecvStream) -> anyhow::Result<(u64, Vec<u8>)> {
+    let mut first = [0];
+    stream.read_exact(&mut first).await?;
+    let len = first[0].leading_ones() as usize + 1;
+    let mut bytes = vec![first[0]];
+    if len > 1 {
+        let mut rest = vec![0; len - 1];
+        stream.read_exact(&mut rest).await?;
+        bytes.extend(rest)
+    }
+    Ok((wire::decode_varint(&bytes)?.0, bytes))
+}
+async fn read_control(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
+    let (_, mut out) = read_int(stream).await?;
+    let mut length = [0; 2];
+    stream.read_exact(&mut length).await?;
+    let n = u16::from_be_bytes(length) as usize;
+    out.extend(length);
+    let mut body = vec![0; n];
+    stream.read_exact(&mut body).await?;
+    out.extend(body);
+    Ok(out)
+}
+async fn reject(send: &mut SendStream, code: u64, reason: &str) -> anyhow::Result<()> {
+    send.write_all(&p::encode_request_error(&p::RequestError {
+        code,
+        retry_interval: 0,
+        reason: reason.into(),
+    })?)
+    .await?;
+    tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
+    Ok(())
+}
+async fn handle_request(
+    session: Arc<Session>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> anyhow::Result<()> {
+    let first = tokio::time::timeout(IO_TIMEOUT, read_control(&mut recv)).await??;
+    let kind = p::decode_control_type(&first)?;
+    match kind {
+        p::PUBLISH | p::SUBSCRIBE => {
+            let (_, request) = p::decode_request(&first)
+                .inspect_err(|_| session.close_protocol("invalid request"))?;
+            session.request_id(request.request_id)?;
+            let key = Key {
+                namespace: request.namespace.clone(),
+                track: request.track.clone(),
+            };
+            if !session.authorize(&key, kind == p::PUBLISH) {
+                return reject(&mut send, 1, "operation not authorized").await;
+            }
+            if validate_auth_parameters(&request.parameters).is_err() {
+                return reject(&mut send, 1, "in-band credentials not configured").await;
+            }
+            if kind == p::PUBLISH {
+                publish(session, send, recv, request, key).await
+            } else {
+                subscribe(session, send, recv, request, key).await
+            }
+        }
+        p::FETCH => {
+            let fetch =
+                p::decode_fetch(&first).inspect_err(|_| session.close_protocol("invalid FETCH"))?;
+            session.request_id(fetch.request_id())?;
+            if validate_auth_parameters(fetch.parameters()).is_err() {
+                return reject(&mut send, 1, "in-band credentials not configured").await;
+            }
+            fetch_request(session, send, recv, fetch).await
+        }
+        _ => {
+            session.close_protocol("unsupported request type");
+            reject(&mut send, 3, "unsupported request type").await
+        }
+    }
+}
+// Session URL credentials are the authorization source. Operation tokens cannot
+// expand those grants; unsupported in-band credentials are rejected, not ignored.
+fn validate_auth_parameters(parameters: &[p::Parameter]) -> anyhow::Result<()> {
+    if parameters.iter().any(|p| p.kind == 3) {
+        anyhow::bail!("in-band authorization tokens are not configured; use authenticated session credentials")
+    }
+    Ok(())
+}
+
+async fn publish(
+    session: Arc<Session>,
+    mut send: SendStream,
+    recv: RecvStream,
+    request: p::Request,
+    key: Key,
+) -> anyhow::Result<()> {
+    if storage::validate_properties(&request.track_properties).is_err() {
+        return reject(&mut send, 0x14, "track extension not supported or invalid").await;
+    }
+    let generation = uuid::Uuid::new_v4();
+    let alias = request
+        .track_alias
+        .ok_or_else(|| anyhow::anyhow!("missing publish alias"))?;
+    {
+        let mut aliases = session.aliases.lock().unwrap();
+        if aliases.contains_key(&alias) || session.retired_aliases.lock().unwrap().contains(&alias)
+        {
+            session
+                .connection
+                .close(VarInt::from_u32(5), b"duplicate track alias");
+            anyhow::bail!("duplicate track alias")
+        }
+        aliases.insert(alias, (key.clone(), generation));
+    }
+    let mut publication =
+        match Publication::register(session.clone(), key.clone(), alias, generation, &request) {
+            Ok(p) => p,
+            Err(code) => {
+                session.aliases.lock().unwrap().remove(&alias);
+                return reject(&mut send, code, "publication rejected").await;
+            }
+        };
+    let forward = request
+        .parameters
+        .iter()
+        .find_map(|p| {
+            if p.kind == 16 {
+                if let p::ParameterValue::Uint8(v) = p.value {
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1);
+    let ack = if forward == 0 {
+        vec![p::Parameter {
+            kind: 16,
+            value: p::ParameterValue::Uint8(1),
+        }]
+    } else {
+        Vec::new()
+    };
+    send.write_all(&p::encode_request_ok(&ack, &[])?).await?;
+    session.state.changed.notify_waiters();
+    let mut messages = ControlReader::spawn(recv);
+    tokio::select! {
+        _=send.stopped()=>{},
+        next=messages.next()=>{if let Ok(bytes)=next {if p::decode_control_type(&bytes)?!=p::PUBLISH_DONE {session.close_protocol("unexpected publication message");anyhow::bail!("unexpected publication message")}let done=p::decode_publish_done(&bytes)?;publication.finish(done.stream_count);let deadline=tokio::time::Instant::now()+IO_TIMEOUT;while !publication.complete(){tokio::select!{_=session.state.changed.notified()=>{},_=tokio::time::sleep_until(deadline)=>break,_=session.connection.closed()=>break}}}},
+        _=session.connection.closed()=>{},
+    }
+    drop(publication);
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct Filter {
+    start: wire::Location,
+    end_group: Option<u64>,
+    forward: bool,
+    priority: u8,
+}
+impl Filter {
+    fn parse(params: &[p::Parameter], largest: Option<wire::Location>) -> anyhow::Result<Self> {
+        let mut filter = Self {
+            forward: true,
+            priority: 128,
+            ..Self::default()
+        };
+        for p in params {
+            match (p.kind, &p.value) {
+                (16, p::ParameterValue::Uint8(v)) => filter.forward = *v == 1,
+                (32, p::ParameterValue::Uint8(v)) => filter.priority = *v,
+                (33, p::ParameterValue::Bytes(bytes)) => {
+                    let mut cursor = bytes.as_slice();
+                    let mut int = || -> anyhow::Result<u64> {
+                        let (v, n) = wire::decode_varint(cursor)?;
+                        cursor = &cursor[n..];
+                        Ok(v)
+                    };
+                    let kind = int()?;
+                    match kind {
+                        1 => {
+                            filter.start = largest
+                                .map(|l| wire::Location {
+                                    group_id: l.group_id.saturating_add(1),
+                                    object_id: 0,
+                                })
+                                .unwrap_or_default()
+                        }
+                        2 => {
+                            filter.start = largest
+                                .map(|l| wire::Location {
+                                    group_id: l.group_id,
+                                    object_id: l.object_id.saturating_add(1),
+                                })
+                                .unwrap_or_default()
+                        }
+                        3 | 4 => {
+                            filter.start = wire::Location {
+                                group_id: int()?,
+                                object_id: int()?,
+                            };
+                            if kind == 4 {
+                                filter.end_group = Some(
+                                    filter
+                                        .start
+                                        .group_id
+                                        .checked_add(int()?)
+                                        .ok_or_else(|| anyhow::anyhow!("filter overflow"))?,
+                                )
+                            }
+                        }
+                        _ => anyhow::bail!("invalid subscription filter"),
+                    };
+                    if !cursor.is_empty() {
+                        anyhow::bail!("trailing filter bytes")
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(filter)
+    }
+    fn accepts(&self, obj: &wire::Object) -> bool {
+        self.forward
+            && obj.location() >= self.start
+            && self.end_group.is_none_or(|end| obj.group_id <= end)
+    }
+}
+async fn subscribe(
+    session: Arc<Session>,
+    mut send: SendStream,
+    recv: RecvStream,
+    request: p::Request,
+    key: Key,
+) -> anyhow::Result<()> {
+    let rendezvous = request
+        .parameters
+        .iter()
+        .find_map(|p| {
+            if p.kind == 4 {
+                if let p::ParameterValue::VarInt(v) = p.value {
+                    Some(v.min(15000))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(rendezvous);
+    let (subscription, mut events, snapshot) = loop {
+        let notified = session.state.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match Subscription::register(session.clone(), key.clone(), request.request_id) {
+            Ok(result) => break result,
+            Err(0x10) if rendezvous > 0 => {
+                tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>return reject(&mut send,2,"publisher rendezvous timed out").await,_=send.stopped()=>return Ok(()),_=session.connection.closed()=>return Ok(())}
+            }
+            Err(code) => return reject(&mut send, code, "subscription rejected").await,
+        }
+    };
+    let mut filter = Filter::parse(&request.parameters, snapshot.largest)
+        .inspect_err(|_| session.close_protocol("invalid filter"))?;
+    let alias = session
+        .next_alias
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    session.subscriptions.lock().unwrap().insert(
+        request.request_id,
+        Joining {
+            key: key.clone(),
+            location: snapshot.largest,
+            forward: filter.forward,
+        },
+    );
+    let params = snapshot
+        .largest
+        .map(|l| {
+            vec![p::Parameter {
+                kind: 9,
+                value: p::ParameterValue::Location(l),
+            }]
+        })
+        .unwrap_or_default();
+    send.write_all(&p::encode_subscribe_ok(
+        alias,
+        &params,
+        &snapshot.properties,
+    )?)
+    .await?;
+    let mut output = LiveOutput::new(
+        session.connection.clone(),
+        alias,
+        filter.priority,
+        session.state.clone(),
+    );
+    let mut messages = ControlReader::spawn(recv);
+    loop {
+        tokio::select! {
+            _=send.stopped()=>break,
+            _=session.connection.closed()=>break,
+            next=messages.next()=>{let bytes=match next {Ok(b)=>b,Err(_)=>break};if p::decode_control_type(&bytes)?!=p::REQUEST_UPDATE{session.close_protocol("unexpected subscription message");anyhow::bail!("unexpected subscription message")}let(id,params)=p::decode_request_update(&bytes)?;session.request_id(id)?;if validate_auth_parameters(&params).is_err(){reject(&mut send,1,"authorization update not supported").await?;break}let largest=session.state.inner.lock().unwrap().snapshot(&key).and_then(|s|s.largest);let updated=Filter::parse(&params,largest)?;let was_forward=filter.forward;for p in &params {match p.kind {16=>filter.forward=updated.forward,32=>filter.priority=updated.priority,33=>{filter.start=updated.start;filter.end_group=updated.end_group},_=>{}}}output.priority=filter.priority;let joining=if !was_forward&&filter.forward{largest}else{None};if let Some(j)=session.subscriptions.lock().unwrap().get_mut(&request.request_id){j.forward=filter.forward;if !was_forward&&filter.forward{j.location=largest}}let ack=joining.map(|l|vec![p::Parameter{kind:9,value:p::ParameterValue::Location(l)}]).unwrap_or_default();send.write_all(&p::encode_request_ok(&ack,&[])?).await?;},
+            event=events.recv()=>match event {
+                Some(Event::Object(stored))=>if filter.accepts(&stored.object)&&!storage::expired(&stored,&snapshot.properties){tokio::time::timeout(IO_TIMEOUT,output.send(&stored)).await??;},
+                Some(Event::Fin{group,subgroup})=>output.finish(group,subgroup).await?,
+            Some(Event::Reset{group,subgroup})=>output.reset(group,subgroup),
+                Some(Event::Done)=>{output.finish_all().await?;send.write_all(&p::encode_publish_done(&p::PublishDone{status_code:2,stream_count:output.stream_count,reason:"upstream publication ended".into()})?).await?;tokio::time::timeout(IO_TIMEOUT,send.finish()).await??;break},
+                None=>{let _=send.reset(VarInt::from_u32(9));break},
+            }
+        }
+    }
+    drop(output);
+    drop(subscription);
+    Ok(())
+}
+
+struct LiveOutput {
+    connection: Connection,
+    alias: u64,
+    priority: u8,
+    state: Arc<StandardRelayState>,
+    streams: HashMap<(u64, u64), (SendStream, wire::SubgroupWriter)>,
+    stream_count: u64,
+}
+impl LiveOutput {
+    fn new(
+        connection: Connection,
+        alias: u64,
+        priority: u8,
+        state: Arc<StandardRelayState>,
+    ) -> Self {
+        Self {
+            connection,
+            alias,
+            priority,
+            state,
+            streams: HashMap::new(),
+            stream_count: 0,
+        }
+    }
+    async fn send(&mut self, stored: &Stored) -> anyhow::Result<()> {
+        if let Some(datagram) = &stored.datagram {
+            let mut d = datagram.clone();
+            d.priority = Some(stored.object.priority);
+            d.track_alias = self.alias;
+            self.connection
+                .send_datagram(d.encode(wire::Limits::default())?)?;
+            let mut stats = self.state.stats.lock().unwrap();
+            stats.fanout_objects += 1;
+            stats.fanout_bytes += stored.object.payload.len() as u64;
+            stats.fanout_datagram_objects += 1;
+            return Ok(());
+        }
+        let subgroup = stored
+            .object
+            .subgroup_id
+            .ok_or_else(|| anyhow::anyhow!("missing subgroup"))?;
+        let key = (stored.object.group_id, subgroup);
+        if !self.streams.contains_key(&key) {
+            if self.streams.len() >= MAX_OBJECT_STREAMS {
+                anyhow::bail!("too many outgoing subgroups")
+            }
+            let mut header = stored
+                .header
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing subgroup header"))?;
+            header.priority = Some(stored.object.priority);
+            header.track_alias = self.alias;
+            header.subgroup_id = wire::SubgroupIdMode::Explicit(subgroup);
+            header.first_object = stored.first;
+            let writer = wire::SubgroupWriter::new(header, wire::Limits::default())?;
+            let mut send = self.connection.open_uni().await?.await?;
+            send.set_priority(255 - i32::from(self.priority) - i32::from(stored.object.priority));
+            send.write_all(writer.header_bytes()).await?;
+            self.stream_count += 1;
+            self.streams.insert(key, (send, writer));
+        }
+        let (send, writer) = self.streams.get_mut(&key).unwrap();
+        let mut bytes = Vec::new();
+        writer.write_object(&stored.object, &mut bytes)?;
+        send.write_all(&bytes).await?;
+        let mut stats = self.state.stats.lock().unwrap();
+        stats.fanout_objects += 1;
+        stats.fanout_bytes += stored.object.payload.len() as u64;
+        stats.fanout_stream_objects += 1;
+        Ok(())
+    }
+    fn reset(&mut self, group: u64, subgroup: u64) {
+        if let Some((mut send, _)) = self.streams.remove(&(group, subgroup)) {
+            let _ = send.reset(VarInt::from_u32(1));
+        }
+    }
+    async fn finish(&mut self, group: u64, subgroup: u64) -> anyhow::Result<()> {
+        if let Some((mut send, _)) = self.streams.remove(&(group, subgroup)) {
+            tokio::time::timeout(IO_TIMEOUT, send.finish()).await??
+        }
+        Ok(())
+    }
+    async fn finish_all(&mut self) -> anyhow::Result<()> {
+        let keys = self.streams.keys().copied().collect::<Vec<_>>();
+        for (g, s) in keys {
+            self.finish(g, s).await?
+        }
+        Ok(())
+    }
+}
+impl Drop for LiveOutput {
+    fn drop(&mut self) {
+        for (send, _) in self.streams.values_mut() {
+            let _ = send.reset(VarInt::from_u32(1));
+        }
+    }
+}
+
+async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow::Result<()> {
+    let mut reader = wire::SubgroupReader::new(wire::Limits::default());
+    let mut buffer = vec![0; 16384];
+    let mut key = None;
+    let mut first = true;
+    let mut stream_identity = None;
+    let mut stream_guard: Option<IncomingStream> = None;
+    let mut stream_alias = None;
+    loop {
+        let read = tokio::time::timeout(IO_TIMEOUT, recv.read(&mut buffer)).await??;
+        let Some(n) = read else { break };
+        let objects = reader.push(&buffer[..n])?;
+        if key.is_none() {
+            if let Some(header) = reader.header() {
+                let alias = header.track_alias;
+                stream_alias = Some(alias);
+                if session.retired_aliases.lock().unwrap().contains(&alias) {
+                    recv.stop(VarInt::from_u32(1));
+                    return Ok(());
+                }
+                key = session.aliases.lock().unwrap().get(&alias).cloned();
+                if key.is_none() {
+                    anyhow::bail!("unknown incoming track alias")
+                }
+            }
+        }
+        for mut object in objects {
+            let header = reader.header().unwrap().clone();
+            let (k, generation) = key.as_ref().unwrap();
+            // A stream can outlive its PUBLISH request. If the same session
+            // replaces the publication, discard bytes from the old generation
+            // without letting its cleanup path affect the replacement.
+            let alias = stream_alias.expect("stream alias established");
+            if !publication_is_current(&session, alias, k, *generation) {
+                recv.stop(VarInt::from_u32(1));
+                return Ok(());
+            }
+            if header.priority.is_none() {
+                object.priority = publisher_priority(&session, k)?;
+            }
+            if stream_identity.is_none() {
+                let subgroup = object.subgroup_id.unwrap();
+                let opened = session.state.inner.lock().unwrap().open_stream(
+                    k,
+                    *generation,
+                    object.group_id,
+                    subgroup,
+                );
+                if let Err(error) = opened {
+                    if !publication_is_current(&session, alias, k, *generation) {
+                        recv.stop(VarInt::from_u32(1));
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                stream_identity = Some((object.group_id, subgroup));
+                stream_guard = Some(IncomingStream {
+                    session: session.clone(),
+                    key: k.clone(),
+                    generation: *generation,
+                    group: object.group_id,
+                    subgroup,
+                    finished: false,
+                });
+            }
+            let stored = Arc::new(Stored {
+                object,
+                header: Some(header.clone()),
+                datagram: None,
+                first: first && header.first_object,
+                received: std::time::Instant::now(),
+            });
+            storage::validate_properties(&stored.object.properties)?;
+            first = false;
+            let payload_len = stored.object.payload.len() as u64;
+            if let Err(error) = session
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .ingest(k, *generation, stored)
+            {
+                if !publication_is_current(&session, alias, k, *generation) {
+                    recv.stop(VarInt::from_u32(1));
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            let mut stats = session.state.stats.lock().unwrap();
+            stats.ingested_objects += 1;
+            stats.ingested_bytes += payload_len;
+        }
+    }
+    reader.finish()?;
+    if let Some(guard) = stream_guard.as_mut() {
+        guard.finished = true;
+    }
+    if let (Some((key, generation)), Some((group, subgroup))) = (key, stream_identity) {
+        session
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .finish_stream(&key, generation, group, subgroup);
+        session.state.changed.notify_waiters()
+    }
+    Ok(())
+}
+
+fn publication_is_current(
+    session: &Session,
+    alias: u64,
+    key: &Key,
+    generation: uuid::Uuid,
+) -> bool {
+    session
+        .aliases
+        .lock()
+        .unwrap()
+        .get(&alias)
+        .is_some_and(|(current_key, current_generation)| {
+            current_key == key && *current_generation == generation
+        })
+}
+
+struct IncomingStream {
+    session: Arc<Session>,
+    key: Key,
+    group: u64,
+    subgroup: u64,
+    finished: bool,
+    generation: uuid::Uuid,
+}
+impl Drop for IncomingStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.session.state.inner.lock().unwrap().reset_stream(
+                &self.key,
+                self.generation,
+                self.group,
+                self.subgroup,
+            );
+            self.session.state.changed.notify_waiters();
+        }
+    }
+}
+fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyhow::Result<()> {
+    if session
+        .retired_aliases
+        .lock()
+        .unwrap()
+        .contains(&datagram.track_alias)
+    {
+        return Ok(());
+    }
+    let (key, generation) = session
+        .aliases
+        .lock()
+        .unwrap()
+        .get(&datagram.track_alias)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("unknown datagram alias"))?;
+    if datagram.priority.is_none() {
+        datagram.object.priority = publisher_priority(session, &key)?;
+    }
+    let stored = Arc::new(Stored {
+        object: datagram.object.clone(),
+        header: None,
+        datagram: Some(datagram),
+        first: true,
+        received: std::time::Instant::now(),
+    });
+    let payload_len = stored.object.payload.len() as u64;
+    session
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .ingest(&key, generation, stored)?;
+    let mut stats = session.state.stats.lock().unwrap();
+    stats.ingested_objects += 1;
+    stats.ingested_bytes += payload_len;
+    stats.ingested_datagram_objects += 1;
+    stats.ingested_datagram_bytes += payload_len;
+    Ok(())
+}
+
+fn publisher_priority(session: &Session, key: &Key) -> anyhow::Result<u8> {
+    let registry = session.state.inner.lock().unwrap();
+    let snapshot = registry
+        .snapshot(key)
+        .ok_or_else(|| anyhow::anyhow!("unpublished priority"))?;
+    if let Some(v) = storage::property_value(&snapshot.properties, 14) {
+        return u8::try_from(v).map_err(|_| anyhow::anyhow!("invalid publisher priority"));
+    }
+    Ok(128)
+}
+async fn fetch_request(
+    session: Arc<Session>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    fetch: p::Fetch,
+) -> anyhow::Result<()> {
+    let _permit = match FetchPermit::new(session.clone()) {
+        Some(p) => p,
+        None => return reject(&mut send, 0, "FETCH concurrency limit").await,
+    };
+    let (key, start, end) = match &fetch {
+        p::Fetch::Standalone {
+            namespace,
+            track,
+            start,
+            end,
+            ..
+        } => (
+            Key {
+                namespace: namespace.clone(),
+                track: track.clone(),
+            },
+            *start,
+            *end,
+        ),
+        p::Fetch::RelativeJoining {
+            joining_request_id,
+            joining_start_groups,
+            ..
+        }
+        | p::Fetch::AbsoluteJoining {
+            joining_request_id,
+            joining_start_group: joining_start_groups,
+            ..
+        } => {
+            let joining = session
+                .subscriptions
+                .lock()
+                .unwrap()
+                .get(joining_request_id)
+                .cloned();
+            let Some(joining) = joining else {
+                return reject(&mut send, 0x1b, "joining subscription does not exist").await;
+            };
+            if !joining.forward {
+                return reject(&mut send, 0x11, "joining subscription is not forwarding").await;
+            }
+            let Some(location) = joining.location else {
+                return reject(&mut send, 0x11, "joining subscription has no objects").await;
+            };
+            let group = if matches!(fetch, p::Fetch::RelativeJoining { .. }) {
+                location.group_id.saturating_sub(*joining_start_groups)
+            } else {
+                *joining_start_groups
+            };
+            let end = wire::Location {
+                group_id: location.group_id,
+                object_id: location
+                    .object_id
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("joining object overflow"))?,
+            };
+            (
+                joining.key,
+                wire::Location {
+                    group_id: group,
+                    object_id: 0,
+                },
+                end,
+            )
+        }
+    };
+    if !session.authorize(&key, false) {
+        return reject(&mut send, 1, "FETCH not authorized").await;
+    }
+    let _global_slot = match session.state.fetch_slots.clone().try_acquire_owned() {
+        Ok(slot) => slot,
+        Err(_) => return reject(&mut send, 0, "relay FETCH capacity exhausted").await,
+    };
+    let snapshot = session
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .fetch_snapshot(&key, start, end);
+    let snapshot = match snapshot {
+        Ok(s) => s,
+        Err(code) => return reject(&mut send, code, "FETCH range unavailable").await,
+    };
+    let order = fetch
+        .parameters()
+        .iter()
+        .find_map(|p| {
+            if p.kind == 34 {
+                if let p::ParameterValue::Uint8(v) = p.value {
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1);
+    let mut output = session.connection.open_uni().await?.await?;
+    let priority = fetch
+        .parameters()
+        .iter()
+        .find_map(|p| {
+            if p.kind == 32 {
+                if let p::ParameterValue::Uint8(v) = p.value {
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or(128);
+    output.set_priority(255 - i32::from(priority));
+    send.write_all(&p::encode_fetch_ok(&p::FetchOk {
+        end_of_track: snapshot.ended && snapshot.end == snapshot.largest.unwrap(),
+        end: snapshot.end,
+        parameters: Vec::new(),
+        track_properties: snapshot.properties.clone(),
+    })?)
+    .await?;
+    let completed = {
+        let transfer = send_fetch(&mut output, fetch.request_id(), snapshot, order == 2);
+        tokio::pin!(transfer);
+        tokio::select! {
+            result=&mut transfer=>{result?;true},
+            _=send.stopped()=>false,
+            _=monitor_fetch_request(&mut recv)=>false,
+            _=session.connection.closed()=>false,
+        }
+    };
+    if completed {
+        tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
+    } else {
+        let _ = output.reset(VarInt::from_u32(1));
+        let _ = send.reset(VarInt::from_u32(1));
+    }
+    Ok(())
+}
+async fn monitor_fetch_request(recv: &mut RecvStream) {
+    let mut b = [0; 1];
+    if let Ok(None) = recv.read(&mut b).await {
+        std::future::pending::<()>().await;
+    }
+}
+struct FetchPermit(Arc<Session>);
+impl FetchPermit {
+    fn new(session: Arc<Session>) -> Option<Self> {
+        let limit = session.state.limits.max_fetch_requests_per_subscriber;
+        if session
+            .fetches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            >= limit
+        {
+            session
+                .fetches
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        } else {
+            Some(Self(session))
+        }
+    }
+}
+impl Drop for FetchPermit {
+    fn drop(&mut self) {
+        self.0
+            .fetches
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+async fn send_fetch(
+    output: &mut SendStream,
+    id: u64,
+    snapshot: TrackSnapshot,
+    descending: bool,
+) -> anyhow::Result<()> {
+    let order = if descending {
+        wire::GroupOrder::Descending
+    } else {
+        wire::GroupOrder::Ascending
+    };
+    let mut writer = wire::FetchWriter::new(id, order, wire::Limits::default());
+    output.write_all(writer.header_bytes()).await?;
+    for plan in snapshot.plan(descending) {
+        let record = match plan {
+            storage::PlannedRecord::Object(index) => {
+                wire::FetchRecord::Object(snapshot.objects[index].object.clone())
+            }
+            storage::PlannedRecord::Range { kind, location } => {
+                wire::FetchRecord::EndOfRange { kind, location }
+            }
+        };
+        let mut bytes = Vec::new();
+        writer.write_record(&record, &mut bytes)?;
+        drop(record);
+        tokio::time::timeout(IO_TIMEOUT, output.write_all(&bytes)).await??;
+    }
+    tokio::time::timeout(IO_TIMEOUT, output.finish()).await??;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire::{Location, Object, ObjectStatus, Property, PropertyValue};
+
+    fn namespace() -> Namespace {
+        Namespace {
+            tenant_id: "tenant".into(),
+            room_id: moqcast_core::RoomId("room".into()),
+            publisher_id: moqcast_core::UserId("publisher".into()),
+        }
+    }
+    fn key() -> Key {
+        Key {
+            namespace: p::business_namespace(&namespace()),
+            track: vec![0xff, 0, 0x80],
+        }
+    }
+    fn object(group: u64, id: u64) -> Object {
+        Object {
+            group_id: group,
+            object_id: id,
+            subgroup_id: Some(7),
+            priority: 37,
+            status: ObjectStatus::Normal,
+            properties: vec![Property {
+                kind: 0x39,
+                value: PropertyValue::Bytes(vec![0xff, 0, 0x80]),
+            }],
+            payload: vec![0xde, 0xad, 0, 0xff, id as u8],
+        }
+    }
+    fn stored(group: u64, id: u64) -> Arc<Stored> {
+        Arc::new(Stored {
+            object: object(group, id),
+            header: Some(wire::SubgroupHeader {
+                track_alias: 2,
+                group_id: group,
+                subgroup_id: wire::SubgroupIdMode::Explicit(7),
+                priority: Some(37),
+                properties: true,
+                end_of_group: false,
+                first_object: true,
+            }),
+            datagram: None,
+            first: true,
+            received: std::time::Instant::now(),
+        })
+    }
+    fn registry() -> (storage::Registry, uuid::Uuid, Key) {
+        let mut registry = storage::Registry::default();
+        let owner = uuid::Uuid::new_v4();
+        let key = key();
+        registry.test_publish(key.clone(), owner);
+        (registry, owner, key)
+    }
+
+    #[test]
+    fn opaque_cache_is_immutable_and_retains_non_v3_payload_and_properties() {
+        let (mut registry, owner, key) = registry();
+        let object = stored(9, 2);
+        registry.ingest(&key, owner, object.clone()).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 9,
+                    object_id: 2,
+                },
+                Location {
+                    group_id: 9,
+                    object_id: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.objects[0].object, object.object);
+        let mut conflicting = (*object).clone();
+        conflicting.object.payload[0] ^= 1;
+        assert!(registry.ingest(&key, owner, Arc::new(conflicting)).is_err());
+    }
+    #[test]
+    fn fetch_end_zero_includes_whole_group_and_nonzero_is_exclusive() {
+        let (mut registry, owner, key) = registry();
+        for id in 0..4 {
+            registry.ingest(&key, owner, stored(8, id)).unwrap();
+        }
+        registry.ingest(&key, owner, stored(9, 0)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 1,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .objects
+                .iter()
+                .map(|o| o.object.object_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.objects.len(), 4);
+    }
+    #[test]
+    fn sparse_cache_never_asserts_holes_do_not_exist() {
+        let (mut registry, owner, key) = registry();
+        registry.ingest(&key, owner, stored(8, 2)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        let records = snapshot.records(false);
+        assert!(matches!(
+            records[0],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::Unknown,
+                location: Location {
+                    group_id: 8,
+                    object_id: 1
+                }
+            }
+        ));
+        assert!(
+            matches!(&records[1],wire::FetchRecord::Object(o) if o.payload==object(8,2).payload)
+        );
+    }
+    #[test]
+    fn ascending_and_descending_fetch_keep_properties_and_subgroups() {
+        let (mut registry, owner, key) = registry();
+        for (group, id) in [(2, 0), (2, 2), (4, 0)] {
+            registry.ingest(&key, owner, stored(group, id)).unwrap();
+        }
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 2,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 4,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        for descending in [false, true] {
+            let order = if descending {
+                wire::GroupOrder::Descending
+            } else {
+                wire::GroupOrder::Ascending
+            };
+            let mut writer = wire::FetchWriter::new(0, order, wire::Limits::default());
+            let mut bytes = writer.header_bytes().to_vec();
+            for record in snapshot.records(descending) {
+                writer.write_record(&record, &mut bytes).unwrap();
+            }
+            let mut reader = wire::FetchReader::new(order, wire::Limits::default());
+            let records = reader.push(&bytes).unwrap();
+            reader.finish().unwrap();
+            let objects = records
+                .into_iter()
+                .filter_map(|r| {
+                    if let wire::FetchRecord::Object(o) = r {
+                        Some(o)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expected = if descending {
+                vec![object(4, 0), object(2, 0), object(2, 2)]
+            } else {
+                vec![object(2, 0), object(2, 2), object(4, 0)]
+            };
+            assert_eq!(objects, expected);
+        }
+    }
+    #[test]
+    fn per_track_cache_is_bounded() {
+        let (mut registry, owner, key) = registry();
+        for id in 0..5000 {
+            registry.ingest(&key, owner, stored(1, id)).unwrap();
+        }
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert!(snapshot.objects.len() <= 4096);
+        assert!(snapshot.objects.first().unwrap().object.object_id > 0);
+    }
+
+    async fn loopback() -> (
+        Connection,
+        Connection,
+        wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>,
+        wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
+    ) {
+        let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
+        let digest = identity.certificate_chain().as_slice()[0].hash();
+        let server = wtransport::Endpoint::server(
+            wtransport::ServerConfig::builder()
+                .with_bind_address("127.0.0.1:0".parse().unwrap())
+                .with_identity(identity)
+                .build(),
+        )
+        .unwrap();
+        let client = wtransport::Endpoint::client(
+            wtransport::ClientConfig::builder()
+                .with_bind_default()
+                .with_server_certificate_hashes([digest])
+                .build(),
+        )
+        .unwrap();
+        let url = format!(
+            "https://localhost:{}/moq",
+            server.local_addr().unwrap().port()
+        );
+        let accepted = async { server.accept().await.await.unwrap().accept().await.unwrap() };
+        let connected = client.connect(url);
+        let (server_conn, client_conn) = tokio::join!(accepted, connected);
+        (server_conn, client_conn.unwrap(), server, client)
+    }
+    async fn setup(client: &Connection) -> (SendStream, RecvStream) {
+        let mut send = client.open_uni().await.unwrap().await.unwrap();
+        send.write_all(&p::encode_setup("opaque-test").unwrap())
+            .await
+            .unwrap();
+        let mut receive = client.accept_uni().await.unwrap();
+        p::decode_setup(&read_control(&mut receive).await.unwrap()).unwrap();
+        (send, receive)
+    }
+    #[tokio::test]
+    async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let state = Arc::new(StandardRelayState::default());
+            let handler = tokio::spawn(handle_standard_connection(
+                server,
+                state.clone(),
+                namespace(),
+                SessionRole::Publisher,
+            ));
+            let _control = setup(&client).await;
+            let (mut publish_send, mut publish_recv) =
+                client.open_bi().await.unwrap().await.unwrap();
+            let key = key();
+            let publish = p::Request {
+                request_id: 0,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(11),
+                parameters: Vec::new(),
+                track_properties: vec![Property {
+                    kind: 0x39,
+                    value: PropertyValue::Bytes(vec![1, 0xff]),
+                }],
+            };
+            publish_send
+                .write_all(&p::encode_publish(&publish).unwrap())
+                .await
+                .unwrap();
+            p::decode_request_ok(&read_control(&mut publish_recv).await.unwrap()).unwrap();
+            let header = wire::SubgroupHeader {
+                track_alias: 11,
+                group_id: 3,
+                subgroup_id: wire::SubgroupIdMode::Explicit(7),
+                priority: Some(37),
+                properties: true,
+                end_of_group: false,
+                first_object: true,
+            };
+            let mut writer = wire::SubgroupWriter::new(header, wire::Limits::default()).unwrap();
+            let mut bytes = writer.header_bytes().to_vec();
+            for id in 0..3 {
+                writer.write_object(&object(3, id), &mut bytes).unwrap();
+            }
+            let mut objects = client.open_uni().await.unwrap().await.unwrap();
+            for chunk in bytes.chunks(3) {
+                objects.write_all(chunk).await.unwrap();
+            }
+            objects.finish().await.unwrap();
+            // Wait on the actual ingest boundary, not an arbitrary sleep.
+            loop {
+                if state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .snapshot(&key)
+                    .and_then(|s| s.largest)
+                    == Some(Location {
+                        group_id: 3,
+                        object_id: 2,
+                    })
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let (mut fetch_send, mut fetch_recv) = client.open_bi().await.unwrap().await.unwrap();
+            let fetch = p::Fetch::Standalone {
+                request_id: 2,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                start: Location {
+                    group_id: 3,
+                    object_id: 0,
+                },
+                end: Location {
+                    group_id: 3,
+                    object_id: 0,
+                },
+                parameters: Vec::new(),
+            };
+            fetch_send
+                .write_all(&p::encode_fetch(&fetch).unwrap())
+                .await
+                .unwrap();
+            let ok = p::decode_fetch_ok(&read_control(&mut fetch_recv).await.unwrap()).unwrap();
+            assert_eq!(
+                ok.end,
+                Location {
+                    group_id: 3,
+                    object_id: 2
+                }
+            );
+            assert_eq!(ok.track_properties, publish.track_properties);
+            let mut stream = client.accept_uni().await.unwrap();
+            let mut reader =
+                wire::FetchReader::new(wire::GroupOrder::Ascending, wire::Limits::default());
+            let mut buffer = [0; 256];
+            let mut received = Vec::new();
+            while let Some(n) = stream.read(&mut buffer).await.unwrap() {
+                for record in reader.push(&buffer[..n]).unwrap() {
+                    if let wire::FetchRecord::Object(o) = record {
+                        received.push(o)
+                    }
+                }
+            }
+            reader.finish().unwrap();
+            assert_eq!(received, (0..3).map(|id| object(3, id)).collect::<Vec<_>>());
+            client.close(VarInt::from_u32(0), b"test complete");
+            let _ = handler.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_loopback_self_subscribe_fragmented_update_and_cancel() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let state = Arc::new(StandardRelayState::default());
+            let handler = tokio::spawn(handle_standard_connection(
+                server,
+                state.clone(),
+                namespace(),
+                SessionRole::Publisher,
+            ));
+            let _control = setup(&client).await;
+            let key = key();
+            let (mut publish_send, mut publish_recv) =
+                client.open_bi().await.unwrap().await.unwrap();
+            let publish = p::Request {
+                request_id: 0,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(11),
+                parameters: Vec::new(),
+                track_properties: Vec::new(),
+            };
+            publish_send
+                .write_all(&p::encode_publish(&publish).unwrap())
+                .await
+                .unwrap();
+            p::decode_request_ok(&read_control(&mut publish_recv).await.unwrap()).unwrap();
+            let (mut subscribe_send, mut subscribe_recv) =
+                client.open_bi().await.unwrap().await.unwrap();
+            let subscribe = p::Request {
+                request_id: 2,
+                track_alias: None,
+                ..publish.clone()
+            };
+            subscribe_send
+                .write_all(&p::encode_subscribe(&subscribe).unwrap())
+                .await
+                .unwrap();
+            let (alias, _, _) =
+                p::decode_subscribe_ok(&read_control(&mut subscribe_recv).await.unwrap()).unwrap();
+            let update = p::encode_request_update(
+                4,
+                &[p::Parameter {
+                    kind: 32,
+                    value: p::ParameterValue::Uint8(12),
+                }],
+            )
+            .unwrap();
+            subscribe_send.write_all(&update[..1]).await.unwrap();
+            // A control message's type is consumed before live traffic wins select.
+            let mut source = client.open_uni().await.unwrap().await.unwrap();
+            let mut writer = wire::SubgroupWriter::new(
+                wire::SubgroupHeader {
+                    track_alias: 11,
+                    group_id: 5,
+                    subgroup_id: wire::SubgroupIdMode::Explicit(7),
+                    priority: Some(37),
+                    properties: true,
+                    end_of_group: false,
+                    first_object: true,
+                },
+                wire::Limits::default(),
+            )
+            .unwrap();
+            let mut bytes = writer.header_bytes().to_vec();
+            writer.write_object(&object(5, 0), &mut bytes).unwrap();
+            source.write_all(&bytes).await.unwrap();
+            let mut live = client.accept_uni().await.unwrap();
+            let mut reader = wire::SubgroupReader::new(wire::Limits::default());
+            let mut buffer = [0; 256];
+            let first = loop {
+                let n = live.read(&mut buffer).await.unwrap().unwrap();
+                let objects = reader.push(&buffer[..n]).unwrap();
+                if !objects.is_empty() {
+                    break objects;
+                }
+            };
+            assert_eq!(reader.header().unwrap().track_alias, alias);
+            assert_eq!(first, vec![object(5, 0)]);
+            subscribe_send.write_all(&update[1..]).await.unwrap();
+            p::decode_request_ok(&read_control(&mut subscribe_recv).await.unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            writer.write_object(&object(5, 1), &mut bytes).unwrap();
+            source.write_all(&bytes).await.unwrap();
+            source.finish().await.unwrap();
+            let mut rest = Vec::new();
+            while let Some(n) = live.read(&mut buffer).await.unwrap() {
+                rest.extend(reader.push(&buffer[..n]).unwrap());
+            }
+            reader.finish().unwrap();
+            assert_eq!(rest, vec![object(5, 1)]);
+            let _ = subscribe_send.reset(VarInt::from_u32(1));
+            subscribe_recv.stop(VarInt::from_u32(1));
+            loop {
+                if state.inner.lock().unwrap().test_subscribers() == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            client.close(VarInt::from_u32(0), b"complete");
+            let _ = handler.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_loopback_subscriber_token_cannot_publish_and_auth_is_exact_tuple() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let handler = tokio::spawn(handle_standard_connection(
+                server,
+                Arc::new(StandardRelayState::default()),
+                namespace(),
+                SessionRole::Subscriber,
+            ));
+            let _control = setup(&client).await;
+            let key = key();
+            let (mut send, mut recv) = client.open_bi().await.unwrap().await.unwrap();
+            let publish = p::Request {
+                request_id: 0,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(11),
+                parameters: Vec::new(),
+                track_properties: Vec::new(),
+            };
+            send.write_all(&p::encode_publish(&publish).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                p::decode_request_error(&read_control(&mut recv).await.unwrap())
+                    .unwrap()
+                    .code,
+                1
+            );
+            let (mut send, mut recv) = client.open_bi().await.unwrap().await.unwrap();
+            let mut namespace = key.namespace;
+            namespace[1].push(b'x');
+            let fetch = p::Fetch::Standalone {
+                request_id: 2,
+                namespace,
+                track: key.track,
+                start: Location::default(),
+                end: Location::default(),
+                parameters: Vec::new(),
+            };
+            send.write_all(&p::encode_fetch(&fetch).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                p::decode_request_error(&read_control(&mut recv).await.unwrap())
+                    .unwrap()
+                    .code,
+                1
+            );
+            client.close(VarInt::from_u32(0), b"complete");
+            let _ = handler.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn fetch_terminal_status_becomes_nonexistent_range_not_empty_payload() {
+        let (mut registry, owner, key) = registry();
+        registry.ingest(&key, owner, stored(8, 0)).unwrap();
+        let mut terminal = (*stored(8, 1)).clone();
+        terminal.object.status = ObjectStatus::EndOfGroup;
+        terminal.object.payload.clear();
+        terminal.object.properties.clear();
+        registry.ingest(&key, owner, Arc::new(terminal)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        let records = snapshot.records(false);
+        assert!(matches!(records[0], wire::FetchRecord::Object(_)));
+        assert!(matches!(
+            records[1],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::NonExistent,
+                location: Location {
+                    group_id: 8,
+                    object_id: 1
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn cache_expiry_removes_payload_and_reports_unknown() {
+        let (mut registry, owner, key) = registry();
+        let mut object = (*stored(8, 0)).clone();
+        object.received = std::time::Instant::now() - Duration::from_secs(1);
+        registry.ingest(&key, owner, Arc::new(object)).unwrap();
+        registry.test_properties(
+            &key,
+            vec![Property {
+                kind: 4,
+                value: PropertyValue::VarInt(10),
+            }],
+        );
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert!(snapshot.objects.is_empty());
+        assert!(matches!(
+            snapshot.records(false)[0],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::Unknown,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn inherited_priority_inside_immutable_properties_and_invalid_values() {
+        let nested = wire::encode_properties(&[Property {
+            kind: 14,
+            value: PropertyValue::VarInt(17),
+        }])
+        .unwrap();
+        let properties = vec![Property {
+            kind: 11,
+            value: PropertyValue::Bytes(nested),
+        }];
+        storage::validate_properties(&properties).unwrap();
+        assert_eq!(storage::property_value(&properties, 14), Some(17));
+        assert!(storage::validate_properties(&[Property {
+            kind: 14,
+            value: PropertyValue::VarInt(256)
+        }])
+        .is_err());
+    }
+
+    #[test]
+    fn stale_publication_generation_cannot_ingest_fin_or_reset_new_publication() {
+        let (mut registry, old, key) = registry();
+        registry.open_stream(&key, old, 1, 7).unwrap();
+        let new = uuid::Uuid::new_v4();
+        registry.test_publish(key.clone(), new);
+        registry.open_stream(&key, new, 2, 7).unwrap();
+        assert!(registry.ingest(&key, old, stored(1, 0)).is_err());
+        registry.finish_stream(&key, old, 2, 7);
+        registry.reset_stream(&key, old, 2, 7);
+        assert!(registry.test_stream_active(&key, 2, 7));
+        registry.ingest(&key, new, stored(2, 0)).unwrap();
+        assert_eq!(
+            registry.snapshot(&key).unwrap().largest,
+            Some(Location {
+                group_id: 2,
+                object_id: 0
+            })
+        );
+    }
+    #[test]
+    fn fetch_global_slots_bound_pinned_snapshots_and_recover_on_cancel() {
+        let state = StandardRelayState::default();
+        let slots = (0..8)
+            .map(|_| state.fetch_slots.clone().try_acquire_owned().unwrap())
+            .collect::<Vec<_>>();
+        assert!(state.fetch_slots.clone().try_acquire_owned().is_err());
+        drop(slots);
+        assert_eq!(state.fetch_slots.available_permits(), 8);
+    }
+}

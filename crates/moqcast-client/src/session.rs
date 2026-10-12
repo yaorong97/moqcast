@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use moqcast_core::{
     ClientCapabilities, CreateSessionRequest, CreateSessionResponse, RoomId, SessionRole, UserId,
 };
+
 use reqwest::Url;
 
 use crate::transport::NativeConnection;
@@ -69,6 +70,13 @@ impl NativeClient {
         }
     }
 
+    /// Explicitly selects a wire profile without changing existing config literals.
+    /// Standard interoperability remains experimental and is never inferred from
+    /// the application's object format.
+    fn ensure_selected_profile(&self, session: &CreateSessionResponse) -> Result<()> {
+        ensure_supported_media_protocol(session)
+    }
+
     pub async fn create_session(&self, request: SessionRequest) -> Result<CreateSessionResponse> {
         let endpoint = self
             .config
@@ -104,7 +112,7 @@ impl NativeClient {
         session: &CreateSessionResponse,
         controller: NativeSenderController,
     ) -> Result<Publisher> {
-        ensure_supported_media_protocol(session)?;
+        self.ensure_selected_profile(session)?;
         self.connect(session, false)
             .await?
             .into_publisher(session.namespace.clone(), controller)
@@ -116,7 +124,7 @@ impl NativeClient {
         &self,
         session: &CreateSessionResponse,
     ) -> Result<SignalingSocket> {
-        ensure_supported_media_protocol(session)?;
+        self.ensure_selected_profile(session)?;
         SignalingSocket::connect(&self.config.signaling_url, session).await
     }
 
@@ -125,7 +133,7 @@ impl NativeClient {
         session: &CreateSessionResponse,
         track: &str,
     ) -> Result<Subscriber> {
-        ensure_supported_media_protocol(session)?;
+        self.ensure_selected_profile(session)?;
         self.connect(session, true)
             .await?
             .into_subscriber(session.namespace.clone(), track)
@@ -159,7 +167,10 @@ impl NativeClient {
 }
 
 pub(crate) fn ensure_supported_media_protocol(session: &CreateSessionResponse) -> Result<()> {
-    let _ = session;
+    anyhow::ensure!(
+        session.selected.transport == "webtransport" && session.selected.moq_draft == "draft-18",
+        "unsupported MOQT draft or transport"
+    );
     Ok(())
 }
 
@@ -169,7 +180,7 @@ mod tests {
     use crate::{native_client_capabilities, NativeAudioProfile, NativeVideoProfile};
     use moqcast_core::{
         ClientCapabilities, CreateSessionResponse, MediaCongestionPolicy, Namespace, RoomId,
-        SessionRole, UserId, CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT,
+        SessionRole, UserId, CURRENT_MEDIA_PROTOCOL, OPAQUE_OBJECT_FORMAT,
     };
 
     #[test]
@@ -183,7 +194,7 @@ mod tests {
             capabilities: ClientCapabilities {
                 transports: vec!["webtransport".to_string()],
                 moq_draft: "draft-18".to_string(),
-                object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+                object_formats: vec![OPAQUE_OBJECT_FORMAT.to_string()],
                 media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
                 video_codecs: Vec::new(),
                 audio_codecs: Vec::new(),
@@ -270,7 +281,7 @@ mod tests {
             selected: moqcast_core::SelectedCapabilities {
                 transport: "webtransport".to_string(),
                 moq_draft: "draft-18".to_string(),
-                object_format: ENCODED_FRAME_OBJECT_FORMAT.to_string(),
+                object_format: OPAQUE_OBJECT_FORMAT.to_string(),
                 media_protocol: moqcast_core::MediaProtocolVersion::Moqt,
                 video_codec: None,
                 audio_codec: None,
@@ -279,5 +290,17 @@ mod tests {
         };
 
         assert!(ensure_supported_media_protocol(&session).is_ok());
+        let client = NativeClient::new(NativeClientConfig::new(
+            "https://relay.example.test".parse().unwrap(),
+        ));
+        let mut opaque_session = session.clone();
+        opaque_session.selected.object_format = "opaque-test".into();
+        assert!(ensure_supported_media_protocol(&opaque_session).is_ok());
+        assert!(client.ensure_selected_profile(&opaque_session).is_ok());
+
+        let mut unsupported = session.clone();
+        unsupported.selected.moq_draft = "draft-16".into();
+        let error = ensure_supported_media_protocol(&unsupported).unwrap_err();
+        assert!(error.to_string().contains("unsupported MOQT draft"));
     }
 }

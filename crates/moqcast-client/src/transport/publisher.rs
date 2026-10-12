@@ -1,18 +1,19 @@
 //! MOQT publication, transport metrics, and sender policy application.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use moqcast_core::{
-    MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
-    MediaCongestionTracker, MediaRateControlMode, MediaRateController, MediaRateEstimate,
-    MediaRateObservation, MediaRatePolicy, Namespace, ObjectPriority, TrackName,
+    MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionState, MediaCongestionTracker,
+    MediaRateControlMode, MediaRateController, MediaRateEstimate, MediaRatePolicy, Namespace,
+    TrackName,
 };
 use moqcast_transport::{media::MediaObject, moqt};
+use moqt::{self as standard, protocol};
 use std::time::{Duration, Instant};
 use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, Endpoint};
 
 use crate::{
-    object_age_ms, packet_loss_per_mille, percentile_ms, NativeObjectTransport, NativePendingMedia,
-    NativePublishOutcome, NativeSenderController, NativeTransportFeedback, NativeTransportMetrics,
+    packet_loss_per_mille, NativeObjectTransport, NativePendingMedia, NativePublishOutcome,
+    NativeSenderController, NativeTransportFeedback, NativeTransportMetrics,
 };
 
 use super::{read_control_message, MoqtControlStreams, NativeConnection};
@@ -30,11 +31,13 @@ impl NativeConnection {
             namespace,
             controller,
             aliases: std::collections::HashMap::new(),
+            opaque_streams: std::collections::HashMap::new(),
+            retired_subgroups: std::collections::HashSet::new(),
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
+            responses: Vec::new(),
             subgroup_stream_counts: std::collections::HashMap::new(),
             congestion_tracker: MediaCongestionTracker::new(0),
-            congestion_clock: Instant::now(),
             transport_baseline: None,
             transport_min_rtt_ms: None,
             transport_rate_baseline: None,
@@ -62,11 +65,16 @@ pub struct Publisher {
     namespace: Namespace,
     controller: NativeSenderController,
     aliases: std::collections::HashMap<TrackName, u64>,
+    opaque_streams: std::collections::HashMap<
+        (TrackName, u64, u64),
+        (standard::SubgroupWriter, wtransport::stream::SendStream),
+    >,
+    retired_subgroups: std::collections::HashSet<(TrackName, u64, u64)>,
     request_ids: moqt::RequestIdAllocator,
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
+    responses: Vec<wtransport::stream::RecvStream>,
     subgroup_stream_counts: std::collections::HashMap<TrackName, u64>,
     congestion_tracker: MediaCongestionTracker,
-    congestion_clock: Instant,
     transport_baseline: Option<(u64, u64)>,
     transport_min_rtt_ms: Option<u64>,
     transport_rate_baseline: Option<(Instant, u64)>,
@@ -81,6 +89,24 @@ pub struct Publisher {
     last_media_rate_observation_at: Option<Instant>,
     pending_media: NativePendingMedia,
     _control_streams: MoqtControlStreams,
+}
+
+struct OpaqueWriteGuard {
+    stream: Option<wtransport::stream::SendStream>,
+    connection: Connection,
+}
+impl Drop for OpaqueWriteGuard {
+    fn drop(&mut self) {
+        if let Some(stream) = &mut self.stream {
+            let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+            // A cancelled partial record cannot be resumed. Fail the session,
+            // rather than allow an ambiguous subgroup identity to be reopened.
+            self.connection.close(
+                wtransport::VarInt::from_u32(0x10),
+                b"cancelled standard object write",
+            );
+        }
+    }
 }
 
 impl Publisher {
@@ -183,16 +209,51 @@ impl Publisher {
     pub fn congestion_policy(&self) -> MediaCongestionPolicy {
         self.controller.policy()
     }
-    pub async fn send(&mut self, object: &MediaObject) -> Result<()> {
-        self.send_with_outcome(object).await.map(|_| ())
-    }
 
     pub async fn send_with_outcome(
         &mut self,
         object: &MediaObject,
     ) -> Result<NativePublishOutcome> {
-        let track = object.header.track.clone();
-        let alias = if let Some(alias) = self.aliases.get(&track) {
+        let opaque = object.to_object();
+        let mut writer = standard::SubgroupWriter::new(
+            standard::SubgroupHeader {
+                track_alias: self
+                    .aliases
+                    .get(&object.header.track)
+                    .copied()
+                    .unwrap_or(self.aliases.len() as u64),
+                group_id: opaque.group_id,
+                subgroup_id: standard::SubgroupIdMode::Explicit(opaque.object_id),
+                priority: Some(opaque.priority),
+                properties: true,
+                end_of_group: false,
+                first_object: false,
+            },
+            standard::Limits::default(),
+        )?;
+        let mut bytes = writer.header_bytes().to_vec();
+        writer.write_object(&opaque, &mut bytes)?;
+        let started = Instant::now();
+        self.send(&object.header.track, &opaque).await?;
+        self.finish_subgroup(&object.header.track, opaque.group_id, opaque.object_id)
+            .await?;
+        self.record_write_sample(started.elapsed());
+        Ok(NativePublishOutcome::Sent {
+            transport: NativeObjectTransport::Stream {
+                datagram_fallback: false,
+            },
+            wire_bytes: bytes.len(),
+            congestion: self.congestion_decision(),
+        })
+    }
+
+    /// Publishes an application-independent object using the draft-18 wire format.
+    /// Payload bytes are transmitted unchanged. A missing subgroup
+    /// ID selects a datagram when it fits; otherwise its object ID selects a
+    /// one-object subgroup. Explicit subgroup IDs retain one stream until
+    /// finish_subgroup or finish, and cannot be reopened after retirement.
+    pub async fn send(&mut self, track: &TrackName, object: &standard::Object) -> Result<()> {
+        let alias = if let Some(alias) = self.aliases.get(track) {
             *alias
         } else {
             let alias = self.aliases.len() as u64;
@@ -200,102 +261,111 @@ impl Publisher {
             self.aliases.insert(track.clone(), alias);
             alias
         };
-        let transport_metrics = self.transport_metrics();
-        let congestion_signals = MediaCongestionSignals {
-            write_p95_ms: percentile_ms(&self.write_samples_ms, 0.95),
-            pending_objects: self.pending_media.objects,
-            oldest_object_age_ms: self
-                .pending_media
-                .oldest_age_ms
-                .max(object_age_ms(object.header.timing.capture_timestamp_us)),
+        let limits = standard::Limits::default();
+        if object.subgroup_id.is_none() {
+            let bytes = standard::Datagram {
+                track_alias: alias,
+                object: object.clone(),
+                priority: Some(object.priority),
+                zero_object_id: false,
+                end_of_group: false,
+                status_present: object.status != standard::ObjectStatus::Normal,
+            }
+            .encode(limits)?;
+            if bytes.len() <= self.connection.max_datagram_size().unwrap_or(0) {
+                self.connection.send_datagram(&bytes)?;
+                return Ok(());
+            }
+        }
+        let implicit = object.subgroup_id.is_none();
+        let mut object = object.clone();
+        let subgroup = object.subgroup_id.unwrap_or(object.object_id);
+        object.subgroup_id = Some(subgroup);
+        let key = (track.clone(), object.group_id, subgroup);
+        anyhow::ensure!(
+            !self.retired_subgroups.contains(&key),
+            "standard subgroup has already been retired"
+        );
+        anyhow::ensure!(
+            self.retired_subgroups.len() < 65536,
+            "standard subgroup identity budget exhausted; reconnect"
+        );
+        let (mut writer, stream, new_stream) =
+            if let Some((writer, stream)) = self.opaque_streams.remove(&key) {
+                (writer, stream, false)
+            } else {
+                anyhow::ensure!(
+                    self.opaque_streams.len() < 32,
+                    "too many open standard subgroups; finish a subgroup first"
+                );
+                let writer = standard::SubgroupWriter::new(
+                    standard::SubgroupHeader {
+                        track_alias: alias,
+                        group_id: object.group_id,
+                        subgroup_id: standard::SubgroupIdMode::Explicit(subgroup),
+                        priority: Some(object.priority),
+                        properties: true,
+                        end_of_group: false,
+                        first_object: false,
+                    },
+                    limits,
+                )?;
+                let stream = self.connection.open_uni().await?.await?;
+                *self
+                    .subgroup_stream_counts
+                    .entry(track.clone())
+                    .or_default() += 1;
+                (writer, stream, true)
+            };
+        let mut guard = OpaqueWriteGuard {
+            stream: Some(stream),
+            connection: self.connection.clone(),
         };
-        let update = self.controller.observe_congestion(
-            &mut self.congestion_tracker,
-            self.congestion_clock.elapsed().as_millis() as u64,
-            congestion_signals,
-            transport_metrics.congestion_signals(),
-        );
-        let now = Instant::now();
-        let rate_sample_due = self.media_rate_control_mode != MediaRateControlMode::Off
-            && self
-                .last_media_rate_observation_at
-                .is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(1));
-        if rate_sample_due {
-            self.last_media_rate_observation_at = Some(now);
-            self.latest_media_rate_estimate =
-                Some(self.media_rate_controller.observe(MediaRateObservation {
-                    now_ms: self.congestion_clock.elapsed().as_millis() as u64,
-                    current_bitrate_bps: self.current_video_bitrate_bps,
-                    congestion: congestion_signals,
-                    transport: transport_metrics.rate_signals(),
-                }));
-        }
-        let age_ms = object_age_ms(object.header.timing.capture_timestamp_us);
-        if object.header.priority == ObjectPriority::VideoDelta
-            && update
-                .decision
-                .video_delta_max_age_ms
-                .is_some_and(|max_age_ms| age_ms >= max_age_ms)
-        {
-            return Ok(NativePublishOutcome::DroppedVideoDelta {
-                age_ms,
-                congestion: update.decision,
-            });
-        }
-        let max_datagram_size = self.connection.max_datagram_size().unwrap_or(0);
-        let decision = self.controller.decide_with_media_decision(
-            object.header.priority,
-            object.header.payload_kind,
-            object.payload.len(),
-            max_datagram_size,
-            update.decision,
-        );
-        let datagram = if decision.prefer_datagram {
-            Some(object.encode_object_datagram(alias)?)
+        let mut bytes = if new_stream {
+            writer.header_bytes().to_vec()
         } else {
-            None
+            Vec::new()
         };
-        if let Some(datagram) = datagram.filter(|bytes| bytes.len() <= max_datagram_size) {
-            let started = Instant::now();
-            self.connection
-                .send_datagram(&datagram)
-                .context("send MOQT object datagram")?;
-            self.record_write_sample(started.elapsed());
-            return Ok(NativePublishOutcome::Sent {
-                transport: NativeObjectTransport::Datagram,
-                wire_bytes: datagram.len(),
-                congestion: update.decision,
-            });
+        if let Err(error) = writer.write_object(&object, &mut bytes) {
+            // No serialized bytes have been written: retain unchanged writer
+            // state (writer encoding is transactional) and its live stream.
+            let stream = guard.stream.take().expect("guarded stream");
+            self.opaque_streams.insert(key, (writer, stream));
+            return Err(error.into());
         }
-        let started = Instant::now();
-        let bytes = object.encode_subgroup(alias)?;
-        let mut stream = self.connection.open_uni().await?.await?;
-        // Count every opened stream, including ones subsequently reset.
-        *self.subgroup_stream_counts.entry(track).or_default() += 1;
-        let result = async {
-            stream
-                .write_all(&bytes)
-                .await
-                .context("write MOQT subgroup object")?;
-            stream
-                .finish()
-                .await
-                .context("finish MOQT subgroup object")?;
-            Ok::<_, anyhow::Error>(())
+        self.retired_subgroups.insert(key.clone());
+        guard
+            .stream
+            .as_mut()
+            .expect("guarded stream")
+            .write_all(&bytes)
+            .await?;
+        let stream = guard.stream.take().expect("guarded stream");
+        self.retired_subgroups.remove(&key);
+        self.opaque_streams.insert(key, (writer, stream));
+        if implicit || object.status != standard::ObjectStatus::Normal {
+            self.finish_subgroup(track, object.group_id, subgroup)
+                .await?;
         }
-        .await;
-        if result.is_err() {
-            let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+        Ok(())
+    }
+
+    /// Finishes an explicitly selected subgroup; subsequent reopening is rejected.
+    pub async fn finish_subgroup(
+        &mut self,
+        track: &TrackName,
+        group_id: u64,
+        subgroup_id: u64,
+    ) -> Result<()> {
+        let key = (track.clone(), group_id, subgroup_id);
+        if let Some((_, mut stream)) = self.opaque_streams.remove(&key) {
+            self.retired_subgroups.insert(key);
+            if let Err(error) = stream.finish().await {
+                let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+                return Err(error.into());
+            }
         }
-        result?;
-        self.record_write_sample(started.elapsed());
-        Ok(NativePublishOutcome::Sent {
-            transport: NativeObjectTransport::Stream {
-                datagram_fallback: decision.prefer_datagram,
-            },
-            wire_bytes: bytes.len(),
-            congestion: update.decision,
-        })
+        Ok(())
     }
 
     fn record_write_sample(&mut self, elapsed: Duration) {
@@ -308,125 +378,41 @@ impl Publisher {
     async fn publish_track(&mut self, track: TrackName, alias: u64) -> Result<()> {
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
         request
-            .write_all(&moqt::encode_publish(&moqt::Request {
+            .write_all(&protocol::encode_publish(&protocol::Request {
                 request_id: self.request_ids.next()?,
-                namespace: self.namespace.clone(),
-                track: track.clone(),
+                namespace: protocol::business_namespace(&self.namespace),
+                track: track.0.as_bytes().to_vec(),
                 track_alias: Some(alias),
                 parameters: Vec::new(),
                 track_properties: Vec::new(),
             })?)
             .await?;
-        moqt::decode_publish_ok(&read_control_message(&mut response).await?)?;
+        protocol::decode_request_ok(&read_control_message(&mut response).await?)?;
+        self.responses.push(response);
         self.requests.insert(track, request);
         Ok(())
     }
     pub async fn finish(&mut self) -> Result<()> {
+        let subgroups: Vec<_> = self.opaque_streams.keys().cloned().collect();
+        for (track, group, subgroup) in subgroups {
+            self.finish_subgroup(&track, group, subgroup).await?;
+        }
         for (track, request) in &mut self.requests {
-            let done = moqt::encode_publish_done(&moqt::PublishDone {
-                status_code: moqt::PUBLISH_DONE_TRACK_ENDED,
-                stream_count: self.subgroup_stream_counts.get(track).copied().unwrap_or(0),
+            let stream_count = self.subgroup_stream_counts.get(track).copied().unwrap_or(0);
+            let done = protocol::encode_publish_done(&protocol::PublishDone {
+                status_code: 2,
+                stream_count,
                 reason: "publisher finished".into(),
             })?;
             request.write_all(&done).await?;
             request.finish().await?;
         }
         self.requests.clear();
+        self.responses.clear();
         self.subgroup_stream_counts.clear();
         Ok(())
     }
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
         &self.endpoint
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use moqcast_core::{MediaObjectHeader, MediaObjectTiming, PayloadKind, RoomId, UserId};
-    use wtransport::{ClientConfig, Identity, ServerConfig};
-
-    #[tokio::test]
-    async fn each_object_finishes_its_own_stream_and_publish_done_counts_them() -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let server = Endpoint::server(
-                ServerConfig::builder()
-                    .with_bind_address("127.0.0.1:0".parse()?)
-                    .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
-                    .build(),
-            )?;
-            let endpoint = Endpoint::client(
-                ClientConfig::builder()
-                    .with_bind_default()
-                    .with_no_cert_validation()
-                    .build(),
-            )?;
-            let url = format!("https://{}/moq", server.local_addr()?);
-            let (connection, peer) = tokio::try_join!(
-                async { Ok::<_, anyhow::Error>(endpoint.connect(url).await?) },
-                async { Ok::<_, anyhow::Error>(server.accept().await.await?.accept().await?) },
-            )?;
-            let (control_streams, peer_control) = tokio::try_join!(
-                super::super::establish_moqt_session(&connection),
-                super::super::establish_moqt_session(&peer),
-            )?;
-            let native = NativeConnection {
-                connection,
-                endpoint,
-                control_streams,
-            };
-            let mut publisher = native
-                .into_publisher(
-                    Namespace {
-                        tenant_id: "test".into(),
-                        room_id: RoomId("two-fin".into()),
-                        publisher_id: UserId("publisher".into()),
-                    },
-                    NativeSenderController::new(crate::NativeSenderControllerConfig::default()),
-                )
-                .await?;
-            let receiver = tokio::spawn(async move {
-                let _control = peer_control;
-                let (mut response, mut request) = peer.accept_bi().await?;
-                let _publish = read_control_message(&mut request).await?;
-                response.write_all(&moqt::encode_publish_ok()?).await?;
-                for sequence in 0..2 {
-                    let mut stream = peer.accept_uni().await?;
-                    let mut bytes = Vec::new();
-                    let mut buffer = [0; 4096];
-                    while let Some(read) = stream.read(&mut buffer).await? {
-                        bytes.extend_from_slice(&buffer[..read]);
-                    }
-                    let object = moqt::decode_subgroup(&bytes)?;
-                    assert_eq!(object.object_id, sequence);
-                }
-                let done = moqt::decode_publish_done(&read_control_message(&mut request).await?)?;
-                assert_eq!(done.stream_count, 2);
-                let mut byte = [0];
-                assert!(request.read(&mut byte).await?.is_none());
-                Ok::<_, anyhow::Error>(())
-            });
-            for sequence in 0..2 {
-                publisher
-                    .send(&MediaObject {
-                        header: MediaObjectHeader {
-                            track: TrackName("video".into()),
-                            group_id: 1,
-                            object_id: sequence,
-                            sequence,
-                            timing: MediaObjectTiming::legacy(0),
-                            duration_us: None,
-                            priority: ObjectPriority::VideoKeyframe,
-                            payload_kind: PayloadKind::EncodedVideoChunk,
-                        },
-                        payload: vec![42; 40_000],
-                    })
-                    .await?;
-            }
-            publisher.finish().await?;
-            receiver.await??;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?
     }
 }

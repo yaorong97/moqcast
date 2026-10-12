@@ -161,7 +161,7 @@ fn selected_capabilities_enforce_video_profile_ceiling() {
     let selected = SelectedCapabilities {
         transport: "webtransport".to_string(),
         moq_draft: MOQ_DRAFT_VERSION.to_string(),
-        object_format: "encoded-frame-v3".to_string(),
+        object_format: "opaque".to_string(),
         media_protocol: CURRENT_MEDIA_PROTOCOL,
         video_codec: Some("vp8".to_string()),
         audio_codec: Some("opus".to_string()),

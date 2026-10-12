@@ -4,7 +4,7 @@ use anyhow::Result;
 use moqcast_core::{
     AudioCodecCapability, ClientCapabilities, CreateSessionResponse, MediaObjectHeader,
     MediaObjectTiming, Namespace, ObjectPriority, PayloadKind, TrackName, VideoCodecCapability,
-    CURRENT_MEDIA_PROTOCOL, ENCODED_FRAME_OBJECT_FORMAT, MOQ_DRAFT_VERSION,
+    CURRENT_MEDIA_PROTOCOL, MOQ_DRAFT_VERSION, OPAQUE_OBJECT_FORMAT,
 };
 use moqcast_transport::media::MediaObject;
 use serde::{Deserialize, Serialize};
@@ -111,7 +111,7 @@ pub fn native_client_capabilities(
     ClientCapabilities {
         transports: vec!["webtransport".to_string()],
         moq_draft: MOQ_DRAFT_VERSION.to_string(),
-        object_formats: vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()],
+        object_formats: vec![OPAQUE_OBJECT_FORMAT.to_string()],
         media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
         video_codecs: video_profiles
             .iter()
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(capabilities.moq_draft, moqcast_core::MOQ_DRAFT_VERSION);
         assert_eq!(
             capabilities.object_formats,
-            vec![ENCODED_FRAME_OBJECT_FORMAT.to_string()]
+            vec![OPAQUE_OBJECT_FORMAT.to_string()]
         );
         assert_eq!(capabilities.media_protocols, vec![CURRENT_MEDIA_PROTOCOL]);
         assert_eq!(capabilities.video_codecs[0].codec, "vp8");

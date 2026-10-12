@@ -23,6 +23,7 @@ impl WatchMetrics {
         self.last_capture_timestamp_us = Some(header.timing.capture_timestamp_us);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn qoe_report(
         &self,
         track: String,

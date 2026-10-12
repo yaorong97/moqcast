@@ -583,7 +583,7 @@ mod linux {
     }
 
     fn should_debug_media(sequence: u64, interval: u64) -> bool {
-        sequence < 5 || sequence % interval == 0
+        sequence < 5 || (interval != 0 && sequence.is_multiple_of(interval))
     }
 
     fn hex_prefix(bytes: &[u8]) -> String {
