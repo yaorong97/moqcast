@@ -128,3 +128,23 @@ test("WebSocket delivery uses normalized events and reports invalid envelopes", 
   assert.equal(events.length, 1);
   assert.equal(errors[0].error.code, "protocol");
 });
+
+test("signaling snapshot readiness follows the WebSocket handshake", async (t) => {
+  const listeners = new Map();
+  const socket = { addEventListener: (type, listener) => listeners.set(type, listener), close() {} };
+  setGlobal(t, "ErrorEvent", class { constructor(type, options) { this.type = type; Object.assign(this, options); } });
+  const connection = new BrowserSignalingConnection(socket, parseSessionResponse(session()));
+  let snapshotReady = false;
+  void connection.snapshotReady.then(() => { snapshotReady = true; });
+  listeners.get("open")();
+  await connection.ready;
+  await Promise.resolve();
+  assert.equal(snapshotReady, false);
+  listeners.get("message")({ data: JSON.stringify({
+    schema_version: 1,
+    type: "room.snapshot",
+    payload: { revision: 1, tracks: [] },
+  }) });
+  await connection.snapshotReady;
+  assert.equal(snapshotReady, true);
+});

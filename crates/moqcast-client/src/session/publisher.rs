@@ -68,9 +68,10 @@ impl NativeClient {
                 );
             }
         }
-        let mut publisher = self
-            .connect_publisher_with_controller(&session, sender_controller)
-            .await?;
+        let (mut publisher, mut signaling) = tokio::try_join!(
+            self.connect_publisher_with_controller(&session, sender_controller),
+            self.connect_signaling(&session),
+        )?;
         let nominal_bitrate_bps = config
             .video_profiles
             .iter()
@@ -78,7 +79,6 @@ impl NativeClient {
             .max()
             .unwrap_or(1);
         publisher.set_media_rate_policy(MediaRatePolicy::for_nominal_bitrate(nominal_bitrate_bps));
-        let mut signaling = self.connect_signaling(&session).await?;
         let tracks = track_catalog_entries(
             &session.namespace,
             &config.video_profiles,

@@ -56,6 +56,32 @@ impl CatalogService {
         })
     }
 
+    pub(crate) fn publish_tracks(
+        &self,
+        room: &RoomKey,
+        owner_session_id: Uuid,
+        tracks: &[TrackCatalogEntry],
+    ) -> bool {
+        self.commit_batch(room, |registry| {
+            for track in tracks {
+                registry.publish_track(room, track.clone(), owner_session_id);
+            }
+        })
+    }
+
+    pub(crate) fn unpublish_tracks(
+        &self,
+        room: &RoomKey,
+        owner_session_id: Uuid,
+        tracks: &[TrackCatalogEntry],
+    ) -> bool {
+        self.commit_batch(room, |registry| {
+            for track in tracks {
+                registry.unpublish_track(room, track, owner_session_id);
+            }
+        })
+    }
+
     pub(crate) fn remove_session_tracks(
         &self,
         room: &RoomKey,
@@ -121,6 +147,26 @@ impl CatalogService {
             return false;
         };
         self.broadcast(room, event);
+        self.enqueue_snapshot(&registry);
+        true
+    }
+
+    fn commit_batch(&self, room: &RoomKey, mutation: impl FnOnce(&mut RoomRegistry)) -> bool {
+        let Ok(mut registry) = self.registry.lock() else {
+            tracing::warn!("room registry lock poisoned; dropping catalog mutation");
+            return false;
+        };
+        mutation(&mut registry);
+        let Some((revision, tracks)) = registry.snapshot_with_revision(room) else {
+            return false;
+        };
+        self.broadcast(
+            room,
+            ServerSignalingEvent::RoomSnapshot(crate::signaling::ws_protocol::RoomSnapshot {
+                revision,
+                tracks,
+            }),
+        );
         self.enqueue_snapshot(&registry);
         true
     }

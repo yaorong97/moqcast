@@ -1,6 +1,6 @@
 use super::{
     AdaptationRequest, CatalogTrackEvent, PublisherTelemetryReport, RoomSnapshot, SessionClosed,
-    SubscriberQoeReport, TrackEvent, VideoKeyframeRequest,
+    SubscriberQoeReport, TrackBatchEvent, TrackEvent, VideoKeyframeRequest,
 };
 use crate::PROTOCOL_SCHEMA_VERSION;
 use schemars::JsonSchema;
@@ -13,6 +13,10 @@ pub enum ClientSignalingEvent {
     TrackPublished(TrackEvent),
     #[serde(rename = "track.unpublished")]
     TrackUnpublished(TrackEvent),
+    #[serde(rename = "tracks.published")]
+    TracksPublished(TrackBatchEvent),
+    #[serde(rename = "tracks.unpublished")]
+    TracksUnpublished(TrackBatchEvent),
     #[serde(rename = "video.keyframe.request")]
     VideoKeyframeRequest(VideoKeyframeRequest),
     #[serde(rename = "subscriber.qoe.report")]

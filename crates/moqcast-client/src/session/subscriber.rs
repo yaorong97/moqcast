@@ -24,7 +24,7 @@ pub struct NativeSubscriberSessionConfig {
 pub struct NativeSubscriberSession {
     session: CreateSessionResponse,
     video: Subscriber,
-    audio: Option<Subscriber>,
+    audio_alias: Option<u64>,
     signaling: SignalingSocket,
 }
 
@@ -66,18 +66,18 @@ impl NativeClient {
                 video_profile.bitrate_bps,
             );
         }
-        let video = self
-            .connect_subscriber(&session, &video_profile.track)
-            .await?;
-        let audio = match config.audio_profiles.first() {
-            Some(profile) => Some(self.connect_subscriber(&session, &profile.track).await?),
+        let (mut video, signaling) = tokio::try_join!(
+            self.connect_subscriber(&session, &video_profile.track),
+            self.connect_signaling(&session),
+        )?;
+        let audio_alias = match config.audio_profiles.first() {
+            Some(profile) => Some(video.subscribe_track(&profile.track).await?),
             None => None,
         };
-        let signaling = self.connect_signaling(&session).await?;
         Ok(NativeSubscriberSession {
             session,
             video,
-            audio,
+            audio_alias,
             signaling,
         })
     }
@@ -97,24 +97,24 @@ impl NativeSubscriberSession {
     }
 
     pub fn has_audio(&self) -> bool {
-        self.audio.is_some()
+        self.audio_alias.is_some()
     }
 
     pub async fn next(&mut self) -> Result<Option<ReceivedMediaObject>> {
-        match self.audio.as_mut() {
-            Some(audio) => {
-                tokio::select! {
-                    object = self.video.next() => Ok(object.map(|o| ReceivedMediaObject::Video(MediaObject::from_object(moqcast_core::TrackName("video".into()),o)))),
-                    object = audio.next() => Ok(object.map(|o| ReceivedMediaObject::Audio(MediaObject::from_object(moqcast_core::TrackName("audio".into()),o)))),
-                }
-            }
-            None => Ok(self.video.next().await.map(|o| {
+        let audio_alias = self.audio_alias;
+        Ok(self.video.next_with_alias().await.map(|(alias, object)| {
+            if Some(alias) == audio_alias {
+                ReceivedMediaObject::Audio(MediaObject::from_object(
+                    moqcast_core::TrackName("audio".into()),
+                    object,
+                ))
+            } else {
                 ReceivedMediaObject::Video(MediaObject::from_object(
                     moqcast_core::TrackName("video".into()),
-                    o,
+                    object,
                 ))
-            })),
-        }
+            }
+        }))
     }
 
     pub async fn send_qoe_report(&mut self, report: &NativeSubscriberQoeReport) -> Result<()> {

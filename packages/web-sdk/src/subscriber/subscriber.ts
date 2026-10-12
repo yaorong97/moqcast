@@ -52,6 +52,7 @@ export class BrowserSubscriber {
   private readonly maxStreamReaders = 32;
   private alias?: number;
   private wireAlias?: bigint;
+  private readonly wireAliases = new Set<bigint>();
   private stopped = false;
   private subscribedTrack?: string;
   private readonly onObject?: (object: DecodedMoqtObject) => void;
@@ -119,6 +120,7 @@ export class BrowserSubscriber {
       )
         throw new MoqCastClientError("protocol", "invalid SUBSCRIBE_OK");
       this.wireAlias = response.trackAlias;
+      this.wireAliases.add(response.trackAlias);
       alias = Number(response.trackAlias);
     }
     if (this.stopped)
@@ -275,9 +277,7 @@ export class BrowserSubscriber {
           }
           {
             const wire = object as ReturnType<typeof decodeDatagram>;
-            if (
-              wire.trackAlias === (this.wireAlias ?? BigInt(this.alias ?? -1))
-            ) {
+            if (this.acceptsAlias(wire.trackAlias)) {
               try {
                 this.deliverStandard(wire, wire.trackAlias);
               } catch (error) {
@@ -392,7 +392,7 @@ export class BrowserSubscriber {
                 throw new Error("missing object stream association");
               if (
                 fetchId !== undefined ||
-                alias === (this.wireAlias ?? BigInt(this.alias ?? -1))
+                this.acceptsAlias(alias)
               )
                 this.deliverStandard(event.object, alias, fetchId);
             }
@@ -432,10 +432,17 @@ export class BrowserSubscriber {
     }
   }
 
+  private acceptsAlias(alias: bigint) {
+    return this.wireAliases.size > 0
+      ? this.wireAliases.has(alias)
+      : alias === (this.wireAlias ?? BigInt(this.alias ?? -1));
+  }
+
   close() {
     if (this.stopped) return;
     this.stopped = true;
     this.pendingFetches.clear();
+    this.wireAliases.clear();
     for (const request of this.requestStreams) {
       void cancelStandardResponse(request.readable, "subscriber closed");
       void request.writable.abort("subscriber closed").catch(() => undefined);

@@ -19,6 +19,7 @@ export class MoqCastBrowserSession {
   private media?: BrowserMediaConnection;
   private readonly independentMedia = new Set<BrowserMediaConnection>();
   private closed = false;
+  private closePromise?: Promise<Response>;
 
   constructor(
     readonly client: MoqCastBrowserClient,
@@ -93,12 +94,14 @@ export class MoqCastBrowserSession {
   }
 
   async close() {
+    if (this.closePromise) return this.closePromise;
     if (this.closed) return;
     this.closed = true;
     this.media?.close();
     this.independentMedia.forEach((connection) => connection.close());
     this.independentMedia.clear();
     this.signaling?.close(1000, "client closed");
-    return this.client.closeSession(this.session);
+    this.closePromise = this.client.closeSession(this.session);
+    return this.closePromise;
   }
 }

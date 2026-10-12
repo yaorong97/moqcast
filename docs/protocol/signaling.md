@@ -4,6 +4,9 @@
 
 MoqCast 主链路不使用 SDP。信令使用 JSON，负责会话、鉴权、端点发现、能力协商、房间事件和 track catalog。
 
+观看端可先调用 `GET /v1/catalog?tenant_id=...&room_id=...` 获取当前目录，再把选中的
+`publisher_id` 放入一次 `POST /v1/session` 请求。目录发现不会创建临时媒体 session。
+
 ## 创建 Session
 
 ```http

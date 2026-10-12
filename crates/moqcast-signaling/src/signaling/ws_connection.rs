@@ -19,7 +19,7 @@ use axum::{
 use moqcast_core::SessionRole;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 pub(crate) async fn ws_handler(
@@ -105,7 +105,7 @@ async fn handle_socket(
                 }
                 match message {
                     Some(Ok(Message::Text(text))) => {
-                        info!(%text, "received signaling ws message");
+                        debug!(bytes = text.len(), "received signaling event");
                         let Some(event) = parse_client_event(&text) else {
                             continue;
                         };

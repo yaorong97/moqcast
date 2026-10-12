@@ -4,6 +4,8 @@ use anyhow::Result;
 use moqcast_core::Namespace;
 use moqcast_transport::moqt;
 use moqt as standard;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use tokio::{
     sync::mpsc,
     task::{JoinHandle, JoinSet},
@@ -12,8 +14,7 @@ use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, 
 
 use super::{MoqtControlStreams, NativeConnection};
 
-type FetchContexts =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, standard::GroupOrder>>>;
+type FetchContexts = Arc<Mutex<std::collections::HashMap<u64, (standard::GroupOrder, u64)>>>;
 
 const RECEIVE_CHANNEL_CAPACITY: usize = 128;
 const MAX_RECEIVE_STREAMS: usize = 32;
@@ -41,21 +42,26 @@ impl NativeConnection {
             .await?;
         let (alias, _, _) =
             protocol::decode_subscribe_ok(&super::read_control_message(&mut response).await?)?;
-        let (sender, opaque_receiver) = mpsc::channel(RECEIVE_CHANNEL_CAPACITY);
+        let (sender, opaque_receiver) =
+            mpsc::channel::<(u64, standard::Object)>(RECEIVE_CHANNEL_CAPACITY);
+        let aliases = Arc::new(Mutex::new(HashSet::from([alias])));
         let connection = self.connection.clone();
         let stream_sender = sender.clone();
         let fetch_contexts = FetchContexts::default();
+        let stream_aliases = aliases.clone();
         fetch_contexts
             .lock()
             .unwrap()
-            .insert(fetch_id, standard::GroupOrder::Ascending);
+            .insert(fetch_id, (standard::GroupOrder::Ascending, alias));
         let stream_contexts = fetch_contexts.clone();
         let media_task = tokio::spawn(async move {
-            receive_standard_media(connection, alias, stream_contexts, stream_sender).await;
+            receive_standard_media(connection, stream_aliases, stream_contexts, stream_sender)
+                .await;
         });
         let connection = self.connection.clone();
+        let datagram_aliases = aliases.clone();
         let datagram_task = tokio::spawn(async move {
-            receive_standard_datagrams(connection, alias, sender).await;
+            receive_standard_datagrams(connection, datagram_aliases, sender).await;
         });
         let connection = self.connection.clone();
         let fetch_contexts_for_request = fetch_contexts.clone();
@@ -84,11 +90,15 @@ impl NativeConnection {
             }
         });
         Ok(Subscriber {
-            _subscription_response: Some(response),
-            _subscription_request: Some(request),
             opaque_receiver,
             request_ids: ids,
             fetch_contexts,
+            aliases,
+            namespace,
+            subscriptions: std::collections::HashMap::from([(
+                track.to_owned(),
+                (subscribe_id, alias, request, response),
+            )]),
             connection: self.connection,
             endpoint: self.endpoint,
             _control_streams: self.control_streams,
@@ -98,11 +108,20 @@ impl NativeConnection {
 }
 
 pub struct Subscriber {
-    _subscription_request: Option<wtransport::stream::SendStream>,
-    _subscription_response: Option<wtransport::stream::RecvStream>,
+    subscriptions: std::collections::HashMap<
+        String,
+        (
+            u64,
+            u64,
+            wtransport::stream::SendStream,
+            wtransport::stream::RecvStream,
+        ),
+    >,
     request_ids: moqt::RequestIdAllocator,
     fetch_contexts: FetchContexts,
-    opaque_receiver: mpsc::Receiver<standard::Object>,
+    aliases: Arc<Mutex<HashSet<u64>>>,
+    namespace: Namespace,
+    opaque_receiver: mpsc::Receiver<(u64, standard::Object)>,
     connection: Connection,
     endpoint: Endpoint<EndpointClient>,
     _control_streams: MoqtControlStreams,
@@ -121,7 +140,42 @@ impl Drop for Subscriber {
 
 impl Subscriber {
     pub async fn next(&mut self) -> Option<standard::Object> {
+        self.opaque_receiver.recv().await.map(|(_, object)| object)
+    }
+
+    pub async fn next_with_alias(&mut self) -> Option<(u64, standard::Object)> {
         self.opaque_receiver.recv().await
+    }
+
+    pub async fn subscribe_track(&mut self, track: &str) -> Result<u64> {
+        if let Some((_, alias, _, _)) = self.subscriptions.get(track) {
+            return Ok(*alias);
+        }
+        anyhow::ensure!(
+            self.subscriptions.len() < MAX_RECEIVE_STREAMS,
+            "too many subscriptions"
+        );
+        let request_id = self.request_ids.next()?;
+        let (mut request, mut response) = self.connection.open_bi().await?.await?;
+        request
+            .write_all(&standard::protocol::encode_subscribe(
+                &standard::protocol::Request {
+                    request_id,
+                    namespace: standard::protocol::business_namespace(&self.namespace),
+                    track: track.as_bytes().to_vec(),
+                    track_alias: None,
+                    parameters: Vec::new(),
+                    track_properties: Vec::new(),
+                },
+            )?)
+            .await?;
+        let (alias, _, _) = standard::protocol::decode_subscribe_ok(
+            &super::read_control_message(&mut response).await?,
+        )?;
+        self.aliases.lock().unwrap().insert(alias);
+        self.subscriptions
+            .insert(track.to_owned(), (request_id, alias, request, response));
+        Ok(alias)
     }
     /// Receives standard opaque objects without applying a MoqCast media mapping.
     /// Receives opaque objects from the standard MOQT draft-18 transport.
@@ -168,7 +222,24 @@ impl Subscriber {
         });
         parameters.sort_by_key(|p| p.kind);
         let bytes = standard::protocol::encode_fetch(&fetch)?;
-        self.fetch_contexts.lock().unwrap().insert(id, order);
+        let alias = match &fetch {
+            Fetch::RelativeJoining {
+                joining_request_id, ..
+            }
+            | Fetch::AbsoluteJoining {
+                joining_request_id, ..
+            } => self
+                .subscriptions
+                .values()
+                .find(|(id, _, _, _)| id == joining_request_id)
+                .map(|(_, alias, _, _)| *alias)
+                .ok_or_else(|| anyhow::anyhow!("unknown joining subscription"))?,
+            Fetch::Standalone { .. } => 0,
+        };
+        self.fetch_contexts
+            .lock()
+            .unwrap()
+            .insert(id, (order, alias));
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let (mut request, mut response) = self.connection.open_bi().await?.await?;
             request.write_all(&bytes).await?;
@@ -198,9 +269,9 @@ impl Subscriber {
 }
 async fn receive_standard_media(
     connection: Connection,
-    alias: u64,
+    aliases: Arc<Mutex<HashSet<u64>>>,
     fetch_contexts: FetchContexts,
-    sender: mpsc::Sender<standard::Object>,
+    sender: mpsc::Sender<(u64, standard::Object)>,
 ) {
     let mut readers = JoinSet::new();
     loop {
@@ -212,7 +283,7 @@ async fn receive_standard_media(
             accepted = connection.accept_uni(), if readers.len() < MAX_RECEIVE_STREAMS => {
                 let Ok(stream) = accepted else { break };
                 let sender = sender.clone();
-                readers.spawn(receive_standard_stream(stream, alias, fetch_contexts.clone(), sender));
+                readers.spawn(receive_standard_stream(stream, aliases.clone(), fetch_contexts.clone(), sender));
             }
         }
     }
@@ -222,9 +293,9 @@ async fn receive_standard_media(
 
 async fn receive_standard_stream(
     mut stream: wtransport::stream::RecvStream,
-    alias: u64,
+    aliases: Arc<Mutex<HashSet<u64>>>,
     fetch_contexts: FetchContexts,
-    sender: mpsc::Sender<standard::Object>,
+    sender: mpsc::Sender<(u64, standard::Object)>,
 ) {
     let limits = standard::Limits::default();
     let mut subgroup = standard::SubgroupReader::new(limits);
@@ -236,6 +307,7 @@ async fn receive_standard_stream(
     let mut prefix = Vec::new();
     let mut buffer = [0; 16 * 1024];
     let mut is_fetch = None;
+    let mut fetch_alias = 0;
     loop {
         let read = tokio::select! {
             _ = sender.closed() => return,
@@ -272,10 +344,11 @@ async fn receive_standard_stream(
                     }
                     continue;
                 };
-                let Some(order) = fetch_contexts.lock().unwrap().get(&id).copied() else {
+                let Some((order, alias)) = fetch_contexts.lock().unwrap().get(&id).copied() else {
                     return;
                 };
                 fetch_cleanup.request_id = Some(id);
+                fetch_alias = alias;
                 let mut reader = standard::FetchReader::new(order, limits);
                 let Ok(records) = reader.push(&prefix) else {
                     return;
@@ -297,14 +370,19 @@ async fn receive_standard_stream(
             };
             if subgroup
                 .header()
-                .is_some_and(|header| header.track_alias != alias)
+                .is_some_and(|header| !aliases.lock().unwrap().contains(&header.track_alias))
             {
                 return;
             }
             objects
         };
         for object in objects {
-            if sender.send(object).await.is_err() {
+            let alias = if let Some(header) = subgroup.header() {
+                header.track_alias
+            } else {
+                fetch_alias
+            };
+            if sender.send((alias, object)).await.is_err() {
                 return;
             }
         }
@@ -325,8 +403,8 @@ impl Drop for FetchContextCleanup {
 
 async fn receive_standard_datagrams(
     connection: Connection,
-    alias: u64,
-    sender: mpsc::Sender<standard::Object>,
+    aliases: Arc<Mutex<HashSet<u64>>>,
+    sender: mpsc::Sender<(u64, standard::Object)>,
 ) {
     loop {
         let received = tokio::select! {
@@ -340,12 +418,12 @@ async fn receive_standard_datagrams(
         else {
             continue;
         };
-        if datagram.track_alias != alias {
+        if !aliases.lock().unwrap().contains(&datagram.track_alias) {
             continue;
         }
         tokio::select! {
             _ = connection.closed() => return,
-            sent = sender.send(datagram.object) => { if sent.is_err() { return; } },
+            sent = sender.send((datagram.track_alias, datagram.object)) => { if sent.is_err() { return; } },
         }
     }
 }

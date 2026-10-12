@@ -6,8 +6,8 @@ use crate::{
     runtime::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
     signaling::ws_protocol::{
         server_event_json, AuthenticatedConnection, PublisherTelemetryReport, ServerSignalingEvent,
-        SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackCatalogEntry,
-        TrackEvent, VideoKeyframeRequest,
+        SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackBatchEvent,
+        TrackCatalogEntry, TrackEvent, VideoKeyframeRequest,
     },
     state::AppState,
 };
@@ -70,7 +70,10 @@ pub(crate) fn dispatch_client_event(
     qoe_controller: &Mutex<QoeController>,
 ) -> DispatchOutcome {
     match event {
-        SignalingClientEvent::TrackPublished(_) | SignalingClientEvent::TrackUnpublished(_) => {
+        SignalingClientEvent::TrackPublished(_)
+        | SignalingClientEvent::TrackUnpublished(_)
+        | SignalingClientEvent::TracksPublished(_)
+        | SignalingClientEvent::TracksUnpublished(_) => {
             apply_track_event(event, connection, catalog);
             DispatchOutcome::default()
         }
@@ -136,6 +139,22 @@ fn apply_track_event(
                 return false;
             }
             catalog.unpublish_track(&connection.room, connection.session_id, track)
+        }
+        SignalingClientEvent::TracksPublished(TrackBatchEvent { tracks }) => {
+            if tracks.iter().any(|track| {
+                !track_matches_publisher(track, &connection.room, &connection.publisher_id)
+            }) {
+                return false;
+            }
+            catalog.publish_tracks(&connection.room, connection.session_id, tracks)
+        }
+        SignalingClientEvent::TracksUnpublished(TrackBatchEvent { tracks }) => {
+            if tracks.iter().any(|track| {
+                !track_matches_publisher(track, &connection.room, &connection.publisher_id)
+            }) {
+                return false;
+            }
+            catalog.unpublish_tracks(&connection.room, connection.session_id, tracks)
         }
         _ => false,
     }

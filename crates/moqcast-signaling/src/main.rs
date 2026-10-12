@@ -23,6 +23,7 @@ mod state;
 use adaptation::qoe_controller::QoeController;
 use adaptation::relay_pressure_controller::run_relay_pressure_controller;
 use admin::admin_api::{admin_overview, AdminConfig};
+use catalog::catalog_api::room_catalog;
 use catalog::catalog_service::CatalogService;
 use catalog::room_registry::RoomRegistry;
 use catalog::room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
@@ -161,6 +162,7 @@ fn build_router(state: AppState, web_origin: HeaderValue, admin_origin: HeaderVa
         .route("/metrics", get(metrics))
         .route("/v1/session", post(create_session))
         .route("/v1/session/:session_id", delete(delete_session))
+        .route("/v1/catalog", get(room_catalog))
         .route("/v1/ws", get(ws_handler))
         .merge(admin_routes)
         .layer(TraceLayer::new_for_http())

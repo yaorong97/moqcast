@@ -31,6 +31,11 @@ pub struct TrackEvent {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub struct TrackBatchEvent {
+    pub tracks: Vec<TrackCatalogEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct CatalogTrackEvent {
     /// Room catalog revision after this mutation was committed.
     pub revision: u64,

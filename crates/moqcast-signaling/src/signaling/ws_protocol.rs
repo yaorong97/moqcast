@@ -8,8 +8,8 @@ use uuid::Uuid;
 pub(crate) use moqcast_core::protocol::{
     AdaptationRequest, CatalogTrackEvent, ClientSignalingEvent as SignalingClientEvent,
     ClientSignalingMessage, PublisherTelemetryReport, RoomSnapshot, ServerSignalingEvent,
-    ServerSignalingMessage, SessionClosed, SubscriberQoeReport, TrackCatalogEntry, TrackEvent,
-    VideoKeyframeRequest,
+    ServerSignalingMessage, SessionClosed, SubscriberQoeReport, TrackBatchEvent, TrackCatalogEntry,
+    TrackEvent, VideoKeyframeRequest,
 };
 
 #[derive(Clone, Debug)]

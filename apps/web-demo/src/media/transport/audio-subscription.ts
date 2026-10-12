@@ -10,6 +10,9 @@ type AudioSubscriptionOptions = Pick<
   | "decodeMediaObject"
   | "scheduleMetricsRender"
 >;
+type AudioSubscriptionOptionsWithSubscriber = AudioSubscriptionOptions & {
+  subscriber?: () => BrowserSubscriber | undefined;
+};
 
 /** Audio retries and generation cancellation are independent of video reconnects. */
 export class AudioSubscriptionController {
@@ -19,7 +22,7 @@ export class AudioSubscriptionController {
   private audioSubscriptionKey?: string;
   private audioRetryAt = 0;
   private audioReceivedAt = 0;
-  constructor(private readonly options: AudioSubscriptionOptions) {}
+  constructor(private readonly options: AudioSubscriptionOptionsWithSubscriber) {}
 
   stopAudioSubscription() {
     this.audioGeneration += 1;
@@ -37,16 +40,16 @@ export class AudioSubscriptionController {
     const namespace = state.session.response?.namespace;
     const track = state.catalog.audioTracks.find((entry) => entry.namespace.publisher_id === namespace?.publisher_id &&
       entry.namespace.room_id === namespace?.room_id && entry.namespace.tenant_id === namespace?.tenant_id);
-    if (!track) { if (this.audioSubscriber || this.audioConnecting) this.stopAudioSubscription(); return; }
+    if (!track) { if (this.audioConnecting || state.catalog.pairedAudio) this.stopAudioSubscription(); return; }
     const key = JSON.stringify([track.namespace.tenant_id, track.namespace.room_id, track.namespace.publisher_id, track.track]);
-    if ((this.audioConnecting || this.audioSubscriber) && this.audioSubscriptionKey === key) return;
+    if ((this.audioConnecting || state.catalog.pairedAudio) && this.audioSubscriptionKey === key) return;
+    const subscriber = this.options.subscriber?.();
     const browserSession = this.options.browserSession();
-    if (!browserSession || performance.now() < this.audioRetryAt) return;
+    if ((!subscriber && !browserSession) || performance.now() < this.audioRetryAt) return;
     this.stopAudioSubscription();
     const generation = this.audioGeneration;
     this.audioConnecting = true;
     this.audioSubscriptionKey = key;
-    let subscriber: BrowserSubscriber | undefined;
     const failed = (error: unknown) => {
       if (generation !== this.audioGeneration) return;
       this.options.log(`音频观看暂不可用，将独立重试：${String(error)}`);
@@ -54,7 +57,7 @@ export class AudioSubscriptionController {
       this.stopAudioSubscription();
     };
     try {
-      subscriber = await browserSession.openIndependentSubscriber({
+      const activeSubscriber = subscriber ?? await browserSession!.openIndependentSubscriber({
         onObject: (object) => {
           if (generation !== this.audioGeneration) return;
           this.audioReceivedAt = performance.now();
@@ -65,17 +68,21 @@ export class AudioSubscriptionController {
         },
         onError: failed,
       });
-      if (generation !== this.audioGeneration) { subscriber.close(); return; }
-      this.audioSubscriber = subscriber;
-      await subscriber.subscribeTrack(track.track);
-      if (generation !== this.audioGeneration) { subscriber.close(); return; }
+      if (!subscriber) this.audioSubscriber = activeSubscriber;
+      if (generation !== this.audioGeneration) {
+        activeSubscriber.close();
+        return;
+      }
+      await activeSubscriber.subscribeTrack(track.track);
+      if (generation !== this.audioGeneration) {
+        activeSubscriber.close();
+        return;
+      }
       state.catalog.pairedAudio = track.track;
       this.audioSubscriptionKey = key;
       this.audioReceivedAt = performance.now();
-      void subscriber.connection.transport.closed.then(() => failed("连接已关闭"), failed);
       this.options.log(`已配对播放音频：${track.track}`);
     } catch (error) {
-      subscriber?.close();
       failed(error);
     } finally {
       if (generation === this.audioGeneration) this.audioConnecting = false;
@@ -83,7 +90,7 @@ export class AudioSubscriptionController {
   }
 
   checkHealth(now: number) {
-    if (this.audioSubscriber && now - this.audioReceivedAt >= 4000) {
+    if (this.options.state().catalog.pairedAudio && now - this.audioReceivedAt >= 4000) {
       this.options.log("音频持续无数据，独立恢复音频订阅。");
       this.stopAudioSubscription();
       this.audioRetryAt = now + 1000;

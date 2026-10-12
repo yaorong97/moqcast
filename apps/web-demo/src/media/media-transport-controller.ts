@@ -21,7 +21,7 @@ export class MediaTransportController {
   private observedPaintAt?: number;
 
   constructor(private readonly options: MediaTransportControllerOptions) {
-    this.audio = new AudioSubscriptionController(options);
+    this.audio = new AudioSubscriptionController({ ...options, subscriber: () => this.subscriber });
     this.metrics = new TransportMetricsController({ ...options, connection: () => this.connection });
   }
 

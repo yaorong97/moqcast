@@ -119,15 +119,25 @@ export class SessionSignalingController {
     }
     setClientState(state, "signaling");
     this.options.render();
-    const selectedTrack = role === "subscriber" ? this.selectedTrackEntry() : undefined;
+    let selectedTrack = role === "subscriber" ? this.selectedTrackEntry() : undefined;
+    if (role === "subscriber" && targetPublisherId === undefined && !config.targetPublisherId) {
+      const snapshot = await this.options.browserClient().fetchRoomCatalog(
+        config.tenantId,
+        config.roomId,
+      );
+      this.applyRoomSnapshot(snapshot);
+      selectedTrack = this.selectedTrackEntry();
+      if (!selectedTrack) {
+        throw new Error("房间中没有可观看的视频 track");
+      }
+    }
 
     const browserSession = await this.options.browserClient().openSession({
       role,
       ...connectionNamespace(config),
       user_id: config.userId,
-      // A subscriber may create its session before the signaling room snapshot
-      // arrives. Keep the explicitly configured publisher as the fallback so
-      // automated clients and fast joins do not accidentally target themselves.
+      // Resolve the publisher from the HTTP room catalog before creating the
+      // media session. This avoids creating a temporary discovery session.
       target_publisher_id:
         role === "subscriber"
           ? targetPublisherId ?? selectedTrack?.namespace.publisher_id ?? config.targetPublisherId
@@ -182,33 +192,9 @@ export class SessionSignalingController {
     if (state.session.role !== "subscriber" || !state.session.response) {
       return;
     }
-    const sessionId = state.session.response.session_id;
-    const catalogReady = await this.waitForSubscriberTrackCatalog();
-    if (!this.isActiveSubscriberSession(sessionId)) {
-      return;
-    }
-    if (!catalogReady) {
-      this.closeSignalingSocket();
-      await this.closeSignalingSession();
-      throw new Error(`等待房间 track catalog 超时（${TRACK_CATALOG_WAIT_TIMEOUT_MS}ms）`);
-    }
-    const selectedTrack = this.selectedTrackEntry();
-    const targetPublisherId = selectedTrack?.namespace.publisher_id;
-    if (!targetPublisherId || state.session.response?.namespace.publisher_id === targetPublisherId) {
-      return;
-    }
-
-    const staleSession = this.browserSession;
-    this.closeSignalingSocket();
-    state.session.response = undefined;
-    this.browserSession = undefined;
-    try {
-      await staleSession?.close();
-    } catch (error) {
-      this.options.log(`发现轨道后关闭临时订阅 session 失败：${String(error)}`);
-    }
-    this.options.log(`已按房间轨道重新绑定观看发布者：${targetPublisherId}。`);
-    await this.createSession("subscriber", targetPublisherId);
+    // Kept as a compatibility hook for callers using the old two-step flow.
+    // Discovery now happens over GET /v1/catalog before the session exists.
+    await this.waitForSubscriberTrackCatalog();
   }
 
   connectSignalingSocket() {
@@ -231,7 +217,9 @@ export class SessionSignalingController {
       },
       onEvent: (event, raw) => {
         if (this.signaling !== signaling) return;
-        this.options.log(`信令事件：${raw}`);
+        // Keep diagnostics bounded; telemetry payloads can be large and are
+        // already visible through the dedicated metrics panel.
+        this.options.log(`信令事件：${event.type}`);
         this.handleSignalingEvent(event);
       },
       onClose: () => {
@@ -349,14 +337,15 @@ export class SessionSignalingController {
         codec: AUDIO_CODEC,
       },
     ];
-    for (const track of tracks) {
-      if (track.kind === "audio" ? !this.audioTrackReady || this.audioTrackAnnounced : this.publishedTracksAnnounced) continue;
-      if (!this.sendSignalingEvent({ type: "track.published", track })) {
-        return;
-      }
-      if (track.kind === "audio") this.audioTrackAnnounced = true;
-      else this.publishedTracksAnnounced = true;
-    }
+    const announce = tracks.filter((track) =>
+      track.kind === "audio"
+        ? this.audioTrackReady && !this.audioTrackAnnounced
+        : !this.publishedTracksAnnounced,
+    );
+    if (announce.length === 0) return;
+    if (!this.sendSignalingEvent({ type: "tracks.published", tracks: announce })) return;
+    if (announce.some((track) => track.kind === "audio")) this.audioTrackAnnounced = true;
+    if (announce.some((track) => track.kind === "video")) this.publishedTracksAnnounced = true;
     this.options.log("已广播发布 track catalog。");
   }
 
@@ -369,24 +358,14 @@ export class SessionSignalingController {
       { namespace: state.session.response.namespace, track: "camera/main/video", kind: "video", codec: VIDEO_CODEC },
       { namespace: state.session.response.namespace, track: "microphone/main/audio", kind: "audio", codec: AUDIO_CODEC },
     ];
-    for (const track of tracks) {
-      this.sendSignalingEvent({ type: "track.unpublished", track });
-    }
+    this.sendSignalingEvent({ type: "tracks.unpublished", tracks });
     this.options.log("已广播取消发布 track catalog。");
   }
 
   private handleSignalingEvent(event: SignalingEvent<CongestionState>) {
     const state = this.options.state();
     if (event.type === "room.snapshot") {
-      if (state.catalog.revision !== undefined && event.revision < state.catalog.revision) return;
-      state.catalog.revision = event.revision;
-      state.catalog.audioTracks = event.tracks.filter((track) => track.kind === "audio");
-      this.options.onAudioTracksChanged();
-      state.catalog.videoTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
-      this.selectPreferredSubscriberTrack();
-      this.resolveSubscriberTrackCatalog?.();
-      this.resolveSubscriberTrackCatalog = undefined;
-      this.options.render();
+      this.applyRoomSnapshot(event);
       return;
     }
     if (
@@ -451,6 +430,19 @@ export class SessionSignalingController {
     if (event.type === "publisher.adaptation.request") {
       this.options.onAdaptationRequest(event);
     }
+  }
+
+  private applyRoomSnapshot(event: Extract<SignalingEvent<CongestionState>, { type: "room.snapshot" }>) {
+    const state = this.options.state();
+    if (state.catalog.revision !== undefined && event.revision < state.catalog.revision) return;
+    state.catalog.revision = event.revision;
+    state.catalog.audioTracks = event.tracks.filter((track) => track.kind === "audio");
+    this.options.onAudioTracksChanged();
+    state.catalog.videoTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
+    this.selectPreferredSubscriberTrack();
+    this.resolveSubscriberTrackCatalog?.();
+    this.resolveSubscriberTrackCatalog = undefined;
+    this.options.render();
   }
 
   private selectedTrackEntry() {

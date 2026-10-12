@@ -12,13 +12,25 @@ export class BrowserSignalingConnection {
   private readonly closeHandlers = new Set<(event: CloseEvent) => void>();
   private readonly errorHandlers = new Set<(event: Event) => void>();
   private settled = false;
+  private snapshotSettled = false;
 
   readonly ready: Promise<void>;
+  /** Resolves after the initial room snapshot has been received. */
+  readonly snapshotReady: Promise<void>;
 
   constructor(
     readonly socket: WebSocket,
     readonly session: SessionResponse,
   ) {
+    let resolveSnapshot!: () => void;
+    let rejectSnapshot!: (error: unknown) => void;
+    this.snapshotReady = new Promise<void>((resolve, reject) => {
+      resolveSnapshot = resolve;
+      rejectSnapshot = reject;
+    });
+    // A caller may close before `ready` settles; keep that rejection observed
+    // while preserving the rejecting promise for callers that await it.
+    void this.snapshotReady.catch(() => undefined);
     this.ready = new Promise<void>((resolve, reject) => {
       socket.addEventListener("open", () => {
         this.settled = true;
@@ -33,6 +45,14 @@ export class BrowserSignalingConnection {
             }),
           );
         }
+        if (!this.snapshotSettled) {
+          this.snapshotSettled = true;
+          rejectSnapshot(
+            new MoqCastClientError("network", "信令目录快照接收失败", {
+              cause: event,
+            }),
+          );
+        }
         for (const handler of this.errorHandlers) handler(event);
       });
       socket.addEventListener("message", (event) => {
@@ -41,6 +61,10 @@ export class BrowserSignalingConnection {
           const raw = JSON.parse(event.data) as unknown;
           const message = parseServerSignalingMessage(raw);
           for (const handler of this.eventHandlers) handler(message, event.data);
+          if (message.type === "room.snapshot" && !this.snapshotSettled) {
+            this.snapshotSettled = true;
+            resolveSnapshot();
+          }
         } catch (error) {
           for (const handler of this.errorHandlers) {
             handler(
@@ -60,6 +84,15 @@ export class BrowserSignalingConnection {
             new MoqCastClientError(
               "closed",
               `信令 WebSocket 在连接建立前关闭（code=${event.code}）`,
+            ),
+          );
+        }
+        if (!this.snapshotSettled) {
+          this.snapshotSettled = true;
+          rejectSnapshot(
+            new MoqCastClientError(
+              "closed",
+              `信令 WebSocket 在目录快照到达前关闭（code=${event.code}）`,
             ),
           );
         }

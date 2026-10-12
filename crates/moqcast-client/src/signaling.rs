@@ -82,9 +82,17 @@ impl SignalingSocket {
         tracks: &[TrackCatalogEntry],
         published: bool,
     ) -> Result<()> {
-        for track in tracks {
-            self.announce_track(track, published).await?;
-        }
+        let tracks = tracks.iter().map(protocol_track).collect();
+        let event = if published {
+            ClientSignalingEvent::TracksPublished(moqcast_core::protocol::TrackBatchEvent {
+                tracks,
+            })
+        } else {
+            ClientSignalingEvent::TracksUnpublished(moqcast_core::protocol::TrackBatchEvent {
+                tracks,
+            })
+        };
+        self.send_json(&ClientSignalingMessage::new(event)).await?;
         Ok(())
     }
 

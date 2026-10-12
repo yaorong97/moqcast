@@ -7,6 +7,11 @@ export * from "./transport/stats";
 export * from "./quic-media-rate-controller";
 export * from "./relay-stats";
 export {
+  makeMediaTransportOptions,
+  moqtNamespaceFields,
+} from "./moqt";
+export type { DecodedMoqtObject, EncodedObjectHeader } from "./moqt";
+export {
   validateCreateSessionRequest,
   validateCreateSessionResponse,
   validateClientSignalingMessage,

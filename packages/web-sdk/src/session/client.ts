@@ -2,6 +2,7 @@ import {
   type BrowserClientConfig,
   type CreateSessionRequest,
   type SessionResponse,
+  type SignalingEvent,
 } from "../types";
 import { MoqCastClientError } from "../errors";
 import { MoqCastBrowserSession } from "./session";
@@ -10,7 +11,7 @@ import {
   signalingWebSocketSessionUrl,
 } from "../signaling/http";
 import { PROTOCOL_SCHEMA_VERSION } from "../generated/defaults";
-import { parseSessionResponse } from "../protocol/decoders";
+import { parseServerSignalingMessage, parseSessionResponse } from "../protocol/decoders";
 
 export class MoqCastBrowserClient {
   constructor(private readonly config: BrowserClientConfig) {
@@ -95,6 +96,30 @@ export class MoqCastBrowserClient {
       );
     }
     return response;
+  }
+
+  async fetchRoomCatalog(tenantId: string, roomId: string) {
+    const url = new URL(`${this.config.signalingBaseUrl}/v1/catalog`);
+    url.searchParams.set("tenant_id", tenantId);
+    url.searchParams.set("room_id", roomId);
+    const response = await fetchSignaling(url.toString(), { method: "GET" }, "获取房间目录");
+    if (!response.ok) {
+      throw new MoqCastClientError("http", `获取房间目录失败：${response.status}`, {
+        status: response.status,
+      });
+    }
+    try {
+      const raw = (await response.json()) as unknown;
+      const message = parseServerSignalingMessage({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type: "room.snapshot",
+        payload: raw,
+      });
+      if (message.type !== "room.snapshot") throw new Error("invalid room snapshot");
+      return message as Extract<SignalingEvent, { type: "room.snapshot" }>;
+    } catch (error) {
+      throw new MoqCastClientError("protocol", "房间目录响应不是有效 JSON", { cause: error });
+    }
   }
 
   connectSignalingSocket(session: SessionResponse) {

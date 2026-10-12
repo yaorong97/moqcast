@@ -744,6 +744,20 @@
       ],
       "type": "object"
     },
+    "TrackBatchEvent": {
+      "properties": {
+        "tracks": {
+          "items": {
+            "$ref": "#/$defs/TrackCatalogEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tracks"
+      ],
+      "type": "object"
+    },
     "TrackCatalogEntry": {
       "properties": {
         "bitrate_bps": {
@@ -863,6 +877,38 @@
         },
         "type": {
           "const": "track.unpublished",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackBatchEvent"
+        },
+        "type": {
+          "const": "tracks.published",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackBatchEvent"
+        },
+        "type": {
+          "const": "tracks.unpublished",
           "type": "string"
         }
       },

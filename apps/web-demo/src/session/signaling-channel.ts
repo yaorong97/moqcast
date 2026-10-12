@@ -23,7 +23,10 @@ export class SignalingChannel<T extends string = string> {
     this.close();
     const connection = new BrowserSignalingConnection(createSocket(session), session);
     this.connection = connection;
-    connection.ready.then(handlers.onOpen).catch(() => undefined);
+    connection.ready
+      .then(() => connection.snapshotReady)
+      .then(handlers.onOpen)
+      .catch(() => undefined);
     connection.onEvent((event, raw) => handlers.onEvent(event as SignalingEvent<T>, raw));
     connection.onClose(handlers.onClose);
     connection.onError(handlers.onError);
