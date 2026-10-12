@@ -1,12 +1,14 @@
 # Signaling 架构
 
-最后更新：2026-10-02。
+最后更新：2026-10-12。
 
 本文描述 `crates/moqcast-signaling` 中 `moqcast-signaling-server` 的当前实现。它是
 MoqCast 的**控制面**：创建和关闭媒体会话、签发媒体 token、维护房间 track 目录，并在
 WebSocket 上转发房间事件与自适应控制消息。媒体对象不经过该服务；Publisher 和
 Subscriber 使用会话响应中的 endpoint 与 token，直接通过 WebTransport/MOQT 连接
 Relay。
+
+客户端连接与关闭的时序图见 [信令连接与交互时序](../protocol/signaling-interactions.md)。
 
 ## 源码目录
 
@@ -93,6 +95,7 @@ flowchart LR
 
 | 路径 | 职责 |
 |---|---|
+| `GET /v1/catalog?tenant_id=…&room_id=…` | 返回指定房间的 `{revision, tracks}`；在创建 subscriber session 前发现 publisher，不创建临时 session。 |
 | `POST /v1/session` | 校验客户端能力与可选可信网关注入的身份；创建内存会话并返回 Relay endpoint、namespace、token 和协商结果。 |
 | `DELETE /v1/session/:session_id` | 用媒体 token 鉴权后删除会话；Publisher 被删除时，同时撤销其 track 并向房间广播关闭事件。 |
 | `GET /v1/ws?session_id=…&ticket=…` | 用 session 响应中一次性 `signaling_ticket` 建立信令 WebSocket；ticket 被消费后不可复用，连接后先发送带 revision 的 `room.snapshot`。 |
@@ -114,7 +117,8 @@ API 或压力控制时，每 2 秒）和 Relay 压力控制器（显式配置时
 - Relay stats 派生的拥塞压力不信任客户端输入，通过同一 QoE 控制器生成定向自适应请求。
 
 `CatalogService` 是目录的唯一提交边界。它在同一把 registry 锁内完成 track 变更、revision
-分配、canonical `track.*` 事件广播和持久化入队，因此并发提交的事件顺序与 snapshot
+分配、canonical 事件广播和持久化入队；单条变更广播 `track.*` 增量，批量变更广播一次
+完整 `room.snapshot`。每条实际变更仍递增 revision，因此并发提交的事件顺序与 snapshot
 revision 一致。每条 track 都记录发布它的 `owner_session_id`；旧 WebSocket/session 的延迟
 清理不能删除同一 Publisher 新 session 重新发布的 track。房间清空后仍保留 revision，避免
 下一次发布把序号重置为 1。
@@ -162,6 +166,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/signaling/event_dispatch.rs`](../../crates/moqcast-signaling/src/signaling/event_dispatch.rs) | 信令事件应用层：授权和归属校验，调用 catalog/QoE 用例，并为关键帧请求生成经服务端身份归一化的定向事件。 |
 | [`src/signaling/event_hub.rs`](../../crates/moqcast-signaling/src/signaling/event_hub.rs) | 以 room 为 key 的 Tokio broadcast channel 池；按需订阅、发送并在最后一个接收者离开后回收 channel。 |
 | [`src/catalog/catalog_service.rs`](../../crates/moqcast-signaling/src/catalog/catalog_service.rs) | Track catalog 应用服务和提交边界：串行化 mutation/revision，广播 canonical 增量，触发 revision 持久化，并提供只读 snapshot。 |
+| [`src/catalog/catalog_api.rs`](../../crates/moqcast-signaling/src/catalog/catalog_api.rs) | `GET /v1/catalog`：验证 tenant/room 标识并返回目录快照，让观看端在创建 session 前发现目标 publisher。 |
 | [`src/catalog/room_registry.rs`](../../crates/moqcast-signaling/src/catalog/room_registry.rs) | 纯内存 catalog 数据结构：保存 track 的 owner session、维护不会因空房间而重置的 revision，并提供快照和 owner 安全的清理操作。 |
 | [`src/catalog/room_revision_persistence.rs`](../../crates/moqcast-signaling/src/catalog/room_revision_persistence.rs) | room revision 的可选 JSON 存储适配器：v2 快照、v1 安全迁移、原子替换、异步合并写入、重试及停机 flush；不恢复活跃 track。 |
 | [`src/adaptation/qoe_signal.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |

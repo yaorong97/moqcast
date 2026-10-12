@@ -1,8 +1,10 @@
 # 信令协议
 
-最后更新：2026-09-27。
+最后更新：2026-10-12。
 
 MoqCast 主链路不使用 SDP。信令使用 JSON，负责会话、鉴权、端点发现、能力协商、房间事件和 track catalog。
+
+发布、观看、停止及恢复流程的时序图见 [信令连接与交互时序](signaling-interactions.md)。
 
 观看端可先调用 `GET /v1/catalog?tenant_id=...&room_id=...` 获取当前目录，再把选中的
 `publisher_id` 放入一次 `POST /v1/session` 请求。目录发现不会创建临时媒体 session。
@@ -139,13 +141,24 @@ MVP 行为：
 - 如果被删除的是 Publisher session，服务端会清理该 publisher 的 track catalog。
 - 服务端向同房间广播对应的 `track.unpublished` 和 `session.closed`。
 - 如果 session 不存在，当前仍返回 `200 OK`，方便前端重复关闭时保持幂等。
-- WebSocket 和 session 删除使用 session 媒体 token 鉴权；session 创建可通过 trusted gateway secret 绑定业务身份。未配置 gateway secret 时，`POST /v1/session` 属于本地开发兼容模式，应仅部署在可信 HTTPS 边界之后。
+- WebSocket 使用一次性 `signaling_ticket`，session 删除使用媒体 token 鉴权；session 创建可通过 trusted gateway secret 绑定业务身份。未配置 gateway secret 时，`POST /v1/session` 属于本地开发兼容模式，应仅部署在可信 HTTPS 边界之后。
 
 ### 媒体 Token 验证
 
 配置 `MOQCAST_MEDIA_TOKEN_SECRET` 后，Signaling 会签发有过期时间的 `mct1` HMAC token，Relay 必须配置**相同的值**才能接受媒体连接。Relay 会校验签名、过期时间、token 内 role 与 URL role，并从 token claims 绑定 tenant / room / publisher namespace。未配置 secret 时仅用于本地开发，双方使用显式 `mcdev.*` token；公网部署不得省略该变量。
 
 ## WebSocket 事件
+
+| 方向 | 事件 | 用途 |
+|---|---|---|
+| 客户端 → 服务端 | `track.published`、`track.unpublished` | 单条 track 通告或撤销，保留现有入口。 |
+| 客户端 → 服务端 | `tracks.published`、`tracks.unpublished` | `payload.tracks` 批量通告或撤销；服务端应用后广播一次完整快照。 |
+| 客户端 → 服务端 | `video.keyframe.request` | 观看端请求其 session 绑定的发布端发送关键帧。 |
+| 客户端 → 服务端 | `subscriber.qoe.report`、`publisher.telemetry.report` | QoE 和发布遥测。 |
+| 服务端 → 客户端 | `room.snapshot` | 初始目录、批量变更结果或接收滞后后的目录同步。 |
+| 服务端 → 客户端 | `track.published`、`track.unpublished` | 单条目录变更和清理产生的增量。 |
+| 服务端 → 客户端 | `session.closed` | 发布 session 结束，广播给同房间连接。 |
+| 服务端 → 发布端 | `video.keyframe.request`、`publisher.adaptation.request` | 服务端验证身份后定向发送的控制请求。 |
 
 下面是三条独立的 WebSocket 消息：
 
@@ -211,7 +224,7 @@ MVP 当前 WebSocket 行为：
 - 客户端连接 `/v1/ws?session_id=...&ticket=...` 后，服务端消费 session 响应中一次性的 `signaling_ticket`，并只从 server-side session record 取得 tenant、room、role 和 publisher 身份；缺失、失效、不匹配或已使用的 ticket 会收到 `401`。媒体 token 不会再出现在 WebSocket URL 中。验证成功后服务端立即发送当前房间的 `room.snapshot`，其中包含单调递增的 `revision`；客户端可将后续 `track.*` 视为目录增量，并在重连或接收滞后后以 snapshot 重新同步。
 - 服务端按 `tenant_id + room_id` 隔离事件。经认证和授权后，服务端用 canonical 协议对象重新编码事件；不会把客户端原始文本直接转发给其他连接。
 - Signaling 服务端维护每个房间的活跃 track catalog。设置 `MOQCAST_REGISTRY_PATH=/data/moqcast/registry.json` 时，v2 文件只保存 revision 游标，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空状态启动；v1 文件中的旧 track 会被丢弃。
-- Publisher 发布时，服务端广播带 revision 的 `track.published`；主动停止或 session 清理时广播带 revision 的 `track.unpublished`。每次实际目录变更恰好递增一次，房间变空时 revision 也不会重置。
+- 单条 Publisher 目录变更广播带 revision 的 `track.published` / `track.unpublished`；批量 `tracks.published` / `tracks.unpublished` 完成后广播一次 `room.snapshot`。session 清理仍按 track 广播 `track.unpublished`。每条实际目录变更递增一次 revision，批次可以跨越多个 revision，房间变空时 revision 也不会重置。
 - 客户端以 `room.snapshot.revision` 建立目录基线，并忽略 revision 小于或等于当前值的 `track.*`，避免订阅和首个 snapshot 之间的重复事件被应用两次。
 - 只有 Publisher session 可以变更 track catalog，且 event 中 namespace 必须和该 session 的 room/publisher 完全一致；Subscriber 的 keyframe request 和 QoE report 也只能指向其 session 绑定的 publisher。
 - 每个 track 还绑定发布它的 session。Publisher WebSocket 断开时只清理该 session 拥有的 track；旧连接的延迟清理不会删除同一 Publisher 新 session 的 track。
@@ -240,7 +253,7 @@ X-MoqCast-Publisher-Id: publisher_789
 
 服务端会用这些已认证头覆盖 JSON 中的 `tenant_id`、`room_id`、`user_id` 和订阅目标 publisher；Publisher 请求则强制以自己的 `user_id` 发布。缺失、错误或不合法的头会拒绝请求。该 secret 只能保存在 gateway/服务端，不能下发给浏览器。未配置时仍是本地开发兼容模式。
 
-无论是否开启 gateway，session 创建都会校验身份字段长度与控制字符，并只接受 `webtransport`、`draft-18` 和 `opaque` 的能力组合。`opaque` 对应 58 字节应用头和 Relay 分段时间戳；v1/v2 客户端不会协商成功。能力列表、视频尺寸/FPS/码率以及音频采样率/声道数均有服务端上限；不合法请求返回 `400`。
+无论是否开启 gateway，session 创建都会校验身份字段长度与控制字符，并只接受 `webtransport`、`draft-18` 和 `opaque` 的能力组合。`opaque` 表示 MOQT 原样传输应用 payload，不附加 MoqCast 私有媒体头；其他 draft 或对象格式不会协商成功。能力列表、视频尺寸/FPS/码率以及音频采样率/声道数均有服务端上限；不合法请求返回 `400`。
 
 `POST /v1/session` 的响应包含短期媒体 token，因此会返回 `Cache-Control: no-store` 与 `Pragma: no-cache`；API gateway 不应缓存或记录响应体中的 token。
 
