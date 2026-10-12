@@ -1,250 +1,87 @@
-//! Application media objects and their mapping to opaque MOQT objects.
-
-use super::{decode_application_payload, encode_application_payload};
+//! Local application records and raw MOQT object construction.
 use crate::{moqt, TransportError};
-use moqcast_core::{MediaObjectHeader, ObjectPriority, PayloadKind, TrackName};
-
-/// Application metadata carried in the opaque MOQT object payload. MOQT owns
-/// track/group/object delivery; this header lets WebCodecs reconstruct frames
-/// and calculate QoE without asking Relays to inspect codec bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncodedFrame {
-    pub track: TrackName,
-    pub group_id: u64,
-    pub object_id: u64,
-    pub sequence: u64,
-    pub capture_timestamp_us: u64,
-    pub encode_timestamp_us: u64,
-    pub send_timestamp_us: u64,
-    pub relay_ingest_timestamp_us: u64,
-    pub relay_fanout_timestamp_us: u64,
-    pub duration_us: Option<u64>,
-    pub priority: ObjectPriority,
-    pub payload_kind: PayloadKind,
-    pub payload: Vec<u8>,
-}
-
-/// In-memory representation of an encoded media object. It has no private
-/// wire encoding: MOQT serializes its delivery fields and this crate encodes
-/// only the opaque application payload.
+use moqcast_core::{MediaObjectHeader, MediaObjectTiming, ObjectPriority, PayloadKind, TrackName};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaObject {
     pub header: MediaObjectHeader,
     pub payload: Vec<u8>,
 }
-
 impl MediaObject {
-    /// Encodes directly into the final wire buffer, copying codec bytes only once.
-    pub fn encode_subgroup(&self, track_alias: u64) -> Result<Vec<u8>, TransportError> {
-        let len = super::payload::application_payload_len(self.payload.len())?;
-        let mut output = Vec::with_capacity(41 + len);
-        moqt::append_subgroup_header(
-            &mut output,
-            track_alias,
-            self.header.group_id,
-            self.header.object_id,
-            priority_to_moq(self.header.priority),
-            len,
-        )?;
-        self.append_payload(&mut output, self.header.timing.relay_fanout_timestamp_us)?;
-        Ok(output)
-    }
-
-    /// Encodes directly into the final datagram buffer.
-    pub fn encode_object_datagram(&self, track_alias: u64) -> Result<Vec<u8>, TransportError> {
-        let len = super::payload::application_payload_len(self.payload.len())?;
-        let mut output = Vec::with_capacity(33 + len);
-        moqt::append_object_datagram_header(
-            &mut output,
-            track_alias,
-            self.header.group_id,
-            self.header.object_id,
-            priority_to_moq(self.header.priority),
-        )?;
-        self.append_payload(&mut output, self.header.timing.relay_fanout_timestamp_us)?;
-        Ok(output)
-    }
-
-    /// Appends a FETCH object with updated fanout timing without cloning its payload.
-    pub fn append_fetch_object(
-        &self,
-        output: &mut Vec<u8>,
-        fanout_timestamp_us: u64,
-    ) -> Result<(), TransportError> {
-        let len = super::payload::application_payload_len(self.payload.len())?;
-        output.reserve(41 + len);
-        moqt::append_fetch_object_header(
-            output,
-            self.header.group_id,
-            self.header.object_id,
-            priority_to_moq(self.header.priority),
-            len,
-        )?;
-        self.append_payload(output, fanout_timestamp_us)
-    }
-
-    fn append_payload(
-        &self,
-        output: &mut Vec<u8>,
-        fanout_timestamp_us: u64,
-    ) -> Result<(), TransportError> {
-        let timing = &self.header.timing;
-        super::payload::append_application_payload(
-            output,
-            self.header.sequence,
-            timing.capture_timestamp_us,
-            timing.encode_timestamp_us,
-            timing.send_timestamp_us,
-            timing.relay_ingest_timestamp_us,
-            fanout_timestamp_us,
-            self.header.duration_us,
-            self.header.payload_kind,
-            &self.payload,
-        )
-    }
-
-    pub fn to_subgroup(&self, track_alias: u64) -> Result<moqt::SubgroupObject, TransportError> {
-        Ok(moqt::SubgroupObject {
-            track_alias,
+    /// Carries only raw application bytes; no private media envelope or timestamps.
+    pub fn to_object(&self) -> moqt::Object {
+        moqt::Object {
             group_id: self.header.group_id,
             object_id: self.header.object_id,
+            subgroup_id: Some(self.header.object_id),
             priority: priority_to_moq(self.header.priority),
-            payload: encode_application_payload(
-                self.header.sequence,
-                self.header.timing.capture_timestamp_us,
-                self.header.timing.encode_timestamp_us,
-                self.header.timing.send_timestamp_us,
-                self.header.timing.relay_ingest_timestamp_us,
-                self.header.timing.relay_fanout_timestamp_us,
-                self.header.duration_us,
-                self.header.payload_kind,
-                &self.payload,
-            )?,
-        })
+            status: moqt::ObjectStatus::Normal,
+            properties: Vec::new(),
+            payload: self.payload.clone(),
+        }
     }
-
-    pub fn from_subgroup(
-        track: TrackName,
-        subgroup: moqt::SubgroupObject,
-    ) -> Result<Self, TransportError> {
-        Self::from_subgroup_ref(
-            track,
-            moqt::SubgroupObjectRef {
-                track_alias: subgroup.track_alias,
-                group_id: subgroup.group_id,
-                object_id: subgroup.object_id,
-                priority: subgroup.priority,
-                payload: &subgroup.payload,
-            },
-        )
-    }
-
-    /// Decodes directly from the stream buffer, allocating codec bytes once.
-    pub fn from_subgroup_ref(
-        track: TrackName,
-        subgroup: moqt::SubgroupObjectRef<'_>,
-    ) -> Result<Self, TransportError> {
-        let application = decode_application_payload(subgroup.payload)?;
-        Ok(Self {
+    /// Local application projection. Unavailable timing and duration remain absent/zero.
+    pub fn from_object(track: TrackName, object: moqt::Object) -> Self {
+        let priority = priority_from_moq(object.priority);
+        Self {
             header: MediaObjectHeader {
                 track,
-                group_id: subgroup.group_id,
-                object_id: subgroup.object_id,
-                sequence: application.sequence,
-                timing: moqcast_core::MediaObjectTiming {
-                    capture_timestamp_us: application.capture_timestamp_us,
-                    encode_timestamp_us: application.encode_timestamp_us,
-                    send_timestamp_us: application.send_timestamp_us,
-                    relay_ingest_timestamp_us: application.relay_ingest_timestamp_us,
-                    relay_fanout_timestamp_us: application.relay_fanout_timestamp_us,
+                group_id: object.group_id,
+                object_id: object.object_id,
+                sequence: object.object_id,
+                timing: MediaObjectTiming {
+                    capture_timestamp_us: 0,
+                    encode_timestamp_us: 0,
+                    send_timestamp_us: 0,
+                    relay_ingest_timestamp_us: 0,
+                    relay_fanout_timestamp_us: 0,
                 },
-                duration_us: application.duration_us,
-                priority: priority_from_moq(subgroup.priority),
-                payload_kind: application.payload_kind,
+                duration_us: None,
+                priority,
+                payload_kind: if priority == ObjectPriority::Audio {
+                    PayloadKind::EncodedAudioBatch
+                } else {
+                    PayloadKind::EncodedVideoChunk
+                },
             },
-            payload: application.payload,
-        })
+            payload: object.payload,
+        }
     }
-
-    pub fn to_object_datagram(
-        &self,
-        track_alias: u64,
-    ) -> Result<moqt::ObjectDatagram, TransportError> {
-        Ok(moqt::ObjectDatagram {
-            track_alias,
-            group_id: self.header.group_id,
-            object_id: self.header.object_id,
-            priority: priority_to_moq(self.header.priority),
-            payload: encode_application_payload(
-                self.header.sequence,
-                self.header.timing.capture_timestamp_us,
-                self.header.timing.encode_timestamp_us,
-                self.header.timing.send_timestamp_us,
-                self.header.timing.relay_ingest_timestamp_us,
-                self.header.timing.relay_fanout_timestamp_us,
-                self.header.duration_us,
-                self.header.payload_kind,
-                &self.payload,
-            )?,
-        })
-    }
-
-    pub fn from_object_datagram(
-        track: TrackName,
-        datagram: moqt::ObjectDatagram,
-    ) -> Result<Self, TransportError> {
-        Self::from_subgroup(
-            track,
-            moqt::SubgroupObject {
-                track_alias: datagram.track_alias,
-                group_id: datagram.group_id,
-                object_id: datagram.object_id,
-                priority: datagram.priority,
-                payload: datagram.payload,
+    pub fn encode_subgroup(&self, alias: u64) -> Result<Vec<u8>, TransportError> {
+        let object = self.to_object();
+        let mut writer = moqt::SubgroupWriter::new(
+            moqt::SubgroupHeader {
+                track_alias: alias,
+                group_id: object.group_id,
+                subgroup_id: moqt::SubgroupIdMode::Explicit(object.object_id),
+                priority: Some(object.priority),
+                properties: false,
+                end_of_group: false,
+                first_object: false,
             },
+            moqt::Limits::default(),
         )
+        .map_err(|e| TransportError::Protocol(e.to_string()))?;
+        let mut bytes = writer.header_bytes().to_vec();
+        writer
+            .write_object(&object, &mut bytes)
+            .map_err(|e| TransportError::Protocol(e.to_string()))?;
+        Ok(bytes)
+    }
+    pub fn encode_object_datagram(&self, alias: u64) -> Result<Vec<u8>, TransportError> {
+        let mut object = self.to_object();
+        object.subgroup_id = None;
+        moqt::Datagram {
+            track_alias: alias,
+            object,
+            priority: None,
+            zero_object_id: false,
+            end_of_group: false,
+            status_present: false,
+        }
+        .encode(moqt::Limits::default())
+        .map_err(|e| TransportError::Protocol(e.to_string()))
     }
 }
-
-impl EncodedFrame {
-    pub fn encode_payload(&self) -> Result<Vec<u8>, TransportError> {
-        encode_application_payload(
-            self.sequence,
-            self.capture_timestamp_us,
-            self.encode_timestamp_us,
-            self.send_timestamp_us,
-            self.relay_ingest_timestamp_us,
-            self.relay_fanout_timestamp_us,
-            self.duration_us,
-            self.payload_kind,
-            &self.payload,
-        )
-    }
-
-    pub fn from_subgroup(
-        track: TrackName,
-        priority: ObjectPriority,
-        subgroup: moqt::SubgroupObject,
-    ) -> Result<Self, TransportError> {
-        let payload = decode_application_payload(&subgroup.payload)?;
-        Ok(Self {
-            track,
-            group_id: subgroup.group_id,
-            object_id: subgroup.object_id,
-            sequence: payload.sequence,
-            capture_timestamp_us: payload.capture_timestamp_us,
-            encode_timestamp_us: payload.encode_timestamp_us,
-            send_timestamp_us: payload.send_timestamp_us,
-            relay_ingest_timestamp_us: payload.relay_ingest_timestamp_us,
-            relay_fanout_timestamp_us: payload.relay_fanout_timestamp_us,
-            duration_us: payload.duration_us,
-            priority,
-            payload_kind: payload.payload_kind,
-            payload: payload.payload,
-        })
-    }
-}
-
 pub fn priority_to_moq(priority: ObjectPriority) -> u8 {
     match priority {
         ObjectPriority::Audio => 0,
@@ -253,7 +90,6 @@ pub fn priority_to_moq(priority: ObjectPriority) -> u8 {
         ObjectPriority::Metadata => 64,
     }
 }
-
 pub fn priority_from_moq(priority: u8) -> ObjectPriority {
     match priority {
         0..=15 => ObjectPriority::Audio,

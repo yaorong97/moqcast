@@ -1,0 +1,23 @@
+{
+  "specification": "draft-ietf-moq-transport-18",
+  "source": "https://www.ietf.org/archive/id/draft-ietf-moq-transport-18.txt",
+  "source_sha256": "9e6b32cb7797c151e9e127374c1291af3ed546b2d453cd5bbb15946977eeeeb6",
+  "vectors": [
+    { "name": "vi64-128", "codec": "vi64", "hex": "8080", "value": "128" },
+    { "name": "vi64-max-u64", "codec": "vi64", "hex": "ffffffffffffffffff", "value": "18446744073709551615" },
+    { "name": "vi64-nonminimal-one", "codec": "vi64", "hex": "ff0000000000000001", "value": "1" },
+    { "name": "property-absolute-parity", "codec": "properties", "hex": "02090302ff00018080", "properties": [{ "type": "2", "integer": "9" }, { "type": "5", "bytes": "ff00" }, { "type": "6", "integer": "128" }] },
+    { "name": "subgroup-multiple-objects", "codec": "subgroup", "hex": "1501020380040001aa00000000", "track_alias": "1", "group_id": "2", "subgroup_id": "3", "priority": 128, "objects": [{ "object_id": "4", "status": 0, "payload": "aa" }, { "object_id": "5", "status": 0, "payload": "" }] },
+    { "name": "fetch-first-then-implicit", "codec": "fetch", "order": "ascending", "hex": "05001c0a048001aa0001bb", "request_id": "0", "objects": [{ "group_id": "10", "object_id": "4", "subgroup_id": "0", "priority": 128, "payload": "aa" }, { "group_id": "10", "object_id": "5", "subgroup_id": "0", "priority": 128, "payload": "bb" }] },
+    { "name": "fetch-absolute-range", "codec": "fetch", "order": "ascending", "hex": "0500808c0102", "request_id": "0", "range": { "kind": "nonexistent", "group_id": "1", "object_id": "2" } },
+    { "name": "datagram-end-of-track", "codec": "datagram", "hex": "200102048004", "track_alias": "1", "group_id": "2", "object_id": "4", "priority": 128, "status": 4, "payload": "" },
+    { "name": "fetch-ok-no-request-id", "codec": "control", "hex": "18000400020300", "type": "24", "payload": "00020300" },
+    { "name": "request-error-no-request-id", "codec": "control", "hex": "050003020000", "type": "5", "payload": "020000" }
+  ],
+  "invalid_vectors": [
+    { "name": "reserved-subgroup-mode", "codec": "subgroup", "hex": "16" },
+    { "name": "datagram-status-and-end-of-group", "codec": "datagram", "hex": "22" },
+    { "name": "datagram-empty-properties", "codec": "datagram", "hex": "010102048000" },
+    { "name": "fetch-missing-first-identifiers", "codec": "fetch", "hex": "05000000" }
+  ]
+}

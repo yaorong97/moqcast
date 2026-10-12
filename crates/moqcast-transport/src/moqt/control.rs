@@ -1,431 +1,168 @@
-use super::codec::*;
-use super::*;
-use crate::TransportError;
-use moqcast_core::TrackName;
+use super::wire::*;
 
-pub fn encode_publish(request: &Request) -> Result<Vec<u8>, TransportError> {
-    let mut body = encode_request_common(request)?;
-    varint(
-        request
-            .track_alias
-            .ok_or_else(|| TransportError::Protocol("PUBLISH requires a track alias".into()))?,
-        &mut body,
-    )?;
-    encode_parameters(&request.parameters, &mut body)?;
-    encode_key_value_pairs(&request.track_properties, &mut body)?;
-    encode_control(PUBLISH, &body)
+/// Generic draft-18 §10 control frame. Typed request syntax is in `protocol`.
+/// Cancellation is QUIC request-stream reset/FIN, not a control message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlMessage {
+    pub kind: u64,
+    pub payload: Vec<u8>,
 }
-
-/// Encodes the first and only message of a MOQT control stream. The
-/// implementation option is a length-prefixed key-value pair (type 0x07).
-pub fn encode_setup(setup: &Setup) -> Result<Vec<u8>, TransportError> {
-    let mut body = Vec::new();
-    varint(SETUP_OPTION_IMPLEMENTATION, &mut body)?;
-    bytes_prefixed(setup.implementation.as_bytes(), &mut body)?;
-    encode_control(SETUP, &body)
+pub fn is_control_type(kind: u64) -> bool {
+    matches!(
+        kind,
+        0x2f00
+            | 0x10
+            | 3
+            | 4
+            | 0x1d
+            | 0x1e
+            | 0xb
+            | 0x16
+            | 0x18
+            | 0xd
+            | 6
+            | 0x50
+            | 0x51
+            | 8
+            | 0xe
+            | 0xf
+            | 2
+            | 7
+            | 5
+    )
 }
-
-pub fn decode_setup(input: &[u8]) -> Result<Setup, TransportError> {
-    let (kind, body) = decode_control(input)?;
-    if kind != SETUP {
-        return Err(TransportError::Protocol(
-            "expected SETUP on control stream".into(),
-        ));
+impl ControlMessage {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if !is_control_type(self.kind) {
+            return Err(Error::Protocol("unknown control type"));
+        }
+        let len = u16::try_from(self.payload.len()).map_err(|_| Error::Limit("control payload"))?;
+        let mut out = Vec::new();
+        encode_varint(self.kind, &mut out);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&self.payload);
+        Ok(out)
     }
-    let mut cursor = VarintCursor::new(body);
-    let mut previous_type = 0_u64;
-    let mut implementation = None;
-    while !cursor.remaining().is_empty() {
-        let delta_type = cursor.varint()?;
-        let option_type = previous_type
-            .checked_add(delta_type)
-            .ok_or_else(|| TransportError::Protocol("SETUP option type overflow".into()))?;
-        previous_type = option_type;
-        // Odd option types are byte values; even types are a single varint.
-        // Unknown options are deliberately consumed and ignored as required
-        // by draft-18 section 10.3.
-        if option_type & 1 == 1 {
-            let value = cursor.bytes_prefixed()?;
-            if option_type == SETUP_OPTION_IMPLEMENTATION {
-                if implementation.is_some() {
-                    return Err(TransportError::Protocol(
-                        "duplicate MOQT_IMPLEMENTATION option".into(),
-                    ));
+    pub fn decode(input: &[u8], limits: Limits) -> Result<Self> {
+        let mut c = Cursor::new(input);
+        let message = parse(&mut c, limits)?;
+        if !c.rest().is_empty() {
+            return Err(Error::Protocol("trailing control bytes"));
+        }
+        Ok(message)
+    }
+}
+fn parse(c: &mut Cursor<'_>, limits: Limits) -> Result<ControlMessage> {
+    let kind = c.int()?;
+    if !is_control_type(kind) {
+        return Err(Error::Protocol("unknown control type"));
+    }
+    let bytes = c.take(2)?;
+    let n = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    if n > limits.max_buffer {
+        return Err(Error::Limit("control payload"));
+    }
+    Ok(ControlMessage {
+        kind,
+        payload: c.take(n)?.to_vec(),
+    })
+}
+pub struct ControlReader {
+    limits: Limits,
+    buffer: Vec<u8>,
+    closed: bool,
+    failed: bool,
+}
+impl ControlReader {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            buffer: Vec::new(),
+            closed: false,
+            failed: false,
+        }
+    }
+    pub fn push(&mut self, input: &[u8]) -> Result<Vec<ControlMessage>> {
+        if self.closed || self.failed {
+            return Err(Error::Protocol("reader closed"));
+        }
+        let result = self.push_inner(input);
+        if result.is_err() {
+            self.failed = true
+        }
+        result
+    }
+    fn push_inner(&mut self, input: &[u8]) -> Result<Vec<ControlMessage>> {
+        if self
+            .buffer
+            .len()
+            .checked_add(input.len())
+            .filter(|n| *n <= self.limits.max_buffer)
+            .is_none()
+        {
+            return Err(Error::Limit("control buffer"));
+        }
+        self.buffer.extend_from_slice(input);
+        let mut used = 0;
+        let mut out = Vec::new();
+        while used < self.buffer.len() {
+            if out.len() >= self.limits.max_items {
+                return Err(Error::Limit("control count"));
+            }
+            let mut c = Cursor::new(&self.buffer[used..]);
+            match parse(&mut c, self.limits) {
+                Ok(message) => {
+                    used += c.pos;
+                    out.push(message)
                 }
-                implementation = Some(String::from_utf8(value.to_vec()).map_err(|_| {
-                    TransportError::Protocol("MOQT implementation is not UTF-8".into())
-                })?);
-            }
-        } else {
-            let _ = cursor.varint()?;
-        }
-    }
-    Ok(Setup {
-        implementation: implementation.unwrap_or_default(),
-    })
-}
-
-pub fn encode_publish_ok() -> Result<Vec<u8>, TransportError> {
-    encode_request_ok(&[], &[])
-}
-
-pub fn encode_request_ok(
-    parameters: &[Parameter],
-    track_properties: &[KeyValuePair],
-) -> Result<Vec<u8>, TransportError> {
-    let mut body = Vec::new();
-    encode_parameters(parameters, &mut body)?;
-    encode_key_value_pairs(track_properties, &mut body)?;
-    encode_control(REQUEST_OK, &body)
-}
-
-pub fn encode_subscribe(request: &Request) -> Result<Vec<u8>, TransportError> {
-    let mut body = encode_request_common(request)?;
-    encode_parameters(&request.parameters, &mut body)?;
-    encode_control(SUBSCRIBE, &body)
-}
-
-pub fn encode_subscribe_ok(track_alias: u64) -> Result<Vec<u8>, TransportError> {
-    encode_subscribe_ok_with(track_alias, &[], &[])
-}
-
-pub fn encode_subscribe_ok_with(
-    track_alias: u64,
-    parameters: &[Parameter],
-    track_properties: &[KeyValuePair],
-) -> Result<Vec<u8>, TransportError> {
-    let mut body = Vec::new();
-    varint(track_alias, &mut body)?;
-    encode_parameters(parameters, &mut body)?;
-    encode_key_value_pairs(track_properties, &mut body)?;
-    encode_control(SUBSCRIBE_OK, &body)
-}
-
-pub fn decode_request(input: &[u8]) -> Result<(u64, Request), TransportError> {
-    let (message_type, body) = decode_control(input)?;
-    if message_type != PUBLISH && message_type != SUBSCRIBE {
-        return Err(TransportError::Protocol(format!(
-            "expected PUBLISH or SUBSCRIBE, got {message_type:#x}"
-        )));
-    }
-    let mut c = VarintCursor::new(body);
-    let request_id = c.varint()?;
-    let namespace = decode_namespace(&mut c)?;
-    let track = TrackName(
-        String::from_utf8(c.bytes_prefixed()?.to_vec())
-            .map_err(|e| TransportError::Protocol(format!("track name is not UTF-8: {e}")))?,
-    );
-    let track_alias = if message_type == PUBLISH {
-        Some(c.varint()?)
-    } else {
-        None
-    };
-    let parameters = decode_parameters(&mut c)?;
-    let track_properties = if message_type == PUBLISH {
-        decode_key_value_pairs(&mut c)?
-    } else if !c.remaining().is_empty() {
-        return Err(TransportError::Protocol(
-            "SUBSCRIBE contains trailing Track Properties".into(),
-        ));
-    } else {
-        Vec::new()
-    };
-    Ok((
-        message_type,
-        Request {
-            request_id,
-            namespace,
-            track,
-            track_alias,
-            parameters,
-            track_properties,
-        },
-    ))
-}
-
-/// Returns the first control message type after validating the framing.  A
-/// request dispatcher uses this before selecting the message-specific parser.
-pub fn decode_control_type(input: &[u8]) -> Result<u64, TransportError> {
-    Ok(decode_control(input)?.0)
-}
-
-pub fn decode_subscribe_ok(input: &[u8]) -> Result<u64, TransportError> {
-    let (kind, body) = decode_control(input)?;
-    if kind != SUBSCRIBE_OK {
-        return Err(TransportError::Protocol("expected SUBSCRIBE_OK".into()));
-    }
-    let mut c = VarintCursor::new(body);
-    let alias = c.varint()?;
-    let _parameters = decode_parameters(&mut c)?;
-    let _track_properties = decode_key_value_pairs(&mut c)?;
-    Ok(alias)
-}
-
-pub fn decode_publish_ok(input: &[u8]) -> Result<(), TransportError> {
-    match decode_request_response(input)? {
-        RequestResponse::Ok {
-            track_properties, ..
-        } if track_properties.is_empty() => Ok(()),
-        RequestResponse::Ok { .. } => Err(TransportError::Protocol(
-            "PUBLISH_OK contains Track Properties".into(),
-        )),
-        RequestResponse::Error(error) => Err(TransportError::Protocol(format!(
-            "PUBLISH rejected ({:#x}): {}",
-            error.code, error.reason
-        ))),
-    }
-}
-
-pub fn encode_request_error(error: &RequestError) -> Result<Vec<u8>, TransportError> {
-    if error.reason.len() > 1024 {
-        return Err(TransportError::Protocol(
-            "REQUEST_ERROR reason exceeds 1024 bytes".into(),
-        ));
-    }
-    let mut body = Vec::new();
-    varint(error.code, &mut body)?;
-    varint(error.retry_interval, &mut body)?;
-    bytes_prefixed(error.reason.as_bytes(), &mut body)?;
-    encode_control(REQUEST_ERROR, &body)
-}
-
-pub fn decode_request_response(input: &[u8]) -> Result<RequestResponse, TransportError> {
-    let (kind, body) = decode_control(input)?;
-    let mut c = VarintCursor::new(body);
-    match kind {
-        REQUEST_OK => {
-            let parameters = decode_parameters(&mut c)?;
-            let track_properties = decode_key_value_pairs(&mut c)?;
-            Ok(RequestResponse::Ok {
-                parameters,
-                track_properties,
-            })
-        }
-        REQUEST_ERROR => {
-            let code = c.varint()?;
-            let retry_interval = c.varint()?;
-            let reason = String::from_utf8(c.bytes_prefixed()?.to_vec()).map_err(|_| {
-                TransportError::Protocol("REQUEST_ERROR reason is not UTF-8".into())
-            })?;
-            if reason.len() > 1024 || !c.remaining().is_empty() {
-                return Err(TransportError::Protocol("invalid REQUEST_ERROR".into()));
-            }
-            Ok(RequestResponse::Error(RequestError {
-                code,
-                retry_interval,
-                reason,
-            }))
-        }
-        _ => Err(TransportError::Protocol(format!(
-            "expected REQUEST_OK or REQUEST_ERROR, got {kind:#x}"
-        ))),
-    }
-}
-
-pub fn encode_publish_done(done: &PublishDone) -> Result<Vec<u8>, TransportError> {
-    if done.reason.len() > 1024 {
-        return Err(TransportError::Protocol(
-            "PUBLISH_DONE reason exceeds 1024 bytes".into(),
-        ));
-    }
-    let mut body = Vec::new();
-    varint(done.status_code, &mut body)?;
-    varint(done.stream_count, &mut body)?;
-    bytes_prefixed(done.reason.as_bytes(), &mut body)?;
-    encode_control(PUBLISH_DONE, &body)
-}
-
-pub fn decode_publish_done(input: &[u8]) -> Result<PublishDone, TransportError> {
-    let (kind, body) = decode_control(input)?;
-    if kind != PUBLISH_DONE {
-        return Err(TransportError::Protocol("expected PUBLISH_DONE".into()));
-    }
-    let mut c = VarintCursor::new(body);
-    let status_code = c.varint()?;
-    let stream_count = c.varint()?;
-    let reason = String::from_utf8(c.bytes_prefixed()?.to_vec())
-        .map_err(|_| TransportError::Protocol("PUBLISH_DONE reason is not UTF-8".into()))?;
-    if reason.len() > 1024 || !c.remaining().is_empty() {
-        return Err(TransportError::Protocol("invalid PUBLISH_DONE".into()));
-    }
-    Ok(PublishDone {
-        status_code,
-        stream_count,
-        reason,
-    })
-}
-
-pub fn encode_joining_fetch(fetch: &JoiningFetch) -> Result<Vec<u8>, TransportError> {
-    encode_fetch(&Fetch::RelativeJoining {
-        request_id: fetch.request_id,
-        joining_request_id: fetch.joining_request_id,
-        joining_start_groups: fetch.joining_start_groups,
-        parameters: Vec::new(),
-    })
-}
-
-pub fn decode_joining_fetch(input: &[u8]) -> Result<JoiningFetch, TransportError> {
-    match decode_fetch(input)? {
-        Fetch::RelativeJoining {
-            request_id,
-            joining_request_id,
-            joining_start_groups,
-            parameters,
-        } if parameters.is_empty() => Ok(JoiningFetch {
-            request_id,
-            joining_request_id,
-            joining_start_groups,
-        }),
-        Fetch::RelativeJoining { .. } => Err(TransportError::Protocol(
-            "joining FETCH parameters not supported by this convenience API".into(),
-        )),
-        _ => Err(TransportError::Protocol(
-            "expected relative joining FETCH".into(),
-        )),
-    }
-}
-
-pub fn encode_fetch(fetch: &Fetch) -> Result<Vec<u8>, TransportError> {
-    let mut body = Vec::new();
-    match fetch {
-        Fetch::Standalone {
-            request_id,
-            namespace,
-            track,
-            start,
-            end,
-            parameters,
-        } => {
-            varint(*request_id, &mut body)?;
-            varint(1, &mut body)?;
-            encode_namespace(namespace, &mut body)?;
-            bytes_prefixed(track.0.as_bytes(), &mut body)?;
-            encode_location(*start, &mut body)?;
-            encode_location(*end, &mut body)?;
-            encode_parameters(parameters, &mut body)?;
-        }
-        Fetch::RelativeJoining {
-            request_id,
-            joining_request_id,
-            joining_start_groups,
-            parameters,
-        } => {
-            varint(*request_id, &mut body)?;
-            varint(2, &mut body)?;
-            varint(*joining_request_id, &mut body)?;
-            varint(*joining_start_groups, &mut body)?;
-            encode_parameters(parameters, &mut body)?;
-        }
-        Fetch::AbsoluteJoining {
-            request_id,
-            joining_request_id,
-            joining_start_group,
-            parameters,
-        } => {
-            varint(*request_id, &mut body)?;
-            varint(3, &mut body)?;
-            varint(*joining_request_id, &mut body)?;
-            varint(*joining_start_group, &mut body)?;
-            encode_parameters(parameters, &mut body)?;
-        }
-    }
-    encode_control(FETCH, &body)
-}
-
-pub fn decode_fetch(input: &[u8]) -> Result<Fetch, TransportError> {
-    let (kind, body) = decode_control(input)?;
-    if kind != FETCH {
-        return Err(TransportError::Protocol("expected FETCH".into()));
-    }
-    let mut c = VarintCursor::new(body);
-    let request_id = c.varint()?;
-    let fetch_type = c.varint()?;
-    match fetch_type {
-        1 => {
-            let namespace = decode_namespace(&mut c)?;
-            let track = TrackName(
-                String::from_utf8(c.bytes_prefixed()?.to_vec())
-                    .map_err(|_| TransportError::Protocol("track name is not UTF-8".into()))?,
-            );
-            let start = decode_location(&mut c)?;
-            let end = decode_location(&mut c)?;
-            if end < start {
-                return Err(TransportError::Protocol(
-                    "FETCH end location precedes start location".into(),
-                ));
-            }
-            let parameters = decode_parameters(&mut c)?;
-            if !c.remaining().is_empty() {
-                return Err(TransportError::Protocol("trailing FETCH bytes".into()));
-            }
-            Ok(Fetch::Standalone {
-                request_id,
-                namespace,
-                track,
-                start,
-                end,
-                parameters,
-            })
-        }
-        2 | 3 => {
-            let joining_request_id = c.varint()?;
-            let joining_start = c.varint()?;
-            let parameters = decode_parameters(&mut c)?;
-            if !c.remaining().is_empty() {
-                return Err(TransportError::Protocol("trailing FETCH bytes".into()));
-            }
-            if fetch_type == 2 {
-                Ok(Fetch::RelativeJoining {
-                    request_id,
-                    joining_request_id,
-                    joining_start_groups: joining_start,
-                    parameters,
-                })
-            } else {
-                Ok(Fetch::AbsoluteJoining {
-                    request_id,
-                    joining_request_id,
-                    joining_start_group: joining_start,
-                    parameters,
-                })
+                Err(Error::Incomplete) => break,
+                Err(e) => return Err(e),
             }
         }
-        _ => Err(TransportError::Protocol(format!(
-            "invalid FETCH type {fetch_type:#x}"
-        ))),
+        self.buffer.drain(..used);
+        Ok(out)
     }
-}
-
-pub fn encode_fetch_ok(ok: &FetchOk) -> Result<Vec<u8>, TransportError> {
-    let mut body = vec![u8::from(ok.end_of_track)];
-    varint(ok.end_group_id, &mut body)?;
-    varint(ok.end_object_id, &mut body)?;
-    varint(0, &mut body)?; // no parameters or track properties
-    encode_control(FETCH_OK, &body)
-}
-
-pub fn decode_fetch_ok(input: &[u8]) -> Result<FetchOk, TransportError> {
-    let (kind, body) = decode_control(input)?;
-    if kind != FETCH_OK {
-        return Err(TransportError::Protocol("expected FETCH_OK".into()));
-    }
-    let mut c = VarintCursor::new(body);
-    let end_of_track = match c.byte()? {
-        0 => false,
-        1 => true,
-        _ => {
-            return Err(TransportError::Protocol(
-                "invalid FETCH_OK end-of-track".into(),
-            ))
+    pub fn finish(&mut self) -> Result<()> {
+        if self.closed || self.failed {
+            return Err(Error::Protocol("reader closed"));
         }
-    };
-    let end_group_id = c.varint()?;
-    let end_object_id = c.varint()?;
-    let _parameters = decode_parameters(&mut c)?;
-    let _track_properties = decode_key_value_pairs(&mut c)?;
-    Ok(FetchOk {
-        end_of_track,
-        end_group_id,
-        end_object_id,
-    })
+        self.closed = true;
+        if !self.buffer.is_empty() {
+            return Err(Error::Protocol("FIN in control message"));
+        }
+        Ok(())
+    }
+}
+/// Validate request parity (§10.1); duplicate allocation is session policy.
+pub fn validate_request_id(request_id: u64, sender_is_server: bool) -> Result<()> {
+    if request_id & 1 != u64::from(sender_is_server) {
+        return Err(Error::Protocol("invalid request id parity"));
+    }
+    Ok(())
+}
+
+/// Allocates one endpoint's request IDs, retaining the full unsigned 64-bit range.
+#[derive(Debug, Clone)]
+pub struct RequestIdAllocator {
+    next: u64,
+}
+impl RequestIdAllocator {
+    pub fn client() -> Self {
+        Self { next: 0 }
+    }
+    pub fn server() -> Self {
+        Self { next: 1 }
+    }
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<u64> {
+        let id = self.next;
+        self.next = self
+            .next
+            .checked_add(2)
+            .ok_or(Error::Protocol("request ID overflow"))?;
+        Ok(id)
+    }
+    pub fn validate_peer(&self, id: u64) -> Result<()> {
+        validate_request_id(id, self.next & 1 == 0)
+    }
 }
