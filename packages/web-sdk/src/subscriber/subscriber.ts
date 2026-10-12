@@ -7,7 +7,6 @@ import {
 import { mediaDeadline, nextRequestId } from "../transport/requests";
 import { MoqCastClientError } from "../errors";
 
-
 import {
   encodeStandardControl,
   decodeDatagram,
@@ -343,81 +342,62 @@ export class BrowserSubscriber {
   private async readStream(stream: ReadableStream<Uint8Array>) {
     const reader = stream.getReader();
     this.readers.add(reader);
-    let buffer = new Uint8Array(0);
     let decoder: SubgroupDecoder | FetchDecoder | undefined;
     let fetchId: bigint | undefined;
     let claimedFetch = false;
     const fetchHeaderBytes: number[] = [];
-    const standard = true;
     try {
       while (!this.stopped) {
         const { done, value } = await reader.read();
         if (done) {
           if (this.stopped) return;
-          if (standard) {
-            if (!decoder) throw new Error("empty MOQT object stream");
-            decoder.finish();
-            if (claimedFetch && fetchId !== undefined)
-              this.retireFetch(fetchId);
-            return;
-          }
-          throw new Error("incomplete standard MOQT object stream");
+          if (!decoder) throw new Error("empty MOQT object stream");
+          decoder.finish();
+          if (claimedFetch && fetchId !== undefined) this.retireFetch(fetchId);
+          return;
         }
-        if (standard) {
-          if (!decoder) {
-            if (!value.length) continue;
-            decoder =
-              value[0] === 0x05
-                ? new FetchDecoder()
-                : new SubgroupDecoder();
-          }
-          // Feed bounded pieces so arbitrarily long multi-object streams retain
-          // only the current partial object, not the full stream until FIN.
-          for (let offset = 0; offset < value.length;) {
-            // Parse FETCH_HEADER alone first: order is request-scoped, not on wire.
-            const readingFetchHeader =
-              decoder instanceof FetchDecoder &&
-              decoder.requestId === undefined;
-            const length = readingFetchHeader ? 1 : 2048;
-            const chunk = value.subarray(offset, offset + length);
-            offset += chunk.length;
-            if (readingFetchHeader) fetchHeaderBytes.push(...chunk);
-            const events = decoder.push(chunk);
-            for (const event of events) {
-              if (event.kind === "header" && "requestId" in event) {
-                fetchId = event.requestId;
-                const pending = this.pendingFetches.get(fetchId);
-                if (!pending || pending.active)
-                  throw new Error("unsolicited or duplicate FETCH stream");
-                pending.active = true;
-                claimedFetch = true;
-                if (pending.order === "descending") {
-                  decoder = new FetchDecoder("descending");
-                  decoder.push(new Uint8Array(fetchHeaderBytes));
-                }
-              } else if (event.kind === "object") {
-                const alias =
-                  decoder instanceof FetchDecoder
-                    ? this.pendingFetches.get(fetchId!)?.alias
-                    : decoder.header?.trackAlias;
-                if (alias === undefined)
-                  throw new Error("missing object stream association");
-                if (
-                  fetchId !== undefined ||
-                  alias === (this.wireAlias ?? BigInt(this.alias ?? -1))
-                )
-                  this.deliverStandard(event.object, alias, fetchId);
+        if (!decoder) {
+          if (!value.length) continue;
+          decoder = value[0] === 0x05 ? new FetchDecoder() : new SubgroupDecoder();
+        }
+        // Feed bounded pieces so arbitrarily long multi-object streams retain
+        // only the current partial object, not the full stream until FIN.
+        for (let offset = 0; offset < value.length;) {
+          // Parse FETCH_HEADER alone first: order is request-scoped, not on wire.
+          const readingFetchHeader =
+            decoder instanceof FetchDecoder && decoder.requestId === undefined;
+          const length = readingFetchHeader ? 1 : 2048;
+          const chunk = value.subarray(offset, offset + length);
+          offset += chunk.length;
+          if (readingFetchHeader) fetchHeaderBytes.push(...chunk);
+          const events = decoder.push(chunk);
+          for (const event of events) {
+            if (event.kind === "header" && "requestId" in event) {
+              fetchId = event.requestId;
+              const pending = this.pendingFetches.get(fetchId);
+              if (!pending || pending.active)
+                throw new Error("unsolicited or duplicate FETCH stream");
+              pending.active = true;
+              claimedFetch = true;
+              if (pending.order === "descending") {
+                decoder = new FetchDecoder("descending");
+                decoder.push(new Uint8Array(fetchHeaderBytes));
               }
+            } else if (event.kind === "object") {
+              const alias =
+                decoder instanceof FetchDecoder
+                  ? this.pendingFetches.get(fetchId!)?.alias
+                  : decoder.header?.trackAlias;
+              if (alias === undefined)
+                throw new Error("missing object stream association");
+              if (
+                fetchId !== undefined ||
+                alias === (this.wireAlias ?? BigInt(this.alias ?? -1))
+              )
+                this.deliverStandard(event.object, alias, fetchId);
             }
           }
-          continue;
         }
-        if (buffer.byteLength + value.byteLength > 16 * 1024 * 1024)
-          throw new Error("MOQT stream exceeds 16 MiB limit");
-        const next = new Uint8Array(buffer.byteLength + value.byteLength);
-        next.set(buffer);
-        next.set(value, buffer.byteLength);
-        buffer = next;
       }
     } catch (error) {
       void reader.cancel(error).catch(() => undefined);

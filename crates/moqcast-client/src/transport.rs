@@ -59,7 +59,7 @@ impl NativeConnection {
             .await
             .context("connect WebTransport media session")?;
         // Upstream wtransport 0.7.1 does not expose CONNECT response headers.
-        // Send the profile offer, then validate the selected profile's SETUP;
+        // Send the protocol offer, then validate the peer's SETUP;
         // the peer's wt-protocol selection cannot be checked by this adapter.
         let control_streams = establish_moqt_session(&connection).await?;
         Ok(NativeConnection {
@@ -72,7 +72,6 @@ impl NativeConnection {
 
 struct MoqtControlStreams {
     _send: wtransport::stream::SendStream,
-    _receive: Option<wtransport::stream::RecvStream>,
     monitor: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -104,7 +103,6 @@ async fn establish_moqt_session(connection: &Connection) -> Result<MoqtControlSt
     });
     Ok(MoqtControlStreams {
         _send: control,
-        _receive: None,
         monitor: Some(monitor),
     })
 }

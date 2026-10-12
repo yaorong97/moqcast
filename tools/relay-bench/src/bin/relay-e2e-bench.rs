@@ -76,11 +76,17 @@ struct Session {
 }
 
 async fn control(stream: &mut RecvStream) -> Result<Vec<u8>> {
-    let mut first = [0; 1];
-    stream.read_exact(&mut first).await?;
-    let mut bytes = vec![0; 1 << (first[0] >> 6)];
-    bytes[0] = first[0];
-    stream.read_exact(&mut bytes[1..]).await?;
+    let mut bytes = Vec::new();
+    loop {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await?;
+        bytes.push(byte[0]);
+        match moqt::decode_varint(&bytes) {
+            Ok(_) => break,
+            Err(moqt::Error::Incomplete) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
     let mut length = [0; 2];
     stream.read_exact(&mut length).await?;
     let mut body = vec![0; u16::from_be_bytes(length) as usize];
@@ -137,8 +143,10 @@ async fn connect(
         url.query_pairs_mut().append_pair("role", "subscriber");
     }
     // Avoid including the URL with credentials in error output.
+    let mut options = wtransport::endpoint::ConnectOptions::builder(url.as_str());
+    options = options.add_header("wt-available-protocols", "\"moqt-18\"");
     let connection = endpoint
-        .connect(url.as_str())
+        .connect(options.build())
         .await
         .map_err(|_| anyhow::anyhow!("WebTransport connection failed"))?;
     let mut control_send = connection.open_uni().await?.await?;
@@ -227,18 +235,12 @@ async fn receive(
         metrics.lock().unwrap().streams_opened += 1;
         let mut decoder = moqt::SubgroupReader::new(moqt::Limits::default());
         let mut buffer = [0; 16384];
-        let mut pending = None;
         loop {
             let read = match stream.read(&mut buffer).await {
                 Ok(Some(n)) => n,
                 Ok(None) => {
                     if decoder.finish().is_err() {
                         metrics.lock().unwrap().invalid_objects += 1;
-                    } else if let Some(object) = pending.take() {
-                        record_received(&metrics, &object, clock);
-                        if !delay.is_zero() {
-                            sleep(delay).await;
-                        }
                     }
                     break;
                 }
@@ -258,10 +260,11 @@ async fn receive(
                 continue;
             }
             for object in objects {
-                pending = Some(MediaObject::from_object(
-                    TrackName("bench/video".into()),
-                    object,
-                ));
+                let object = MediaObject::from_object(TrackName("bench/video".into()), object);
+                record_received(&metrics, &object, clock);
+                if !delay.is_zero() {
+                    sleep(delay).await;
+                }
             }
         }
     }
@@ -283,8 +286,10 @@ fn record_received(metrics: &Mutex<Metrics>, object: &MediaObject, clock: Instan
     m.received += 1;
     m.payload_bytes += object.payload.len() as u64;
     m.first_frame_ms.get_or_insert(now_us as f64 / 1000.0);
-    let latency_ms = now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
-    m.latency[latency_ms.min(60000) as usize] += 1;
+    if object.header.timing.capture_timestamp_us > 0 {
+        let latency_ms = now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
+        m.latency[latency_ms.min(60000) as usize] += 1;
+    }
 }
 
 #[tokio::main]

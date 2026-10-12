@@ -48,12 +48,10 @@ Rust 模块统一采用同名文件组织：有子模块时使用 `media.rs + me
   该 crate 不依赖 `moqcast-core`、`moqcast-transport` 或具体应用；后续基础能力按职责新增模块。
 - Rust 协议与客户端层的公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
   Signaling 和 Relay 按需直接依赖公共层；服务之间通过协议交互。
-- `moqcast-transport` 内部：`moqt/` 拥有控制消息和 opaque object framing；
-  `media/payload.rs` 拥有 opaque 编解码，`media/object.rs` 拥有媒体对象、
-  音视频优先级映射及 subgroup/datagram 转换。依赖方向为 `media -> moqt`，
-  `moqt/` 不解释媒体头、QoE 时间戳或 codec 字节。共享错误、endpoint 与请求描述留在
-  `transport.rs`；crate 根路径保留 `MediaObject`、`EncodedFrame` 兼容导出。
-  Namespace 仍采用现有 MoqCast profile 的六字段结构，不表示通用 MOQT 实现。
+- `moqcast-transport` 内部：`moqt/` 拥有 draft-18 控制消息、namespace、object 和
+  opaque object framing；`media/object.rs` 只负责应用媒体对象与标准 object 的映射，
+  以及 subgroup/datagram 转换。`moqt/` 不解释媒体头、QoE 时间戳或 codec 字节。
+  共享错误、endpoint 与请求描述留在 `transport.rs`；业务 namespace 映射由上层负责。
 - Web Demo 依赖 Web SDK，SDK 不依赖 Demo；通过 npm workspace 和包导出解析，不维护额外源码 alias。
 
 ## 构建与检查
@@ -104,8 +102,8 @@ SDK 的协议、发布订阅与速率控制测试位于 `packages/web-sdk/test/`
 执行后清理，并根据脚本位置确定仓库根目录，不依赖调用时的工作目录。
 
 Rust 传输层的媒体边界测试位于 `crates/moqcast-transport/tests/media_wire.rs`，覆盖
-固定 v3 字节、stream/datagram/FETCH 转换、优先级映射，以及 MOQT 原样传递载荷、
-媒体层校验载荷的职责划分；各模块原有单元测试随实现归属放置。
+标准 object 的 stream/datagram/FETCH 转换、优先级映射，以及 MOQT 原样传递 opaque
+载荷的职责划分；各模块原有单元测试随实现归属放置。
 
 浏览器延迟 E2E、Linux/Web 互操作与 netem 测试需要运行中的服务及对应平台条件，
 通过 `scripts/test/` 显式启动，不混入单元测试入口。

@@ -70,10 +70,7 @@ impl NativeClient {
         }
     }
 
-    /// Explicitly selects a wire profile without changing existing config literals.
-    /// Standard interoperability remains experimental and is never inferred from
-    /// the application's object format.
-    fn ensure_selected_profile(&self, session: &CreateSessionResponse) -> Result<()> {
+    fn ensure_supported_protocol(&self, session: &CreateSessionResponse) -> Result<()> {
         ensure_supported_media_protocol(session)
     }
 
@@ -112,7 +109,7 @@ impl NativeClient {
         session: &CreateSessionResponse,
         controller: NativeSenderController,
     ) -> Result<Publisher> {
-        self.ensure_selected_profile(session)?;
+        self.ensure_supported_protocol(session)?;
         self.connect(session, false)
             .await?
             .into_publisher(session.namespace.clone(), controller)
@@ -124,7 +121,7 @@ impl NativeClient {
         &self,
         session: &CreateSessionResponse,
     ) -> Result<SignalingSocket> {
-        self.ensure_selected_profile(session)?;
+        self.ensure_supported_protocol(session)?;
         SignalingSocket::connect(&self.config.signaling_url, session).await
     }
 
@@ -133,7 +130,7 @@ impl NativeClient {
         session: &CreateSessionResponse,
         track: &str,
     ) -> Result<Subscriber> {
-        self.ensure_selected_profile(session)?;
+        self.ensure_supported_protocol(session)?;
         self.connect(session, true)
             .await?
             .into_subscriber(session.namespace.clone(), track)
@@ -296,7 +293,7 @@ mod tests {
         let mut opaque_session = session.clone();
         opaque_session.selected.object_format = "opaque-test".into();
         assert!(ensure_supported_media_protocol(&opaque_session).is_ok());
-        assert!(client.ensure_selected_profile(&opaque_session).is_ok());
+        assert!(client.ensure_supported_protocol(&opaque_session).is_ok());
 
         let mut unsupported = session.clone();
         unsupported.selected.moq_draft = "draft-16".into();

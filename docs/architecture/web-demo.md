@@ -4,7 +4,7 @@
 
 本文说明 `packages/web-sdk` 与 `apps/web-demo` 的职责和数据流。公开 API 与完整示例见
 [Web SDK](../../packages/web-sdk/README.md)，协议行为以[信令协议](../protocol/signaling.md)和
-[MOQT profile](../protocol/moqt-profile.md)为准。
+[MOQT draft-18 协议](../protocol/moqt-profile.md)为准。
 
 ## 分层与依赖
 
@@ -33,7 +33,7 @@ Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 | `transport/` | WebTransport/MOQT 连接与请求超时 |
 | `publisher/` / `subscriber/` | 发布、订阅和对象收发 |
 | `moqt.ts` | setup、PUBLISH/SUBSCRIBE/FETCH、subgroup 与 datagram wire 编解码 |
-| `media-protocol.ts` / `media-utils.ts` | 应用媒体元数据、时间戳、namespace 与调试辅助；`media-utils.ts` 保留旧工具导出 |
+| `media-protocol.ts` / `media-utils.ts` | 应用媒体类型、优先级、namespace 与调试辅助 |
 | `media/audio-payload.ts` | MCA1 音频封装与解析 |
 | `transport/stats.ts` | 浏览器网络信息、WebTransport 统计采样与窗口差值 |
 | `relay-stats.ts` | Relay stats 类型与逐 track 压力归一化 |

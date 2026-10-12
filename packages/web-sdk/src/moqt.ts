@@ -1,23 +1,4 @@
-import {
-  MOQ_APPLICATION_PAYLOAD_VERSION,
-  MOQ_FETCH,
-  MOQ_FETCH_HEADER,
-  MOQ_FETCH_OK,
-  MOQ_NO_DURATION,
-  MOQ_OBJECT_DATAGRAM,
-  MOQ_PUBLISH_DONE,
-  MOQ_REQUEST_ERROR,
-  MOQ_REQUEST_OK,
-  MOQ_SETUP,
-  MOQ_SUBGROUP_HEADER,
-  MOQ_SUBSCRIBE_OK,
-  payloadKindToWire,
-  priorityFromMoq,
-  priorityToMoq,
-  wireToPayloadKind,
-  type ObjectPriority,
-  type PayloadKind,
-} from "./media-protocol";
+import type { ObjectPriority, PayloadKind } from "./media-protocol";
 import type { Namespace, SessionResponse } from "./types";
 
 export type EncodedObjectHeader = {

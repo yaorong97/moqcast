@@ -124,7 +124,7 @@ impl Subscriber {
         self.opaque_receiver.recv().await
     }
     /// Receives standard opaque objects without applying a MoqCast media mapping.
-    /// Only available on the explicitly selected standard profile.
+    /// Receives opaque objects from the standard MOQT draft-18 transport.
     /// Issues any standard FETCH form. The adapter assigns its own collision-free
     /// client request ID and installs stream routing before writing the request.
     pub async fn request_fetch(

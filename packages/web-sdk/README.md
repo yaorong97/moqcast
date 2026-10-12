@@ -8,7 +8,7 @@ SDK 负责：
 - 管理版本化 WebSocket signaling envelope；
 - 建立 WebTransport 和 MOQT control session；
 - 发布、订阅和 joining FETCH；
-- 编解码 MoqCast 使用的 MOQT object；
+- 编解码标准 MOQT object，并以 opaque payload 交给应用层解释；
 - 提供媒体 payload、延迟、WebTransport stats、与 Native SDK 对齐的媒体速率估算，以及 Relay stats helper。
 
 SDK 不负责设备采集、WebCodecs 生命周期、播放渲染、页面状态、自动重连或完整的拥塞队列策略。这些职责当前由 `apps/web-demo` 承担。

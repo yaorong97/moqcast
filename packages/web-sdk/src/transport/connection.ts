@@ -59,7 +59,7 @@ export class BrowserMediaConnection {
       if ((this.transport as WebTransport & { readonly protocol?: string }).protocol !== "moqt-18")
         throw new MoqCastClientError(
           "protocol",
-          "WebTransport did not select moqt-18; standard profile cannot fall back",
+          "WebTransport did not select moqt-18; the client cannot fall back",
         );
       this.control = await initializeStandardSession(this.transport);
       void this.monitorStandardControl(this.control);
