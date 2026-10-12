@@ -28,6 +28,10 @@ export class MoqCastBrowserClient {
     }
   }
 
+  get transportProfile() {
+    return "standard" as const;
+  }
+
   async openSession(request: CreateSessionRequest) {
     const session = await this.createSession(request);
     return new MoqCastBrowserSession(this, request.role, session);

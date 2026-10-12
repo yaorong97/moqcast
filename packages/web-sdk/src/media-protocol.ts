@@ -1,6 +1,6 @@
 /** MOQT draft-18 helpers shared by the WebTransport media path. */
 export const MOQ_DRAFT_VERSION = "draft-18";
-export const ENCODED_FRAME_OBJECT_FORMAT = "encoded-frame-v3";
+export const OPAQUE_OBJECT_FORMAT = "opaque";
 export const MOQ_PUBLISH = 0x1d;
 export const MOQ_SUBSCRIBE = 0x03;
 export const MOQ_SUBSCRIBE_OK = 0x04;

@@ -29,7 +29,7 @@ const phases = Object.groupBy
   }, {});
 const report = {
   version: 2,
-  protocol: "encoded-frame-v3",
+  protocol: "opaque",
   generated_at: new Date().toISOString(),
   input: path.resolve(input),
   total_samples: samples.length,

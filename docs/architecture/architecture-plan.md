@@ -125,7 +125,7 @@ Relay 不解析业务信令，不修改 codec payload，也不决定平台编码
 业务身份与会话       HTTPS + JSON
 房间和控制事件       WebSocket + versioned envelope
 媒体请求与分发       WebTransport / QUIC + MOQT draft-18 profile
-媒体应用数据         encoded-frame-v3 opaque payload
+媒体应用数据         opaque opaque payload
 服务端观测           Relay stats + Signaling admin/metrics
 ```
 

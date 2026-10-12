@@ -1,6 +1,6 @@
 # MoqCast 文档
 
-最后更新：2026-10-01。
+最后更新：2026-10-10。
 
 本文是仓库文档入口。代码和生成 Schema 是可执行事实来源；文档用于解释边界、用法
 和验证状态。发现冲突时，先核对代码与 Schema，再修正文档。
@@ -27,11 +27,13 @@
 | 架构 | [客户端架构与跨端验收](architecture/client.md) | 跨端分层和最低验收矩阵 |
 | 架构 | [拥塞控制](architecture/congestion-control.md) | 发送、队列保护与自适应机制 |
 | 协议 | [信令协议](protocol/signaling.md) | REST/WebSocket contract 与鉴权边界 |
-| 协议 | [MOQT profile 与媒体对象格式](protocol/moqt-profile.md) | draft-18 子集、track 映射和 `encoded-frame-v3` 布局 |
+| 协议 | [MOQT profile 与媒体对象格式](protocol/moqt-profile.md) | 旧兼容 wire 契约、track 映射和 `opaque` 布局 |
+| 协议 | [MOQT 生态评估与标准化路线](protocol/moqt-ecosystem-assessment.md) | Cloudflare `moq-rs` 对照、互操作差距和标准化分阶段路线 |
 | 平台 | [Linux](platforms/linux.md) | Linux 构建、配置和互操作 |
 | 平台 | [Android](platforms/android.md) | Android 构建和设备验收边界 |
 | 部署 | [服务端部署](deployment/server.md) | Docker Compose、镜像发布、运维和观测 |
 | 部署 | [Linux 客户端部署](deployment/linux-client.md) | Ubuntu `.deb` 构建、发布和安装 |
+| 测试 | [MOQT 标准互操作验证](testing/moqt-interoperability.md) | 标准 opt-in、本地 opaque 探针和独立实现验收边界 |
 | 测试 | [延迟自动化](testing/latency-automation.md) | 自动采样与弱网测试方法 |
 | 测试 | [公网压测模板](testing/public-test-record.md) | 人工测试记录格式 |
 | 测试 | [历史公网样本](testing/results/2026-08-16-public.md) | 留存证据，不作为当前性能基线 |

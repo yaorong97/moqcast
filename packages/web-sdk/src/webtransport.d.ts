@@ -1,8 +1,11 @@
 declare class WebTransport {
   constructor(url: string, options?: WebTransportOptions);
   readonly ready: Promise<void>;
+  readonly protocol: string;
   readonly closed: Promise<void>;
-  readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
+  readonly incomingUnidirectionalStreams: ReadableStream<
+    ReadableStream<Uint8Array>
+  >;
   readonly datagrams: WebTransportDatagramDuplexStream;
   createUnidirectionalStream(): Promise<WritableStream<Uint8Array>>;
   close(closeInfo?: WebTransportCloseInfo): void;
@@ -15,6 +18,7 @@ interface WebTransportDatagramDuplexStream {
 }
 
 interface WebTransportOptions {
+  protocols?: string[];
   allowPooling?: boolean;
   requireUnreliable?: boolean;
   congestionControl?: "default" | "throughput" | "low-latency";

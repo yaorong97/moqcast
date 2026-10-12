@@ -4,7 +4,6 @@ export * from "./media-protocol";
 export { wallClockTimestampUs, latencySinceCaptureMs, namespacePath, hexPrefix, mediaObjectDebugSummary } from "./media-utils";
 export * from "./media/audio-payload";
 export * from "./transport/stats";
-export * from "./moqt";
 export * from "./quic-media-rate-controller";
 export * from "./relay-stats";
 export {
@@ -22,3 +21,6 @@ export type {
   RelayStatsResponse as ProtocolRelayStatsResponse,
 } from "./generated";
 export { parseSessionResponse, parseRelayStatsResponse, parseServerSignalingMessage } from "./protocol/decoders";
+
+/** Generic IETF MOQT draft-18 codec. */
+export * as MoqtStandard from "./moqt-standard";

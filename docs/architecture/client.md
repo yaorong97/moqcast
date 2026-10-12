@@ -25,7 +25,7 @@
 Rust 与 TypeScript 不强求相同 API 形状，但必须共享协议 Schema、测试向量和行为语义。
 
 Rust 的 `moqcast_transport::moqt` 只处理控制消息与 opaque object framing；
-`moqcast_transport::media` 处理 encoded-frame-v3、媒体优先级及媒体对象转换。
+`moqcast_transport::media` 处理 opaque、媒体优先级及媒体对象转换。
 客户端与 Relay 从 `media::MediaObject` 引用应用媒体对象，crate 根路径的旧导出继续有效。
 媒体 payload 编解码与优先级函数现归属 `media`，不再从 `moqt` 导出。
 

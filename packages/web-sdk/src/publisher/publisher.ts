@@ -4,21 +4,22 @@ import {
   type BrowserMediaObject,
 } from "../types";
 import { MoqCastClientError } from "../errors";
-import {
-  encodeRequest,
-  readMoqtControlMessage,
-  readVarint,
-  encodeMoqtObjectDatagram,
-  encodeMoqtSubgroup,
-  writeVarint,
-} from "../moqt";
-import {
-  MOQ_PUBLISH,
-  MOQ_REQUEST_ERROR,
-  MOQ_REQUEST_OK,
-  MOQ_PUBLISH_DONE,
-} from "../media-protocol";
 import { nextRequestId } from "../transport/requests";
+
+import {
+  encodeStandardControl,
+  type FullTrackName,
+  type OpaqueObject,
+} from "../moqt-standard";
+import {
+  standardTrack,
+  readStandardResponse,
+  cancelStandardResponse,
+  encodeStandardMedia,
+  encodeOpaqueDatagram,
+  encodeOpaqueSubgroup,
+  encodeStandardPublishDone,
+} from "../transport/standard-media";
 
 type InflightObject = {
   track: string;
@@ -35,6 +36,7 @@ export class BrowserPublisher {
     string,
     WritableStreamDefaultWriter<Uint8Array>
   >();
+  private readonly standardRequests = new Set<ReadableStream<Uint8Array>>();
   private readonly inflight = new Set<InflightObject>();
   private readonly pendingSends = new Set<{
     track: string;
@@ -45,6 +47,7 @@ export class BrowserPublisher {
   private closePromise?: Promise<void>;
   private readonly publishing = new Map<string, Promise<number>>();
   private nextAlias = 0;
+  private readonly opaqueSubgroups = new Set<string>();
   private datagramWriter?: WritableStreamDefaultWriter<Uint8Array>;
   private pendingDatagrams = 0;
   private requestId = 0;
@@ -74,7 +77,74 @@ export class BrowserPublisher {
     }
   }
 
-  private async publishTrackRequest(track: string) {
+  /** Publishes a binary full track name without assuming a media envelope. */
+  async publishOpaqueTrack(track: FullTrackName) {
+    this.requireStandard();
+    const key = JSON.stringify([
+      track.namespace.map((value) => [...value]),
+      [...track.name],
+    ]);
+    const existing = this.aliases.get(key);
+    if (existing !== undefined) return existing;
+    const pending = this.publishing.get(key);
+    if (pending) return pending;
+    const request = this.publishTrackRequest(key, track);
+    this.publishing.set(key, request);
+    try {
+      return await request;
+    } finally {
+      this.publishing.delete(key);
+    }
+  }
+
+  private requireStandard() {}
+
+  /** Opaque objects use the same bounded reliable lifecycle as media objects. */
+  async sendOpaque(
+    track: FullTrackName,
+    object: OpaqueObject,
+    datagram = false,
+  ) {
+    this.requireStandard();
+    const alias = await this.publishOpaqueTrack(track);
+    if (this.closed) throw new MoqCastClientError("closed", "publisher closed");
+    const key = JSON.stringify([
+      track.namespace.map((value) => [...value]),
+      [...track.name],
+    ]);
+    const subgroupKey = `${alias}:${object.groupId}:${object.subgroupId ?? object.objectId}`;
+    if (!datagram && this.opaqueSubgroups.has(subgroupKey))
+      throw new MoqCastClientError(
+        "protocol",
+        "opaque subgroup already sent; choose a new subgroup ID",
+      );
+    const frame = datagram
+      ? encodeOpaqueDatagram(object, BigInt(alias))
+      : encodeOpaqueSubgroup(object, BigInt(alias));
+    if (!datagram) this.opaqueSubgroups.add(subgroupKey);
+    if (datagram) {
+      if (frame.length > this.connection.transport.datagrams.maxDatagramSize)
+        throw new MoqCastClientError(
+          "protocol",
+          "opaque datagram exceeds transport limit",
+        );
+      await this.writeDatagram(
+        (this.datagramWriter ??=
+          this.connection.transport.datagrams.writable.getWriter()),
+        frame,
+      );
+    } else await this.sendReliableObject(key, frame, Date.now());
+    return {
+      transport: datagram ? ("datagram" as const) : ("stream" as const),
+      fallbackToStream: false,
+      wireBytes: frame.length,
+    };
+  }
+
+  private async publishTrackRequest(
+    track: string,
+    opaqueTrack?: FullTrackName,
+  ) {
     if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
     const existing = this.aliases.get(track);
     if (existing !== undefined) return existing;
@@ -87,25 +157,19 @@ export class BrowserPublisher {
       if (this.closed)
         throw new MoqCastClientError("closed", "publisher 已关闭");
       await writer.write(
-        encodeRequest(
-          MOQ_PUBLISH,
-          requestId,
-          this.connection.session.namespace,
-          track,
-          alias,
-        ),
+        encodeStandardControl({
+              kind: "publish",
+              requestId: BigInt(requestId),
+              track:
+                opaqueTrack ?? standardTrack(this.connection.session, track),
+              trackAlias: BigInt(alias),
+              parameters: [],
+              properties: [],
+            })
       );
-      const response = await readMoqtControlMessage(request.readable);
-      if (response[0] === undefined)
-        throw new MoqCastClientError("protocol", "MOQT PUBLISH 响应为空");
-      const responseType = readVarint(response, 0).value;
-      if (responseType === BigInt(MOQ_REQUEST_ERROR))
-        throw new MoqCastClientError("protocol", "MOQT PUBLISH 被 Relay 拒绝");
-      if (responseType !== BigInt(MOQ_REQUEST_OK))
-        throw new MoqCastClientError(
-          "protocol",
-          "Relay 未返回 MOQT PUBLISH_OK",
-        );
+      this.standardRequests.add(request.readable);
+      const response = await readStandardResponse(request.readable);
+      if (response.kind !== "request-ok") throw new MoqCastClientError("protocol", "Relay did not return REQUEST_OK");
       if (this.closed)
         throw new MoqCastClientError("closed", "publisher 已关闭");
       this.aliases.set(track, alias);
@@ -184,14 +248,17 @@ export class BrowserPublisher {
     const useDatagram =
       sendHeader.payloadKind === "encoded_audio_batch" ||
       (datagramFirst && sendHeader.priority === "video_delta");
+    const opaque = encodeStandardMedia(sendHeader, object.payload);
+    const datagramFrame = () =>
+      encodeOpaqueDatagram(opaque, BigInt(alias));
     if (
       useDatagram &&
-      encodeMoqtObjectDatagram(sendHeader, alias, object.payload).byteLength <=
+      datagramFrame().byteLength <=
         this.connection.transport.datagrams.maxDatagramSize
     ) {
       const writer = (this.datagramWriter ??=
         this.connection.transport.datagrams.writable.getWriter());
-      const frame = encodeMoqtObjectDatagram(sendHeader, alias, object.payload);
+      const frame = datagramFrame();
       // A single writer serializes concurrent audio/video datagrams. Each lane
       // remains bounded by the sender; a video stream write cannot hold this lock.
       await this.writeDatagram(writer, frame);
@@ -205,7 +272,7 @@ export class BrowserPublisher {
       this.options.onSend?.(result);
       return result;
     }
-    const frame = encodeMoqtSubgroup(sendHeader, alias, object.payload);
+    const frame = encodeOpaqueSubgroup(opaque, BigInt(alias));
     await this.sendReliableObject(object.header.track, frame, startedAt);
     const result = {
       transport: "stream" as const,
@@ -396,26 +463,13 @@ export class BrowserPublisher {
         if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
       }
     }
-    const reason = new TextEncoder().encode("publisher finished");
     let timer: ReturnType<typeof setTimeout> | undefined;
     const writers = [...this.publishRequests.values()];
     try {
       await Promise.race([
         Promise.allSettled(
           [...this.publishRequests.entries()].map(async ([track, writer]) => {
-            const body: number[] = [];
-            writeVarint(2n, body);
-            writeVarint(BigInt(this.streamCounts.get(track) ?? 0), body);
-            writeVarint(BigInt(reason.byteLength), body);
-            body.push(...reason);
-            await writer.write(
-              new Uint8Array([
-                MOQ_PUBLISH_DONE,
-                body.length >> 8,
-                body.length & 0xff,
-                ...body,
-              ]),
-            );
+            await writer.write(encodeStandardPublishDone(this.streamCounts.get(track) ?? 0));
             await writer.close();
           }),
         ),
@@ -428,6 +482,9 @@ export class BrowserPublisher {
       for (const writer of writers)
         this.abortWriter(writer, "publisher closed");
       this.publishRequests.clear();
+      for (const stream of this.standardRequests)
+        void cancelStandardResponse(stream, "publisher closed");
+      this.standardRequests.clear();
       this.connection.close();
     }
   }

@@ -161,7 +161,7 @@ try {
   if (subscriberSnapshot.client_state !== "subscribing") throw new Error(`观看状态异常：${subscriberSnapshot.client_state}`);
   const report = {
     version: 3,
-    protocol: "encoded-frame-v3",
+    protocol: "opaque",
     generated_at: new Date().toISOString(),
     config: {
       web_url: baseUrl,

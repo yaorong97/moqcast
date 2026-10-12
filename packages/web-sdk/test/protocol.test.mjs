@@ -14,7 +14,7 @@ const session = () => ({
   schema_version: 1, session_id: "test-session", endpoint: "https://relay.test/moq",
   namespace, token: "test-token", signaling_ticket: "test-ticket", media_certificate_hash: null,
   congestion_policy: { ...DEFAULT_CONGESTION_POLICY },
-  selected: { transport: "webtransport", moq_draft: "draft-18", object_format: "encoded-frame-v3", video_codec: null },
+  selected: { transport: "webtransport", moq_draft: "draft-18", object_format: "opaque", video_codec: null },
 });
 const relay = () => JSON.parse(readFileSync(path.join(process.env.MOQCAST_WORKSPACE_ROOT,
   "tests/fixtures/relay-stats.json"), "utf8"));
@@ -107,7 +107,7 @@ test("HTTP session creation uses the normalized contract and supplies the reques
     return { ok: true, json: async () => session() };
   });
   const client = new MoqCastBrowserClient({ signalingBaseUrl: "https://signal.test", signalingWsUrl: "wss://signal.test/v1/ws" });
-  const result = await client.createSession({ role: "publisher", tenant_id: "demo", room_id: "room", user_id: "publisher", capabilities: { transports: ["webtransport"], moq_draft: "draft-18", object_formats: ["encoded-frame-v3"], media_protocols: ["moqt"], video_codecs: [], audio_codecs: [], tracks: [] } });
+  const result = await client.createSession({ role: "publisher", tenant_id: "demo", room_id: "room", user_id: "publisher", capabilities: { transports: ["webtransport"], moq_draft: "draft-18", object_formats: ["opaque"], media_protocols: ["moqt"], video_codecs: [], audio_codecs: [], tracks: [] } });
   assert.equal(requestBody.schema_version, 1);
   assert.deepEqual(result.selected.allowed_video_profiles, []);
   assert.equal(result.media_certificate_hash, undefined);

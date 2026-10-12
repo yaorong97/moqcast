@@ -48,12 +48,15 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 - 补一份公网测试记录：网络环境、浏览器、发布源、码率、首帧、端到端延迟、丢帧、Relay 队列和拥塞状态。
 - 每次协议、拥塞控制或客户端改动后，先跑端到端清单，再决定是否进入下一项。
 
-### 第二阶段：MOQT 互操作
+### 第二阶段：MOQT 互操作与标准化（进行中）
 
-- 以 [MOQT profile](../protocol/moqt-profile.md) 为唯一 wire 契约。
-- 选择一个第三方 draft-18 实现做 publish / subscribe / fetch 冒烟互测，并在测试记录中注明实现名称、版本和提交号。
-- 把互操作用例沉淀成测试：成功响应、拒绝响应、alias 隔离、subgroup、OBJECT_DATAGRAM、FETCH joining。
-- 在协议稳定前，不继续扩大 discovery、namespace subscription、relay-to-relay forwarding 等协议面。
+- 以 [MOQT profile](../protocol/moqt-profile.md) 为当前 wire 契约，以 [MOQT 生态评估与标准化路线](../protocol/moqt-ecosystem-assessment.md) 为长期迁移路线。
+- P0 先固定目标 draft、外部实现 commit、术语和可审计 wire vectors；明确 signaling 的 draft 名称、WebTransport subprotocol 和 CLI 参数不是同一个标识。
+- P1 正在完整实现独立 draft-18 标准路径：真实 `moqt-18` CONNECT 选择、u64 整数编码、通用 binary namespace、multi-object subgroup、properties/status、datagram 和 FETCH，以及 opaque Relay 和 Rust/Web 接入。规范复核确认旧路径使用 QUIC varint，不是固定 draft-18 的整数编码；旧 MoqCast profile 保留为显式兼容默认，不再作为标准符合性证据。
+- P2 选择固定版本的第三方实现做双向 publish / subscribe / FETCH 冒烟互测，并在结果中记录实现、版本、认证、namespace、方向和已知限制。
+- 逐步将 Relay 的标准 object delivery metadata 与 `opaque` 媒体语义解耦；默认媒体路径保持不变，标准 profile 先以 opt-in 方式验证。
+- 把互操作用例沉淀成测试：成功响应、拒绝响应、alias 隔离、subgroup、OBJECT_DATAGRAM、FETCH joining、版本不匹配和 malformed stream。
+- 在单节点标准闭环稳定前，不扩大 discovery、namespace subscription、relay-to-relay forwarding 或多节点 mesh。
 
 ### 第三阶段：拥塞控制二阶段
 

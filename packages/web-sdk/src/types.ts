@@ -3,12 +3,27 @@ import { type EncodedObjectHeader, type DecodedMoqtObject } from "./moqt";
 export type PublishSource = "camera" | "screen";
 
 export type {
-  SessionRole, Namespace, SessionResponse, CongestionPolicy, TrackCatalogEntry,
-  SignalingEvent, PublisherTelemetryReport, CreateSessionRequest, ClientSignalingEvent,
+  SessionRole,
+  Namespace,
+  SessionResponse,
+  CongestionPolicy,
+  TrackCatalogEntry,
+  SignalingEvent,
+  PublisherTelemetryReport,
+  CreateSessionRequest,
+  ClientSignalingEvent,
 } from "./protocol/types";
 import type { SignalingEvent } from "./protocol/types";
 
-export type BrowserClientConfig = {
+/** Explicit wire profile; signaling's draft/application version never selects it. */
+export type BrowserTransportProfile = "standard";
+
+export type BrowserMediaConnectionOptions = {
+  /** Kept for source compatibility; the wire profile is always MOQT draft-18. */
+  transportProfile?: BrowserTransportProfile;
+};
+
+export type BrowserClientConfig = BrowserMediaConnectionOptions & {
   signalingBaseUrl: string;
   signalingWsUrl: string;
 };
@@ -46,6 +61,13 @@ export type BrowserSendResult = {
 };
 
 export type BrowserSubscriberOptions = {
+  /** Pure draft-18 delivery; no opaque interpretation. */
+  onOpaqueObject?: (
+    object: import("./moqt-standard").OpaqueObject & {
+      trackAlias: bigint;
+      fetchRequestId?: bigint;
+    },
+  ) => void;
   onObject?: (object: DecodedMoqtObject) => void;
   onError?: (error: unknown) => void;
 };

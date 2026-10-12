@@ -1,5 +1,5 @@
 import {
-  ENCODED_FRAME_OBJECT_FORMAT,
+  OPAQUE_OBJECT_FORMAT,
   MOQ_DRAFT_VERSION,
   type MoqCastBrowserClient,
   type MoqCastBrowserSession,
@@ -135,7 +135,7 @@ export class SessionSignalingController {
       capabilities: {
         transports: ["webtransport"],
         moq_draft: MOQ_DRAFT_VERSION,
-        object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
+        object_formats: [OPAQUE_OBJECT_FORMAT],
         media_protocols: ["moqt"],
         video_codecs: advertisedVideoProfiles(config, state.adaptation.profile.current).map((profile) => ({
           codec: VIDEO_CODEC,
