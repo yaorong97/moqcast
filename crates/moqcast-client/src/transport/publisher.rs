@@ -2,9 +2,9 @@
 
 use anyhow::Result;
 use moqcast_core::{
-    MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionState, MediaCongestionTracker,
-    MediaRateControlMode, MediaRateController, MediaRateEstimate, MediaRatePolicy, Namespace,
-    TrackName,
+    MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
+    MediaCongestionTracker, MediaRateControlMode, MediaRateController, MediaRateEstimate,
+    MediaRateObservation, MediaRatePolicy, Namespace, ObjectPriority, TrackName,
 };
 use moqcast_transport::{media::MediaObject, moqt};
 use moqt::{self as standard, protocol};
@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, Endpoint};
 
 use crate::{
-    packet_loss_per_mille, NativeObjectTransport, NativePendingMedia, NativePublishOutcome,
-    NativeSenderController, NativeTransportFeedback, NativeTransportMetrics,
+    object_age_ms, packet_loss_per_mille, percentile_ms, NativeObjectTransport, NativePendingMedia,
+    NativePublishOutcome, NativeSenderController, NativeTransportFeedback, NativeTransportMetrics,
 };
 
 use super::{read_control_message, MoqtControlStreams, NativeConnection};
@@ -56,6 +56,7 @@ impl NativeConnection {
             pending_media: NativePendingMedia::default(),
             latest_media_rate_estimate: None,
             last_media_rate_observation_at: None,
+            congestion_clock: Instant::now(),
             _control_streams: self.control_streams,
         })
     }
@@ -108,6 +109,10 @@ pub struct Publisher {
     current_video_bitrate_bps: u32,
     latest_media_rate_estimate: Option<MediaRateEstimate>,
     last_media_rate_observation_at: Option<Instant>,
+    /// Monotonic anchor for the congestion tracker and the rate controller.
+    /// Both controllers take `now_ms` as a u64 delta, so a single anchor
+    /// per publisher keeps their clocks aligned.
+    congestion_clock: Instant,
     pending_media: NativePendingMedia,
     _control_streams: MoqtControlStreams,
 }
@@ -235,36 +240,106 @@ impl Publisher {
         &mut self,
         object: &MediaObject,
     ) -> Result<NativePublishOutcome> {
-        let opaque = object.to_object();
-        let mut writer = standard::SubgroupWriter::new(
-            standard::SubgroupHeader {
-                track_alias: self
-                    .aliases
-                    .get(&object.header.track)
-                    .copied()
-                    .unwrap_or(self.aliases.len() as u64),
-                group_id: opaque.group_id,
-                subgroup_id: standard::SubgroupIdMode::Explicit(opaque.object_id),
-                priority: Some(opaque.priority),
-                properties: true,
-                end_of_group: false,
-                first_object: false,
-            },
-            standard::Limits::default(),
-        )?;
-        let mut bytes = writer.header_bytes().to_vec();
-        writer.write_object(&opaque, &mut bytes)?;
+        // Drive the congestion tracker and the rate controller on every
+        // object. Without these two calls the policy would always read as
+        // `Normal` and the rate estimate would stay `None`; audio would
+        // also miss the datagram fast path below.
+        let transport_metrics = self.transport_metrics();
+        let now_ms = self.congestion_clock.elapsed().as_millis() as u64;
+        let congestion_signals = MediaCongestionSignals {
+            write_p95_ms: percentile_ms(&self.write_samples_ms, 0.95),
+            pending_objects: self.pending_media.objects,
+            oldest_object_age_ms: self
+                .pending_media
+                .oldest_age_ms
+                .max(object_age_ms(object.header.timing.capture_timestamp_us)),
+        };
+        let update = self.controller.observe_congestion(
+            &mut self.congestion_tracker,
+            now_ms,
+            congestion_signals,
+            transport_metrics.congestion_signals(),
+        );
+        if self.media_rate_control_mode != MediaRateControlMode::Off {
+            let rate_sample_due = self
+                .last_media_rate_observation_at
+                .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(1));
+            if rate_sample_due {
+                self.last_media_rate_observation_at = Some(Instant::now());
+                self.latest_media_rate_estimate =
+                    Some(self.media_rate_controller.observe(MediaRateObservation {
+                        now_ms,
+                        current_bitrate_bps: self.current_video_bitrate_bps,
+                        congestion: congestion_signals,
+                        transport: transport_metrics.rate_signals(),
+                    }));
+            }
+        }
+        // Drop stale deltas before paying the wire cost. The decision comes
+        // from the tracker just observed above, so this reflects the
+        // current `video_delta_max_age_ms` policy.
+        let age_ms = object_age_ms(object.header.timing.capture_timestamp_us);
+        if object.header.priority == ObjectPriority::VideoDelta
+            && update
+                .decision
+                .video_delta_max_age_ms
+                .is_some_and(|max_age_ms| age_ms >= max_age_ms)
+        {
+            return Ok(NativePublishOutcome::DroppedVideoDelta {
+                age_ms,
+                congestion: update.decision,
+            });
+        }
+        let alias = if let Some(alias) = self.aliases.get(&object.header.track) {
+            *alias
+        } else {
+            let alias = self.aliases.len() as u64;
+            self.publish_track(object.header.track.clone(), alias)
+                .await?;
+            self.aliases.insert(object.header.track.clone(), alias);
+            alias
+        };
+        let max_datagram_size = self.connection.max_datagram_size().unwrap_or(0);
+        let decision = self.controller.decide_with_congestion(
+            object.header.priority,
+            object.header.payload_kind,
+            object.payload.len(),
+            max_datagram_size,
+            congestion_signals,
+        );
+        if decision.prefer_datagram {
+            let encoded = object.encode_object_datagram(alias)?;
+            if encoded.len() <= max_datagram_size {
+                let started = Instant::now();
+                self.connection.send_datagram(&encoded)?;
+                self.record_write_sample(started.elapsed());
+                return Ok(NativePublishOutcome::Sent {
+                    transport: NativeObjectTransport::Datagram,
+                    wire_bytes: encoded.len(),
+                    congestion: update.decision,
+                });
+            }
+        }
+        // Stream fallback: encode, hand to the per-track subgroup pipeline,
+        // and report whether the controller had wanted a datagram. A true
+        // `prefer_datagram` that did not fit becomes a `datagram_fallback`
+        // for telemetry; a `StreamFirst` decision reports `false`.
         let started = Instant::now();
-        self.send(&object.header.track, &opaque).await?;
-        self.finish_subgroup(&object.header.track, opaque.group_id, opaque.object_id)
-            .await?;
+        let bytes = object.encode_subgroup(alias)?;
+        self.send(&object.header.track, &object.to_object()).await?;
+        self.finish_subgroup(
+            &object.header.track,
+            object.header.group_id,
+            object.header.object_id,
+        )
+        .await?;
         self.record_write_sample(started.elapsed());
         Ok(NativePublishOutcome::Sent {
             transport: NativeObjectTransport::Stream {
-                datagram_fallback: false,
+                datagram_fallback: decision.prefer_datagram,
             },
             wire_bytes: bytes.len(),
-            congestion: self.congestion_decision(),
+            congestion: update.decision,
         })
     }
 

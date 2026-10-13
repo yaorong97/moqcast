@@ -2,8 +2,25 @@
 
 use moqcast_core::{
     MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
-    MediaCongestionTracker, MediaTransportSignals, ObjectPriority, PayloadKind,
+    MediaCongestionTracker, MediaRateTransportSignals, MediaTransportSignals, ObjectPriority,
+    PayloadKind,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Wall-clock age (in ms) of a media object whose capture timestamp is given
+/// in Unix-epoch microseconds. A zero capture timestamp (the codec's
+/// "unknown" marker) is reported as 0 ms instead of wrapping to a huge
+/// duration, which would otherwise block the congestion tracker.
+pub(crate) fn object_age_ms(capture_timestamp_us: u64) -> u64 {
+    if capture_timestamp_us == 0 {
+        return 0;
+    }
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(capture_timestamp_us);
+    now_us.saturating_sub(capture_timestamp_us) / 1_000
+}
 
 pub(crate) fn packet_loss_per_mille(
     previous: Option<(u64, u64)>,
@@ -15,6 +32,21 @@ pub(crate) fn packet_loss_per_mille(
         let lost_delta = lost.saturating_sub(previous_lost);
         (sent_delta > 0).then(|| (lost_delta.saturating_mul(1_000) / sent_delta).min(1_000) as u16)
     })
+}
+
+/// Quantile (0..=1) over a slice of millisecond samples, using ceil-indexing
+/// so the result is a value that actually appears in the input. Used to feed
+/// `write_p95_ms` into the congestion tracker; an empty window yields 0.
+pub(crate) fn percentile_ms(values: &[u64], quantile: f64) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let index = ((sorted.len() as f64 * quantile).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[index]
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -180,6 +212,28 @@ impl NativeTransportMetrics {
             packet_loss_per_mille: self.packet_loss_per_mille,
             estimated_send_rate_kbps: None,
             pto_count: self.pto_count.unwrap_or_default(),
+        }
+    }
+
+    /// Broader transport surface for the rate controller. The QUIC counters
+    /// are reused; `estimated_send_rate_kbps` is only reported when the
+    /// transport has explicitly signalled `at_send_capacity = true`, so
+    /// the controller never mistakes raw send throughput for capacity.
+    pub(crate) fn rate_signals(self) -> MediaRateTransportSignals {
+        MediaRateTransportSignals {
+            packet_loss_per_mille: self.packet_loss_per_mille,
+            queue_delay_ms: self.queue_delay_ms,
+            pto_count: self.pto_count,
+            acknowledged_goodput_kbps: self.acknowledged_goodput_kbps,
+            at_send_capacity: self.at_send_capacity,
+            estimated_send_rate_kbps: self
+                .at_send_capacity
+                .is_some_and(|at_capacity| at_capacity)
+                .then_some(self.send_rate_kbps)
+                .flatten(),
+            congestion_window_bytes: self.congestion_window_bytes,
+            congestion_events: self.congestion_events,
+            ..MediaRateTransportSignals::default()
         }
     }
 }

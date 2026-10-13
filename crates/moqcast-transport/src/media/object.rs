@@ -86,10 +86,14 @@ impl MediaObject {
     pub fn encode_object_datagram(&self, alias: u64) -> Result<Vec<u8>, TransportError> {
         let mut object = self.to_object();
         object.subgroup_id = None;
+        // Forward the MOQT priority byte. Omitting it makes the receiver
+        // default to 128, which decodes as `VideoDelta` and would silently
+        // re-classify audio batches sent over a datagram.
+        let priority = object.priority;
         moqt::Datagram {
             track_alias: alias,
             object,
-            priority: None,
+            priority: Some(priority),
             zero_object_id: false,
             end_of_group: false,
             status_present: false,
