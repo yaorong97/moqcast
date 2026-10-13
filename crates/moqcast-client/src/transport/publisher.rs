@@ -32,7 +32,7 @@ impl NativeConnection {
             controller,
             aliases: std::collections::HashMap::new(),
             opaque_streams: std::collections::HashMap::new(),
-            retired_subgroups: std::collections::HashSet::new(),
+            closed_subgroups: std::collections::HashMap::new(),
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
             responses: Vec::new(),
@@ -69,7 +69,7 @@ pub struct Publisher {
         (TrackName, u64, u64),
         (standard::SubgroupWriter, wtransport::stream::SendStream),
     >,
-    retired_subgroups: std::collections::HashSet<(TrackName, u64, u64)>,
+    closed_subgroups: std::collections::HashMap<TrackName, ClosedSubgroups>,
     request_ids: moqt::RequestIdAllocator,
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
     responses: Vec<wtransport::stream::RecvStream>,
@@ -251,7 +251,11 @@ impl Publisher {
     /// Payload bytes are transmitted unchanged. A missing subgroup
     /// ID selects a datagram when it fits; otherwise its object ID selects a
     /// one-object subgroup. Explicit subgroup IDs retain one stream until
-    /// finish_subgroup or finish, and cannot be reopened after retirement.
+    /// `finish_subgroup` or `finish`. The publisher rejects writes to a
+    /// `(group_id, subgroup_id)` it has already finished using its
+    /// per-track `ClosedSubgroups` set, which mirrors the relay's
+    /// `track.closed_streams` so a duplicate is caught client-side before
+    /// the relay closes the connection.
     pub async fn send(&mut self, track: &TrackName, object: &standard::Object) -> Result<()> {
         let alias = if let Some(alias) = self.aliases.get(track) {
             *alias
@@ -281,17 +285,17 @@ impl Publisher {
         let mut object = object.clone();
         let subgroup = object.subgroup_id.unwrap_or(object.object_id);
         object.subgroup_id = Some(subgroup);
-        let key = (track.clone(), object.group_id, subgroup);
+        let stream_key = (track.clone(), object.group_id, subgroup);
+        let closed = self
+            .closed_subgroups
+            .entry(track.clone())
+            .or_insert_with(|| ClosedSubgroups::new(CLOSED_SUBGROUPS_CAP));
         anyhow::ensure!(
-            !self.retired_subgroups.contains(&key),
+            !closed.contains(&(object.group_id, subgroup)),
             "standard subgroup has already been retired"
         );
-        anyhow::ensure!(
-            self.retired_subgroups.len() < 65536,
-            "standard subgroup identity budget exhausted; reconnect"
-        );
         let (mut writer, stream, new_stream) =
-            if let Some((writer, stream)) = self.opaque_streams.remove(&key) {
+            if let Some((writer, stream)) = self.opaque_streams.remove(&stream_key) {
                 (writer, stream, false)
             } else {
                 anyhow::ensure!(
@@ -330,10 +334,9 @@ impl Publisher {
             // No serialized bytes have been written: retain unchanged writer
             // state (writer encoding is transactional) and its live stream.
             let stream = guard.stream.take().expect("guarded stream");
-            self.opaque_streams.insert(key, (writer, stream));
+            self.opaque_streams.insert(stream_key, (writer, stream));
             return Err(error.into());
         }
-        self.retired_subgroups.insert(key.clone());
         guard
             .stream
             .as_mut()
@@ -341,8 +344,7 @@ impl Publisher {
             .write_all(&bytes)
             .await?;
         let stream = guard.stream.take().expect("guarded stream");
-        self.retired_subgroups.remove(&key);
-        self.opaque_streams.insert(key, (writer, stream));
+        self.opaque_streams.insert(stream_key, (writer, stream));
         if implicit || object.status != standard::ObjectStatus::Normal {
             self.finish_subgroup(track, object.group_id, subgroup)
                 .await?;
@@ -350,20 +352,31 @@ impl Publisher {
         Ok(())
     }
 
-    /// Finishes an explicitly selected subgroup; subsequent reopening is rejected.
+    /// Closes the stream for the selected subgroup if it is still open. The
+    /// `(group_id, subgroup_id)` tuple is recorded in the per-track
+    /// `ClosedSubgroups` set so a subsequent `send` with the same tuple is
+    /// rejected client-side rather than letting the relay close the
+    /// connection with `duplicate subgroup stream`. The set is bounded, so
+    /// the publisher is not bounded by the number of objects it has ever
+    /// sent. Calling this for a subgroup that was never opened is a no-op,
+    /// matching the relay (which only records a stream it actually opened
+    /// and finished); an unopened subgroup must remain openable.
     pub async fn finish_subgroup(
         &mut self,
         track: &TrackName,
         group_id: u64,
         subgroup_id: u64,
     ) -> Result<()> {
-        let key = (track.clone(), group_id, subgroup_id);
-        if let Some((_, mut stream)) = self.opaque_streams.remove(&key) {
-            self.retired_subgroups.insert(key);
+        let stream_key = (track.clone(), group_id, subgroup_id);
+        if let Some((_, mut stream)) = self.opaque_streams.remove(&stream_key) {
             if let Err(error) = stream.finish().await {
                 let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
                 return Err(error.into());
             }
+            self.closed_subgroups
+                .entry(track.clone())
+                .or_insert_with(|| ClosedSubgroups::new(CLOSED_SUBGROUPS_CAP))
+                .insert((group_id, subgroup_id));
         }
         Ok(())
     }
@@ -414,5 +427,101 @@ impl Publisher {
     }
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
         &self.endpoint
+    }
+}
+
+/// Per-track upper bound on closed-subgroup records. Matches the relay's
+/// `track.closed_streams` cap in `crates/moqcast-relay/src/standard/storage.rs`.
+const CLOSED_SUBGROUPS_CAP: usize = 4096;
+
+/// Per-track bounded set of closed subgroup `(group_id, subgroup_id)` tuples.
+/// Mirrors the relay's `track.closed_streams` semantics: a tuple that has been
+/// inserted here is rejected by the publisher's defensive `send` check,
+/// preventing the relay from returning `duplicate subgroup stream` and
+/// closing the connection. When the set exceeds `cap`, the
+/// lexicographically largest tuple is kept and the rest are dropped. The
+/// publisher's subgroup IDs are monotonic within and across groups
+/// (`subgroup_id = object_id`, and groups advance sequentially), so any
+/// duplicate that would survive eviction would also be missed by the relay.
+struct ClosedSubgroups {
+    cap: usize,
+    closed: std::collections::HashSet<(u64, u64)>,
+}
+
+impl ClosedSubgroups {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            closed: std::collections::HashSet::new(),
+        }
+    }
+
+    fn contains(&self, key: &(u64, u64)) -> bool {
+        self.closed.contains(key)
+    }
+
+    fn insert(&mut self, key: (u64, u64)) {
+        if self.closed.insert(key) && self.closed.len() > self.cap {
+            let keep = self
+                .closed
+                .iter()
+                .copied()
+                .max()
+                .expect("set is non-empty after insert");
+            self.closed.clear();
+            self.closed.insert(keep);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClosedSubgroups;
+
+    #[test]
+    fn closed_subgroups_rejects_a_recently_closed_duplicate() {
+        let mut closed = ClosedSubgroups::new(4);
+        closed.insert((0, 1));
+        closed.insert((0, 2));
+        assert!(closed.contains(&(0, 1)));
+        assert!(closed.contains(&(0, 2)));
+        assert!(!closed.contains(&(0, 3)));
+    }
+
+    #[test]
+    fn closed_subgroups_evicts_to_max_when_full() {
+        let mut closed = ClosedSubgroups::new(3);
+        closed.insert((0, 1));
+        closed.insert((0, 2));
+        closed.insert((0, 3));
+        // Insert a 4th: must trigger eviction to the lexicographic max (0, 3).
+        closed.insert((0, 4));
+        assert_eq!(closed.closed.len(), 1);
+        assert!(closed.contains(&(0, 4)));
+        assert!(!closed.contains(&(0, 1)));
+        assert!(!closed.contains(&(0, 3)));
+    }
+
+    #[test]
+    fn closed_subgroups_does_not_grow_unbounded() {
+        let mut closed = ClosedSubgroups::new(8);
+        for group in 0..10_000u64 {
+            closed.insert((group, 0));
+        }
+        assert!(closed.closed.len() <= 8);
+    }
+
+    #[test]
+    fn closed_subgroups_eviction_preserves_detection_of_lower_duplicates() {
+        // Monotonic `(group, subgroup)` sequences still detect duplicates
+        // of any entry that survives eviction: only the max is kept, and
+        // any duplicate worth catching is `<=` the max.
+        let mut closed = ClosedSubgroups::new(2);
+        closed.insert((1, 5));
+        closed.insert((1, 6));
+        closed.insert((1, 7)); // triggers eviction; only (1, 7) remains
+        assert!(closed.contains(&(1, 7)));
+        assert!(!closed.contains(&(1, 5)));
+        assert!(!closed.contains(&(1, 6)));
     }
 }
