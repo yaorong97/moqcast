@@ -33,6 +33,8 @@ impl NativeConnection {
             aliases: std::collections::HashMap::new(),
             opaque_streams: std::collections::HashMap::new(),
             closed_subgroups: std::collections::HashMap::new(),
+            pending_fin_tasks: Vec::new(),
+            first_fin_error: None,
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
             responses: Vec::new(),
@@ -70,6 +72,25 @@ pub struct Publisher {
         (standard::SubgroupWriter, wtransport::stream::SendStream),
     >,
     closed_subgroups: std::collections::HashMap<TrackName, ClosedSubgroups>,
+    /// Background `stream.finish()` tasks issued by `finish_subgroup`. They
+    /// are reaped in `reap_fin_tasks` (called from `finish_subgroup`) and
+    /// awaited in place in `Publisher::finish()`. The in-place await is
+    /// important: a `mem::take` would drop the handles if the await is
+    /// cancelled (timeout, select), and a retry would then miss the
+    /// remaining FINs and let the control flow close truncate the
+    /// trailing objects. Each task writes its result into a shared cell
+    /// so the publisher can read the result both during reaping and at
+    /// shutdown without consuming the `JoinHandle`.
+    pending_fin_tasks: Vec<FinTask>,
+    /// First FIN-ack error observed since the publisher was constructed.
+    /// Set by `reap_fin_tasks` (during streaming) or by the in-place
+    /// await loop in `finish()` (during shutdown), and only taken at the
+    /// end of `finish()`. A single `Option` (rather than a `Vec`)
+    /// bounds the storage: a connection that keeps rejecting FINs no
+    /// longer grows the publisher's memory. The first error is also
+    /// preserved across a `finish()` cancellation: the retry will see it
+    /// in this field and return it, instead of silently returning Ok.
+    first_fin_error: Option<anyhow::Error>,
     request_ids: moqt::RequestIdAllocator,
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
     responses: Vec<wtransport::stream::RecvStream>,
@@ -361,18 +382,45 @@ impl Publisher {
     /// sent. Calling this for a subgroup that was never opened is a no-op,
     /// matching the relay (which only records a stream it actually opened
     /// and finished); an unopened subgroup must remain openable.
+    ///
+    /// The FIN frame is sent and awaited in a detached `tokio::spawn` task
+    /// so this call returns without waiting for the peer's FIN ACK. That
+    /// removes the per-object one-RTT wait that would otherwise cap
+    /// throughput to roughly one object per RTT. The task's `JoinHandle`
+    /// is recorded in `pending_fin_tasks` and awaited in `finish()` so a
+    /// graceful shutdown flushes every subgroup to the peer before
+    /// PUBLISH_DONE ends the publication. FIN-ack errors are reported via
+    /// `tracing::debug!` during normal operation and via `tracing::warn!`
+    /// during shutdown; the first such error is returned by `finish()`.
+    /// Connection-level failures still surface on the next `send` or via
+    /// the connection monitor in `super::transport`.
+    ///
+    /// Before pushing the new task this method calls
+    /// [`Publisher::reap_fin_tasks`] so the queue does not grow unbounded
+    /// over a long live stream.
     pub async fn finish_subgroup(
         &mut self,
         track: &TrackName,
         group_id: u64,
         subgroup_id: u64,
     ) -> Result<()> {
+        self.reap_fin_tasks();
         let stream_key = (track.clone(), group_id, subgroup_id);
         if let Some((_, mut stream)) = self.opaque_streams.remove(&stream_key) {
-            if let Err(error) = stream.finish().await {
-                let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
-                return Err(error.into());
-            }
+            let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let result_for_task = result.clone();
+            let handle = tokio::spawn(async move {
+                let outcome = match stream.finish().await {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+                        tracing::debug!(%error, "subgroup stream finish failed");
+                        Err(error.into())
+                    }
+                };
+                *result_for_task.lock().unwrap() = Some(outcome);
+            });
+            self.pending_fin_tasks.push(FinTask { handle, result });
             self.closed_subgroups
                 .entry(track.clone())
                 .or_insert_with(|| ClosedSubgroups::new(CLOSED_SUBGROUPS_CAP))
@@ -410,6 +458,48 @@ impl Publisher {
         for (track, group, subgroup) in subgroups {
             self.finish_subgroup(&track, group, subgroup).await?;
         }
+        // Wait for every in-flight subgroup FIN to reach the peer before
+        // the publication control flow ends. Otherwise PUBLISH_DONE would
+        // race the FINs and the relay would see a closed publisher with
+        // truncated objects.
+        //
+        // The handles stay in `pending_fin_tasks` during the await: if this
+        // call is cancelled (timeout, select), the handles remain valid and
+        // a subsequent `finish()` re-awaits the same tasks. A `mem::take`
+        // would drop them and the retry would skip the remaining FINs.
+        //
+        // The first FIN-ack error is read from `self.first_fin_error` at
+        // the end of this call, not before. The field is updated in place
+        // (during reaping and during the await loop) so a cancellation
+        // never loses the first error: a retry will see it in the field
+        // and return it, instead of silently reporting Ok.
+        let i = 0;
+        while i < self.pending_fin_tasks.len() {
+            // Awaiting the handle consumes the inner future but the
+            // JoinHandle itself stays in the Vec if this await is dropped
+            // before completion. `try_collect` would consume it, so we
+            // poll in place.
+            let join_failed = {
+                let handle = &mut self.pending_fin_tasks[i].handle;
+                handle.await.is_err()
+            };
+            if join_failed {
+                tracing::warn!("subgroup FIN task join failed during shutdown");
+            }
+            // Drop the JoinHandle borrow before touching the shared result
+            // cell so the two field accesses do not overlap.
+            let task_result = self.pending_fin_tasks[i].result.lock().unwrap().take();
+            if let Some(Err(error)) = task_result {
+                tracing::warn!(%error, "subgroup stream finish failed during shutdown");
+                if self.first_fin_error.is_none() {
+                    self.first_fin_error = Some(error);
+                }
+            }
+            // swap_remove keeps the loop O(1) per element and lets the
+            // next iteration pick up the element that just moved into
+            // position i. Do not increment i here.
+            self.pending_fin_tasks.swap_remove(i);
+        }
         for (track, request) in &mut self.requests {
             let stream_count = self.subgroup_stream_counts.get(track).copied().unwrap_or(0);
             let done = protocol::encode_publish_done(&protocol::PublishDone {
@@ -423,11 +513,49 @@ impl Publisher {
         self.requests.clear();
         self.responses.clear();
         self.subgroup_stream_counts.clear();
+        if let Some(error) = self.first_fin_error.take() {
+            return Err(error);
+        }
         Ok(())
     }
+
+    /// Drop completed FIN tasks and stash their errors. Called from
+    /// `finish_subgroup` so the queue stays bounded by the in-flight FIN
+    /// latency rather than by the total number of objects sent.
+    fn reap_fin_tasks(&mut self) {
+        let mut i = 0;
+        while i < self.pending_fin_tasks.len() {
+            if self.pending_fin_tasks[i].handle.is_finished() {
+                let task = self.pending_fin_tasks.swap_remove(i);
+                // Bind the take() result so the MutexGuard is dropped
+                // before `task` (and its Arc<Mutex>) goes out of scope.
+                let task_result = task.result.lock().unwrap().take();
+                if let Some(Err(error)) = task_result {
+                    tracing::warn!(%error, "subgroup stream finish failed during stream");
+                    if self.first_fin_error.is_none() {
+                        self.first_fin_error = Some(error);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
         &self.endpoint
     }
+}
+
+/// Background FIN task launched by `Publisher::finish_subgroup`. The task
+/// owns the `SendStream` and writes its outcome to a shared cell so the
+/// publisher can read the result both during reaping and at shutdown
+/// without consuming the `JoinHandle`. Keeping the handle around is
+/// required: `Publisher::finish()` must be able to re-await the same
+/// tasks if a previous `finish()` call was cancelled.
+struct FinTask {
+    handle: tokio::task::JoinHandle<()>,
+    result: std::sync::Arc<std::sync::Mutex<Option<anyhow::Result<()>>>>,
 }
 
 /// Per-track upper bound on closed-subgroup records. Matches the relay's
