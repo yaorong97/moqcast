@@ -433,7 +433,6 @@ mod tests {
                 track: TrackName("camera/main/video".to_string()),
                 group_id,
                 object_id: 0,
-                sequence: group_id,
                 timing: MediaObjectTiming::legacy(group_id),
                 duration_us: None,
                 priority: ObjectPriority::VideoKeyframe,
@@ -481,8 +480,8 @@ mod tests {
         assert_eq!(snapshot.dropped_delta, 1);
         assert_eq!(snapshot.dropped_non_delta, 0);
         assert_eq!(snapshot.queued_objects as u64 + snapshot.dropped_delta, 8);
-        assert_eq!(queue.try_pop(&cursor).await.unwrap().header.sequence, 0);
-        assert_eq!(queue.try_pop(&cursor).await.unwrap().header.sequence, 2);
+        assert_eq!(queue.try_pop(&cursor).await.unwrap().header.group_id, 0);
+        assert_eq!(queue.try_pop(&cursor).await.unwrap().header.group_id, 2);
     }
 
     #[tokio::test]
@@ -560,7 +559,7 @@ mod tests {
             assert_eq!(result.queued, 1);
             assert_eq!(result.dropped_delta + result.dropped_non_delta, 0);
             assert_eq!(result.slow, 0);
-            assert_eq!(queue.pop(&cursor).await.unwrap().header.sequence, sequence);
+            assert_eq!(queue.pop(&cursor).await.unwrap().header.group_id, sequence);
             assert_eq!(queue.snapshot(&cursor).await.queued_objects, 0);
             assert_eq!(queue.inner.lock().await.frames.len(), 1);
         }

@@ -100,8 +100,7 @@ async fn main() {
             header: MediaObjectHeader {
                 track: TrackName("bench/video".into()),
                 group_id: sent / args.keyframe_interval.max(1),
-                object_id: sent,
-                sequence: sent,
+                object_id: sent % args.keyframe_interval.max(1),
                 timing: MediaObjectTiming::legacy(sent),
                 duration_us: Some(1_000_000 / args.fps.max(1)),
                 priority,

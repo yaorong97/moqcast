@@ -1,6 +1,7 @@
 export type ClientCodecState = {
   video: {
-    lastSequence: bigint;
+    /** MOQT Location of the newest video object consumed or dropped. */
+    lastLocation?: { groupId: bigint; objectId: bigint };
     waitingForKeyframe: boolean;
     subscribeStartedAt?: number;
     firstFrameMs?: number;
@@ -28,7 +29,6 @@ export type ClientCodecState = {
 export function createMediaCodecState(): ClientCodecState {
   return {
     video: {
-      lastSequence: -1n,
       waitingForKeyframe: true,
       decodedFrames: 0,
       decodeErrors: 0,

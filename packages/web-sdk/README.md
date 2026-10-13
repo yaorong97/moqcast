@@ -141,7 +141,6 @@ const header: EncodedObjectHeader = {
   track: "camera/main/video",
   priority: "video_keyframe",
   payloadKind: "encoded_video_chunk",
-  sequence: 0n,
   groupId: 0n,
   objectId: 0n,
   captureTimestampUs: BigInt(Date.now()) * 1000n,

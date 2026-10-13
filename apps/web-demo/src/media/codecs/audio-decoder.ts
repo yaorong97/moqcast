@@ -23,6 +23,7 @@ type AudioDecodingOptions = Pick<
 export class AudioDecodingController {
   private audioDecoder?: AudioDecoder;
   private audioDecoderConfig?: AudioCodecConfig;
+  private receivedObjects = 0;
   private readonly audioReceiveBuffer = new AudioReceiveBuffer((object) => this.decodeAudioObject(object));
 
   constructor(private readonly options: AudioDecodingOptions) {}
@@ -96,7 +97,7 @@ export class AudioDecodingController {
       const { config, chunk } = decodeAudioPayload(object.payload, AUDIO_CODEC);
       state.codec.audio.lastConfig = `${config.sampleRate} Hz / ${config.numberOfChannels} ch`;
       state.codec.audio.lastDebug = `${mediaObjectDebugSummary(object)} audio_config=${config.sampleRate}/${config.numberOfChannels} chunk_bytes=${chunk.byteLength} chunk_prefix=${hexPrefix(chunk)}`;
-      if (this.options.shouldDebugMedia(object.sequence, this.options.audioDebugLogInterval)) {
+      if (this.options.shouldDebugMedia(this.receivedObjects++, this.options.audioDebugLogInterval)) {
         this.options.debugMedia(`音频 decode input：${state.codec.audio.lastDebug}`);
       }
       let decoder = this.ensureAudioDecoder(config);

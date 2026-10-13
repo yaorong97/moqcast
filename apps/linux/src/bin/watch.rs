@@ -140,8 +140,8 @@ mod linux {
                         player.audio_latency_ms(),
                         player.av_sync_skew_ms(),
                         player.av_sync_corrections,
-                        video_jitter_stats.dropped_gap_objects,
-                        audio_jitter_stats.dropped_late_objects + audio_jitter_stats.dropped_gap_objects,
+                        video_jitter_stats.skipped_gaps,
+                        audio_jitter_stats.dropped_late_objects,
                     );
                     subscriber_session.send_qoe_report(&report).await?;
                     metrics.last_report_at = Some(Instant::now());
@@ -279,6 +279,8 @@ mod linux {
         last_video_timestamp_us: Option<u64>,
         last_audio_timestamp_us: Option<u64>,
         av_sync_corrections: u64,
+        video_objects: u64,
+        audio_objects: u64,
     }
 
     impl MediaPlayer {
@@ -301,14 +303,18 @@ mod linux {
                 last_video_timestamp_us: None,
                 last_audio_timestamp_us: None,
                 av_sync_corrections: 0,
+                video_objects: 0,
+                audio_objects: 0,
             })
         }
 
         fn push_video(&mut self, header: &MediaObjectHeader, payload: &[u8]) -> Result<()> {
-            if should_debug_media(header.sequence, VIDEO_DEBUG_LOG_INTERVAL) {
+            let received = self.video_objects;
+            self.video_objects = received.saturating_add(1);
+            if should_debug_media(received, VIDEO_DEBUG_LOG_INTERVAL) {
                 println!(
-                    "watch video object seq={} group={} object={} priority={:?} bytes={} duration_us={:?} prefix={}",
-                    header.sequence,
+                    "watch video object n={} group={} object={} priority={:?} bytes={} duration_us={:?} prefix={}",
+                    received,
                     header.group_id,
                     header.object_id,
                     header.priority,
@@ -331,10 +337,14 @@ mod linux {
 
         fn push_audio(&mut self, header: &MediaObjectHeader, payload: &[u8]) -> Result<()> {
             let audio = decode_audio_payload(payload)?;
-            if should_debug_media(header.sequence, AUDIO_DEBUG_LOG_INTERVAL) {
+            let received = self.audio_objects;
+            self.audio_objects = received.saturating_add(1);
+            if should_debug_media(received, AUDIO_DEBUG_LOG_INTERVAL) {
                 println!(
-                    "watch audio object seq={} bytes={} duration_us={:?} config={}Hz/{}ch packet_prefix={}",
-                    header.sequence,
+                    "watch audio object n={} group={} object={} bytes={} duration_us={:?} config={}Hz/{}ch packet_prefix={}",
+                    received,
+                    header.group_id,
+                    header.object_id,
                     payload.len(),
                     header.duration_us,
                     audio.config.sample_rate,

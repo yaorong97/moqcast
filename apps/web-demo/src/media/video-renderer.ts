@@ -19,7 +19,8 @@ export type RemoteFrameTiming = {
   relayIngestTimestampUs: number;
   relayFanoutTimestampUs: number;
   decodedAtMs: number;
-  sequence: number;
+  groupId: bigint;
+  objectId: bigint;
   priority: string;
   decoderQueueSizeAtInput: number;
 };
@@ -91,7 +92,8 @@ function makePaintLatencySample(input: PaintLatencySampleInput): PaintLatencySam
     receive_to_decode_ms: input.receiveToDecodeMs,
     decode_latency_ms: input.decodeLatencyMs,
     decode_to_paint_ms: input.decodeToPaintMs,
-    object_sequence: input.timing.sequence,
+    object_group_id: Number(input.timing.groupId),
+    object_id: Number(input.timing.objectId),
     object_priority: input.timing.priority,
     decoder_queue_size_at_input: input.timing.decoderQueueSizeAtInput,
     decoder_queue_drop_count: input.state.publisherSend.drops.reasons.decoder_queue,

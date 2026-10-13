@@ -23,6 +23,7 @@ pub(crate) fn log_subscriber_qoe(report: &SubscriberQoeReport) {
     audio_jitter_dropped_frames = report.audio.audio_jitter_dropped_frames.unwrap_or_default(),
     video_decode_gap_count = report.video.video_decode_gap_count.unwrap_or_default(),
     video_decode_max_gap_ms = report.video.video_decode_max_gap_ms.unwrap_or_default(),
+    video_gap_skips = report.video.video_gap_skips.unwrap_or_default(),
     decode_errors = report.video.decode_errors,
     waiting_for_keyframe = report.video.waiting_for_keyframe,
     relay_track_dropped_delta = report.relay.relay_track_dropped_delta.unwrap_or_default(),

@@ -9,6 +9,7 @@ import {
   type StandardControl,
   type FullTrackName,
   type OpaqueObject,
+  type Property,
 } from "../moqt-standard";
 import { moqtNamespaceFields, type EncodedObjectHeader, type DecodedMoqtObject } from "../moqt";
 import { priorityToMoq, priorityFromMoq } from "../media-protocol";
@@ -27,7 +28,18 @@ export function standardTrack(
   };
 }
 
-/** Converts the caller's bytes directly into one standard MOQT object. */
+/**
+ * LOC Timestamp (draft-ietf-moq-loc-04 §2.3.1.1): wall-clock µs without a Timescale.
+ * MoqCast profile choice: draft-18's provisional registry lists 0x06, which collides
+ * with SUBGROUP_DELIVERY_TIMEOUT, so this follows LOC-04 (docs/protocol/moqt-profile.md).
+ */
+export const LOC_TIMESTAMP_PROPERTY = 0x10n;
+/** MoqCast properties in the draft-18 §2.5 application range; relays forward them unchanged. */
+export const MOQCAST_DURATION_PROPERTY = 0x3800n;
+export const MOQCAST_ENCODE_TIMESTAMP_PROPERTY = 0x3802n;
+export const MOQCAST_SEND_TIMESTAMP_PROPERTY = 0x3804n;
+
+/** Converts the caller's bytes into one standard MOQT object; timing travels as properties. */
 export function encodeStandardMedia(
   header: EncodedObjectHeader,
   payload: Uint8Array,
@@ -37,21 +49,46 @@ export function encodeStandardMedia(
     objectId: header.objectId,
     subgroupId: header.objectId,
     priority: priorityToMoq(header.priority),
-    properties: [],
+    properties: mediaProperties(header),
     status: 0,
     payload: new Uint8Array(payload),
   };
+}
+/** Key-Value-Pair delta encoding needs ascending types; zero timestamps mean unknown. */
+function mediaProperties(header: EncodedObjectHeader): Property[] {
+  const entries: [bigint, bigint | undefined][] = [
+    [LOC_TIMESTAMP_PROPERTY, nonzero(header.captureTimestampUs)],
+    [MOQCAST_DURATION_PROPERTY, header.durationUs],
+    [MOQCAST_ENCODE_TIMESTAMP_PROPERTY, nonzero(header.encodeTimestampUs)],
+    [MOQCAST_SEND_TIMESTAMP_PROPERTY, nonzero(header.sendTimestampUs)],
+  ];
+  return entries.flatMap(([type, value]) => (value === undefined ? [] : [{ type, value }]));
+}
+function nonzero(value: bigint) {
+  return value > 0n ? value : undefined;
+}
+function propertyNumber(properties: Property[], type: bigint) {
+  const value = properties.find((property) => property.type === type)?.value;
+  if (typeof value !== "bigint") return undefined;
+  if (value > BigInt(Number.MAX_SAFE_INTEGER))
+    throw new Error("media property exceeds safe integer range");
+  return Number(value);
 }
 export function decodeStandardMedia(object: OpaqueObject, alias: bigint) {
   if (object.status !== 0) return undefined;
   if (alias > BigInt(Number.MAX_SAFE_INTEGER))
     throw new Error("media track alias exceeds safe integer range");
   const priority = priorityFromMoq(object.priority);
+  const property = (type: bigint) => propertyNumber(object.properties, type);
   return {
     trackAlias: Number(alias), groupId: object.groupId, objectId: object.objectId,
     priority, payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk",
-    sequence: Number(object.objectId), captureTimestampUs: 0, encodeTimestampUs: 0,
-    sendTimestampUs: 0, relayIngestTimestampUs: 0, relayFanoutTimestampUs: 0,
+    captureTimestampUs: property(LOC_TIMESTAMP_PROPERTY) ?? 0,
+    encodeTimestampUs: property(MOQCAST_ENCODE_TIMESTAMP_PROPERTY) ?? 0,
+    sendTimestampUs: property(MOQCAST_SEND_TIMESTAMP_PROPERTY) ?? 0,
+    // Relay timing is not carried on the wire.
+    relayIngestTimestampUs: 0, relayFanoutTimestampUs: 0,
+    durationUs: property(MOQCAST_DURATION_PROPERTY),
     payloadLen: object.payload.byteLength, payload: object.payload,
   } satisfies DecodedMoqtObject;
 }

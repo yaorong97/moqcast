@@ -384,7 +384,6 @@ test("standard delivery forwards payload bytes without an application envelope",
     track: "camera/main/video",
     groupId: 9n,
     objectId: 3n,
-    sequence: 12n,
     captureTimestampUs: 10n,
     encodeTimestampUs: 20n,
     sendTimestampUs: 30n,
@@ -410,8 +409,16 @@ test("standard delivery forwards payload bytes without an application envelope",
   );
   assert.equal(wire[0].payload[0], 4);
   assert.equal(wire[0].payload.length, 3);
-  assert.equal(media[0].sequence, 3);
-  assert.equal(media[0].durationUs, undefined);
+  assert.deepEqual(
+    wire[0].properties.map((property) => property.type),
+    [0x10n, 0x3800n, 0x3802n, 0x3804n],
+  );
+  assert.equal(media[0].groupId, 9n);
+  assert.equal(media[0].objectId, 3n);
+  assert.equal(media[0].captureTimestampUs, 10);
+  assert.equal(media[0].encodeTimestampUs, 20);
+  assert.ok(media[0].sendTimestampUs > 30);
+  assert.equal(media[0].durationUs, 40);
   assert.deepEqual(media[0].payload, new Uint8Array([4, 5, 6]));
 });
 

@@ -1,4 +1,5 @@
 import {
+  compareObjectLocation,
   latencySinceCaptureMs,
   mediaObjectDebugSummary,
   type DecodedMoqtObject,
@@ -26,6 +27,7 @@ export class VideoDecodingController {
   private videoDecoder?: VideoDecoder;
   private readonly timingsByPresentationTimestamp = new Map<number, VideoPresentationTiming>();
   private readonly videoReceiveBuffer: VideoReceiveBuffer;
+  private receivedObjects = 0;
 
   constructor(private readonly options: VideoDecodingOptions) {
     this.videoReceiveBuffer = new VideoReceiveBuffer(
@@ -40,7 +42,7 @@ export class VideoDecodingController {
   resetVideoReception() {
     this.videoReceiveBuffer.reset();
     const state = this.options.state();
-    state.codec.video.lastSequence = -1n;
+    state.codec.video.lastLocation = undefined;
     state.codec.video.waitingForKeyframe = true;
     this.timingsByPresentationTimestamp.clear();
     this.close();
@@ -118,11 +120,14 @@ export class VideoDecodingController {
     if (object.payloadKind !== "encoded_video_chunk") {
       return;
     }
-    if (object.sequence <= state.codec.video.lastSequence) {
+    const lastLocation = state.codec.video.lastLocation;
+    if (lastLocation && compareObjectLocation(object, lastLocation) <= 0) {
       return;
     }
+    const location = { groupId: object.groupId, objectId: object.objectId };
+    const received = this.receivedObjects++;
     state.codec.video.lastDebug = mediaObjectDebugSummary(object);
-    if (this.options.shouldDebugMedia(object.sequence, this.options.videoDebugLogInterval)) {
+    if (this.options.shouldDebugMedia(received, this.options.videoDebugLogInterval)) {
       this.options.debugMedia(`视频 decode input：${state.codec.video.lastDebug} waiting=${state.codec.video.waitingForKeyframe}`);
     }
     const receiveLatencyMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
@@ -130,7 +135,7 @@ export class VideoDecodingController {
       state.adaptation.video.deltaTransportMode === "stream_first" &&
       receiveLatencyMs >= this.options.staleVideoReceiveLatencyMs
     ) {
-      state.codec.video.lastSequence = BigInt(object.sequence);
+      state.codec.video.lastLocation = location;
       state.codec.latency.lastMs = receiveLatencyMs;
       state.codec.latency.lastReceiveMs = receiveLatencyMs;
       this.options.recordDrop(object.priority, "object_age");
@@ -151,7 +156,7 @@ export class VideoDecodingController {
       const decoderQueueSizeAtInput = decoder.decodeQueueSize;
       const decoderQueueDropThreshold = this.options.videoDecoderQueueDropThresholds[state.adaptation.video.deltaTransportMode];
       if (object.priority === "video_delta" && decoderQueueSizeAtInput >= decoderQueueDropThreshold) {
-        state.codec.video.lastSequence = BigInt(object.sequence);
+        state.codec.video.lastLocation = location;
         this.options.recordDrop("video_delta", "decoder_queue");
         // VP8 delta frames may depend on the dropped frame. Reset immediately
         // instead of feeding later deltas into a broken reference chain.
@@ -173,7 +178,8 @@ export class VideoDecodingController {
         sendTimestampUs: object.sendTimestampUs,
         relayIngestTimestampUs: object.relayIngestTimestampUs,
         relayFanoutTimestampUs: object.relayFanoutTimestampUs,
-        sequence: Number(object.sequence),
+        groupId: object.groupId,
+        objectId: object.objectId,
         priority: object.priority,
         decoderQueueSizeAtInput,
       });
@@ -185,7 +191,7 @@ export class VideoDecodingController {
           data: object.payload,
         }),
       );
-      state.codec.video.lastSequence = BigInt(object.sequence);
+      state.codec.video.lastLocation = location;
     } catch (error) {
       state.codec.video.decodeErrors += 1;
       this.resetVideoDecoderForKeyframe("decode_exception");

@@ -36,15 +36,22 @@ pub struct TrackLayer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaObjectHeader {
     pub track: TrackName,
+    /// MOQT Location. Object IDs are scoped to their Group, so receive order is
+    /// `(group_id, object_id)`; MOQT carries no track-wide sequence number.
     pub group_id: u64,
     pub object_id: u64,
-    pub sequence: u64,
     /// Wall-clock timestamps used for end-to-end QoE. They are distinct from
     /// decoder presentation timestamps, which remain codec/payload specific.
     pub timing: MediaObjectTiming,
     pub duration_us: Option<u64>,
     pub priority: ObjectPriority,
     pub payload_kind: PayloadKind,
+}
+
+impl MediaObjectHeader {
+    pub const fn location(&self) -> (u64, u64) {
+        (self.group_id, self.object_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

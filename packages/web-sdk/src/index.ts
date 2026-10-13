@@ -7,6 +7,7 @@ export * from "./transport/stats";
 export * from "./quic-media-rate-controller";
 export * from "./relay-stats";
 export {
+  compareObjectLocation,
   makeMediaTransportOptions,
   moqtNamespaceFields,
 } from "./moqt";

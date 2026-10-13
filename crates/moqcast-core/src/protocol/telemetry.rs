@@ -46,6 +46,11 @@ pub struct VideoQoe {
     pub video_decode_gap_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_decode_max_gap_ms: Option<u64>,
+    /// Times the receive reorder buffer advanced over a Location gap it could
+    /// not fill. MOQT allows Object ID gaps, so this is not confirmed loss and
+    /// is reported for diagnostics only, never as a decode gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_gap_skips: Option<u64>,
     pub decode_errors: u64,
     pub waiting_for_keyframe: bool,
 }

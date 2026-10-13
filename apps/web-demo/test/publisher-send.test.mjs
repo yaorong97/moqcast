@@ -19,8 +19,8 @@ function state() { return createClientAppState({ videoProfile: "p720_mid", video
 
 const noop = () => {};
 
-const header = (priority, sequence = 0n) => ({ priority, sequence, track: priority === "audio" ? "audio" : "video",
-  payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk", groupId: 1n, objectId: sequence,
+const header = (priority, objectId = 0n) => ({ priority, track: priority === "audio" ? "audio" : "video",
+  payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk", groupId: 1n, objectId,
   captureTimestampUs: 1000n, encodeTimestampUs: 1000n, sendTimestampUs: 1000n });
 
 function setWindow(t) {
@@ -120,7 +120,7 @@ test("blocked video sends do not block audio; both lanes stay ordered and drain 
   let releaseVideo;
   const calls = [];
   const { value, controller } = sender(t, async ({ header }) => {
-    calls.push([header.priority, header.sequence]);
+    calls.push([header.priority, header.objectId]);
     if (header.priority === "video_delta") await new Promise((resolve) => { releaseVideo = resolve; });
     return { wireBytes: 1 };
   });
@@ -144,7 +144,7 @@ test("audio queues discard old packets and severe video recovery preserves queue
   await controller.sendObject(header("audio"), new Uint8Array([1]), "audio");
   for (let i = 1; i <= 6; i++) await controller.sendObject(header("audio", BigInt(i)), new Uint8Array([i]), "audio");
   assert.equal(controller.queue.length, 3);
-  assert.deepEqual(controller.queue.map((entry) => Number(entry.header.sequence)), [4, 5, 6]);
+  assert.deepEqual(controller.queue.map((entry) => Number(entry.header.objectId)), [4, 5, 6]);
   controller.shedSevereCongestion("test");
   assert.equal(controller.queue.length, 3);
   for (const entry of controller.queue) entry.createdAt = performance.now() - 121;

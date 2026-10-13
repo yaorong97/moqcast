@@ -1,13 +1,28 @@
 //! Local application records and raw MOQT object construction.
+//!
+//! MoqCast media profile: MOQT draft-18 objects carrying LOC-04 and
+//! MoqCast-private Object Properties (docs/protocol/moqt-profile.md).
 use crate::{moqt, TransportError};
 use moqcast_core::{MediaObjectHeader, MediaObjectTiming, ObjectPriority, PayloadKind, TrackName};
+
+/// LOC Timestamp (draft-ietf-moq-loc-04 §2.3.1.1). Without a Timescale
+/// property the value is wall-clock microseconds since the Unix epoch.
+/// Profile choice: draft-18's provisional registry lists `0x06`, which
+/// collides with SUBGROUP_DELIVERY_TIMEOUT, so MoqCast follows LOC-04.
+pub const LOC_TIMESTAMP_PROPERTY: u64 = 0x10;
+/// MoqCast application properties in the draft-18 §2.5 range reserved for
+/// application use. Relays forward them unchanged without interpreting them.
+pub const MOQCAST_DURATION_PROPERTY: u64 = 0x3800;
+pub const MOQCAST_ENCODE_TIMESTAMP_PROPERTY: u64 = 0x3802;
+pub const MOQCAST_SEND_TIMESTAMP_PROPERTY: u64 = 0x3804;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaObject {
     pub header: MediaObjectHeader,
     pub payload: Vec<u8>,
 }
 impl MediaObject {
-    /// Carries only raw application bytes; no private media envelope or timestamps.
+    /// Carries raw application bytes; media timing travels as Object Properties.
     pub fn to_object(&self) -> moqt::Object {
         moqt::Object {
             group_id: self.header.group_id,
@@ -15,27 +30,28 @@ impl MediaObject {
             subgroup_id: Some(self.header.object_id),
             priority: priority_to_moq(self.header.priority),
             status: moqt::ObjectStatus::Normal,
-            properties: Vec::new(),
+            properties: media_properties(&self.header),
             payload: self.payload.clone(),
         }
     }
-    /// Local application projection. Unavailable timing and duration remain absent/zero.
+    /// Local application projection. Relay timing is not carried on the wire
+    /// and stays zero; absent media properties decode as zero/None.
     pub fn from_object(track: TrackName, object: moqt::Object) -> Self {
         let priority = priority_from_moq(object.priority);
+        let property = |kind| property_varint(&object.properties, kind);
         Self {
             header: MediaObjectHeader {
                 track,
                 group_id: object.group_id,
                 object_id: object.object_id,
-                sequence: object.object_id,
                 timing: MediaObjectTiming {
-                    capture_timestamp_us: 0,
-                    encode_timestamp_us: 0,
-                    send_timestamp_us: 0,
+                    capture_timestamp_us: property(LOC_TIMESTAMP_PROPERTY).unwrap_or(0),
+                    encode_timestamp_us: property(MOQCAST_ENCODE_TIMESTAMP_PROPERTY).unwrap_or(0),
+                    send_timestamp_us: property(MOQCAST_SEND_TIMESTAMP_PROPERTY).unwrap_or(0),
                     relay_ingest_timestamp_us: 0,
                     relay_fanout_timestamp_us: 0,
                 },
-                duration_us: None,
+                duration_us: property(MOQCAST_DURATION_PROPERTY),
                 priority,
                 payload_kind: if priority == ObjectPriority::Audio {
                     PayloadKind::EncodedAudioBatch
@@ -54,7 +70,7 @@ impl MediaObject {
                 group_id: object.group_id,
                 subgroup_id: moqt::SubgroupIdMode::Explicit(object.object_id),
                 priority: Some(object.priority),
-                properties: false,
+                properties: !object.properties.is_empty(),
                 end_of_group: false,
                 first_object: false,
             },
@@ -81,6 +97,43 @@ impl MediaObject {
         .encode(moqt::Limits::default())
         .map_err(|e| TransportError::Protocol(e.to_string()))
     }
+}
+/// Properties are emitted in ascending type order as Key-Value-Pair delta
+/// encoding requires; zero timestamps mean "unknown" and are omitted.
+fn media_properties(header: &MediaObjectHeader) -> Vec<moqt::Property> {
+    let timing = header.timing;
+    [
+        (LOC_TIMESTAMP_PROPERTY, nonzero(timing.capture_timestamp_us)),
+        (MOQCAST_DURATION_PROPERTY, header.duration_us),
+        (
+            MOQCAST_ENCODE_TIMESTAMP_PROPERTY,
+            nonzero(timing.encode_timestamp_us),
+        ),
+        (
+            MOQCAST_SEND_TIMESTAMP_PROPERTY,
+            nonzero(timing.send_timestamp_us),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, value)| {
+        value.map(|value| moqt::Property {
+            kind,
+            value: moqt::PropertyValue::VarInt(value),
+        })
+    })
+    .collect()
+}
+fn nonzero(value: u64) -> Option<u64> {
+    (value > 0).then_some(value)
+}
+fn property_varint(properties: &[moqt::Property], kind: u64) -> Option<u64> {
+    properties
+        .iter()
+        .find(|property| property.kind == kind)
+        .and_then(|property| match property.value {
+            moqt::PropertyValue::VarInt(value) => Some(value),
+            moqt::PropertyValue::Bytes(_) => None,
+        })
 }
 pub fn priority_to_moq(priority: ObjectPriority) -> u8 {
     match priority {

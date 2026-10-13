@@ -11,7 +11,7 @@ const namespace = { tenant_id: "test", room_id: "room", publisher_id: "publisher
 
 const audioTrack = { namespace, track: "microphone/main/audio", kind: "audio", codec: "opus" };
 
-const media = (sequence) => ({ sequence, payload: new Uint8Array([sequence]), payloadLen: 1 });
+const media = (objectId) => ({ groupId: 0n, objectId: BigInt(objectId), payload: new Uint8Array([objectId]), payloadLen: 1 });
 
 function setWindow(t) {
   const previous = globalThis.window;

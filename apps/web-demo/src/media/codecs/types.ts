@@ -17,7 +17,8 @@ export type VideoPresentationTiming = {
   sendTimestampUs: number;
   relayIngestTimestampUs: number;
   relayFanoutTimestampUs: number;
-  sequence: number;
+  groupId: bigint;
+  objectId: bigint;
   priority: string;
   decoderQueueSizeAtInput: number;
 };

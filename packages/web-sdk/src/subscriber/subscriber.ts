@@ -315,7 +315,7 @@ export class BrowserSubscriber {
             .catch((error: unknown) => {
               // Relay cancels obsolete object streams with 0x4d43. Some browser/relay
               // combinations expose that reset as code 0 instead. Both terminate
-              // only this stream; sequence-gap recovery protects the decoder.
+              // only this stream; Location-gap recovery protects the decoder.
               const reset = error as {
                 source?: string;
                 streamErrorCode?: number;

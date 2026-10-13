@@ -135,7 +135,6 @@ class MainActivity : ComponentActivity() {
                     .build()
                 analysis.setAnalyzer(cameraExecutor) { image ->
                     try {
-                        val timestampUs = image.imageInfo.timestamp / 1_000
                         h264.encode(image) { bytes, ptsUs, keyframe ->
                             session.sendVideo(bytes, ptsUs, 33_333, keyframe)
                         }

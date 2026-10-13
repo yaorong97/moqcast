@@ -69,7 +69,6 @@ export class AudioEncodingController {
     let audioReady = false;
 
     let objectId = 0n;
-    let sequence = 0n;
     const groupId = 0n;
     const audioClock = new AudioTimestampClock();
 
@@ -85,7 +84,6 @@ export class AudioEncodingController {
           track: "microphone/main/audio",
           groupId,
           objectId,
-          sequence,
           captureTimestampUs,
           encodeTimestampUs,
           sendTimestampUs: 0n,
@@ -95,7 +93,6 @@ export class AudioEncodingController {
         };
 
         objectId += 1n;
-        sequence += 1n;
         if (!audioReady) { audioReady = true; this.options.onAudioReady?.(); }
         currentState.counters.encodedAudioObjects += 1;
         currentState.counters.encodedAudioBytes += payload.byteLength;

@@ -2,9 +2,11 @@ package com.moqcast.app
 
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaRecorder
+import com.moqcast.sdk.MediaClock
 import com.moqcast.sdk.MoqCastAndroidPublisher
 
 /** Microphone PCM capture and platform Opus encoding (API 29+ devices). */
@@ -38,18 +40,28 @@ class OpusAudioCapture(
 
     private fun loop() {
         val pcm = ByteArray(frameSamples * channels * 2)
-        var timestampUs = 0L
+        val stamp = AudioTimestamp()
+        var framesRead = 0L
         while (!closed) {
             val read = recorder.read(pcm, 0, pcm.size)
             if (read <= 0) continue
+            val captureUs = captureTimeUs(stamp, framesRead, read / (channels * 2))
+            framesRead += read / (channels * 2)
             val index = codec.dequeueInputBuffer(10_000)
             if (index >= 0) {
                 codec.getInputBuffer(index)?.apply { clear(); put(pcm, 0, read) }
-                codec.queueInputBuffer(index, 0, read, timestampUs, 0)
-                timestampUs += frameSamples * 1_000_000L / sampleRate
+                codec.queueInputBuffer(index, 0, read, captureUs, 0)
             }
             drain()
         }
+    }
+
+    /** Capture time of the first frame of this read, on the shared [MediaClock] base. */
+    private fun captureTimeUs(stamp: AudioTimestamp, firstFrame: Long, frames: Int): Long {
+        if (recorder.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+            return (stamp.nanoTime + (firstFrame - stamp.framePosition) * 1_000_000_000L / sampleRate) / 1_000
+        }
+        return MediaClock.nowUs() - frames * 1_000_000L / sampleRate
     }
 
     private fun drain() {

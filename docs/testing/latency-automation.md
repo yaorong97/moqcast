@@ -21,7 +21,7 @@
 - `decode_latency_ms`：capture 到 VideoDecoder output 的时间。
 - `decode_to_paint_ms`：VideoDecoder output 到 Canvas paint 的时间，用于判断 RAF/绘制调度。
 - `received_at_epoch_ms`、`decoded_at_epoch_ms`：分段诊断的绝对时间戳。
-- `object_sequence`、`object_priority`、`decoder_queue_size_at_input`：定位关键帧、delta 丢弃和 decoder 排队。
+- `object_group_id`、`object_id`、`object_priority`、`decoder_queue_size_at_input`：定位关键帧、delta 丢弃和 decoder 排队。
 - `paint_gap_ms`：本帧与上一帧的实际绘制间隔。
 - Publisher 的 pending objects、拥塞状态、视频 profile 和累计丢弃数。
 - Publisher 的速率控制模式、建议码率、状态、置信度和信号来源。
@@ -144,9 +144,9 @@ Toxiproxy 等主要面向 TCP 的工具不能完整模拟 WebTransport/QUIC 的 
 
 ## stream-first 长尾诊断与恢复策略
 
-`stream-first` 继续作为默认模式。订阅端会记录每个视频 object 的 sequence、priority、capture/encode/send/receive/decode/paint 时间和送入 decoder 时的 `decodeQueueSize`，因此可以把 `paint_latency_ms` 的长尾拆分为编码、Publisher 发送队列、传输接收、解码排队和绘制调度几类。
+`stream-first` 继续作为默认模式。订阅端会记录每个视频 object 的 Location（`groupId`/`objectId`）、priority、capture/encode/send/receive/decode/paint 时间和送入 decoder 时的 `decodeQueueSize`，因此可以把 `paint_latency_ms` 的长尾拆分为编码、Publisher 发送队列、传输接收、解码排队和绘制调度几类。
 
-`send_to_receive_ms` 使用发送端和接收端的 wall-clock 时间戳。当前端到端脚本在同一台测试机上启动 Publisher 和 Subscriber，结果可直接比较；若两端分布在不同机器，必须启用 NTP/PTP 等时钟同步，否则该字段只能作为近似值。通用 MOQT payload 不携带私有时间戳头；需要分段测量时应通过独立的应用信令或外部观测记录。
+`send_to_receive_ms` 使用发送端和接收端的 wall-clock 时间戳。当前端到端脚本在同一台测试机上启动 Publisher 和 Subscriber，结果可直接比较；若两端分布在不同机器，必须启用 NTP/PTP 等时钟同步，否则该字段只能作为近似值。payload 本身不携带私有时间戳头；capture 时间使用 LOC-04 TIMESTAMP（0x10），encode/send 时间使用 MoqCast 私有 Object Property（0x3802/0x3804），relay ingest/fanout 时间不上线，详见 `docs/protocol/moqt-profile.md`。
 
 为避免浏览器短暂忙碌时被过早打断，delta object 只有在 `decodeQueueSize >= 5` 时才触发丢弃当前 delta、重置 decoder 并请求关键帧；3–4 个排队帧会继续正常解码。该阈值是客户端常量，后续可通过公网样本对比 3/5/7 做 A/B 调优。真正发生恢复时，仍会保留 `decoder_queue` 丢弃计数和 `waiting_for_keyframe` 样本，避免把恢复成本隐藏掉。
 

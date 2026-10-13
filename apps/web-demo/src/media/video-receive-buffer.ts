@@ -1,11 +1,19 @@
-import type { DecodedMoqtObject } from "@moqcast/web-sdk";
+import { compareObjectLocation, type DecodedMoqtObject } from "@moqcast/web-sdk";
 
 type PendingVideo = { object: DecodedMoqtObject; receivedAtMs: number; queuedAt: number };
+type Location = Pick<DecodedMoqtObject, "groupId" | "objectId">;
 
-/** Reorder across reliable streams/datagrams without decoding a broken GOP. */
+const locationKey = (location: Location) => `${location.groupId}:${location.objectId}`;
+// Keep only the Location so delivered payloads are not retained.
+const locationOf = ({ groupId, objectId }: Location): Location => ({ groupId, objectId });
+
+/**
+ * Reorder across reliable streams/datagrams without decoding a broken GOP.
+ * Objects are ordered by MOQT Location; Object IDs restart in every Group.
+ */
 export class VideoReceiveBuffer {
-  private readonly pending = new Map<number, PendingVideo>();
-  private lastSequence = -1;
+  private readonly pending = new Map<string, PendingVideo>();
+  private last?: Location;
   private groupId?: bigint;
   private timer?: ReturnType<typeof setTimeout>;
 
@@ -18,17 +26,20 @@ export class VideoReceiveBuffer {
   ) {}
 
   push(object: DecodedMoqtObject, receivedAtMs: number) {
-    if (object.sequence <= this.lastSequence || this.pending.has(object.sequence)) return;
+    const key = locationKey(object);
+    if ((this.last && compareObjectLocation(object, this.last) <= 0) || this.pending.has(key)) return;
     if (object.priority === "video_keyframe") {
       // A newer independent frame supersedes missing data from older GOPs.
-      for (const [sequence, entry] of this.pending) {
-        if (sequence <= object.sequence || entry.object.groupId !== object.groupId) this.pending.delete(sequence);
+      for (const [pendingKey, entry] of this.pending) {
+        if (compareObjectLocation(entry.object, object) <= 0 || entry.object.groupId !== object.groupId) {
+          this.pending.delete(pendingKey);
+        }
       }
       this.groupId = object.groupId;
-      this.lastSequence = object.sequence;
+      this.last = locationOf(object);
       this.deliver(object, receivedAtMs);
     } else {
-      this.pending.set(object.sequence, { object, receivedAtMs, queuedAt: performance.now() });
+      this.pending.set(key, { object, receivedAtMs, queuedAt: performance.now() });
     }
     this.drain();
   }
@@ -36,17 +47,18 @@ export class VideoReceiveBuffer {
   reset() {
     this.clearTimer();
     this.pending.clear();
-    this.lastSequence = -1;
+    this.last = undefined;
     this.groupId = undefined;
   }
 
   private drain() {
     this.clearTimer();
-    while (this.groupId !== undefined) {
-      const entry = this.pending.get(this.lastSequence + 1);
-      if (!entry || entry.object.groupId !== this.groupId) break;
-      this.pending.delete(entry.object.sequence);
-      this.lastSequence = entry.object.sequence;
+    while (this.groupId !== undefined && this.last) {
+      const key = locationKey({ groupId: this.groupId, objectId: this.last.objectId + 1n });
+      const entry = this.pending.get(key);
+      if (!entry) break;
+      this.pending.delete(key);
+      this.last = locationOf(entry.object);
       this.deliver(entry.object, entry.receivedAtMs);
     }
     if (!this.pending.size) return;
@@ -64,7 +76,9 @@ export class VideoReceiveBuffer {
     this.clearTimer();
     // Reject late packets from the abandoned reference chain, even if the
     // transport eventually retransmits them. Only a newer keyframe can resume.
-    for (const sequence of this.pending.keys()) this.lastSequence = Math.max(this.lastSequence, sequence);
+    for (const { object } of this.pending.values()) {
+      if (!this.last || compareObjectLocation(object, this.last) > 0) this.last = locationOf(object);
+    }
     this.pending.clear();
     this.groupId = undefined;
     this.onGap();

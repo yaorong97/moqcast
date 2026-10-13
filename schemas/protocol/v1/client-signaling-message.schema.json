@@ -730,6 +730,15 @@
             "null"
           ]
         },
+        "video_gap_skips": {
+          "description": "Times the receive reorder buffer advanced over a Location gap it could\nnot fill. MOQT allows Object ID gaps, so this is not confirmed loss and\nis reported for diagnostics only, never as a decode gap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "waiting_for_keyframe": {
           "type": "boolean"
         }

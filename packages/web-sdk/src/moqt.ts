@@ -1,11 +1,14 @@
 import type { ObjectPriority, PayloadKind } from "./media-protocol";
 import type { Namespace, SessionResponse } from "./types";
 
+/**
+ * `groupId`/`objectId` form the MOQT Location. Object IDs are scoped to their
+ * Group, so `(groupId, objectId)` is the only track-wide order on the wire.
+ */
 export type EncodedObjectHeader = {
   track: string;
   groupId: bigint;
   objectId: bigint;
-  sequence: bigint;
   captureTimestampUs: bigint;
   encodeTimestampUs: bigint;
   sendTimestampUs: bigint;
@@ -20,7 +23,6 @@ export type DecodedMoqtObject = {
   objectId: bigint;
   priority: ObjectPriority;
   payloadKind: PayloadKind;
-  sequence: number;
   captureTimestampUs: number;
   encodeTimestampUs: number;
   sendTimestampUs: number;
@@ -30,6 +32,16 @@ export type DecodedMoqtObject = {
   payloadLen: number;
   payload: Uint8Array;
 };
+
+/** Orders MOQT Locations: by Group ID, then by Object ID within the Group. */
+export function compareObjectLocation(
+  a: { groupId: bigint; objectId: bigint },
+  b: { groupId: bigint; objectId: bigint },
+) {
+  if (a.groupId !== b.groupId) return a.groupId < b.groupId ? -1 : 1;
+  if (a.objectId !== b.objectId) return a.objectId < b.objectId ? -1 : 1;
+  return 0;
+}
 
 /** Business namespace mapping used by the application signaling layer. */
 export function moqtNamespaceFields(namespace: Namespace) {

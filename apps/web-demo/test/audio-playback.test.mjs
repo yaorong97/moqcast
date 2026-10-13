@@ -10,7 +10,8 @@ import { AudioPlayback } from "../src/media/audio-playback.ts";
 
 function state() { return createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" }); }
 
-const media = (sequence) => ({ sequence, payload: new Uint8Array([sequence]), payloadLen: 1 });
+const media = (objectId, groupId = 0n) => ({ groupId, objectId: BigInt(objectId), payload: new Uint8Array([objectId]), payloadLen: 1 });
+const location = (frame) => `${frame.groupId}:${frame.objectId}`;
 
 function worklet() {
   let Processor;
@@ -27,7 +28,7 @@ function worklet() {
 
 test("audio reorders, deduplicates, skips a lost packet on deadline and resets cleanly", async (t) => {
   const output = [];
-  const buffer = new AudioReceiveBuffer((frame) => output.push(frame.sequence), 5);
+  const buffer = new AudioReceiveBuffer((frame) => output.push(Number(frame.objectId)), 5);
   t.after(() => buffer.reset());
   buffer.push(media(0)); buffer.push(media(2)); buffer.push(media(1)); buffer.push(media(1));
   assert.deepEqual(output, [0, 1, 2]);
@@ -37,6 +38,14 @@ test("audio reorders, deduplicates, skips a lost packet on deadline and resets c
   buffer.push(media(3));
   buffer.reset(); buffer.push(media(0));
   assert.deepEqual(output, [0, 1, 2, 4, 0]);
+});
+
+test("audio follows Location order when Object IDs restart in a new Group", (t) => {
+  const output = [];
+  const buffer = new AudioReceiveBuffer((frame) => output.push(location(frame)), 5);
+  t.after(() => buffer.reset());
+  buffer.push(media(7, 1n)); buffer.push(media(1, 2n)); buffer.push(media(0, 2n)); buffer.push(media(6, 1n));
+  assert.deepEqual(output, ["1:7", "2:0", "2:1"]);
 });
 
 test("worklet starts buffered, re-buffers after starvation and fades the restart", () => {

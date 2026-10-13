@@ -37,7 +37,8 @@ export type PaintLatencySample = {
   receive_to_decode_ms?: number;
   decode_latency_ms?: number;
   decode_to_paint_ms?: number;
-  object_sequence?: number;
+  object_group_id?: number;
+  object_id?: number;
   object_priority?: string;
   decoder_queue_size_at_input?: number;
   decoder_queue_drop_count: number;

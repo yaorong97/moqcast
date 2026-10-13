@@ -5,10 +5,10 @@ import { MediaCodecsController } from "../src/media/media-codecs.ts";
 import { encodeAudioPayload } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 
-const object = (sequence, keyframe = false, groupId = 1n) => ({
-  trackAlias: 0, groupId, objectId: BigInt(sequence), sequence,
+const object = (objectId, keyframe = false, groupId = 1n) => ({
+  trackAlias: 0, groupId, objectId: BigInt(objectId),
   priority: keyframe ? "video_keyframe" : "video_delta",
-  payloadKind: "encoded_video_chunk", payload: new Uint8Array([sequence, 2, 3]), payloadLen: 3,
+  payloadKind: "encoded_video_chunk", payload: new Uint8Array([objectId, 2, 3]), payloadLen: 3,
   captureTimestampUs: Date.now() * 1000, encodeTimestampUs: 0, sendTimestampUs: 0,
   relayIngestTimestampUs: 0, relayFanoutTimestampUs: 0,
 });
@@ -76,6 +76,27 @@ test("decoder integration waits on missing references, requests recovery and res
   assert.equal(decoded.at(-1), 0);
 });
 
+test("decoder keeps decoding across GOPs whose Object IDs restart at 0", (t) => {
+  const decoded = [], requests = [];
+  class Decoder {
+    decodeQueueSize = 0;
+    configure() {}
+    decode(chunk) { decoded.push(`${chunk.type}:${chunk.data[0]}`); }
+    close() {}
+  }
+  setGlobal(t, "window", { VideoDecoder: Decoder });
+  setGlobal(t, "VideoDecoder", Decoder);
+  setGlobal(t, "EncodedVideoChunk", class { constructor(init) { Object.assign(this, init); } });
+  const state = createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" });
+  const controller = new MediaCodecsController(codecOptions(state, { requestKeyframe: (reason) => requests.push(reason) }));
+  t.after(() => controller.resetVideoReception());
+  for (const groupId of [1n, 2n, 3n]) {
+    for (const objectId of [0, 1, 2]) controller.decodeMediaObject(object(objectId, objectId === 0, groupId), Date.now());
+  }
+  assert.deepEqual(decoded, ["key:0", "delta:1", "delta:2", "key:0", "delta:1", "delta:2", "key:0", "delta:1", "delta:2"]);
+  assert.deepEqual(requests, []);
+});
+
 function codecOptions(state, overrides = {}) {
   return {
     state: () => state, recordDrop() {}, requestKeyframe() {},
@@ -114,7 +135,7 @@ test("audio reset preserves video decoding and stop releases both decoder owners
   t.after(() => controller.stop());
   const payload = encodeAudioPayload({ byteLength: 2, copyTo(buffer) { buffer.set([1, 2]); } },
     { sampleRate: 48000, numberOfChannels: 1 });
-  const audio = (sequence) => ({ ...object(sequence), priority: "audio", payloadKind: "encoded_audio_batch", payload, payloadLen: payload.length });
+  const audio = (objectId) => ({ ...object(objectId), priority: "audio", payloadKind: "encoded_audio_batch", payload, payloadLen: payload.length });
   controller.decodeMediaObject(object(0, true), Date.now());
   controller.decodeMediaObject(audio(0), Date.now());
   controller.resetAudioReception();

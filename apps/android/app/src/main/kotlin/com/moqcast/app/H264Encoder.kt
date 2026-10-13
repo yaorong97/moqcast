@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import androidx.camera.core.ImageProxy
+import com.moqcast.sdk.MediaClock
 import java.nio.ByteBuffer
 
 /** Small synchronous H.264 encoder adapter for CameraX ImageAnalysis frames. */
@@ -43,7 +44,7 @@ class H264Encoder(
         val input = codec.getInputBuffer(inputIndex) ?: return
         input.clear()
         writeI420(image, input)
-        codec.queueInputBuffer(inputIndex, 0, input.position(), image.imageInfo.timestamp / 1_000, 0)
+        codec.queueInputBuffer(inputIndex, 0, input.position(), MediaClock.fromCameraTimestampNs(image.imageInfo.timestamp), 0)
         drain(onFrame)
     }
 

@@ -216,7 +216,6 @@ pub(crate) mod linux {
                                 video_track,
                                 group_id,
                                 video_object_id,
-                                video_sequence,
                                 wall_clock_timestamp_us(),
                                 duration_us.or(Some(default_video_duration_us)),
                                 if is_keyframe {
@@ -230,7 +229,7 @@ pub(crate) mod linux {
                             if should_debug_media(video_sequence, VIDEO_DEBUG_LOG_INTERVAL) {
                                 println!(
                                     "video object seq={} group={} object={} key={} bytes={} duration_us={:?} prefix={}",
-                                    object.header.sequence,
+                                    video_sequence,
                                     object.header.group_id,
                                     object.header.object_id,
                                     is_keyframe,
@@ -296,7 +295,6 @@ pub(crate) mod linux {
                                 audio_track,
                                 0,
                                 audio_object_id,
-                                audio_sequence,
                                 wall_clock_timestamp_us(),
                                 duration_us.or(Some(default_audio_duration_us)),
                                 ObjectPriority::Audio,

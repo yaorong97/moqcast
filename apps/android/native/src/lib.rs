@@ -58,15 +58,38 @@ pub struct AndroidPublisher {
     runtime: Runtime,
     session: NativePublisherSession,
     track: String,
-    sequence: u64,
     group_id: u64,
     object_id: u64,
+    media_clock: WallClockAnchor,
     audio_track: Option<String>,
-    audio_sequence: u64,
     audio_group_id: u64,
     audio_object_id: u64,
     audio_sample_rate: u32,
     audio_channels: u8,
+}
+
+/// Maps capture time onto the wall clock. LOC Timestamp without a Timescale is
+/// Unix-epoch microseconds, while Kotlin passes `CLOCK_MONOTONIC` microseconds
+/// for both tracks. One publisher-wide anchor, taken at the first object of
+/// either track, keeps audio and video on the same timeline.
+#[derive(Default)]
+struct WallClockAnchor {
+    offset_us: Option<i128>,
+}
+
+impl WallClockAnchor {
+    fn wall_clock_us(&mut self, media_timestamp_us: u64) -> u64 {
+        let offset = *self.offset_us.get_or_insert_with(|| {
+            i128::from(wall_clock_timestamp_us()) - i128::from(media_timestamp_us)
+        });
+        u64::try_from(i128::from(media_timestamp_us) + offset).unwrap_or(0)
+    }
+}
+
+fn wall_clock_timestamp_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_micros() as u64)
 }
 
 pub struct AndroidSubscriber {
@@ -194,11 +217,10 @@ pub unsafe extern "C" fn moqcast_android_publisher_create(
             runtime,
             session,
             track: config.track,
-            sequence: 0,
             group_id: 0,
             object_id: 0,
+            media_clock: WallClockAnchor::default(),
             audio_track: config.audio_track.filter(|track| !track.trim().is_empty()),
-            audio_sequence: 0,
             audio_group_id: 0,
             audio_object_id: 0,
             audio_sample_rate: config.audio_sample_rate,
@@ -259,8 +281,7 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_audio(
             track,
             publisher.audio_group_id,
             publisher.audio_object_id,
-            publisher.audio_sequence,
-            timestamp_us,
+            publisher.media_clock.wall_clock_us(timestamp_us),
             Some(duration_us),
             ObjectPriority::Audio,
             PayloadKind::EncodedAudioBatch,
@@ -269,7 +290,6 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_audio(
         publisher
             .runtime
             .block_on(publisher.session.send(&object))?;
-        publisher.audio_sequence = publisher.audio_sequence.saturating_add(1);
         publisher.audio_object_id = publisher.audio_object_id.saturating_add(1);
         Ok(())
     })();
@@ -317,8 +337,7 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_video(
             publisher.track.clone(),
             publisher.group_id,
             publisher.object_id,
-            publisher.sequence,
-            timestamp_us,
+            publisher.media_clock.wall_clock_us(timestamp_us),
             Some(duration_us),
             if keyframe {
                 ObjectPriority::VideoKeyframe
@@ -331,7 +350,6 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_video(
         publisher
             .runtime
             .block_on(publisher.session.send(&object))?;
-        publisher.sequence = publisher.sequence.saturating_add(1);
         publisher.object_id = publisher.object_id.saturating_add(1);
         Ok(())
     })();

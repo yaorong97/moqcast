@@ -21,6 +21,11 @@ class MoqCastAndroidPublisher private constructor(private var handle: Long) : Au
         @JvmStatic private external fun nativeCreate(configJson: String, error: NativeError): Long
     }
 
+    /**
+     * [timestampUs] is the capture time in [MediaClock] microseconds
+     * (`CLOCK_MONOTONIC`). Audio and video must share this clock: native maps
+     * both onto the wall clock with one publisher-wide anchor.
+     */
     @Synchronized
     @Throws(MoqCastException::class)
     fun sendVideo(payload: ByteArray, timestampUs: Long, durationUs: Long, keyframe: Boolean) {
@@ -31,6 +36,7 @@ class MoqCastAndroidPublisher private constructor(private var handle: Long) : Au
         }
     }
 
+    /** [timestampUs] uses the same [MediaClock] base as [sendVideo]. */
     @Synchronized
     @Throws(MoqCastException::class)
     fun sendAudio(payload: ByteArray, timestampUs: Long, durationUs: Long) {

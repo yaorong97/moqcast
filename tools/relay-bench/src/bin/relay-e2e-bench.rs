@@ -227,6 +227,7 @@ async fn receive(
     metrics: Arc<Mutex<Metrics>>,
     clock: Instant,
     delay: Duration,
+    keyframe_interval: u64,
 ) {
     loop {
         let Ok(mut stream) = session.connection.accept_uni().await else {
@@ -261,7 +262,7 @@ async fn receive(
             }
             for object in objects {
                 let object = MediaObject::from_object(TrackName("bench/video".into()), object);
-                record_received(&metrics, &object, clock);
+                record_received(&metrics, &object, clock, keyframe_interval);
                 if !delay.is_zero() {
                     sleep(delay).await;
                 }
@@ -270,19 +271,29 @@ async fn receive(
     }
 }
 
-fn record_received(metrics: &Mutex<Metrics>, object: &MediaObject, clock: Instant) {
+fn record_received(
+    metrics: &Mutex<Metrics>,
+    object: &MediaObject,
+    clock: Instant,
+    keyframe_interval: u64,
+) {
     let now_us = clock.elapsed().as_micros() as u64;
+    // The sender derives each Location from its send counter; invert that
+    // mapping, since MOQT carries no track-wide sequence number.
+    let sequence = object
+        .header
+        .group_id
+        .saturating_mul(keyframe_interval)
+        .saturating_add(object.header.object_id);
     let mut m = metrics.lock().unwrap();
-    if m.last_sequence
-        .is_some_and(|last| object.header.sequence <= last)
-    {
+    if m.last_sequence.is_some_and(|last| sequence <= last) {
         m.duplicates_or_reordered += 1;
         return;
     }
     let expected = m.last_sequence.map_or(0, |last| last.saturating_add(1));
-    m.sequence_gap_objects += object.header.sequence.saturating_sub(expected);
-    m.first_sequence.get_or_insert(object.header.sequence);
-    m.last_sequence = Some(object.header.sequence);
+    m.sequence_gap_objects += sequence.saturating_sub(expected);
+    m.first_sequence.get_or_insert(sequence);
+    m.last_sequence = Some(sequence);
     m.received += 1;
     m.payload_bytes += object.payload.len() as u64;
     m.first_frame_ms.get_or_insert(now_us as f64 / 1000.0);
@@ -403,6 +414,7 @@ async fn main() -> Result<()> {
             metrics,
             clock,
             Duration::from_millis(delay),
+            args.keyframe_interval,
         ));
     }
     let mut sent = 0u64;
@@ -420,7 +432,6 @@ async fn main() -> Result<()> {
                 track: TrackName("bench/video".into()),
                 group_id: sent / args.keyframe_interval,
                 object_id: sent % args.keyframe_interval,
-                sequence: sent,
                 timing: MediaObjectTiming::legacy(clock.elapsed().as_micros() as u64),
                 duration_us: Some(1000000 / args.fps),
                 priority: if sent.is_multiple_of(args.keyframe_interval) {

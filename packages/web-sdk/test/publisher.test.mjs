@@ -3,8 +3,8 @@ import { BrowserPublisher } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 
-const header = (priority, sequence = 0n) => ({ priority, sequence, track: priority === "audio" ? "audio" : "video",
-  payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk", groupId: 1n, objectId: sequence,
+const header = (priority, objectId = 0n) => ({ priority, track: priority === "audio" ? "audio" : "video",
+  payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk", groupId: 1n, objectId,
   captureTimestampUs: 1000n, encodeTimestampUs: 1000n, sendTimestampUs: 1000n });
 
 test("concurrent audio/video datagrams share one writer without lock errors", async () => {
@@ -52,9 +52,9 @@ function reliablePublisher(open, timeout = 50) {
   publisher.aliases.set("video", 0);
   return publisher;
 }
-const reliableSend = (publisher, sequence = 0n) =>
+const reliableSend = (publisher, objectId = 0n) =>
   publisher.send({
-    header: header("video_keyframe", sequence),
+    header: header("video_keyframe", objectId),
     payload: new Uint8Array([1]),
   });
 

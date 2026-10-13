@@ -32,7 +32,7 @@ impl WatchMetrics {
         audio_playout_latency_ms: Option<u64>,
         av_sync_skew_ms: Option<i64>,
         av_sync_corrections: u64,
-        video_gap_drops: u64,
+        video_gap_skips: u64,
         audio_jitter_drops: u64,
     ) -> NativeSubscriberQoeReport {
         let elapsed_seconds = started_at.elapsed().as_secs_f64().max(0.001);
@@ -55,10 +55,9 @@ impl WatchMetrics {
             av_sync_corrections: Some(av_sync_corrections),
             audio_jitter_underflow_frames: Some(0),
             audio_jitter_dropped_frames: Some(audio_jitter_drops),
-            video_decode_gap_count: Some(
-                self.video_decode_gap_count.saturating_add(video_gap_drops),
-            ),
+            video_decode_gap_count: Some(self.video_decode_gap_count),
             video_decode_max_gap_ms: None,
+            video_gap_skips: Some(video_gap_skips),
             decode_errors: self.decode_errors,
             waiting_for_keyframe: self.waiting_for_keyframe,
             relay_track_dropped_delta: None,

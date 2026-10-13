@@ -111,6 +111,7 @@ pub(crate) fn report(session_id: &str, track: &str) -> SubscriberQoeReport {
             decode_to_paint_ms: None,
             video_decode_gap_count: None,
             video_decode_max_gap_ms: None,
+            video_gap_skips: None,
             decode_errors: 0,
             waiting_for_keyframe: false,
         },

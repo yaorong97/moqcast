@@ -56,7 +56,6 @@ export class VideoEncodingController {
 
     let groupId = 0n;
     let objectId = 0n;
-    let sequence = 0n;
     let lastKeyframeAt = 0;
     const framePacer = new VideoFramePacer();
     const captureTimestampsUs = new Map<number, bigint>();
@@ -80,7 +79,6 @@ export class VideoEncodingController {
           track: "camera/main/video",
           groupId,
           objectId,
-          sequence,
           captureTimestampUs,
           encodeTimestampUs,
           sendTimestampUs: 0n,
@@ -90,7 +88,6 @@ export class VideoEncodingController {
         };
 
         objectId += 1n;
-        sequence += 1n;
         currentState.counters.encodedVideoObjects += 1;
         currentState.counters.encodedVideoBytes += payload.byteLength;
         currentState.codec.video.lastEncodedObjectBytes = payload.byteLength;
