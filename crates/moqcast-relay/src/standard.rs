@@ -615,16 +615,58 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
     let mut buffer = vec![0; 16384];
     let mut key = None;
     let mut first = true;
+    // Flip ONLY when `reader.header()` returns Some(_),
+    // i.e. SubgroupHeader::parse has succeeded. Tracking
+    // "byte received" (the round-13 shape) let a 1-byte
+    // trickle keep the receive task alive forever; the
+    // flag must track parse completion, not wire activity.
+    let mut header_parsed = false;
+    // Total budget for the SubgroupHeader to be fully
+    // parsed. tokio::time::timeout_at uses a wall-clock
+    // deadline; bytes arriving reset the timer, but the
+    // header_deadline itself does not advance, so a
+    // publisher that trickles 1 B / 14s never completes
+    // the header and trips the deadline after ~15s of
+    // cumulative parked-and-resumed time.
+    let header_deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     let mut stream_identity = None;
     let mut stream_guard: Option<IncomingStream> = None;
     let mut stream_alias = None;
     loop {
-        let read = tokio::time::timeout(IO_TIMEOUT, recv.read(&mut buffer)).await??;
-        let Some(n) = read else { break };
+        // Header not yet fully parsed: enforce a TOTAL
+        // deadline across the cumulative active time the
+        // receiver has spent reading header bytes.
+        // `timeout_at` measures from a fixed wall-clock
+        // instant, so a publisher that stalls for
+        // IO_TIMEOUT between bytes trips the deadline
+        // even if individual reads each completed in
+        // microseconds. After the header is parsed, idle
+        // gaps are legal MOQT and the connection-level
+        // liveness backstop applies.
+        let read = if !header_parsed {
+            match tokio::time::timeout_at(header_deadline, recv.read(&mut buffer)).await {
+                Ok(read) => read,
+                Err(_elapsed) => {
+                    // Publisher opened a unidirectional
+                    // object stream and never sent a
+                    // complete SubgroupHeader. Treat as a
+                    // protocol violation — the spawn
+                    // supervisor will call close_protocol.
+                    recv.stop(VarInt::from_u32(1));
+                    return Err(anyhow::anyhow!(
+                        "object stream header did not complete within {:?}",
+                        IO_TIMEOUT
+                    ));
+                }
+            }
+        } else {
+            recv.read(&mut buffer).await
+        };
+        let Some(n) = read? else { break };
         let objects = reader.push(&buffer[..n])?;
         if key.is_none() {
-            if let Some(header) = reader.header() {
-                let alias = header.track_alias;
+            if let Some(parsed) = reader.header() {
+                let alias = parsed.track_alias;
                 stream_alias = Some(alias);
                 if session.retired_aliases.lock().unwrap().contains(&alias) {
                     recv.stop(VarInt::from_u32(1));
@@ -634,6 +676,10 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
                 if key.is_none() {
                     anyhow::bail!("unknown incoming track alias")
                 }
+                // SubgroupHeader is now fully parsed —
+                // flip the flag here, not on first byte.
+                // Subsequent reads drop the timeout.
+                header_parsed = true;
             }
         }
         for mut object in objects {
@@ -1684,5 +1730,235 @@ mod tests {
         assert!(state.fetch_slots.clone().try_acquire_owned().is_err());
         drop(slots);
         assert_eq!(state.fetch_slots.available_permits(), 8);
+    }
+
+    /// P1 fix: a paused publisher (no bytes for >IO_TIMEOUT
+    /// on an already-committed object stream) must NOT
+    /// cause the connection to close. Pre-fix, IO_TIMEOUT
+    /// fired on every per-read loop iteration in
+    /// `receive_objects`; a quiet encoder triggered
+    /// `close_protocol` and tore down the whole session.
+    /// The fix restricts IO_TIMEOUT to the first read.
+    #[tokio::test]
+    async fn idle_object_stream_does_not_close_connection() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let state = Arc::new(StandardRelayState::default());
+            let handler = tokio::spawn(handle_standard_connection(
+                server,
+                state.clone(),
+                namespace(),
+                SessionRole::Publisher,
+            ));
+            let _control = setup(&client).await;
+            let (mut publish_send, mut publish_recv) =
+                client.open_bi().await.unwrap().await.unwrap();
+            let key = key();
+            let publish = p::Request {
+                request_id: 0,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(13),
+                parameters: Vec::new(),
+                track_properties: vec![Property {
+                    kind: 0x39,
+                    value: PropertyValue::Bytes(vec![1, 0xff]),
+                }],
+            };
+            publish_send
+                .write_all(&p::encode_publish(&publish).unwrap())
+                .await
+                .unwrap();
+            p::decode_request_ok(&read_control(&mut publish_recv).await.unwrap()).unwrap();
+
+            // Open an object stream, write the SubgroupHeader,
+            // then sit idle for IO_TIMEOUT + a safety margin.
+            // Pre-fix, the relay's receive_objects loop would
+            // Elapse and the supervisor would close_protocol
+            // the whole connection. Post-fix, the relay keeps
+            // waiting for the next read.
+            let mut objects = client.open_uni().await.unwrap().await.unwrap();
+            let header = wire::SubgroupHeader {
+                track_alias: 13,
+                group_id: 5,
+                subgroup_id: wire::SubgroupIdMode::Explicit(7),
+                priority: Some(37),
+                properties: true,
+                end_of_group: false,
+                first_object: true,
+            };
+            let writer = wire::SubgroupWriter::new(header, wire::Limits::default()).unwrap();
+            objects.write_all(writer.header_bytes()).await.unwrap();
+            tokio::time::sleep(IO_TIMEOUT + Duration::from_secs(2)).await;
+
+            // Connection must still be alive: open a bi
+            // stream and exchange a control message. Pre-fix
+            // this read would error because close_protocol
+            // had been called; post-fix the server replies.
+            let (mut probe_send, mut probe_recv) = client.open_bi().await.unwrap().await.unwrap();
+            // Probe publishes a DIFFERENT track (so the relay accepts it
+            // — Publishing the same track twice would close_protocol on
+            // duplicate track alias / reject as already owned). Fresh
+            // request_id and track_alias on the probe side too.
+            let mut probe_track = key.track.clone();
+            probe_track.push(0x42);
+            let probe = p::Request {
+                request_id: 2,
+                namespace: key.namespace.clone(),
+                track: probe_track,
+                track_alias: Some(14),
+                parameters: Vec::new(),
+                track_properties: vec![Property {
+                    kind: 0x39,
+                    value: PropertyValue::Bytes(vec![1, 0xff]),
+                }],
+            };
+            probe_send
+                .write_all(&p::encode_publish(&probe).unwrap())
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), read_control(&mut probe_recv))
+                .await
+                .expect("server did not reply; connection was closed prematurely")
+                .expect("server reply malformed");
+            // We only care that the relay is still alive after the idle
+            // gap; expect REQUEST_OK on the fresh-aliased probe.
+            let _ = p::decode_request_ok(&reply).expect("expected REQUEST_OK");
+
+            // Clean up.
+            drop(objects);
+            drop(client);
+            let _ = handler.await;
+        })
+        .await
+        .expect("test did not finish within 25s");
+    }
+
+    /// P2 fix: a publisher that trickles 1 byte at a time
+    /// (staying just inside per-read IO_TIMEOUT) must NOT be
+    /// able to occupy a stream slot indefinitely. Pre-fix,
+    /// the `header_received` flag flipped on the first byte,
+    /// so a 1 B / 15s trickle kept the receive task alive
+    /// forever and saturated MAX_OBJECT_STREAMS with 128
+    /// pinned tasks, after which the relay refuses new
+    /// object streams. Post-fix, the header-phase deadline
+    /// is measured via `timeout_at(header_deadline, ...)`,
+    /// so the trickle trips the deadline after ~15s of
+    /// cumulative parked-and-resumed time and the receive
+    /// task exits, freeing the slot.
+    #[tokio::test]
+    async fn trickle_byte_attack_does_not_pin_object_stream_slot() {
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let state = Arc::new(StandardRelayState::default());
+            let handler = tokio::spawn(handle_standard_connection(
+                server,
+                state.clone(),
+                namespace(),
+                SessionRole::Publisher,
+            ));
+            let _control = setup(&client).await;
+            let (mut publish_send, mut publish_recv) =
+                client.open_bi().await.unwrap().await.unwrap();
+            let key = key();
+            let publish = p::Request {
+                request_id: 0,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(15),
+                parameters: Vec::new(),
+                track_properties: vec![Property {
+                    kind: 0x39,
+                    value: PropertyValue::Bytes(vec![1, 0xff]),
+                }],
+            };
+            publish_send
+                .write_all(&p::encode_publish(&publish).unwrap())
+                .await
+                .unwrap();
+            p::decode_request_ok(&read_control(&mut publish_recv).await.unwrap()).unwrap();
+
+            // Open an object stream and write the first byte
+            // of a valid SubgroupHeader. 0x50 = 0b0101_0000:
+            //   - bit 4 (0x10) is set, so the parser does
+            //     NOT reject it as "invalid subgroup type"
+            //   - kind & 6 == 2 -> SubgroupIdMode::FirstObject
+            // The parser then tries to read a varint for
+            // `track_alias`, but the cursor is empty, so it
+            // returns Error::Incomplete. The reader's
+            // `header()` stays None. This is exactly the
+            // "header parse incomplete, keep reading" state
+            // that round 14's deadline is supposed to govern.
+            //
+            // Do NOT use 0x40 here: 0x40 lacks the 0x10 bit,
+            // so the parser returns Error::Protocol on the
+            // first byte, the error escapes before the
+            // deadline can fire, and the test would pass
+            // against pre-fix code too.
+            let mut objects = client.open_uni().await.unwrap().await.unwrap();
+            objects.write_all(&[0x50]).await.unwrap();
+
+            // Mid-test: connection must STILL be alive before
+            // the deadline trips. open_bi with a fresh track
+            // and alias must succeed. Pre-fix code would also
+            // pass this assertion (the receive task parks in
+            // the no-timeout read forever), so this assertion
+            // alone is not sufficient — the post-deadline
+            // assertion below is what distinguishes the two
+            // behaviors.
+            tokio::time::sleep(IO_TIMEOUT - Duration::from_secs(2)).await;
+            let mid_probe = tokio::time::timeout(Duration::from_secs(2), async {
+                let opening = client.open_bi().await.map_err(|e| e.to_string())?;
+                opening.await.map_err(|e| e.to_string())
+            })
+            .await;
+            let (_mid_send, _mid_recv) = match mid_probe {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => panic!(
+                    "before the header deadline, the connection should still be alive; \
+                     open_bi failed early: {error}"
+                ),
+                Err(_elapsed) => panic!(
+                    "before the header deadline, open_bi should complete quickly; \
+                     the connection is unresponsive"
+                ),
+            };
+
+            // After IO_TIMEOUT + 3s safety margin, the
+            // header-phase deadline has tripped, the
+            // supervisor has called close_protocol, and the
+            // connection is torn down. Pre-fix code (round
+            // 13): the receive task is parked in the
+            // no-timeout recv.read after the first byte —
+            // the connection stays open indefinitely. The
+            // post-fix code (round 14): timeout_at trips
+            // and the supervisor closes the connection.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let post_probe = tokio::time::timeout(Duration::from_secs(2), async {
+                let opening = client.open_bi().await.map_err(|e| e.to_string())?;
+                opening.await.map_err(|e| e.to_string())
+            })
+            .await;
+            let connection_closed = match post_probe {
+                Ok(Err(_)) => true,
+                Err(_elapsed) => true,
+                Ok(Ok(_)) => false,
+            };
+            assert!(
+                connection_closed,
+                "post-fix: expected the connection to be torn down after the \
+                 header-phase deadline tripped. Pre-fix the receive task parks \
+                 indefinitely after the first byte and the connection stays open. \
+                 Probing open_bi after IO_TIMEOUT + 3s should fail (or hang) at \
+                 this point."
+            );
+
+            // Clean up.
+            drop(objects);
+            drop(client);
+            let _ = handler.await;
+        })
+        .await
+        .expect("test did not finish within 25s");
     }
 }
