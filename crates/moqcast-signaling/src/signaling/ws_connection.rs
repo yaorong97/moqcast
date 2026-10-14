@@ -58,7 +58,24 @@ pub(crate) async fn ws_handler(
         session_id = %connection.session_id,
         "signaling websocket upgrade"
     );
-    Ok(ws.on_upgrade(|socket| handle_socket(socket, state, connection)))
+    // The `on_failed_upgrade` callback fires when the WebSocket handshake
+    // itself fails (client disconnects, bad headers, inner future
+    // dropped). Without it, `active_connection_id` stays set in the
+    // registry because `handle_socket` never runs; with the live-skip
+    // in `drain_expired`, the record would never be reaped. Run the same
+    // `remove_if_connection` primitive the happy-path teardown uses.
+    let cleanup_state = state.clone();
+    let cleanup_session_id = connection.session_id;
+    let cleanup_connection_id = connection.connection_id;
+    let upgrade_state = state;
+    Ok(ws
+        .on_failed_upgrade(move |error| {
+            warn!(%error, "signaling websocket upgrade failed");
+            if let Ok(mut sessions) = cleanup_state.sessions.lock() {
+                let _ = sessions.remove_if_connection(&cleanup_session_id, cleanup_connection_id);
+            }
+        })
+        .on_upgrade(move |socket| handle_socket(socket, upgrade_state, connection)))
 }
 
 async fn handle_socket(
@@ -74,6 +91,15 @@ async fn handle_socket(
         return;
     }
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
+    // Application-level heartbeat. The WS protocol already has
+    // Ping/Pong (RFC 6455), but the half-open-connection case
+    // (network drop without FIN/RST) is not caught by the
+    // transport — the socket.recv() future never returns. The
+    // janitor's `drain_idle` reaps records whose `last_seen_at`
+    // is older than the idle threshold; the heartbeat keeps
+    // `last_seen_at` fresh on a working connection.
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let snapshot = room_snapshot_for(&state, &connection.room);
     if socket
         .send(Message::Text(snapshot.to_string()))
@@ -99,25 +125,37 @@ async fn handle_socket(
                     break;
                 }
             }
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
             message = socket.recv() => {
                 if !connection_is_current(&state, &connection) {
                     break;
                 }
                 match message {
                     Some(Ok(Message::Text(text))) => {
+                        touch_session(&state, &connection.session_id);
                         debug!(bytes = text.len(), "received signaling event");
                         let Some(event) = parse_client_event(&text) else {
                             continue;
                         };
                         handle_client_event(&state, &connection, &event);
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Binary(_))) => {
+                        touch_session(&state, &connection.session_id);
+                    }
                     Some(Ok(Message::Ping(payload))) => {
+                        touch_session(&state, &connection.session_id);
                         if socket.send(Message::Pong(payload)).await.is_err() {
                             break;
                         }
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        touch_session(&state, &connection.session_id);
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(error)) => {
                         warn!(%error, "websocket error");
                         break;
@@ -170,10 +208,13 @@ fn room_snapshot_for(state: &AppState, room: &RoomKey) -> String {
 }
 
 fn connection_is_current(state: &AppState, connection: &AuthenticatedConnection) -> bool {
-    state
-        .sessions
-        .lock()
-        .ok()
-        .and_then(|sessions| sessions.get(&connection.session_id))
-        .is_some_and(|record| record.active_connection_id == Some(connection.connection_id))
+    state.sessions.lock().ok().is_some_and(|sessions| {
+        sessions.is_current_connection(&connection.session_id, connection.connection_id)
+    })
+}
+
+fn touch_session(state: &AppState, session_id: &Uuid) {
+    if let Ok(mut sessions) = state.sessions.lock() {
+        sessions.touch(session_id);
+    }
 }

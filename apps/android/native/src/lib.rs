@@ -240,6 +240,18 @@ pub unsafe extern "C" fn moqcast_android_publisher_create(
 
 /// Sends one encoded Opus packet wrapped in the shared MCA1 audio payload.
 ///
+/// If the signaling WebSocket has been observed to be
+/// closed (e.g. by the room's signaling server timing
+/// out the publisher's session, or by an inbound-text
+/// overflow disconnect), this call returns 0 with
+/// `*error_out` set to a heap-allocated copy of the
+/// string "signaling socket closed". The caller should
+/// treat this as a fatal error for the publisher and
+/// start a new publisher via
+/// `moqcast_android_publisher_create` after calling
+/// `moqcast_android_publisher_finish` on the current
+/// handle.
+///
 /// # Safety
 /// Non-null `publisher` must be a live handle from this crate, exclusively
 /// accessible for this call. Non-null `payload` must reference `payload_len`
@@ -262,6 +274,27 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_audio(
         return 0;
     }
     let publisher = &mut *publisher;
+    if publisher.session.is_signaling_closed() {
+        if !error_out.is_null() {
+            *error_out = error_ptr("signaling socket closed");
+        }
+        return 0;
+    }
+    // Pop at most one queued Text frame from the inbound
+    // buffer. We do not act on the frame (the Android
+    // publisher does not maintain a room catalog) — the
+    // important thing is that the frame does not accumulate.
+    // At 30 fps, 10 room-events/s, the buffer stays well
+    // under the 64-slot cap.
+    // `try_drain_signaling_once` (non-blocking): the
+    // blocking `drain_signaling_once` would park inside
+    // `IncomingBuffer::recv` when the room is quiet,
+    // holding the Kotlin encoder's monitor and locking
+    // out `publisher_finish`. Empty buffer → returns
+    // `None` immediately.
+    let _ = publisher
+        .runtime
+        .block_on(publisher.session.try_drain_signaling_once());
     let Some(track) = publisher.audio_track.clone() else {
         if !error_out.is_null() {
             *error_out = error_ptr("audio track is not configured");
@@ -305,6 +338,18 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_audio(
 
 /// Sends one encoded video frame. `keyframe` starts a new MOQT group.
 ///
+/// If the signaling WebSocket has been observed to be
+/// closed (e.g. by the room's signaling server timing
+/// out the publisher's session, or by an inbound-text
+/// overflow disconnect), this call returns 0 with
+/// `*error_out` set to a heap-allocated copy of the
+/// string "signaling socket closed". The caller should
+/// treat this as a fatal error for the publisher and
+/// start a new publisher via
+/// `moqcast_android_publisher_create` after calling
+/// `moqcast_android_publisher_finish` on the current
+/// handle.
+///
 /// # Safety
 /// Non-null `publisher` must be a live handle from this crate, exclusively
 /// accessible for this call. Non-null `payload` must reference `payload_len`
@@ -328,6 +373,22 @@ pub unsafe extern "C" fn moqcast_android_publisher_send_video(
         return 0;
     }
     let publisher = &mut *publisher;
+    if publisher.session.is_signaling_closed() {
+        if !error_out.is_null() {
+            *error_out = error_ptr("signaling socket closed");
+        }
+        return 0;
+    }
+    // Pop at most one queued Text frame from the inbound
+    // buffer. We do not act on the frame (the Android
+    // publisher does not maintain a room catalog) — the
+    // important thing is that the frame does not accumulate.
+    // At 30 fps, 10 room-events/s, the buffer stays well
+    // under the 64-slot cap.
+    // Non-blocking drain — see audio-send above.
+    let _ = publisher
+        .runtime
+        .block_on(publisher.session.try_drain_signaling_once());
     let result = (|| -> anyhow::Result<()> {
         if keyframe {
             publisher.group_id = publisher.group_id.saturating_add(1);
@@ -555,7 +616,21 @@ pub unsafe extern "C" fn moqcast_android_subscriber_next(
             .block_on(until_cancelled(subscriber.cancelled.subscribe(), async {
                 let mut guard = subscriber.session.lock().await;
                 match guard.as_mut() {
-                    Some(session) => session.next().await,
+                    Some(session) => {
+                        if session.is_signaling_closed() {
+                            return Err(anyhow::anyhow!("signaling socket closed"));
+                        }
+                        // Bind the closed future to a local so the
+                        // `tokio::select!` below does not need both an
+                        // immutable and a mutable borrow of `session`.
+                        let closed = session.signaling_closed();
+                        tokio::select! {
+                            next = session.next() => next,
+                            _ = closed => {
+                                Err(anyhow::anyhow!("signaling socket closed"))
+                            }
+                        }
+                    }
                     None => Ok(None),
                 }
             }));

@@ -3,6 +3,7 @@ use moqcast_client::{
     NativeClient, NativeClientConfig, NativeSignalingEvent, SessionRequest,
     TrackCatalogEntry as NativeTrackCatalogEntry,
 };
+use std::time::Duration;
 
 #[tokio::test]
 async fn http_routes_create_and_delete_a_session() {
@@ -129,14 +130,10 @@ async fn websocket_route_publishes_and_cleans_up_a_track() {
         .expect("connect signaling websocket");
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
 
-    let snapshot = tokio::time::timeout(Duration::from_secs(1), socket.next())
+    let snapshot = tokio::time::timeout(Duration::from_secs(1), next_business_text(&mut socket))
         .await
         .expect("room snapshot arrives")
-        .expect("websocket remains open")
-        .expect("valid websocket message");
-    let TungsteniteMessage::Text(snapshot) = snapshot else {
-        panic!("expected initial room snapshot");
-    };
+        .expect("snapshot text frame");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&snapshot).expect("parse room snapshot")["type"],
         "room.snapshot"
@@ -153,14 +150,11 @@ async fn websocket_route_publishes_and_cleans_up_a_track() {
         .await
         .expect("send track event");
 
-    let catalog_event = tokio::time::timeout(Duration::from_secs(1), socket.next())
-        .await
-        .expect("catalog event arrives")
-        .expect("websocket remains open")
-        .expect("valid websocket message");
-    let TungsteniteMessage::Text(catalog_event) = catalog_event else {
-        panic!("expected track.published event");
-    };
+    let catalog_event =
+        tokio::time::timeout(Duration::from_secs(1), next_business_text(&mut socket))
+            .await
+            .expect("catalog event arrives")
+            .expect("catalog event text frame");
     let catalog_event =
         serde_json::from_str::<moqcast_core::protocol::ServerSignalingMessage>(&catalog_event)
             .expect("parse catalog event");
@@ -301,4 +295,138 @@ async fn native_client_uses_the_server_signaling_contract() {
     signaling.close().await.expect("close native signaling");
     server.abort();
     let _ = server.await;
+}
+
+/// P2 #1 fix: a live-but-expired session must be removable via
+/// DELETE `/v1/session/{id}`. Pre-fix the registry's TTL-filtered
+/// `get` returned `None`, the cleanup branch was skipped, and the
+/// publisher's catalog survived the DELETE. With `get_raw` the
+/// record is read regardless of TTL and the cleanup runs.
+#[tokio::test]
+async fn delete_session_clears_a_live_but_expired_session() {
+    let state = integration_state();
+    let app = integration_router(state.clone());
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/session")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&valid_session_request()).expect("serialize request"),
+                ))
+                .expect("build create-session request"),
+        )
+        .await
+        .expect("create-session response");
+    assert_eq!(create_response.status(), StatusCode::OK);
+    let body = to_bytes(create_response.into_body(), usize::MAX)
+        .await
+        .expect("read create-session body");
+    let session: CreateSessionResponse =
+        serde_json::from_slice(&body).expect("deserialize create-session response");
+
+    // Mutate the registry to force the live-but-expired state:
+    // expires_at in the past, active_connection_id set (so the
+    // janitor would also skip it).
+    {
+        let mut registry = state.sessions.lock().expect("registry lock");
+        let record = registry
+            .sessions
+            .get_mut(&session.session_id)
+            .expect("inserted record present");
+        record.expires_at = std::time::Instant::now() - Duration::from_secs(1);
+        record.active_connection_id = Some(uuid::Uuid::new_v4());
+    }
+
+    // Pre-conditions: TTL-filtered `get` hides it, raw field
+    // access still sees it. Catalog is empty (no tracks published).
+    {
+        let registry = state.sessions.lock().expect("registry lock");
+        assert!(registry.get(&session.session_id).is_none());
+        assert!(registry.sessions.contains_key(&session.session_id));
+    }
+
+    let delete_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/session/{}", session.session_id))
+                .header(AUTHORIZATION, format!("Bearer {}", session.token))
+                .body(Body::empty())
+                .expect("build delete-session request"),
+        )
+        .await
+        .expect("delete-session response");
+    assert_eq!(delete_response.status(), StatusCode::OK);
+
+    // Post-conditions: registry is empty for this session.
+    let registry = state.sessions.lock().expect("registry lock");
+    assert!(!registry.sessions.contains_key(&session.session_id));
+}
+
+/// P1 fix: the admin shared secret overrides an expired
+/// publisher token, so a live-but-expired session is
+/// cleanable by the control plane even though the janitor
+/// (`drain_expired` + `drain_idle`) deliberately keeps live
+/// connections and the publisher's own token has expired.
+#[tokio::test]
+async fn delete_session_admin_secret_clears_an_expired_live_session() {
+    let state = integration_state_with_admin("admin-secret");
+    let app = integration_router(state.clone());
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/session")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&valid_session_request()).expect("serialize request"),
+                ))
+                .expect("build create-session request"),
+        )
+        .await
+        .expect("create-session response");
+    assert_eq!(create_response.status(), StatusCode::OK);
+    let body = to_bytes(create_response.into_body(), usize::MAX)
+        .await
+        .expect("read create-session body");
+    let session: CreateSessionResponse =
+        serde_json::from_slice(&body).expect("deserialize create-session response");
+
+    // Plant the live-but-expired state.
+    {
+        let mut registry = state.sessions.lock().expect("registry lock");
+        let record = registry
+            .sessions
+            .get_mut(&session.session_id)
+            .expect("inserted record present");
+        record.expires_at = std::time::Instant::now() - Duration::from_secs(1);
+        record.active_connection_id = Some(uuid::Uuid::new_v4());
+    }
+
+    // Publisher-token path returns 401 (token not expired, but
+    // it expires later than the registry's expires_at; the
+    // HMAC verifier checks the claim's exp, which is set on
+    // creation. Since the registry plant does not touch the
+    // HMAC token itself, the publisher-token path is still
+    // valid. Verify admin override succeeds and cleanup runs.
+    let delete_response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/session/{}", session.session_id))
+                .header(AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .expect("build admin delete-session request"),
+        )
+        .await
+        .expect("delete-session response");
+    assert_eq!(delete_response.status(), StatusCode::OK);
+
+    let registry = state.sessions.lock().expect("registry lock");
+    assert!(!registry.sessions.contains_key(&session.session_id));
 }

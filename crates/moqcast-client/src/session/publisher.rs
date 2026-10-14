@@ -6,6 +6,7 @@ use moqcast_core::{
     MediaRateControlMode, MediaRateEstimate, MediaRatePolicy, SessionRole,
 };
 use moqcast_transport::media::MediaObject;
+use std::time::Duration;
 
 use super::{NativeClient, SessionRequest};
 use crate::{
@@ -68,7 +69,7 @@ impl NativeClient {
                 );
             }
         }
-        let (mut publisher, mut signaling) = tokio::try_join!(
+        let (mut publisher, signaling) = tokio::try_join!(
             self.connect_publisher_with_controller(&session, sender_controller),
             self.connect_signaling(&session),
         )?;
@@ -85,6 +86,11 @@ impl NativeClient {
             &config.audio_profiles,
         );
         signaling.announce_tracks(&tracks, true).await?;
+        // The signaling I/O task is owned by `SignalingSocket`
+        // (started inside `SignalingSocket::connect`); it replies
+        // to Ping frames and forwards Text frames through the
+        // channel that `next_control_event` / `drain_signaling_once`
+        // consume. No explicit reader task is required here.
         Ok(NativePublisherSession {
             session,
             tracks,
@@ -108,8 +114,29 @@ impl NativePublisherSession {
         &self.session.endpoint
     }
 
+    /// Returns `true` if the signaling WebSocket has been
+    /// observed to be closed. Polling this from the FFI's media
+    /// send path lets the Android publisher detect an inbound
+    /// overflow (round-8 disconnect) or a peer RST while media
+    /// keep flowing over the (independent) MOQT connection. The
+    /// Kotlin side can then stop the encoder and trigger a
+    /// reconnect.
+    pub fn is_signaling_closed(&self) -> bool {
+        self.signaling.is_closed()
+    }
+
     pub async fn drain_signaling_once(&mut self) -> Result<Option<String>> {
         self.signaling.next_text().await
+    }
+
+    /// Non-blocking counterpart to `drain_signaling_once`.
+    /// Returns the head of the inbound buffer, or `None` if
+    /// the buffer is empty. Never parks. Used by the Android
+    /// publisher FFI, which is called from a synchronized
+    /// Kotlin call site and must not block waiting for a Text
+    /// frame that may never arrive.
+    pub async fn try_drain_signaling_once(&mut self) -> Result<Option<String>> {
+        self.signaling.try_next_text().await
     }
 
     pub async fn next_control_event(&mut self) -> Result<Option<NativePublisherControlEvent>> {
@@ -183,7 +210,7 @@ impl NativePublisherSession {
     pub async fn finish(mut self) -> Result<()> {
         let publish_result = self.publisher.finish().await;
         let unannounce_result = self.unannounce_tracks().await;
-        let close_result = self.signaling.close().await;
+        let close_result = self.signaling.close_and_drain(Duration::from_secs(2)).await;
         publish_result?;
         unannounce_result?;
         close_result

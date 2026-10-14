@@ -3,6 +3,7 @@
 use anyhow::Result;
 use moqcast_core::{CreateSessionResponse, SessionRole};
 use moqcast_transport::media::MediaObject;
+use std::time::Duration;
 
 use super::{NativeClient, SessionRequest};
 use crate::{
@@ -100,6 +101,29 @@ impl NativeSubscriberSession {
         self.audio_alias.is_some()
     }
 
+    /// Returns `true` if the signaling WebSocket has been
+    /// observed to be closed. Polling this in the shell's
+    /// `tokio::select!` alongside `next()` lets the shell
+    /// detect a signaling-only failure (e.g. overflow
+    /// disconnect) even while media continues to flow.
+    pub fn is_signaling_closed(&self) -> bool {
+        self.signaling.is_closed()
+    }
+
+    /// Returns a future that resolves the first time the
+    /// signaling I/O task observes a terminal state (wire
+    /// error, overflow disconnect, peer close, or foreground
+    /// drop). Used by the Android subscriber FFI to race
+    /// `next()` against signaling death: if media is idle and
+    /// signaling closes mid-call, the future resolves and the
+    /// FFI returns `-1` instead of parking forever. The future
+    /// is single-use; each call returns a fresh future. If
+    /// the I/O task has already exited at the time of the
+    /// call, the future resolves immediately.
+    pub fn signaling_closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.signaling.signaling_closed()
+    }
+
     pub async fn next(&mut self) -> Result<Option<ReceivedMediaObject>> {
         let audio_alias = self.audio_alias;
         Ok(self.video.next_with_alias().await.map(|(alias, object)| {
@@ -145,6 +169,6 @@ impl NativeSubscriberSession {
     }
 
     pub async fn finish(self) -> Result<()> {
-        self.signaling.close().await
+        self.signaling.close_and_drain(Duration::from_secs(2)).await
     }
 }

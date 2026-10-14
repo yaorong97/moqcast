@@ -145,16 +145,34 @@ pub(crate) async fn delete_session(
     headers: HeaderMap,
 ) -> Result<&'static str, StatusCode> {
     let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let claims =
-        verified_session_claims(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?;
+    // The admin shared secret is a control-plane identity that
+    // can clean up sessions whose publisher-issued HMAC token
+    // has expired (the publisher cannot refresh the token: the
+    // API exposes no /renew). Janitor passes (`drain_expired`,
+    // `drain_idle`) deliberately skip live connections, so
+    // without this override a long-running publisher with an
+    // expired token would never be removed from the registry
+    // and its catalog tracks would persist indefinitely.
+    let admin_override = state
+        .admin
+        .as_ref()
+        .is_some_and(|admin| admin.secret == token);
+    let claims = if admin_override {
+        None
+    } else {
+        Some(verified_session_claims(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?)
+    };
     if let Some(record) = state
         .sessions
         .lock()
         .ok()
-        .and_then(|sessions| sessions.get(&session_id))
+        .and_then(|sessions| sessions.get_raw(&session_id))
     {
-        if !claims_match_session_record(&claims, &record) {
-            return Err(StatusCode::UNAUTHORIZED);
+        if !admin_override {
+            let claims = claims.expect("non-admin path always has claims");
+            if !claims_match_session_record(&claims, &record) {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
         }
         cleanup_session_record(&state, &record);
     }

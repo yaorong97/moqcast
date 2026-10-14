@@ -1,5 +1,6 @@
 use crate::{
     adaptation::qoe_controller::{QoeController, QoePressure},
+    admin::admin_api::AdminConfig,
     build_router,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::{RoomKey, RoomRegistry},
@@ -21,7 +22,7 @@ use axum::{
         HeaderValue, Method, Request, StatusCode,
     },
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use moqcast_core::protocol::{
     AudioQoe, ClientSignalingEvent, ClientSignalingMessage, ProtocolNamespace as NamespaceValue,
     RelayPressure, ReportContext, TrackEvent, VideoQoe,
@@ -163,6 +164,7 @@ pub(crate) fn session_record(
         signaling_ticket: Some("test-ticket".to_string()),
         active_connection_id: None,
         expires_at: Instant::now() + Duration::from_secs(3_600),
+        last_seen_at: Instant::now(),
     }
 }
 
@@ -287,4 +289,46 @@ fn integration_router(state: AppState) -> axum::Router {
         HeaderValue::from_static("http://localhost:5173"),
         HeaderValue::from_static("http://localhost:5174"),
     )
+}
+
+fn integration_state_with_admin(admin_secret: &str) -> AppState {
+    let mut state = integration_state();
+    state.admin = Some(AdminConfig {
+        secret: admin_secret.to_string(),
+    });
+    state
+}
+
+/// Read the next business (Text) frame from a raw signaling
+/// socket, replying to Ping frames with Pong so the test
+/// continues to exercise the server's application-level
+/// heartbeat. Returns `None` on Close. The server's heartbeat
+/// arm may race the first business frame; tests must not assume
+/// the very first wire frame is a Text.
+pub(crate) async fn next_business_text<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+) -> Option<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    loop {
+        let frame = socket.next().await?.ok()?;
+        match frame {
+            TungsteniteMessage::Text(text) => return Some(text.to_string()),
+            TungsteniteMessage::Ping(payload) => {
+                use futures_util::SinkExt;
+                if socket
+                    .send(TungsteniteMessage::Pong(payload))
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+            }
+            TungsteniteMessage::Close(_) => return None,
+            // Pong / Binary: ignore and keep reading.
+            _ => continue,
+        }
+    }
 }

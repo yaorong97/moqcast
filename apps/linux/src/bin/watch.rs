@@ -38,6 +38,7 @@ mod linux {
     const QOE_REPORT_INTERVAL: Duration = Duration::from_secs(2);
     const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(800);
     const MEDIA_REORDER_WINDOW: usize = 3;
+    const SIGNALING_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct AudioConfig {
@@ -145,6 +146,12 @@ mod linux {
                     );
                     subscriber_session.send_qoe_report(&report).await?;
                     metrics.last_report_at = Some(Instant::now());
+                    continue;
+                }
+                _ = tokio::time::sleep(SIGNALING_CHECK_INTERVAL) => {
+                    if subscriber_session.is_signaling_closed() {
+                        return Err(anyhow!("signaling socket closed; reconnecting"));
+                    }
                     continue;
                 }
             };

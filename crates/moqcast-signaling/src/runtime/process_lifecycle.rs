@@ -9,6 +9,14 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 const STATE_JANITOR_INTERVAL: Duration = Duration::from_secs(30);
+/// Live signaling connections that have not produced a frame
+/// (Text/Binary/Ping/Pong) for at least this long are reaped.
+/// Pairs with the 15s application-level heartbeat in
+/// `ws_connection::handle_socket` (4 missed heartbeats). Tuned
+/// to be lenient for low-frequency signaling (still-image
+/// publishers, 1 fps bursts); a false positive triggers the
+/// client's reconnect loop.
+const IDLE_CONNECTION_THRESHOLD: Duration = Duration::from_secs(60);
 
 pub(crate) async fn run_state_janitor(state: AppState) {
     let mut interval = tokio::time::interval(STATE_JANITOR_INTERVAL);
@@ -61,9 +69,37 @@ fn prune_expired_state(state: &AppState) {
         .lock()
         .map(|mut sessions| sessions.drain_expired(now))
         .unwrap_or_default();
+    if !expired_sessions.is_empty() {
+        info!(
+            count = expired_sessions.len(),
+            "evicted expired idle signaling sessions"
+        );
+    }
     for record in expired_sessions {
         cleanup_removed_session(state, &record);
     }
+
+    // Drop half-open connections whose `last_seen_at` is older
+    // than `IDLE_CONNECTION_THRESHOLD`. The catalog and
+    // SessionClosed broadcast are handled by
+    // `cleanup_removed_session`. Disjoint with `drain_expired`:
+    // this pass requires `active_connection_id.is_some()`.
+    let idle_sessions = state
+        .sessions
+        .lock()
+        .map(|mut sessions| sessions.drain_idle(now, IDLE_CONNECTION_THRESHOLD))
+        .unwrap_or_default();
+    if !idle_sessions.is_empty() {
+        info!(
+            count = idle_sessions.len(),
+            threshold_seconds = IDLE_CONNECTION_THRESHOLD.as_secs(),
+            "evicted idle signaling connections"
+        );
+    }
+    for record in idle_sessions {
+        cleanup_removed_session(state, &record);
+    }
+
     if let Ok(mut controller) = state.qoe_controller.lock() {
         controller.prune_stale(now, QOE_SAMPLE_TTL);
     }
@@ -112,5 +148,76 @@ mod tests {
             .await
             .expect("janitor stops promptly")
             .expect("janitor task completes");
+    }
+
+    /// P2 #2 fix: a half-open connection (live in the registry
+    /// but the client process is gone, no FIN/RST reached the
+    /// server) is reaped by `drain_idle` after
+    /// `IDLE_CONNECTION_THRESHOLD`. Pre-fix, the liveness-skip
+    /// introduced by the previous round left such records
+    /// forever.
+    #[tokio::test]
+    async fn janitor_drains_a_half_open_connection() {
+        use crate::session::session_registry::SessionRecord;
+        use moqcast_core::SessionRole;
+        use std::time::Instant;
+        use uuid::Uuid;
+
+        let events = Arc::new(RoomEventHub::new(1));
+        let state = AppState {
+            session_service: Arc::new(SessionService {
+                media_endpoint: "https://relay.example.test/moq".to_string(),
+                media_certificate_hash: None,
+                token_secret: None,
+                token_ttl_seconds: 3600,
+                max_video_profile: VideoProfilePolicy::default(),
+            }),
+            sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+            events: Arc::clone(&events),
+            catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
+            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+            session_creation_auth: None,
+            admin: None,
+            relay_stats: None,
+            relay_pressure_enabled: false,
+            shutdown: tokio::sync::watch::channel(false).0,
+        };
+        let session_id = Uuid::new_v4();
+        let now = Instant::now();
+        let stale = now - IDLE_CONNECTION_THRESHOLD - Duration::from_secs(1);
+
+        // Plant a live-but-stale record: connection_id set,
+        // last_seen_at well past the threshold. This is the state
+        // that would arise from a network drop without FIN/RST.
+        state
+            .sessions
+            .lock()
+            .expect("registry lock")
+            .sessions
+            .insert(
+                session_id,
+                SessionRecord {
+                    session_id,
+                    room: crate::tests::room("live_123"),
+                    role: SessionRole::Publisher,
+                    publisher_id: "publisher-1".to_string(),
+                    signaling_ticket: None,
+                    active_connection_id: Some(Uuid::new_v4()),
+                    expires_at: now + Duration::from_secs(3600),
+                    last_seen_at: stale,
+                },
+            );
+
+        prune_expired_state(&state);
+
+        assert!(
+            !state
+                .sessions
+                .lock()
+                .expect("registry lock")
+                .sessions
+                .contains_key(&session_id),
+            "stale record is reaped by drain_idle"
+        );
     }
 }
