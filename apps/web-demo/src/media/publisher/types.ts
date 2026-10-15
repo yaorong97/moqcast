@@ -14,8 +14,6 @@ export type PublisherSendControllerOptions = {
   hasMediaConnection: () => boolean;
   sendMediaObject: (object: Parameters<BrowserPublisher["send"]>[0]) => ReturnType<BrowserPublisher["send"]>;
   resetReliableTrackWriter: (track: string, reason: string) => void;
-  resetRetiringReliableTrackWriters: (reason: string) => void;
-  finishReliableTrackWriter: (track: string) => void;
   log: (message: string) => void;
   scheduleMetricsRender: () => void;
 };

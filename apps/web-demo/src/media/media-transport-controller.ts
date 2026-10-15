@@ -48,14 +48,6 @@ export class MediaTransportController {
     this.publisher?.resetReliableTrackWriter(track, reason);
   }
 
-  resetRetiringReliableTrackWriters(reason: string) {
-    this.publisher?.resetRetiringReliableTrackWriters(reason);
-  }
-
-  finishReliableTrackWriter(track: string) {
-    this.publisher?.finishReliableTrackWriter(track);
-  }
-
   async connectPublisherTransport() {
     const state = this.options.state();
     const session = state.session.response;

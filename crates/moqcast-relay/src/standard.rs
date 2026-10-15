@@ -2,6 +2,9 @@
 //! There is deliberately no opaque decode or legacy cache bridge.
 mod storage;
 
+#[cfg(feature = "bench")]
+pub use storage::bench;
+
 use crate::state::RelayLimits;
 use moqcast_core::{Namespace, SessionRole};
 use moqcast_transport::moqt::{self as wire, protocol as p};
@@ -25,7 +28,7 @@ const MAX_SESSION_REQUESTS: usize = 4096;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
 const MAX_OBJECT_STREAMS: usize = 128;
 
-pub(super) struct StandardRelayState {
+pub struct StandardRelayState {
     inner: Mutex<storage::Registry>,
     limits: RelayLimits,
     changed: Notify,
@@ -33,7 +36,7 @@ pub(super) struct StandardRelayState {
     stats: Mutex<moqcast_core::protocol::RelayStatsResponse>,
 }
 impl StandardRelayState {
-    pub(super) fn snapshot(&self) -> moqcast_core::protocol::RelayStatsResponse {
+    pub fn snapshot(&self) -> moqcast_core::protocol::RelayStatsResponse {
         let registry = self.inner.lock().unwrap();
         let mut result = self.stats.lock().unwrap().clone();
         result.schema_version = moqcast_core::PROTOCOL_SCHEMA_VERSION;
@@ -69,7 +72,7 @@ impl StandardRelayState {
         result
     }
 
-    pub(super) fn with_limits(limits: RelayLimits) -> Self {
+    pub fn with_limits(limits: RelayLimits) -> Self {
         Self {
             inner: Mutex::new(storage::Registry::default()),
             stats: Mutex::new(moqcast_core::protocol::RelayStatsResponse::default()),
@@ -129,7 +132,7 @@ impl Session {
 }
 
 /// SETUP is established here using standard vi64, never the legacy QUIC-varint codec.
-pub(super) async fn handle_standard_connection(
+pub async fn handle_standard_connection(
     connection: Connection,
     state: Arc<StandardRelayState>,
     namespace: Namespace,

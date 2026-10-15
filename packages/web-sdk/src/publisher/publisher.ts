@@ -25,7 +25,6 @@ type InflightObject = {
   track: string;
   writer?: WritableStreamDefaultWriter<Uint8Array>;
   cancelled: boolean;
-  retiring: boolean;
   cancel: (reason: string) => void;
 };
 
@@ -79,7 +78,6 @@ export class BrowserPublisher {
 
   /** Publishes a binary full track name without assuming a media envelope. */
   async publishOpaqueTrack(track: FullTrackName) {
-    this.requireStandard();
     const key = JSON.stringify([
       track.namespace.map((value) => [...value]),
       [...track.name],
@@ -97,15 +95,12 @@ export class BrowserPublisher {
     }
   }
 
-  private requireStandard() {}
-
   /** Opaque objects use the same bounded reliable lifecycle as media objects. */
   async sendOpaque(
     track: FullTrackName,
     object: OpaqueObject,
     datagram = false,
   ) {
-    this.requireStandard();
     const alias = await this.publishOpaqueTrack(track);
     if (this.closed) throw new MoqCastClientError("closed", "publisher closed");
     const key = JSON.stringify([
@@ -335,19 +330,6 @@ export class BrowserPublisher {
     }
   }
 
-  resetRetiringReliableTrackWriters(reason: string) {
-    for (const operation of this.inflight) {
-      if (operation.retiring) operation.cancel(reason);
-    }
-  }
-
-  finishReliableTrackWriter(track: string) {
-    // Retirement changes cancellation scope, never the write/FIN ordering.
-    for (const operation of this.inflight) {
-      if (operation.track === track) operation.retiring = true;
-    }
-  }
-
   private async sendReliableObject(
     track: string,
     frame: Uint8Array,
@@ -360,7 +342,6 @@ export class BrowserPublisher {
     const operation: InflightObject = {
       track,
       cancelled: false,
-      retiring: false,
       cancel: (reason) => {
         if (operation.cancelled) return;
         operation.cancelled = true;

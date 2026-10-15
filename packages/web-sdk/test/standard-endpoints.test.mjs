@@ -45,7 +45,6 @@ const response = (kind) =>
     },
   });
 const connection = () => ({
-  transportProfile: "standard",
   session,
   close() {},
 });
@@ -74,9 +73,7 @@ for (const selected of ["", "other", undefined]) {
       }
     };
     try {
-      const conn = new BrowserMediaConnection(session, "publisher", {
-        transportProfile: "standard",
-      });
+      const conn = new BrowserMediaConnection(session, "publisher");
       await assert.rejects(conn.ready, /did not select moqt-18/);
       assert.deepEqual(options.protocols, ["moqt-18"]);
       assert.equal(writes, 0);
@@ -539,9 +536,7 @@ for (const reset of [false, true]) {
       }
     };
     try {
-      const conn = new BrowserMediaConnection(session, "publisher", {
-        transportProfile: "standard",
-      });
+      const conn = new BrowserMediaConnection(session, "publisher");
       await conn.ready;
       if (reset) control.error(new Error("control reset"));
       else control.close();

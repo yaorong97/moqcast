@@ -4,14 +4,12 @@ use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, Se
 
 mod config;
 mod connection;
-mod standard;
-mod state;
 mod stats;
 
 use config::{load_or_generate_identity, Args};
 use connection::AuthenticatedSession;
 use moqcast_base::logging::init_logging;
-use state::RelayLimits;
+use moqcast_relay::{handle_standard_connection, RelayLimits, StandardRelayState};
 use stats::start_stats_server;
 
 #[tokio::main]
@@ -41,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
         .with_custom_transport(identity, transport_config)
         .build();
     let endpoint = Endpoint::server(config)?;
-    let state = Arc::new(standard::StandardRelayState::with_limits(RelayLimits {
+    let state = Arc::new(StandardRelayState::with_limits(RelayLimits {
         max_subscribers: args.max_subscribers,
         max_tracks_per_namespace: args.max_tracks_per_namespace,
         max_fetch_requests_per_subscriber: args.max_fetch_requests_per_subscriber,
@@ -103,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
                     {
                         Ok(connection) => {
                             info!(remote=%connection.remote_address(),?session,"accepted draft-18 WebTransport session");
-                            let result = standard::handle_standard_connection(
+                            let result = handle_standard_connection(
                                 connection,
                                 state,
                                 session.token.namespace,

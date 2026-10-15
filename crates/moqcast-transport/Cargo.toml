@@ -8,6 +8,5 @@ rust-version.workspace = true
 
 [dependencies]
 moqcast-core = { path = "../moqcast-core" }
-serde.workspace = true
 thiserror.workspace = true
 

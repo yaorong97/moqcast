@@ -41,7 +41,7 @@ function validatorsNarrowUnknown(value: unknown) {
   }
 }
 
-function sdkViewsRetainCompatibility(session: SessionResponse, stats: RelayStatsResponse, event: SignalingEvent<"normal" | "guarded">) {
+function sdkViewsMatchProtocol(session: SessionResponse, stats: RelayStatsResponse, event: SignalingEvent<"normal" | "guarded">) {
   const certificate: number[] | undefined = session.media_certificate_hash;
   const profiles: NonNullable<ProtocolCreateSessionResponse["selected"]["allowed_video_profiles"]> = session.selected.allowed_video_profiles;
   const tracks: RelayStatsResponse["track_stats"] = undefined;
@@ -58,4 +58,6 @@ function sdkViewsRetainCompatibility(session: SessionResponse, stats: RelayStats
   // @ts-expect-error Incoming track events must carry the server revision.
   const incompleteEvent: SignalingEvent = { type: "track.published", track: { namespace: session.namespace, track: "video", kind: "video", codec: "vp8" } };
   const outgoingEvent: ClientSignalingEvent = { type: "track.published", track: { namespace: session.namespace, track: "video", kind: "video", codec: "vp8" } };
+  // @ts-expect-error QoE reports are outgoing client events, not server events.
+  const incomingQoe: SignalingEvent["type"] = "subscriber.qoe.report";
 }

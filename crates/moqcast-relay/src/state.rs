@@ -1,8 +1,8 @@
 #[derive(Debug, Clone)]
-pub(super) struct RelayLimits {
-    pub(super) max_subscribers: usize,
-    pub(super) max_tracks_per_namespace: usize,
-    pub(super) max_fetch_requests_per_subscriber: usize,
+pub struct RelayLimits {
+    pub max_subscribers: usize,
+    pub max_tracks_per_namespace: usize,
+    pub max_fetch_requests_per_subscriber: usize,
 }
 
 impl Default for RelayLimits {

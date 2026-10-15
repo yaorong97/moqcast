@@ -115,9 +115,7 @@ impl IncomingBuffer {
             // the buffer state. Otherwise the I/O task could call
             // close() and notify_waiters() between our lock release
             // and our `notified().await` registration, dropping the
-            // wake-up and parking this future forever. The same
-            // idiom is used in
-            // crates/moqcast-relay/src/media_queue.rs:227-250.
+            // wake-up and parking this future forever.
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

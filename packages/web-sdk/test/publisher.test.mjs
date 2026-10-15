@@ -138,7 +138,7 @@ test("reset cancels opening object; late old writer never writes or touches repl
   await publisher.close();
 });
 
-test("finish waits for write; retiring reset is object-scoped", async () => {
+test("reliable object sends FIN only after its write completes", async () => {
   let releaseWrite;
   const stream = fakeStream({
     write: () =>
@@ -149,7 +149,6 @@ test("finish waits for write; retiring reset is object-scoped", async () => {
   const publisher = reliablePublisher(async () => stream);
   const pending = reliableSend(publisher);
   await delay(1);
-  publisher.finishReliableTrackWriter("video");
   assert.equal(stream.state.closed, 0);
   releaseWrite();
   await pending;
@@ -216,9 +215,8 @@ test("reset during write leaves new object untouched when old write settles", as
   const publisher = reliablePublisher(async () => (++count === 1 ? old : next));
   const pending = reliableSend(publisher);
   await delay(1);
-  publisher.finishReliableTrackWriter("video");
-  publisher.resetRetiringReliableTrackWriters("cancel retired");
-  await assert.rejects(pending, /cancel retired/);
+  publisher.resetReliableTrackWriter("video", "cancel old object");
+  await assert.rejects(pending, /cancel old object/);
   await reliableSend(publisher, 1n);
   release();
   await delay(1);

@@ -12,6 +12,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+#[cfg(feature = "bench")]
+pub mod bench;
+
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const TRACK_BYTES: usize = 8 * 1024 * 1024;
 const TRACK_OBJECTS: usize = 4096;
@@ -203,6 +206,60 @@ pub(super) struct Registry {
     cumulative: CumulativeCounters,
 }
 impl Registry {
+    fn subscribe(
+        &mut self,
+        key: &Key,
+        session_id: uuid::Uuid,
+        request: u64,
+        max_subscribers: usize,
+    ) -> Result<(mpsc::Receiver<Event>, TrackSnapshot), u64> {
+        if self.subscribers >= max_subscribers {
+            return Err(0);
+        }
+        let track = self.tracks.get_mut(key).ok_or(0x10u64)?;
+        if track.owner.is_none() {
+            return Err(0x10);
+        }
+        if track.listeners.iter().any(|l| l.session == session_id) {
+            return Err(0x19);
+        }
+        let snapshot = TrackSnapshot {
+            properties: track.properties.clone(),
+            largest: track.largest,
+            end: track.largest.unwrap_or_default(),
+            ended: track.ended,
+            objects: Vec::new(),
+            start: wire::Location::default(),
+        };
+        let (sender, receiver) = mpsc::channel(QUEUE_OBJECTS);
+        track.listeners.push(Listener {
+            session: session_id,
+            request,
+            sender,
+            queued_bytes: Arc::new(AtomicU64::new(0)),
+            queued_payload_bytes: Arc::new(AtomicU64::new(0)),
+            queued_objects: Arc::new(AtomicU64::new(0)),
+            total_queued_objects: AtomicU64::new(0),
+            dropped_delta: AtomicU64::new(0),
+            dropped_non_delta: AtomicU64::new(0),
+            slow_strikes: AtomicU32::new(0),
+            slow_events: AtomicU64::new(0),
+            connected_at: Instant::now(),
+            closed: false,
+        });
+        self.subscribers += 1;
+        Ok((receiver, snapshot))
+    }
+
+    fn unsubscribe(&mut self, key: &Key, session_id: uuid::Uuid, request: u64) {
+        if let Some(track) = self.tracks.get_mut(key) {
+            track
+                .listeners
+                .retain(|l| !(l.session == session_id && l.request == request));
+        }
+        self.subscribers = self.subscribers.saturating_sub(1);
+    }
+
     pub fn active_publishers(&self) -> u64 {
         self.tracks.values().filter(|t| t.owner.is_some()).count() as u64
     }
@@ -832,45 +889,12 @@ impl Subscription {
         key: Key,
         request: u64,
     ) -> Result<(Self, mpsc::Receiver<Event>, TrackSnapshot), u64> {
-        let (receiver, snapshot) = {
-            let mut registry = session.state.inner.lock().unwrap();
-            if registry.subscribers >= session.state.limits.max_subscribers {
-                return Err(0);
-            }
-            let track = registry.tracks.get_mut(&key).ok_or(0x10u64)?;
-            if track.owner.is_none() {
-                return Err(0x10);
-            }
-            if track.listeners.iter().any(|l| l.session == session.id) {
-                return Err(0x19);
-            }
-            let snapshot = TrackSnapshot {
-                properties: track.properties.clone(),
-                largest: track.largest,
-                end: track.largest.unwrap_or_default(),
-                ended: track.ended,
-                objects: Vec::new(),
-                start: wire::Location::default(),
-            };
-            let (sender, receiver) = mpsc::channel(QUEUE_OBJECTS);
-            track.listeners.push(Listener {
-                session: session.id,
-                request,
-                sender,
-                queued_bytes: Arc::new(AtomicU64::new(0)),
-                queued_payload_bytes: Arc::new(AtomicU64::new(0)),
-                queued_objects: Arc::new(AtomicU64::new(0)),
-                total_queued_objects: AtomicU64::new(0),
-                dropped_delta: AtomicU64::new(0),
-                dropped_non_delta: AtomicU64::new(0),
-                slow_strikes: AtomicU32::new(0),
-                slow_events: AtomicU64::new(0),
-                connected_at: Instant::now(),
-                closed: false,
-            });
-            registry.subscribers += 1;
-            (receiver, snapshot)
-        };
+        let (receiver, snapshot) = session.state.inner.lock().unwrap().subscribe(
+            &key,
+            session.id,
+            request,
+            session.state.limits.max_subscribers,
+        )?;
         Ok((
             Self {
                 session,
@@ -889,13 +913,11 @@ impl Drop for Subscription {
             .lock()
             .unwrap()
             .remove(&self.request);
-        let mut registry = self.session.state.inner.lock().unwrap();
-        if let Some(track) = registry.tracks.get_mut(&self.key) {
-            track
-                .listeners
-                .retain(|l| !(l.session == self.session.id && l.request == self.request));
-        }
-        registry.subscribers = registry.subscribers.saturating_sub(1);
+        self.session.state.inner.lock().unwrap().unsubscribe(
+            &self.key,
+            self.session.id,
+            self.request,
+        );
     }
 }
 

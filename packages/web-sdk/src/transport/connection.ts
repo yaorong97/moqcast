@@ -2,8 +2,6 @@ import {
   type BrowserMediaControl,
   type SessionResponse,
   type BrowserMediaRole,
-  type BrowserMediaConnectionOptions,
-  type BrowserTransportProfile,
 } from "../types";
 import { MoqCastClientError } from "../errors";
 import { makeMediaTransportOptions } from "../moqt";
@@ -13,7 +11,6 @@ import { initializeStandardSession } from "./standard-media";
 /** Owns one WebTransport + MOQT control session for an embeddable client. */
 export class BrowserMediaConnection {
   readonly transport: WebTransport;
-  readonly transportProfile: BrowserTransportProfile;
   readonly ready: Promise<BrowserMediaControl>;
   /** Sanitized endpoint suitable for diagnostics; it deliberately excludes the session token. */
   readonly endpoint: string;
@@ -23,9 +20,7 @@ export class BrowserMediaConnection {
   constructor(
     readonly session: SessionResponse,
     readonly role: BrowserMediaRole,
-    options: BrowserMediaConnectionOptions = {},
   ) {
-    this.transportProfile = "standard";
     if (!("WebTransport" in window)) {
       throw new MoqCastClientError(
         "configuration",

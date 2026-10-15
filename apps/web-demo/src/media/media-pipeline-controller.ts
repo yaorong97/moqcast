@@ -213,7 +213,6 @@ export class MediaPipelineController {
     state.telemetry.keyframe.received = 0;
     state.telemetry.keyframe.lastRequestAt = undefined;
     state.telemetry.qoe.reportsSent = 0;
-    state.telemetry.qoe.reportsReceived = 0;
     state.telemetry.qoe.adaptationRequestsReceived = 0;
     state.telemetry.qoe.lastReportAt = undefined;
     state.telemetry.remote.lastAdaptationAt = undefined;

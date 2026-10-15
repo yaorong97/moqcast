@@ -35,8 +35,8 @@ function sender(t, send) {
   const controller = new PublisherSendController({ state: () => value, congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
     currentVideoProfile: () => ({ id: "p720_mid", width: 1280, height: 720, fps: 30, bitrateBps: 1_000_000 }),
     hasVideoEncoder: () => false, configureVideoEncoder: () => false, hasMediaConnection: () => true,
-    sendMediaObject: send, resetReliableTrackWriter: noop, resetRetiringReliableTrackWriters: noop,
-    finishReliableTrackWriter: noop, log: noop, scheduleMetricsRender: noop });
+    sendMediaObject: send, resetReliableTrackWriter: noop,
+    log: noop, scheduleMetricsRender: noop });
   controller.updateCongestionState = noop;
   return { value, controller };
 }
@@ -185,11 +185,10 @@ test("profile adaptation coordinates encoder reconfiguration with writer and key
     currentVideoProfile: () => ({ id: "p720_mid", label: "mid" }),
     configureVideoEncoder: (next, reset) => { calls.push(["configure", next.id, reset]); return true; },
     resetReliableTrackWriter: (track) => calls.push(["reset", track]),
-    resetRetiringReliableTrackWriters: () => calls.push(["retire"]),
     log: noop, scheduleMetricsRender: noop,
   });
   controller.applyVideoProfile(profile, "downgrade");
-  assert.deepEqual(calls, [["configure", "p720_low", true], ["reset", "camera/main/video"], ["retire"]]);
+  assert.deepEqual(calls, [["configure", "p720_low", true], ["reset", "camera/main/video"]]);
   assert.equal(value.adaptation.profile.current, "p720_low");
   assert.equal(value.adaptation.video.forceNextKeyframe, true);
   assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, true);
@@ -199,8 +198,6 @@ test("profile adaptation coordinates encoder reconfiguration with writer and key
 test("normal keyframes do not rotate GOP writers; recovery still cancels obsolete objects", async (t) => {
   const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));
   const resets = [];
-  controller.options.finishReliableTrackWriter = () =>
-    assert.fail("normal keyframe must not rotate a GOP stream");
   controller.options.resetReliableTrackWriter = (track) => resets.push(track);
   await controller.sendObject(
     header("video_keyframe"),

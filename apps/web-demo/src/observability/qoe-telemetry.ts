@@ -19,7 +19,6 @@ export type ClientTelemetryState = {
   };
   qoe: {
     reportsSent: number;
-    reportsReceived: number;
     adaptationRequestsReceived: number;
     lastReportAt?: number;
   };
@@ -50,7 +49,6 @@ export function createQoeTelemetryState(): ClientTelemetryState {
     },
     qoe: {
       reportsSent: 0,
-      reportsReceived: 0,
       adaptationRequestsReceived: 0,
     },
     publisher: {
@@ -168,7 +166,7 @@ export class QoeTelemetryController {
           : undefined,
       stream_sent_objects: state.transport.sendPath.streamSentObjects,
       qoe_reports_sent: state.telemetry.qoe.reportsSent,
-      qoe_reports_received: state.telemetry.qoe.reportsReceived,
+      qoe_reports_received: 0,
       qoe_adaptation_requests_received: state.telemetry.qoe.adaptationRequestsReceived,
       first_frame_ms: state.codec.video.firstFrameMs,
       browser_rtt_ms: browser?.rttMs,
@@ -265,14 +263,6 @@ export class QoeTelemetryController {
       relay_subscriber_queued_bytes: relayPressure.subscriberQueuedBytes,
       relay_subscriber_slow_strikes: relayPressure.subscriberSlowStrikes,
     });
-    this.options.scheduleMetricsRender();
-  }
-
-  handleQoeReport(_event: Extract<SignalingEvent<CongestionState>, { type: "subscriber.qoe.report" }>) {
-    const state = this.options.state();
-    if (state.session.role === "publisher" && state.session.clientState === "publishing") {
-      state.telemetry.qoe.reportsReceived += 1;
-    }
     this.options.scheduleMetricsRender();
   }
 

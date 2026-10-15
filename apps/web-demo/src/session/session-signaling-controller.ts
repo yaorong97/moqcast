@@ -67,7 +67,6 @@ type SessionSignalingControllerOptions = {
   config: () => ConnectionConfig;
   currentVideoProfile: () => VideoProfile;
   applyServerVideoProfilePolicy: () => void;
-  onQoeReport: (event: Extract<SignalingEvent<CongestionState>, { type: "subscriber.qoe.report" }>) => void;
   onAdaptationRequest: (event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>) => void;
   render: () => void;
   scheduleMetricsRender: () => void;
@@ -421,10 +420,6 @@ export class SessionSignalingController {
         this.options.log(`收到关键帧请求：${event.track} (${event.reason})，下一帧将强制关键帧。`);
         this.options.scheduleMetricsRender();
       }
-      return;
-    }
-    if (event.type === "subscriber.qoe.report") {
-      this.options.onQoeReport(event);
       return;
     }
     if (event.type === "publisher.adaptation.request") {

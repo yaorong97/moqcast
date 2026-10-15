@@ -23,7 +23,7 @@ SDK 目前是私有源码包，没有独立的 `dist` 发布产物。根目录 n
 
 公开入口重新导出：
 
-- `client.ts`（兼容入口，实际实现位于 `session/`、`signaling/`、`transport/`、`publisher/` 和 `subscriber/`）；
+- `session/`、`signaling/`、`transport/`、`publisher/` 和 `subscriber/` 中的客户端 API；
 - `media-protocol.ts`；
 - `media-utils.ts`；
 - `moqt.ts`；
@@ -54,6 +54,7 @@ const client = new MoqCastBrowserClient({
 ```
 
 构造函数会校验 URL scheme。HTTP 地址必须使用 `http:`/`https:`，WebSocket 地址必须使用 `ws:`/`wss:`。
+媒体连接固定使用 MOQT draft-18，不提供 `transportProfile` 配置。
 
 ## Session capabilities
 
@@ -61,7 +62,7 @@ const client = new MoqCastBrowserClient({
 
 ```ts
 import {
-  ENCODED_FRAME_OBJECT_FORMAT,
+  OPAQUE_OBJECT_FORMAT,
   MOQ_DRAFT_VERSION,
   type CreateSessionRequest,
 } from "@moqcast/web-sdk";
@@ -69,7 +70,7 @@ import {
 const capabilities: CreateSessionRequest["capabilities"] = {
   transports: ["webtransport"],
   moq_draft: MOQ_DRAFT_VERSION,
-  object_formats: [ENCODED_FRAME_OBJECT_FORMAT],
+  object_formats: [OPAQUE_OBJECT_FORMAT],
   media_protocols: ["moqt"],
   video_codecs: [
     {
@@ -180,9 +181,8 @@ type BrowserSendResult = {
 ```
 
 每个可靠对象独占一个 uni stream，发送完成后关闭 writer 并释放锁，不按 track 或 GOP 复用 stream。
-`resetReliableTrackWriter()` 取消该 track 的在途对象（包括仍等待开流的发送）；
-`resetRetiringReliableTrackWriters()` 取消正在结束的对象 writer。`finishReliableTrackWriter()`
-保留兼容入口，但不再负责 GOP 换流，也不会提前截断在途对象。
+`resetReliableTrackWriter()` 取消该 track 的在途对象（包括仍等待发布确认或开流的发送）。
+对象写入完成后自动发送 FIN，无需调用方管理 GOP writer。
 `close()` 阻止新发送并清理在途操作；`PUBLISH_DONE.stream_count` 使用实际打开的媒体流数。
 
 SDK 只实现单次发送和 writer 生命周期。pending queue、对象过期、latest-delta-wins、profile 降级和严重拥塞清理属于上层 sender controller。
@@ -314,9 +314,9 @@ const policy = session.session.congestion_policy;
 信令 envelope 转成 `{ type, ...payload }`，其中 `type` 始终来自 envelope。
 协议版本和能力值跟随生成类型，track 的 `kind` 与 wire 一致为字符串。
 
-部分 Relay 统计字段与 adaptation 附加字段继续在 SDK 视图中保持可选，以兼容本地观测和
-调用方构造对象；网络响应仍需满足生成 validator。`SignalingEvent` 为兼容既有调用方保留
-本地 QoE 事件，服务端入站校验仅接受 server envelope；出站类型可使用 `ClientSignalingEvent`。
+部分 Relay 统计字段在 SDK 视图中保持可选，供本地观测使用；网络响应仍需满足生成
+validator。`SignalingEvent` 只包含服务端入站事件；QoE 上报等出站事件使用
+`ClientSignalingEvent`，不会作为服务端事件分发给发布端。
 
 ## Relay stats
 
@@ -341,7 +341,7 @@ const pressure = relayPressureForTrack(
 
 ## Media helpers
 
-工具仍由包根入口导出，`media-utils.ts` 保留兼容导出。
+工具统一由包根入口导出。
 音频封装实现归属 `media/audio-payload.ts`，浏览器网络与 WebTransport 统计归属
 `transport/stats.ts`；时间戳、namespace 和调试辅助保留在 `media-utils.ts`。包括：
 
@@ -352,7 +352,7 @@ const pressure = relayPressureForTrack(
 - `browserConnectionInfo()`；
 - `readWebTransportStats()` / `extractWebTransportStatsReport()`。
 
-`moqt.ts` 公开更底层的 setup、varint、request、subgroup、datagram 和 FETCH 编解码函数。一般嵌入方优先使用 `BrowserPublisher`/`BrowserSubscriber`，只有协议测试或实现特殊媒体管道时才直接调用这些函数。
+包根入口的 `MoqtStandard` 命名空间公开底层 setup、varint、request、subgroup、datagram 和 FETCH 编解码函数。一般嵌入方优先使用 `BrowserPublisher`/`BrowserSubscriber`，只有协议测试或实现特殊媒体管道时才直接调用这些函数。
 
 ## 错误处理
 

@@ -44,15 +44,12 @@ export type ClientSignalingEvent = FlatMessage<ClientSignalingMessage>;
 type ServerEvent = FlatMessage<ServerSignalingMessage>;
 type AdaptationEvent = Extract<ServerEvent, { type: "publisher.adaptation.request" }>;
 
-// Keep the SDK's generic state and optional adaptation annotations for callers.
-// Inbound messages still have to satisfy the generated server wire validator.
+// Incoming events contain only variants accepted by the server wire validator.
 export type SignalingEvent<CongestionState extends string = string> =
   | Exclude<ServerEvent, { type: "publisher.adaptation.request" }>
-  | (OptionalFields<Omit<AdaptationEvent, "target_state">, "source" | "max_score" | "avg_score"> & {
+  | (Omit<AdaptationEvent, "target_state"> & {
       target_state: CongestionState;
-    })
-  // This historical SDK union also models locally constructed outgoing QoE.
-  | Extract<ClientSignalingEvent, { type: "subscriber.qoe.report" }>;
+    });
 
 export type PublisherTelemetryReport = Extract<ClientSignalingEvent, { type: "publisher.telemetry.report" }>;
 

@@ -1,13 +1,6 @@
 import type { DecodedMoqtObject } from "./moqt";
 import type { Namespace } from "./types";
 
-// Compatibility exports; internal consumers import the owning module directly.
-export { encodeAudioPayload, decodeAudioPayload, type EncodedAudioPayloadConfig } from "./media/audio-payload";
-export {
-  browserConnectionInfo, readWebTransportStats, extractWebTransportStatsReport,
-  deriveWebTransportStats, type BrowserConnectionInfo, type WebTransportStatsSnapshot,
-} from "./transport/stats";
-
 export function wallClockTimestampUs(now = performance.now(), timeOrigin = performance.timeOrigin) {
   return Math.round((timeOrigin + now) * 1000);
 }

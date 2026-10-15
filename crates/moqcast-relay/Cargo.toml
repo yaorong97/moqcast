@@ -6,22 +6,21 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+bench = []
+
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
 axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
 moqcast-base = { path = "../moqcast-base" }
 moqcast-transport = { path = "../moqcast-transport" }
-serde.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 wtransport.workspace = true
-x509-parser.workspace = true
 
 [[bin]]
 name = "moqcast-relay-node"

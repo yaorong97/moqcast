@@ -15,15 +15,7 @@ export type {
 } from "./protocol/types";
 import type { SignalingEvent } from "./protocol/types";
 
-/** Transport mode retained for API compatibility; draft-18 is the only mode. */
-export type BrowserTransportProfile = "standard";
-
-export type BrowserMediaConnectionOptions = {
-  /** The wire protocol is always MOQT draft-18. */
-  transportProfile?: BrowserTransportProfile;
-};
-
-export type BrowserClientConfig = BrowserMediaConnectionOptions & {
+export type BrowserClientConfig = {
   signalingBaseUrl: string;
   signalingWsUrl: string;
 };

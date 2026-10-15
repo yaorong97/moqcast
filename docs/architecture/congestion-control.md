@@ -46,13 +46,13 @@ Web 可在有条件时用 Relay ingress 差值作中等置信度反馈，Native 
 
 ## Relay 队列与回放
 
-Relay 为每个 `(namespace, track)` 维护一份有界 live `MediaQueue`，每位 Subscriber
-用独立 cursor 消费。慢观看者不会阻塞 Publisher ingest 或其他观看者。达到对象数、
-字节数或 delta age 上限时，Relay 优先淘汰旧视频 delta；持续落后的 cursor 记录
-slow strike，并在阈值后断开。关键帧和音频尽量保留，但单个过大对象仍可能被拒绝。
+Relay 在 `standard/storage.rs` 中按 `(namespace, track)` 保存有界对象缓存，
+每个订阅者拥有独立的有界事件队列。媒体对象通过 `Arc` 共享，ingest 使用非阻塞
+`try_send` 分发；订阅者超过队列字节预算或无法接收时，Relay 移除该 listener，
+由订阅任务完成退出，不阻塞其他订阅者。
 
-`ReplayCache` 独立保存有界的最近对象和最新关键帧 group，供 joining FETCH 使用；
-Publisher 断开时清理其 namespace 的缓存。Relay `/stats` 提供全局、逐 track 和逐
+同一对象缓存支持 joining 和 standalone FETCH，按 Location 和请求过滤条件选择对象。
+Relay `/stats` 提供全局、逐 track 和逐
 Subscriber 的 ingest、fanout、队列、丢弃、慢观看者及 datagram/stream 计数。累计
 计数必须先求相邻快照差值，不能直接当作当前压力。队列与统计字段的细节见
 [Relay 架构](relay.md)和[观测接口](../deployment/server.md#观测接口)。
@@ -89,7 +89,7 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 | Web 速率统计适配 | [`quic-media-rate-controller.ts`](../../packages/web-sdk/src/quic-media-rate-controller.ts) |
 | Web 发送与档位执行 | [`publisher-send-controller.ts`](../../apps/web-demo/src/media/publisher-send-controller.ts) |
 | Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../apps/web-demo/src/observability/qoe-telemetry.ts) |
-| Relay 队列 | [`media_queue.rs`](../../crates/moqcast-relay/src/media_queue.rs) |
+| Relay 队列 | [`standard/storage.rs`](../../crates/moqcast-relay/src/standard/storage.rs) |
 | Relay 统计投影 | [`stats.rs`](../../crates/moqcast-relay/src/stats.rs) |
 | Signaling QoE 聚合 | [`qoe_controller.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_controller.rs) |
 | Relay 统计轮询 | [`relay_stats.rs`](../../crates/moqcast-signaling/src/relay_stats.rs) |

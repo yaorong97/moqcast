@@ -1,5 +1,15 @@
 /// <reference path="./webtransport.d.ts" />
-export * from "./client";
+export * from "./types";
+export * from "./defaults";
+export * from "./errors";
+export * from "./config";
+export * from "./signaling/http";
+export * from "./signaling/connection";
+export * from "./publisher/publisher";
+export * from "./subscriber/subscriber";
+export * from "./transport/connection";
+export * from "./session/session";
+export * from "./session/client";
 export * from "./media-protocol";
 export { wallClockTimestampUs, latencySinceCaptureMs, namespacePath, hexPrefix, mediaObjectDebugSummary } from "./media-utils";
 export * from "./media/audio-payload";

@@ -1216,22 +1216,18 @@ version = "0.2.15"
 dependencies = [
  "anyhow",
  "axum",
- "bytes",
  "clap",
  "moqcast-base",
  "moqcast-core",
  "moqcast-transport",
  "reqwest",
- "serde",
  "serde_json",
- "thiserror 1.0.69",
  "tokio",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "uuid",
  "wtransport",
- "x509-parser",
 ]
 
 [[package]]
@@ -1239,10 +1235,10 @@ name = "moqcast-relay-bench"
 version = "0.2.15"
 dependencies = [
  "anyhow",
- "bytes",
  "clap",
  "moqcast-client",
  "moqcast-core",
+ "moqcast-relay",
  "moqcast-transport",
  "reqwest",
  "serde",
@@ -1281,7 +1277,6 @@ name = "moqcast-transport"
 version = "0.2.15"
 dependencies = [
  "moqcast-core",
- "serde",
  "thiserror 1.0.69",
 ]
 

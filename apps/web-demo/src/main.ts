@@ -113,8 +113,6 @@ const publisherSendController = new PublisherSendController({
   hasMediaConnection: () => mediaTransport?.hasMediaConnection() ?? false,
   sendMediaObject: (object) => mediaTransport.send(object),
   resetReliableTrackWriter: (track, reason) => mediaTransport?.resetReliableTrackWriter(track, reason),
-  resetRetiringReliableTrackWriters: (reason) => mediaTransport?.resetRetiringReliableTrackWriters(reason),
-  finishReliableTrackWriter: (track) => mediaTransport?.finishReliableTrackWriter(track),
   log,
   scheduleMetricsRender,
 });
@@ -168,7 +166,6 @@ sessionSignaling = new SessionSignalingController({
   config: () => configStore.current,
   currentVideoProfile,
   applyServerVideoProfilePolicy,
-  onQoeReport: (event) => qoeTelemetry.handleQoeReport(event),
   onAdaptationRequest: (event) => qoeTelemetry.handleAdaptationRequest(event),
   render,
   scheduleMetricsRender,

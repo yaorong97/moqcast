@@ -22,7 +22,7 @@
 | 架构 | [仓库结构与开发命令](architecture/repository.md) | 目录职责、依赖方向、构建和测试入口 |
 | 架构 | [目标架构](architecture/architecture-plan.md) | 长期方向，不记录完成状态 |
 | 架构 | [Signaling 架构](architecture/signaling.md) | 控制面模块、目录事务与状态所有权 |
-| 架构 | [Relay 架构](architecture/relay.md) | 媒体面模块、共享队列与回放缓存 |
+| 架构 | [Relay 架构](architecture/relay.md) | 媒体面模块、订阅队列与对象缓存 |
 | 架构 | [Web 架构](architecture/web-demo.md) | 当前 web-sdk/Web Demo 边界 |
 | 架构 | [客户端架构与跨端验收](architecture/client.md) | 跨端分层和最低验收矩阵 |
 | 架构 | [拥塞控制](architecture/congestion-control.md) | 发送、队列保护与自适应机制 |
@@ -34,6 +34,8 @@
 | 部署 | [服务端部署](deployment/server.md) | Docker Compose、镜像发布、运维和观测 |
 | 部署 | [Linux 客户端部署](deployment/linux-client.md) | Ubuntu `.deb` 构建、发布和安装 |
 | 测试 | [MOQT 标准互操作验证](testing/moqt-interoperability.md) | 本地闭环、opaque 探针和独立实现验收边界 |
+| 测试 | [Relay 队列压测](testing/relay-queue-bench.md) | 当前 registry、缓存与订阅事件队列的进程内压测 |
+| 测试 | [Relay QUIC 压测](testing/relay-e2e-bench.md) | 当前 Relay 的真实 WebTransport/MOQT 负载与资源观测 |
 | 测试 | [延迟自动化](testing/latency-automation.md) | 自动采样与弱网测试方法 |
 | 测试 | [公网压测模板](testing/public-test-record.md) | 人工测试记录格式 |
 | 测试 | [历史公网样本](testing/results/2026-08-16-public.md) | 留存证据，不作为当前性能基线 |

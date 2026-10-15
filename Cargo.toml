@@ -42,4 +42,3 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 wtransport = { version = "0.7.1", features = ["self-signed", "dangerous-configuration", "quinn"] }
-x509-parser = "0.18"

@@ -1,6 +1,5 @@
 //! Relay stats HTTP routing, authentication, and server startup.
 
-use crate::standard::StandardRelayState;
 use axum::{
     extract::State,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
@@ -8,6 +7,7 @@ use axum::{
     Json, Router,
 };
 use moqcast_core::protocol::RelayStatsResponse;
+use moqcast_relay::StandardRelayState;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
@@ -79,7 +79,6 @@ async fn stats_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::standard::StandardRelayState;
     use axum::{extract::State, http::HeaderMap, Json};
     use std::sync::Arc;
 

@@ -50,9 +50,7 @@ export class MoqCastBrowserSession {
     }
     if (!this.media || this.media.role !== role || this.media.isClosed) {
       this.media?.close();
-      this.media = new BrowserMediaConnection(this.session, role, {
-        transportProfile: this.client.transportProfile,
-      });
+      this.media = new BrowserMediaConnection(this.session, role);
     }
     return this.media.ready.then(() => this.media!);
   }
@@ -70,9 +68,7 @@ export class MoqCastBrowserSession {
   /** One-track relay sessions need a separate media connection for paired audio. */
   async openIndependentSubscriber(options: BrowserSubscriberOptions = {}) {
     if (this.closed) throw new MoqCastClientError("closed", "session 已关闭");
-    const connection = new BrowserMediaConnection(this.session, "subscriber", {
-      transportProfile: this.client.transportProfile,
-    });
+    const connection = new BrowserMediaConnection(this.session, "subscriber");
     this.independentMedia.add(connection);
     void connection.transport.closed.then(
       () => this.independentMedia.delete(connection),

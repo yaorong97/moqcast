@@ -1,4 +1,4 @@
-//! MoqCast Relay load and queue benchmarks.
+//! MoqCast Relay queue/load benchmarks and interoperability probes.
 
 pub mod observability;
 pub mod profiling;

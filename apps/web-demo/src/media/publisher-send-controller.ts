@@ -100,7 +100,6 @@ export class PublisherSendController {
     state.adaptation.video.dropDeltasUntilKeyframe = true;
     state.adaptation.video.forceNextKeyframe = true;
     this.resetReliableTrackWriter(track, reason);
-    this.resetRetiringReliableTrackWriters(reason);
   }
 
   shedSevereCongestion(reason: string) {
@@ -120,7 +119,6 @@ export class PublisherSendController {
     state.adaptation.video.dropDeltasUntilKeyframe = true;
     state.adaptation.video.forceNextKeyframe = true;
     this.resetReliableTrackWriter("camera/main/video", reason);
-    this.resetRetiringReliableTrackWriters(reason);
     this.options.log(
       `严重拥塞止损：丢弃待发送媒体 ${queued.length} 个 / ${formatBytes(droppedBytes)}，下一帧强制关键帧。`,
     );
@@ -168,7 +166,6 @@ export class PublisherSendController {
       state.adaptation.video.dropDeltasUntilKeyframe = true;
       if (discardPreviousStream) {
         this.resetReliableTrackWriter(header.track, "superseded by a recovery keyframe");
-        this.resetRetiringReliableTrackWriters("superseded by a recovery keyframe");
       }
       this.discardQueuedVideoDeltas("dependency", false);
       this.makeRoomForProtectedMedia();
@@ -238,10 +235,6 @@ export class PublisherSendController {
 
   private resetReliableTrackWriter(track: string, reason: string) {
     this.options.resetReliableTrackWriter(track, reason);
-  }
-
-  private resetRetiringReliableTrackWriters(reason: string) {
-    this.options.resetRetiringReliableTrackWriters(reason);
   }
 
   private removeQueuedMediaAt(index: number, reason: DropReason, requireKeyframe = true) {
