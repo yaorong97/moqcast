@@ -16,11 +16,18 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
+use moqcast_base::rate_limit::TokenBucket;
 use moqcast_core::SessionRole;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) async fn ws_handler(
     State(state): State<AppState>,
@@ -69,6 +76,9 @@ pub(crate) async fn ws_handler(
     let cleanup_connection_id = connection.connection_id;
     let upgrade_state = state;
     Ok(ws
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        .max_write_buffer_size(1024 * 1024)
         .on_failed_upgrade(move |error| {
             warn!(%error, "signaling websocket upgrade failed");
             if let Ok(mut sessions) = cleanup_state.sessions.lock() {
@@ -83,6 +93,9 @@ async fn handle_socket(
     state: AppState,
     connection: AuthenticatedConnection,
 ) {
+    // Includes malformed text, binary and control messages, before JSON parsing.
+    let mut messages = TokenBucket::new(64, 32);
+    let mut bytes = TokenBucket::new(256 * 1024, 128 * 1024);
     let events = Arc::clone(&state.events);
     let mut receiver = events.subscribe(&connection.room);
     let mut shutdown = state.shutdown.subscribe();
@@ -101,11 +114,7 @@ async fn handle_socket(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let snapshot = room_snapshot_for(&state, &connection.room);
-    if socket
-        .send(Message::Text(snapshot.to_string()))
-        .await
-        .is_err()
-    {
+    if !send_message(&mut socket, Message::Text(snapshot)).await {
         drop(receiver);
         events.remove_if_idle(&connection.room);
         cleanup_socket_session(&state, &connection);
@@ -116,7 +125,7 @@ async fn handle_socket(
         tokio::select! {
             result = shutdown.changed() => {
                 if result.is_err() || *shutdown.borrow() {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = send_message(&mut socket, Message::Close(None)).await;
                     break;
                 }
             }
@@ -126,13 +135,25 @@ async fn handle_socket(
                 }
             }
             _ = heartbeat.tick() => {
-                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                if !send_message(&mut socket, Message::Ping(Vec::new())).await {
                     break;
                 }
             }
             message = socket.recv() => {
                 if !connection_is_current(&state, &connection) {
                     break;
+                }
+                if let Some(Ok(message)) = &message {
+                    let size = match message {
+                        Message::Text(text) => text.len(),
+                        Message::Binary(data) | Message::Ping(data) | Message::Pong(data) => data.len(),
+                        Message::Close(_) => 0,
+                    };
+                    let now = Instant::now();
+                    if !messages.take(1, now) || !bytes.take(size, now) {
+                        close_rate_limited(&mut socket).await;
+                        break;
+                    }
                 }
                 match message {
                     Some(Ok(Message::Text(text))) => {
@@ -148,7 +169,7 @@ async fn handle_socket(
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         touch_session(&state, &connection.session_id);
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if !send_message(&mut socket, Message::Pong(payload)).await {
                             break;
                         }
                     }
@@ -174,14 +195,14 @@ async fn handle_socket(
                         if !event.is_visible_to(&connection) {
                             continue;
                         }
-                        if socket.send(Message::Text(event.text)).await.is_err() {
+                        if !send_message(&mut socket, Message::Text(event.text)).await {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "signaling websocket receiver lagged");
                         let snapshot = room_snapshot_for(&state, &connection.room);
-                        if socket.send(Message::Text(snapshot)).await.is_err() {
+                        if !send_message(&mut socket, Message::Text(snapshot)).await {
                             break;
                         }
                     }
@@ -194,6 +215,34 @@ async fn handle_socket(
     drop(receiver);
     events.remove_if_idle(&connection.room);
     cleanup_socket_session(&state, &connection);
+}
+
+async fn close_rate_limited(socket: &mut WebSocket) {
+    let _ = send_message(
+        socket,
+        Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::POLICY,
+            reason: "signaling rate exceeded".into(),
+        })),
+    )
+    .await;
+    // A bounded close handshake lets the policy frame reach the peer even when
+    // unread flood data remains in the TCP receive buffer. Never parse it.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+async fn send_message(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(SEND_TIMEOUT, socket.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 fn room_snapshot_for(state: &AppState, room: &RoomKey) -> String {

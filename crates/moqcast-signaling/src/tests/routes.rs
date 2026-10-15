@@ -430,3 +430,160 @@ async fn delete_session_admin_secret_clears_an_expired_live_session() {
     let registry = state.sessions.lock().expect("registry lock");
     assert!(!registry.sessions.contains_key(&session.session_id));
 }
+
+#[tokio::test]
+async fn concurrent_session_creations_cannot_overrun_user_quota() {
+    let state = integration_state();
+    let app = integration_router(state.clone());
+    let responses = futures_util::future::join_all((0..32).map(|_| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/session")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&valid_session_request()).unwrap(),
+                ))
+                .unwrap(),
+        )
+    }))
+    .await;
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|r| r.as_ref().unwrap().status() == StatusCode::OK)
+            .count(),
+        16
+    );
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|r| r.as_ref().unwrap().status() == StatusCode::TOO_MANY_REQUESTS)
+            .count(),
+        16
+    );
+    assert_eq!(state.sessions.lock().unwrap().sessions.len(), 16);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_http_body_times_out_without_creating_a_session() {
+    let state = integration_state();
+    let body = Body::from_stream(futures_util::stream::pending::<
+        Result<axum::body::Bytes, std::io::Error>,
+    >());
+    let response = integration_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/session")
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(response.headers()["connection"], "close");
+    assert!(state.sessions.lock().unwrap().sessions.is_empty());
+}
+
+#[tokio::test]
+async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
+    use futures_util::StreamExt;
+    for (payload, repeats, policy_close) in [
+        ("invalid json".to_string(), 200, true),
+        ("x".repeat(64 * 1024), 8, true),
+        ("x".repeat(64 * 1024 + 1), 1, false),
+    ] {
+        let state = integration_state();
+        let session_id = Uuid::new_v4();
+        state.sessions.lock().unwrap().sessions.insert(
+            session_id,
+            session_record(session_id, SessionRole::Publisher, "publisher-1"),
+        );
+        state
+            .catalog
+            .publish_track(&room("live_123"), session_id, track("publisher-1", "video"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(moqcast_base::http_server::serve(
+            listener,
+            integration_router(state.clone()),
+            2,
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/v1/ws?session_id={session_id}&ticket=test-ticket"
+        ))
+        .await
+        .unwrap();
+        assert!(next_business_text(&mut socket).await.is_some());
+        for _ in 0..repeats {
+            if socket
+                .send(TungsteniteMessage::Text(payload.clone()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let close = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(frame)) = socket.next().await {
+                if let TungsteniteMessage::Close(close) = frame {
+                    return close;
+                }
+            }
+            None
+        })
+        .await
+        .expect("limited connection closes promptly");
+        if policy_close {
+            assert_eq!(
+                close.expect("rate limit close frame").code,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state
+                .sessions
+                .lock()
+                .unwrap()
+                .sessions
+                .contains_key(&session_id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.catalog.registry_snapshot().unwrap().track_count(), 0);
+        drop(socket);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn oversized_session_request_is_rejected_before_session_creation() {
+    let state = integration_state();
+    let mut request = serde_json::to_value(valid_session_request()).unwrap();
+    request["padding"] = serde_json::json!("x".repeat(64 * 1024));
+    let response = integration_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/session")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(state.sessions.lock().unwrap().sessions.is_empty());
+}

@@ -14,7 +14,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
-moqcast-base = { path = "../moqcast-base" }
+moqcast-base = { path = "../moqcast-base", features = ["http-server"] }
 moqcast-transport = { path = "../moqcast-transport" }
 tokio.workspace = true
 tower-http.workspace = true
@@ -27,6 +27,7 @@ name = "moqcast-relay-node"
 path = "src/main.rs"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true

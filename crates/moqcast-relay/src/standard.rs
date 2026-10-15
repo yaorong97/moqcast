@@ -88,6 +88,34 @@ impl Default for StandardRelayState {
     }
 }
 
+async fn establish_control(
+    connection: &Connection,
+    timeout: Duration,
+) -> anyhow::Result<(SendStream, RecvStream)> {
+    let setup = tokio::time::timeout(timeout, async {
+        let mut control_send = connection.open_uni().await?.await?;
+        control_send
+            .write_all(&p::encode_setup("moqcast-relay/standard-draft-18")?)
+            .await?;
+        let mut control_recv = connection.accept_uni().await?;
+        let setup = read_control(&mut control_recv).await?;
+        p::decode_setup(&setup)?;
+        Ok::<_, anyhow::Error>((control_send, control_recv))
+    })
+    .await;
+    match setup {
+        Ok(Ok(streams)) => Ok(streams),
+        Ok(Err(error)) => {
+            connection.close(VarInt::from_u32(3), b"MOQT setup failed");
+            Err(error)
+        }
+        Err(error) => {
+            connection.close(VarInt::from_u32(3), b"MOQT setup timed out");
+            Err(error.into())
+        }
+    }
+}
+
 struct Session {
     connection: Connection,
     state: Arc<StandardRelayState>,
@@ -145,13 +173,7 @@ pub async fn handle_standard_connection(
             SessionRole::Subscriber => stats.subscriber_connections += 1,
         }
     }
-    let mut control_send = connection.open_uni().await?.await?;
-    control_send
-        .write_all(&p::encode_setup("moqcast-relay/standard-draft-18")?)
-        .await?;
-    let mut control_recv = tokio::time::timeout(IO_TIMEOUT, connection.accept_uni()).await??;
-    let setup = tokio::time::timeout(IO_TIMEOUT, read_control(&mut control_recv)).await??;
-    p::decode_setup(&setup)?;
+    let (mut control_send, control_recv) = establish_control(&connection, IO_TIMEOUT).await?;
     let mut control_messages = ControlReader::spawn(control_recv);
     let session = Arc::new(Session {
         connection: connection.clone(),
@@ -1423,6 +1445,26 @@ mod tests {
         let (server_conn, client_conn) = tokio::join!(accepted, connected);
         (server_conn, client_conn.unwrap(), server, client)
     }
+    #[tokio::test]
+    async fn incomplete_moqt_setup_times_out_and_closes_the_connection() {
+        for partial in [false, true] {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let mut held_stream = None;
+            if partial {
+                let mut stream = client.open_uni().await.unwrap().await.unwrap();
+                stream.write_all(&[0]).await.unwrap();
+                held_stream = Some(stream);
+            }
+            assert!(establish_control(&server, Duration::from_millis(50))
+                .await
+                .is_err());
+            tokio::time::timeout(Duration::from_secs(2), client.closed())
+                .await
+                .unwrap();
+            drop(held_stream);
+        }
+    }
+
     async fn setup(client: &Connection) -> (SendStream, RecvStream) {
         let mut send = client.open_uni().await.unwrap().await.unwrap();
         send.write_all(&p::encode_setup("opaque-test").unwrap())

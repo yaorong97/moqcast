@@ -63,9 +63,7 @@ impl CatalogService {
         tracks: &[TrackCatalogEntry],
     ) -> bool {
         self.commit_batch(room, |registry| {
-            for track in tracks {
-                registry.publish_track(room, track.clone(), owner_session_id);
-            }
+            registry.publish_tracks(room, tracks, owner_session_id)
         })
     }
 
@@ -76,9 +74,13 @@ impl CatalogService {
         tracks: &[TrackCatalogEntry],
     ) -> bool {
         self.commit_batch(room, |registry| {
+            if tracks.is_empty() || tracks.len() > super::room_registry::MAX_BATCH_TRACKS {
+                return false;
+            }
             for track in tracks {
                 registry.unpublish_track(room, track, owner_session_id);
             }
+            true
         })
     }
 
@@ -124,6 +126,17 @@ impl CatalogService {
             .is_some_and(|registry| registry.publisher_publishes_track(room, publisher_id, track))
     }
 
+    pub(crate) fn allow_keyframe_request(
+        &self,
+        room: &RoomKey,
+        publisher: &str,
+        track: &str,
+    ) -> bool {
+        self.registry.lock().ok().is_some_and(|mut registry| {
+            registry.allow_keyframe_request(room, publisher, track, std::time::Instant::now())
+        })
+    }
+
     pub(crate) fn registry_snapshot(&self) -> Option<RoomRegistry> {
         self.registry.lock().ok().map(|registry| registry.clone())
     }
@@ -159,12 +172,18 @@ impl CatalogService {
         true
     }
 
-    fn commit_batch(&self, room: &RoomKey, mutation: impl FnOnce(&mut RoomRegistry)) -> bool {
+    fn commit_batch(
+        &self,
+        room: &RoomKey,
+        mutation: impl FnOnce(&mut RoomRegistry) -> bool,
+    ) -> bool {
         let Ok(mut registry) = self.registry.lock() else {
             tracing::warn!("room registry lock poisoned; dropping catalog mutation");
             return false;
         };
-        mutation(&mut registry);
+        if !mutation(&mut registry) {
+            return false;
+        }
         let Some((revision, tracks)) = registry.snapshot_with_revision(room) else {
             return false;
         };

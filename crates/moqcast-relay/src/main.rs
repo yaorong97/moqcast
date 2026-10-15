@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, ServerConfig};
 
@@ -68,57 +69,86 @@ async fn main() -> anyhow::Result<()> {
         args.stats_addr
     );
 
+    let connections = Arc::new(Semaphore::new(args.max_connections as usize));
+    let handshakes = Arc::new(Semaphore::new(args.max_handshakes as usize));
+    let handshake_timeout = Duration::from_secs(args.handshake_timeout_seconds.into());
     loop {
         let incoming_session = endpoint.accept().await;
+        // Also count transport connections whose driver is still tearing down
+        // after an application handshake timeout.
+        if endpoint.open_connections() >= args.max_connections as usize {
+            incoming_session.refuse();
+            continue;
+        }
+        let Ok(connection_permit) = connections.clone().try_acquire_owned() else {
+            incoming_session.refuse();
+            continue;
+        };
+        let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else {
+            incoming_session.refuse();
+            continue;
+        };
         let state = Arc::clone(&state);
         let media_token_secret = media_token_secret.clone();
         tokio::spawn(async move {
-            match incoming_session.await {
-                Ok(request) => {
-                    let session = match AuthenticatedSession::parse(
-                        request.path(),
-                        media_token_secret.as_deref(),
-                    ) {
-                        Ok(session) => session,
-                        Err(error) => {
-                            log_rejected_session(request.path(), &error);
-                            return;
-                        }
-                    };
-                    if let Err(error) = moqcast_transport::moqt::validate_protocol_offer(
-                        request
-                            .headers()
-                            .get("wt-available-protocols")
-                            .map(String::as_str),
-                    ) {
-                        warn!(%error,"rejecting unsupported WebTransport protocol offer");
-                        request.forbidden().await;
-                        return;
-                    }
-                    match request
-                        .accept_with_headers([("wt-protocol", "\"moqt-18\"")])
-                        .await
+            let _connection_permit = connection_permit;
+            let established = accept_media_session(
+                incoming_session,
+                media_token_secret.as_deref(),
+                handshake_timeout,
+            )
+            .await;
+            drop(handshake_permit);
+            match established {
+                Ok((connection, session)) => {
+                    info!(remote=%connection.remote_address(), ?session, "accepted draft-18 WebTransport session");
+                    if let Err(error) = handle_standard_connection(
+                        connection,
+                        state,
+                        session.token.namespace,
+                        session.token.role,
+                    )
+                    .await
                     {
-                        Ok(connection) => {
-                            info!(remote=%connection.remote_address(),?session,"accepted draft-18 WebTransport session");
-                            let result = handle_standard_connection(
-                                connection,
-                                state,
-                                session.token.namespace,
-                                session.token.role,
-                            )
-                            .await;
-                            if let Err(error) = result {
-                                error!(%error, "connection handler failed");
-                            }
-                        }
-                        Err(error) => warn!(%error, "failed to accept WebTransport request"),
+                        error!(%error, "connection handler failed");
                     }
                 }
-                Err(error) => warn!(%error, "failed incoming WebTransport session"),
+                Err(error) => warn!(%error, "WebTransport handshake failed"),
             }
         });
     }
+}
+
+async fn accept_media_session(
+    incoming_session: wtransport::endpoint::IncomingSession,
+    media_token_secret: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<(wtransport::Connection, AuthenticatedSession)> {
+    tokio::time::timeout(timeout, async {
+        let request = incoming_session.await?;
+        let session = match AuthenticatedSession::parse(request.path(), media_token_secret) {
+            Ok(session) => session,
+            Err(error) => {
+                log_rejected_session(request.path(), &error);
+                request.forbidden().await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = moqcast_transport::moqt::validate_protocol_offer(
+            request
+                .headers()
+                .get("wt-available-protocols")
+                .map(String::as_str),
+        ) {
+            request.forbidden().await;
+            return Err(anyhow::anyhow!(error));
+        }
+        let connection = request
+            .accept_with_headers([("wt-protocol", "\"moqt-18\"")])
+            .await?;
+        Ok::<_, anyhow::Error>((connection, session))
+    })
+    .await?
 }
 
 fn diagnostic_path(path: &str) -> &str {
@@ -134,6 +164,38 @@ mod tests {
     use super::*;
     use std::io::{self, Write};
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn webtransport_handshake_without_http3_settings_expires() {
+        let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
+        let digest = identity.certificate_chain().as_slice()[0].hash();
+        let server = Endpoint::server(
+            ServerConfig::builder()
+                .with_bind_address("127.0.0.1:0".parse().unwrap())
+                .with_identity(identity)
+                .build(),
+        )
+        .unwrap();
+        let client_config = wtransport::ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes([digest])
+            .build();
+        let mut client =
+            wtransport::quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(client_config.quic_config().clone());
+        let connected = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let accept = async {
+            accept_media_session(server.accept().await, None, Duration::from_millis(100)).await
+        };
+        let (accepted, connected) = tokio::join!(accept, connected);
+        assert!(accepted.unwrap_err().is::<tokio::time::error::Elapsed>());
+        let connection = connected.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), connection.closed())
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn diagnostic_paths_exclude_all_query_and_fragment_data() {

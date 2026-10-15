@@ -1147,7 +1147,11 @@ dependencies = [
 name = "moqcast-base"
 version = "0.2.15"
 dependencies = [
+ "axum",
+ "hyper",
+ "hyper-util",
  "time",
+ "tokio",
  "tracing-subscriber",
 ]
 

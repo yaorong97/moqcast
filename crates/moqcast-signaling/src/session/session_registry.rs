@@ -1,4 +1,6 @@
 use crate::catalog::room_registry::RoomKey;
+use axum::http::StatusCode;
+use moqcast_base::rate_limit::TokenBucket;
 use moqcast_core::{CreateSessionRequest, CreateSessionResponse, SessionRole};
 use std::{
     collections::HashMap,
@@ -6,12 +8,18 @@ use std::{
 };
 use uuid::Uuid;
 
+const MAX_SESSIONS: usize = 16_384;
+const MAX_TENANT_SESSIONS: usize = 4096;
+const MAX_ROOM_SESSIONS: usize = 1024;
+const MAX_USER_SESSIONS: usize = 16;
+
 #[derive(Clone)]
 pub(crate) struct SessionRecord {
     pub(crate) session_id: Uuid,
     pub(crate) room: RoomKey,
     pub(crate) role: SessionRole,
     pub(crate) publisher_id: String,
+    pub(crate) user_id: String,
     pub(crate) signaling_ticket: Option<String>,
     pub(crate) active_connection_id: Option<Uuid>,
     pub(crate) expires_at: Instant,
@@ -23,12 +31,52 @@ pub(crate) struct SessionRecord {
     pub(crate) last_seen_at: Instant,
 }
 
-#[derive(Default)]
 pub(crate) struct SessionRegistry {
     pub(crate) sessions: HashMap<Uuid, SessionRecord>,
+    creation_rate: TokenBucket,
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            creation_rate: TokenBucket::new(200, 100),
+        }
+    }
 }
 
 impl SessionRegistry {
+    /// Caller holds the registry lock through token creation and insert.
+    pub(crate) fn admit(
+        &mut self,
+        request: &CreateSessionRequest,
+        now: Instant,
+    ) -> Result<(), StatusCode> {
+        if !self.creation_rate.take(1, now) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let tenant = self
+            .sessions
+            .values()
+            .filter(|s| s.room.tenant_id == request.tenant_id);
+        let tenant_count = tenant.clone().count();
+        let room_count = tenant
+            .clone()
+            .filter(|s| s.room.room_id == request.room_id.0)
+            .count();
+        let user_count = tenant.filter(|s| s.user_id == request.user_id.0).count();
+        if tenant_count >= MAX_TENANT_SESSIONS
+            || room_count >= MAX_ROOM_SESSIONS
+            || user_count >= MAX_USER_SESSIONS
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        Ok(())
+    }
+
     pub(crate) fn insert(
         &mut self,
         request: &CreateSessionRequest,
@@ -45,10 +93,11 @@ impl SessionRegistry {
                 },
                 role: request.role,
                 publisher_id: response.namespace.publisher_id.0.clone(),
+                user_id: request.user_id.0.clone(),
                 signaling_ticket: Some(response.signaling_ticket.clone()),
                 active_connection_id: None,
                 expires_at,
-                last_seen_at: expires_at,
+                last_seen_at: Instant::now(),
             },
         );
     }
@@ -178,6 +227,58 @@ impl SessionRegistry {
 mod tests {
     use super::*;
     use crate::tests::session_record;
+
+    #[test]
+    fn session_admission_enforces_user_room_tenant_and_global_quotas() {
+        let request = crate::tests::valid_session_request();
+        for (count, expected) in [
+            (MAX_USER_SESSIONS, StatusCode::TOO_MANY_REQUESTS),
+            (MAX_ROOM_SESSIONS, StatusCode::TOO_MANY_REQUESTS),
+            (MAX_TENANT_SESSIONS, StatusCode::TOO_MANY_REQUESTS),
+            (MAX_SESSIONS, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let mut registry = SessionRegistry::default();
+            for i in 0..count {
+                let id = Uuid::new_v4();
+                let mut record = session_record(id, SessionRole::Subscriber, "publisher-1");
+                record.user_id = if count == MAX_USER_SESSIONS {
+                    request.user_id.0.clone()
+                } else {
+                    format!("user-{i}")
+                };
+                if count >= MAX_TENANT_SESSIONS {
+                    record.room.room_id = format!("room-{i}");
+                }
+                if count == MAX_SESSIONS {
+                    record.room.tenant_id = format!("tenant-{i}");
+                }
+                registry.sessions.insert(id, record);
+            }
+            assert_eq!(registry.admit(&request, Instant::now()), Err(expected));
+            if count == MAX_USER_SESSIONS {
+                let id = *registry.sessions.keys().next().unwrap();
+                registry.remove(&id);
+                assert!(registry.admit(&request, Instant::now()).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn session_creation_burst_is_limited_and_refills() {
+        let mut registry = SessionRegistry::default();
+        let request = crate::tests::valid_session_request();
+        let now = Instant::now();
+        for _ in 0..200 {
+            assert!(registry.admit(&request, now).is_ok());
+        }
+        assert_eq!(
+            registry.admit(&request, now),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert!(registry
+            .admit(&request, now + Duration::from_secs(1))
+            .is_ok());
+    }
 
     #[test]
     fn session_registry_removes_session_once() {

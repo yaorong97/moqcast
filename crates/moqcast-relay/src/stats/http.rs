@@ -51,7 +51,16 @@ pub(crate) async fn start_stats_server(
     };
     let listener = TcpListener::bind(addr).await?;
     Ok(tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
+        if let Err(error) = moqcast_base::http_server::serve(
+            listener,
+            app,
+            128,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
+            std::future::pending(),
+        )
+        .await
+        {
             error!(%error, "relay stats server failed");
         }
     }))

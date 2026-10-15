@@ -4,3 +4,7 @@
 //! behavior. It must not depend on MoqCast protocol crates or applications.
 
 pub mod logging;
+
+#[cfg(feature = "http-server")]
+pub mod http_server;
+pub mod rate_limit;

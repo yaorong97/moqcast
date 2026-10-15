@@ -11,7 +11,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
-moqcast-base = { path = "../moqcast-base" }
+moqcast-base = { path = "../moqcast-base", features = ["http-server"] }
 reqwest.workspace = true
 rustls-pemfile = "2"
 sha2.workspace = true
@@ -23,6 +23,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 futures-util.workspace = true
 moqcast-client = { path = "../moqcast-client" }
 tokio-tungstenite.workspace = true

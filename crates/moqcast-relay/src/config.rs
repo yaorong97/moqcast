@@ -47,6 +47,16 @@ pub(super) struct Args {
     #[arg(long, env = "MOQCAST_RELAY_STATS_TOKEN")]
     pub(super) stats_token: Option<String>,
 
+    /// Includes unauthenticated, handshaking and idle media connections.
+    #[arg(long, env = "MOQCAST_RELAY_MAX_CONNECTIONS", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(super) max_connections: u32,
+
+    #[arg(long, env = "MOQCAST_RELAY_MAX_HANDSHAKES", default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(super) max_handshakes: u32,
+
+    #[arg(long, env = "MOQCAST_RELAY_HANDSHAKE_TIMEOUT_SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(super) handshake_timeout_seconds: u32,
+
     /// Maximum concurrent subscribers accepted by this Relay process.
     #[arg(long, env = "MOQCAST_RELAY_MAX_SUBSCRIBERS", default_value_t = 4_096)]
     pub(super) max_subscribers: usize,

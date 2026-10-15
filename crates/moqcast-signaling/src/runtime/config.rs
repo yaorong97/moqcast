@@ -7,6 +7,10 @@ pub(crate) struct Args {
     #[arg(long, env = "MOQCAST_SIGNALING_ADDR", default_value = "127.0.0.1:8080")]
     pub(crate) addr: SocketAddr,
 
+    /// Includes HTTP requests and upgraded WebSocket connections.
+    #[arg(long, env = "MOQCAST_SIGNALING_MAX_CONNECTIONS", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) max_connections: u32,
+
     #[arg(
         long,
         env = "MOQCAST_MEDIA_ENDPOINT",

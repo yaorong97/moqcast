@@ -42,6 +42,11 @@ pub(crate) async fn create_session(
         apply_trusted_identity(&mut request, identity);
     }
     validate_session_request(&request)?;
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    sessions.admit(&request, Instant::now())?;
     let response = state
         .session_service
         .create_session(request.clone())
@@ -52,14 +57,7 @@ pub(crate) async fn create_session(
     let expires_at = Instant::now()
         .checked_add(Duration::from_secs(state.session_service.token_ttl_seconds))
         .unwrap_or_else(Instant::now);
-    state
-        .sessions
-        .lock()
-        .map_err(|_| {
-            tracing::error!("session registry lock poisoned during session creation");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?
-        .insert(&request, &response, expires_at);
+    sessions.insert(&request, &response, expires_at);
     Ok((
         [
             (CACHE_CONTROL.as_str(), "no-store"),

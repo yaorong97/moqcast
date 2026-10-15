@@ -200,7 +200,7 @@ fn target_publisher_for_keyframe_request(
             // forward the request — otherwise we would amplify a
             // stale or misnamed client request into a fanout for a
             // track the publisher has not registered.
-            if !catalog.publisher_publishes_track(&connection.room, expected_publisher_id, track) {
+            if !catalog.allow_keyframe_request(&connection.room, expected_publisher_id, track) {
                 return None;
             }
             info!(
@@ -425,8 +425,8 @@ mod tests {
             track("publisher-1", "camera/main/video"),
             Uuid::new_v4(),
         );
-        let registry = catalog(rooms);
         for publisher_id in [None, Some("publisher-1".to_string())] {
+            let registry = catalog(rooms.clone());
             let event = SignalingClientEvent::VideoKeyframeRequest(
                 moqcast_core::protocol::VideoKeyframeRequest {
                     track: "camera/main/video".to_string(),

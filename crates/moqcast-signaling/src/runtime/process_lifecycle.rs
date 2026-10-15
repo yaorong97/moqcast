@@ -201,6 +201,7 @@ mod tests {
                     room: crate::tests::room("live_123"),
                     role: SessionRole::Publisher,
                     publisher_id: "publisher-1".to_string(),
+                    user_id: "test-user".into(),
                     signaling_ticket: None,
                     active_connection_id: Some(Uuid::new_v4()),
                     expires_at: now + Duration::from_secs(3600),

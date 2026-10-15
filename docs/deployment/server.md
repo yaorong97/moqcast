@@ -69,6 +69,36 @@ Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不�
 [公网 Compose](../../deploy/docker-compose.public.yml)。测试参数见
 [延迟自动化](../testing/latency-automation.md)。
 
+#### 资源准入与限流
+
+连接配额在接受连接、创建处理任务之前执行，HTTP 配额也覆盖升级后的 WebSocket。
+
+| 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `MOQCAST_RELAY_MAX_CONNECTIONS` | 8192 | Relay 媒体连接总数，包含握手中和未订阅连接 |
+| `MOQCAST_RELAY_MAX_HANDSHAKES` | 128 | Relay 并发 WebTransport 握手数 |
+| `MOQCAST_RELAY_HANDSHAKE_TIMEOUT_SECONDS` | 15 | QUIC/WebTransport 建立的总期限；随后 MOQT SETUP 另有 15 秒总期限 |
+| `MOQCAST_SIGNALING_MAX_CONNECTIONS` | 8192 | Signaling HTTP/WebSocket 连接总数 |
+
+其余边界由服务端固定执行：
+
+- Signaling 和 Relay stats HTTP 请求头读取期限为 10 秒；连接连续 30 秒没有读写时关闭并释放连接名额（包括 keep-alive 空闲、等待 body 或响应的阶段）；stats 最多 128 个连接。
+  WebSocket 升级后不受 HTTP 空闲超时影响，由信令心跳检测失活连接。
+  Signaling 请求处理（含 body 读取）限时 15 秒，JSON body 最大 64 KiB。
+- 会话创建每进程每秒补充 100 个名额，允许瞬时 200 次；会话总数最多 16384，
+  每租户 4096、每房间 1024、每租户内用户 16。速率或租户/房间/用户配额超限返回
+  HTTP 429，进程总量耗尽返回 HTTP 503；删除或过期回收后可重新使用数量配额。
+- catalog 每批最多 32 条、每发布者 32 条、每房间 256 条、全进程 8192 条 track；
+  每房间估算内存预算 256 KiB、全进程 8 MiB。track 名最长 256 字节、kind 32 字节、
+  codec 128 字节。批量更新超限时整批拒绝，不产生部分更新或广播。
+- 房间 revision 历史最多保留 8192 个房间；达到上限后拒绝新房间的 catalog 发布，
+  已有房间仍可更新。保留已有 revision，避免客户端同步游标倒退。
+- WebSocket 单帧和单消息最大 64 KiB；每连接每秒补充 32 条消息/128 KiB，允许瞬时
+  64 条/256 KiB。无效 JSON、二进制和控制消息也计入；超速以 1008 policy close 关闭，
+  并清理会话及其发布的 track。单次发送最多等待 5 秒。
+- 关键帧请求按租户、房间、发布者和 track 合并：首次立即转发，1 秒内重复请求不再转发。
+  Linux 发布端另有 1 秒编码器请求冷却。
+
 #### 前端
 
 前端镜像启动时会生成 `/env.js`，因此同一个镜像可以用于本地和公网，不需要为了换域名重新构建。

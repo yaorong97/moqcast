@@ -126,9 +126,15 @@ async fn main() -> anyhow::Result<()> {
     });
     let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
     info!("MoqCast signaling server listening on http://{}", args.addr);
-    let server_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown.clone()))
-        .await;
+    let server_result = moqcast_base::http_server::serve(
+        listener,
+        app,
+        args.max_connections as usize,
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        shutdown_signal(shutdown.clone()),
+    )
+    .await;
     shutdown.send_replace(true);
     if let Some(task) = relay_pressure_task {
         if let Err(error) = task.await {
@@ -165,9 +171,26 @@ fn build_router(state: AppState, web_origin: HeaderValue, admin_origin: HeaderVa
         .route("/v1/catalog", get(room_catalog))
         .route("/v1/ws", get(ws_handler))
         .merge(admin_routes)
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .layer(axum::middleware::from_fn(request_deadline))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state)
+}
+
+async fn request_deadline(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::time::timeout(Duration::from_secs(15), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            [(axum::http::header::CONNECTION, "close")],
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]

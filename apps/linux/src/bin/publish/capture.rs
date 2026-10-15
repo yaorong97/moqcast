@@ -40,6 +40,7 @@ pub(crate) struct VideoCapture {
     nominal_fps: u32,
     applied_fps: u32,
     remote_decision: Option<(MediaCongestionDecision, Instant)>,
+    last_keyframe_request: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +157,7 @@ impl VideoCapture {
             nominal_fps: config.video.encoding.fps,
             applied_fps: config.video.encoding.fps,
             remote_decision: None,
+            last_keyframe_request: None,
         })
     }
 
@@ -271,7 +273,14 @@ impl VideoCapture {
         self.applied_bitrate_bps
     }
 
-    pub(crate) fn request_keyframe(&self) {
+    pub(crate) fn request_keyframe(&mut self) {
+        if self
+            .last_keyframe_request
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_keyframe_request = Some(Instant::now());
         let structure = gst::Structure::builder("GstForceKeyUnit")
             .field("all-headers", true)
             .field("count", 0_u32)

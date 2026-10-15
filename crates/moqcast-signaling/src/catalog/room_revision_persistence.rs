@@ -273,11 +273,9 @@ mod tests {
             track("publisher-1", "camera/main/video"),
             Uuid::new_v4(),
         );
-        registry.publish_track(
-            &room("other_room"),
-            track("publisher-2", "screen/main/video"),
-            Uuid::new_v4(),
-        );
+        let mut other_track = track("publisher-2", "screen/main/video");
+        other_track.namespace.room_id = "other_room".into();
+        registry.publish_track(&room("other_room"), other_track, Uuid::new_v4());
 
         let encoded = serde_json::to_string(&RoomRevisionSnapshot::from_registry(&registry))
             .expect("snapshot serializes");
