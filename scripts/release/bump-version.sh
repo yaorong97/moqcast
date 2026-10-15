@@ -15,23 +15,11 @@ NEW_VERSION=$NEW_VERSION LC_ALL=C perl -0pi -e '
   die "workspace.package.version not found in Cargo.toml\n" unless $count == 1;
 ' "$ROOT_DIR/Cargo.toml"
 
-for package in \
-  moqcast-android-ffi \
-  moqcast-client \
-  moqcast-core \
-  moqcast-linux \
-  moqcast-protocol-schema \
-  moqcast-relay \
-  moqcast-signaling \
-  moqcast-transport
-do
-  PACKAGE=$package NEW_VERSION=$NEW_VERSION LC_ALL=C perl -0pi -e '
-    my $version = $ENV{"NEW_VERSION"};
-    my $package = $ENV{"PACKAGE"};
-    my $count = s/(\[\[package\]\]\nname = "\Q$package\E"\nversion = ")[^"]+(")/$1$version$2/g;
-    die "workspace package $package not found in Cargo.lock\n" unless $count == 1;
-  ' "$ROOT_DIR/Cargo.lock"
-done
+# Let Cargo discover all workspace members and refresh their lock entries without
+# upgrading dependencies that are already locked.
+cargo update --workspace --manifest-path "$ROOT_DIR/Cargo.toml"
+# Validate the release lockfile without downloading sources for other platforms.
+cargo update --workspace --locked --offline --manifest-path "$ROOT_DIR/Cargo.toml"
 
 if [ "$(workspace_version "$ROOT_DIR")" != "$NEW_VERSION" ]; then
   echo "failed to bump workspace version to $NEW_VERSION" >&2

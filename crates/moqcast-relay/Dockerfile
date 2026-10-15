@@ -5,8 +5,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY apps/android/native ./apps/android/native
 COPY apps/linux ./apps/linux
-COPY tools/protocol-schema ./tools/protocol-schema
-RUN cargo build --release -p moqcast-relay --bin moqcast-relay-node
+COPY tools ./tools
+RUN cargo build --locked --release -p moqcast-relay --bin moqcast-relay-node
 
 FROM debian:bookworm-slim AS runtime
 

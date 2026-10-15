@@ -27,3 +27,22 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Verify Rust and web applications
         run: sh scripts/ci/check.sh
+
+  server-images:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [relay, signaling]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build server image without publishing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: crates/moqcast-${{ matrix.server }}/Dockerfile
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha,scope=${{ matrix.server }}
+          cache-to: type=gha,scope=${{ matrix.server }},mode=max

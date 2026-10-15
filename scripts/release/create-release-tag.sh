@@ -50,7 +50,8 @@ if [ "$(git -C "$ROOT_DIR" rev-parse HEAD)" != "$(git -C "$ROOT_DIR" rev-parse o
   exit 1
 fi
 
-eval "$(sh "$ROOT_DIR/scripts/release/bump-version.sh" "$BUMP")"
+version_info=$(sh "$ROOT_DIR/scripts/release/bump-version.sh" "$BUMP")
+eval "$version_info"
 TAG="v$new_version"
 
 # Version bumps often replace same-length strings such as 0.1.2 -> 0.1.3.

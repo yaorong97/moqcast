@@ -26,10 +26,10 @@ fi
 cd "$ROOT_DIR"
 
 if [ "$#" -eq 0 ]; then
-  cargo build $CARGO_PROFILE_FLAG --target "$RUST_TARGET" -p moqcast-linux
+  cargo build --locked $CARGO_PROFILE_FLAG --target "$RUST_TARGET" -p moqcast-linux
 else
   for bin in "$@"; do
-    cargo build $CARGO_PROFILE_FLAG --target "$RUST_TARGET" -p moqcast-linux --bin "$bin"
+    cargo build --locked $CARGO_PROFILE_FLAG --target "$RUST_TARGET" -p moqcast-linux --bin "$bin"
   done
 fi
 

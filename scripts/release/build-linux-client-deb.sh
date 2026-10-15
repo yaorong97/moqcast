@@ -35,7 +35,7 @@ rm -rf "$STAGING_ROOT/usr"
 mkdir -p "$STAGING_ROOT/usr/bin"
 
 cd "$ROOT_DIR"
-cargo build --release --target "$RUST_TARGET" -p moqcast-linux \
+cargo build --locked --release --target "$RUST_TARGET" -p moqcast-linux \
   --bin moqcast-linux-watch --bin moqcast-linux-publish
 
 cp "$BINARY_DIR/moqcast-linux-watch" "$STAGING_ROOT/usr/bin/"

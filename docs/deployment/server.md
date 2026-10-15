@@ -250,10 +250,13 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 
 仓库已提供 GitHub Actions 工作流：
 
-- [CI](../../.github/workflows/ci.yml)：Pull Request 和常用分支执行 Rust 与两个前端的校验。
-- [Create release tag](../../.github/workflows/create-release-tag.yml)：手动触发后按 `patch`、`minor` 或 `major` 递增 `workspace.package.version`，提交版本变更并推送 `v<version>` tag。
+- [CI](../../.github/workflows/ci.yml)：Pull Request 和常用分支执行 Rust、版本脚本与两个前端的校验，并构建 Relay 和 Signaling 镜像验证 Dockerfile，不推送镜像。
+- [Create release tag](../../.github/workflows/create-release-tag.yml)：手动触发后按 `patch`、`minor` 或 `major` 递增 `workspace.package.version`，由 Cargo 自动同步所有 workspace 成员的锁文件条目，校验锁文件后提交版本变更并推送 `v<version>` tag。
 - [Publish server images](../../.github/workflows/publish-images.yml)：推送与根 `Cargo.toml` 版本匹配的 `v*` tag 时，构建并推送 `web`、`admin`、`signaling`、`relay` 四个镜像到 GHCR；镜像会带版本号和提交 SHA 标签，正式版 tag 还会更新 `latest`。
-- 普通 `main` push 只做 CI 校验，不生成镜像、不生成 `.deb` 包，也不自动部署。
+- 普通 `main` push 只做 CI 校验，不发布镜像、不生成 `.deb` 包，也不自动部署。
+
+服务端镜像、Linux 客户端及 `.deb` 发布构建均使用 `cargo build --locked`；
+`Cargo.lock` 与 manifest 不一致时立即失败，不在构建时自动修正锁文件。
 
 手动发版 workflow 需要仓库 Secrets 中配置 `RELEASE_TAG_TOKEN`，使用具备 `contents:write` 权限的 fine-grained PAT。只使用默认 `GITHUB_TOKEN` 推送 tag 时，GitHub 通常不会继续触发镜像和 `.deb` 发布 workflow。
 

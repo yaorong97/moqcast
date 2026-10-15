@@ -6,10 +6,10 @@ repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 cd "$repo_root"
 
 cargo fmt --check
-cargo clippy --workspace --exclude moqcast-linux --all-targets -- -D warnings
-cargo test --workspace --exclude moqcast-linux
-cargo check --workspace --exclude moqcast-linux
-cargo build --release --bin moqcast-signaling-server --bin moqcast-relay-node
+cargo clippy --locked --workspace --exclude moqcast-linux --all-targets -- -D warnings
+cargo test --locked --workspace --exclude moqcast-linux
+cargo check --locked --workspace --exclude moqcast-linux
+cargo build --locked --release --bin moqcast-signaling-server --bin moqcast-relay-node
 
 npm ci
 npm run generate:protocol
