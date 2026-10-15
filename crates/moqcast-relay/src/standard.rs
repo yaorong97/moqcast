@@ -39,6 +39,33 @@ impl StandardRelayState {
         result.schema_version = moqcast_core::PROTOCOL_SCHEMA_VERSION;
         result.active_publishers = registry.active_publishers();
         result.active_subscribers = registry.active_subscribers();
+        // Per-track and per-subscriber counts: the signaling pressure
+        // controller and admin join on these arrays. Without them, the
+        // /stats endpoint looks healthy overall but every per-track
+        // adaptation signal resolves to zero.
+        result.track_stats = registry.track_stats();
+        result.subscriber_stats = registry.subscriber_stats();
+
+        // Top-level aggregates (`queued_fanout_objects`,
+        // `subscriber_queue_dropped_*`, `slow_subscribers`,
+        // `slow_subscriber_disconnects`, `dropped_subscribers`) are
+        // documented as process-wide cumulative counters. The relay's
+        // `StandardRelayState::stats` is never bumped for these — only
+        // the per-track counters are. Project them here so `/stats` and
+        // admin overview views agree with the per-track breakdown
+        // instead of reporting zero totals. `dropped_subscribers`
+        // specifically surfaces in the web demo's `断开的观看者` column
+        // and is the relay's contract for "this subscriber was
+        // forcibly removed by the relay" (currently the union of the
+        // byte-budget overflow and delivery-channel-closed paths in
+        // `Registry::ingest`).
+        let sums = registry.aggregate_sums();
+        result.queued_fanout_objects = sums.queued_fanout_objects;
+        result.subscriber_queue_dropped_delta = sums.subscriber_queue_dropped_delta;
+        result.subscriber_queue_dropped_non_delta = sums.subscriber_queue_dropped_non_delta;
+        result.slow_subscribers = sums.slow_subscribers;
+        result.slow_subscriber_disconnects = sums.slow_subscriber_disconnects;
+        result.dropped_subscribers = sums.dropped_subscribers;
         result
     }
 
@@ -65,7 +92,7 @@ struct Session {
     role: SessionRole,
     id: uuid::Uuid,
     requests: Mutex<HashSet<u64>>,
-    aliases: Mutex<HashMap<u64, (Key, uuid::Uuid)>>,
+    aliases: Mutex<HashMap<u64, (Arc<Key>, uuid::Uuid)>>,
     retired_aliases: Mutex<HashSet<u64>>,
     subscriptions: Mutex<HashMap<u64, Joining>>,
     next_alias: std::sync::atomic::AtomicU64,
@@ -303,7 +330,14 @@ async fn publish(
                 .close(VarInt::from_u32(5), b"duplicate track alias");
             anyhow::bail!("duplicate track alias")
         }
-        aliases.insert(alias, (key.clone(), generation));
+        // Wrap the per-publish `Key` in an `Arc` exactly once and share
+        // it with every downstream consumer (`receive_objects`,
+        // `ingest_datagram`, the per-object `Stored.key`). Hot datagram
+        // traffic used to allocate a fresh `Key` copy per packet here —
+        // rewriting the entry as `Arc<Key>` bounds the namespace+track
+        // memory to a single allocation per (session, alias) lifetime.
+        let key_arc = Arc::new(key.clone());
+        aliases.insert(alias, (key_arc, generation));
     }
     let mut publication =
         match Publication::register(session.clone(), key.clone(), alias, generation, &request) {
@@ -537,16 +571,49 @@ impl LiveOutput {
         }
     }
     async fn send(&mut self, stored: &Stored) -> anyhow::Result<()> {
+        let payload_bytes = stored.object.payload.len() as u64;
         if let Some(datagram) = &stored.datagram {
             let mut d = datagram.clone();
             d.priority = Some(stored.object.priority);
             d.track_alias = self.alias;
-            self.connection
-                .send_datagram(d.encode(wire::Limits::default())?)?;
-            let mut stats = self.state.stats.lock().unwrap();
-            stats.fanout_objects += 1;
-            stats.fanout_bytes += stored.object.payload.len() as u64;
-            stats.fanout_datagram_objects += 1;
+            // Attribute the send failure to the source track before
+            // short-circuiting, so the per-track counter reflects the
+            // attempt even when the wire call fails.
+            if let Some(key) = &stored.key {
+                if self
+                    .connection
+                    .send_datagram(d.encode(wire::Limits::default())?)
+                    .is_err()
+                {
+                    self.state
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .record_datagram_send_failure(key);
+                    self.state
+                        .stats
+                        .lock()
+                        .unwrap()
+                        .fanout_datagram_send_failures += 1;
+                    anyhow::bail!("datagram send failed");
+                }
+            } else {
+                self.connection
+                    .send_datagram(d.encode(wire::Limits::default())?)?;
+            }
+            {
+                let mut stats = self.state.stats.lock().unwrap();
+                stats.fanout_objects += 1;
+                stats.fanout_bytes += payload_bytes;
+                stats.fanout_datagram_objects += 1;
+            }
+            if let Some(key) = &stored.key {
+                self.state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .record_fanout(key, payload_bytes, true);
+            }
             return Ok(());
         }
         let subgroup = stored
@@ -579,8 +646,16 @@ impl LiveOutput {
         send.write_all(&bytes).await?;
         let mut stats = self.state.stats.lock().unwrap();
         stats.fanout_objects += 1;
-        stats.fanout_bytes += stored.object.payload.len() as u64;
+        stats.fanout_bytes += payload_bytes;
         stats.fanout_stream_objects += 1;
+        drop(stats);
+        if let Some(track_key) = &stored.key {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .record_fanout(track_key, payload_bytes, false);
+        }
         Ok(())
     }
     fn reset(&mut self, group: u64, subgroup: u64) {
@@ -614,6 +689,13 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
     let mut reader = wire::SubgroupReader::new(wire::Limits::default());
     let mut buffer = vec![0; 16384];
     let mut key = None;
+    // Source `Key` shared across every `Stored` produced on this stream.
+    // Holding an `Arc` means the per-stream allocation is amortised to one
+    // copy regardless of how many objects the publisher pushes, and the
+    // `Stored` cache cost stays inside the existing `TRACK_BYTES` budget
+    // instead of being inflated by per-object copies of multi-KiB binary
+    // namespaces and track names.
+    let mut stream_key: Option<Arc<Key>> = None;
     let mut first = true;
     // Flip ONLY when `reader.header()` returns Some(_),
     // i.e. SubgroupHeader::parse has succeeded. Tracking
@@ -676,6 +758,10 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
                 if key.is_none() {
                     anyhow::bail!("unknown incoming track alias")
                 }
+                // Reuse the per-publish `Arc<Key>` registered by
+                // `publish()` instead of allocating another `Arc` per
+                // stream header.
+                stream_key = Some(key.as_ref().unwrap().0.clone());
                 // SubgroupHeader is now fully parsed —
                 // flip the flag here, not on first byte.
                 // Subsequent reads drop the timeout.
@@ -689,23 +775,24 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
             // replaces the publication, discard bytes from the old generation
             // without letting its cleanup path affect the replacement.
             let alias = stream_alias.expect("stream alias established");
-            if !publication_is_current(&session, alias, k, *generation) {
+            let k_ref: &Key = k.as_ref();
+            if !publication_is_current(&session, alias, k_ref, *generation) {
                 recv.stop(VarInt::from_u32(1));
                 return Ok(());
             }
             if header.priority.is_none() {
-                object.priority = publisher_priority(&session, k)?;
+                object.priority = publisher_priority(&session, k_ref)?;
             }
             if stream_identity.is_none() {
                 let subgroup = object.subgroup_id.unwrap();
                 let opened = session.state.inner.lock().unwrap().open_stream(
-                    k,
+                    k_ref,
                     *generation,
                     object.group_id,
                     subgroup,
                 );
                 if let Err(error) = opened {
-                    if !publication_is_current(&session, alias, k, *generation) {
+                    if !publication_is_current(&session, alias, k_ref, *generation) {
                         recv.stop(VarInt::from_u32(1));
                         return Ok(());
                     }
@@ -714,7 +801,7 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
                 stream_identity = Some((object.group_id, subgroup));
                 stream_guard = Some(IncomingStream {
                     session: session.clone(),
-                    key: k.clone(),
+                    key: k_ref.clone(),
                     generation: *generation,
                     group: object.group_id,
                     subgroup,
@@ -727,18 +814,20 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
                 datagram: None,
                 first: first && header.first_object,
                 received: std::time::Instant::now(),
+                key: stream_key.clone(),
             });
             storage::validate_properties(&stored.object.properties)?;
             first = false;
             let payload_len = stored.object.payload.len() as u64;
-            if let Err(error) = session
-                .state
-                .inner
-                .lock()
-                .unwrap()
-                .ingest(k, *generation, stored)
+            if let Err(error) =
+                session
+                    .state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .ingest(k_ref, *generation, stored)
             {
-                if !publication_is_current(&session, alias, k, *generation) {
+                if !publication_is_current(&session, alias, k_ref, *generation) {
                     recv.stop(VarInt::from_u32(1));
                     return Ok(());
                 }
@@ -777,7 +866,7 @@ fn publication_is_current(
         .unwrap()
         .get(&alias)
         .is_some_and(|(current_key, current_generation)| {
-            current_key == key && *current_generation == generation
+            **current_key == *key && *current_generation == generation
         })
 }
 
@@ -811,7 +900,7 @@ fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyh
     {
         return Ok(());
     }
-    let (key, generation) = session
+    let (key_arc, generation) = session
         .aliases
         .lock()
         .unwrap()
@@ -819,14 +908,21 @@ fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyh
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("unknown datagram alias"))?;
     if datagram.priority.is_none() {
-        datagram.object.priority = publisher_priority(session, &key)?;
+        datagram.object.priority = publisher_priority(session, key_arc.as_ref())?;
     }
+    // Reuse the per-publish `Arc<Key>` from `session.aliases` rather
+    // than allocating a fresh `Key` copy per datagram. Hot tracks can
+    // deliver thousands of datagrams per second; copying the full
+    // namespace + track bytes on each one put the cache budget outside
+    // what `Stored::bytes()` actually accounts for.
+    let stream_key = key_arc.clone();
     let stored = Arc::new(Stored {
         object: datagram.object.clone(),
         header: None,
         datagram: Some(datagram),
         first: true,
         received: std::time::Instant::now(),
+        key: Some(stream_key),
     });
     let payload_len = stored.object.payload.len() as u64;
     session
@@ -834,7 +930,7 @@ fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyh
         .inner
         .lock()
         .unwrap()
-        .ingest(&key, generation, stored)?;
+        .ingest(key_arc.as_ref(), generation, stored)?;
     let mut stats = session.state.stats.lock().unwrap();
     stats.ingested_objects += 1;
     stats.ingested_bytes += payload_len;
@@ -1064,6 +1160,8 @@ async fn send_fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use storage::Event;
+    use tokio::sync::mpsc;
     use wire::{Location, Object, ObjectStatus, Property, PropertyValue};
 
     fn namespace() -> Namespace {
@@ -1108,6 +1206,7 @@ mod tests {
             datagram: None,
             first: true,
             received: std::time::Instant::now(),
+            key: None,
         })
     }
     fn registry() -> (storage::Registry, uuid::Uuid, Key) {
@@ -1960,5 +2059,390 @@ mod tests {
         })
         .await
         .expect("test did not finish within 25s");
+    }
+
+    /// Stats wire contract regression: `track_stats` and `subscriber_stats`
+    /// must be populated for every active track/subscriber, otherwise the
+    /// signaling pressure controller and admin join see zero rows and the
+    /// downstream view (pressure adaptation + admin sharding stats)
+    /// appears empty even when traffic is flowing.
+    #[tokio::test]
+    async fn stats_snapshot_populates_per_track_and_per_subscriber_arrays() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let state = Arc::new(StandardRelayState::default());
+            let handler = tokio::spawn(handle_standard_connection(
+                server,
+                state.clone(),
+                namespace(),
+                SessionRole::Publisher,
+            ));
+            let _control = setup(&client).await;
+            let key = key();
+            let (mut publish_send, mut publish_recv) =
+                client.open_bi().await.unwrap().await.unwrap();
+            let publish = p::Request {
+                request_id: 0,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(11),
+                parameters: Vec::new(),
+                track_properties: Vec::new(),
+            };
+            publish_send
+                .write_all(&p::encode_publish(&publish).unwrap())
+                .await
+                .unwrap();
+            p::decode_request_ok(&read_control(&mut publish_recv).await.unwrap()).unwrap();
+            let (mut subscribe_send, mut subscribe_recv) =
+                client.open_bi().await.unwrap().await.unwrap();
+            let subscribe = p::Request {
+                request_id: 2,
+                track_alias: None,
+                ..publish.clone()
+            };
+            subscribe_send
+                .write_all(&p::encode_subscribe(&subscribe).unwrap())
+                .await
+                .unwrap();
+            let (_alias, _, _) =
+                p::decode_subscribe_ok(&read_control(&mut subscribe_recv).await.unwrap()).unwrap();
+
+            // Drive a few objects through and wait for fanout completion
+            // so the per-track / per-subscriber counters stabilise.
+            let mut source = client.open_uni().await.unwrap().await.unwrap();
+            let mut writer = wire::SubgroupWriter::new(
+                wire::SubgroupHeader {
+                    track_alias: 11,
+                    group_id: 6,
+                    subgroup_id: wire::SubgroupIdMode::Explicit(7),
+                    priority: Some(37),
+                    properties: true,
+                    end_of_group: false,
+                    first_object: true,
+                },
+                wire::Limits::default(),
+            )
+            .unwrap();
+            let mut bytes = writer.header_bytes().to_vec();
+            for id in 0..3 {
+                writer.write_object(&object(6, id), &mut bytes).unwrap();
+            }
+            source.write_all(&bytes).await.unwrap();
+            source.finish().await.unwrap();
+
+            let mut live = client.accept_uni().await.unwrap();
+            let mut reader = wire::SubgroupReader::new(wire::Limits::default());
+            let mut buffer = [0; 256];
+            let mut drain = Vec::new();
+            while let Some(n) = live.read(&mut buffer).await.unwrap() {
+                drain.extend(reader.push(&buffer[..n]).unwrap());
+                if drain.len() >= 3 {
+                    break;
+                }
+            }
+            reader.finish().unwrap();
+
+            // Stats must reflect the traffic — both arrays populated, and
+            // counters must be non-zero so downstream consumers have real
+            // numbers to operate on.
+            let snapshot = state.snapshot();
+            assert_eq!(snapshot.active_subscribers, 1);
+            assert!(
+                !snapshot.track_stats.is_empty(),
+                "track_stats empty; signaling pressure controller and admin \
+                 will treat every stream as having no relay data"
+            );
+            let track = snapshot
+                .track_stats
+                .iter()
+                .find(|t| t.track == String::from_utf8_lossy(&key.track))
+                .expect("expected per-track entry for the published track");
+            assert_eq!(track.ingested_objects, 3);
+            // `ingested_bytes` must agree with the aggregate top-level
+            // bytes counter on `payload.len()`. `Stored::bytes()` folds in
+            // properties + 256-byte overhead, but we deliberately expose
+            // raw payload bytes here so the per-track breakdown and the
+            // admin overview totals reconcile.
+            let payload_sum: usize = (0..3).map(|id| object(6, id).payload.len()).sum();
+            assert_eq!(track.ingested_bytes, payload_sum as u64);
+            assert!(
+                track.fanout_stream_objects >= 1,
+                "fanout_stream_objects should be non-zero after stream fanout"
+            );
+            assert!(track.queued_fanout_objects >= 1);
+            // The top-level aggregate must mirror the per-track value.
+            // /stats and the admin overview reconcile through the same
+            // byte basis, so any drift here means the admin overview
+            // shows zero queued fanout totals even when traffic is flowing.
+            assert_eq!(
+                snapshot.queued_fanout_objects, track.queued_fanout_objects,
+                "top-level queued_fanout_objects must equal the sum of \
+                 per-track counters"
+            );
+            assert_eq!(snapshot.subscriber_queue_dropped_delta, 0);
+            assert_eq!(snapshot.subscriber_queue_dropped_non_delta, 0);
+            assert_eq!(snapshot.slow_subscriber_disconnects, 0);
+            // Slow-subscriber deltas in `signaling::RelayStatsWindow` rely
+            // on this being a cumulative counter — a quiet snapshot
+            // should NOT collapse the field back to zero, since the
+            // previous tick's value carries forward as a baseline.
+            assert_eq!(track.slow_subscribers, 0, "no slow events yet");
+
+            assert_eq!(
+                snapshot.subscriber_stats.len(),
+                1,
+                "subscriber_stats must contain one entry for the active \
+                 subscription; otherwise admin viewers / queued / slow fields \
+                 stay at zero"
+            );
+            let subscriber = &snapshot.subscriber_stats[0];
+            assert_eq!(subscriber.namespace, track.namespace);
+            assert_eq!(subscriber.track, track.track);
+            assert!(
+                !subscriber.closed,
+                "active subscriber must report closed=false"
+            );
+            assert!(
+                subscriber.total_queued_objects >= 1,
+                "total_queued_objects should reflect the 3 objects fanned out"
+            );
+            assert_eq!(subscriber.slow_events, 0);
+            assert_eq!(subscriber.dropped_delta, 0);
+            assert_eq!(subscriber.dropped_non_delta, 0);
+
+            // Tear down cleanly.
+            let _ = subscribe_send.reset(VarInt::from_u32(1));
+            subscribe_recv.stop(VarInt::from_u32(1));
+            client.close(VarInt::from_u32(0), b"complete");
+            let _ = handler.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// When a subscriber can't keep up with the publisher (the broadcast
+    /// drops the listener due to byte-budget overflow or because the
+    /// delivery channel is closed), the slow / dropped accounting must
+    /// STILL be reachable from the snapshot — but the listener itself
+    /// must be removed so its `Subscription` can wind down. Otherwise
+    /// `events.recv()` parks forever, `active_subscribers` never drops,
+    /// and the subscription slot / publisher stream resources leak.
+    ///
+    /// Before this fix the listener was retained on `track.listeners`
+    /// with `closed = true` but no termination event was emitted, so the
+    /// subscribe task waited on `events.recv()` indefinitely. The new
+    /// design drops the listener on the slow event, which releases the
+    /// relay-side `mpsc::Sender` and lets the receiver return `None`.
+    /// The historical accounting lives on `Registry::cumulative` (and
+    /// its per-track projection in `TrackCounters`) and survives
+    /// listener removal AND track eviction.
+    #[test]
+    fn slow_subscriber_counters_survive_in_snapshot_when_listener_is_marked_closed() {
+        let mut registry = storage::Registry::default();
+        let owner = uuid::Uuid::new_v4();
+        let key = key();
+        registry.test_publish(key.clone(), owner);
+
+        // Register a listener whose delivery channel is already closed —
+        // every ingest will fail at `try_send`, hitting the channel-error
+        // branch and dropping the listener.
+        let (sender, _receiver) = mpsc::channel::<Event>(8);
+        drop(_receiver);
+        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 7);
+
+        let mut stored_obj = object(3, 1);
+        stored_obj.priority = 200; // > 128 ⇒ delta priority bucket
+        let stored = Arc::new(Stored {
+            object: stored_obj,
+            header: Some(wire::SubgroupHeader {
+                track_alias: 2,
+                group_id: 3,
+                subgroup_id: wire::SubgroupIdMode::Explicit(7),
+                priority: Some(200),
+                properties: true,
+                end_of_group: false,
+                first_object: true,
+            }),
+            datagram: None,
+            first: true,
+            received: std::time::Instant::now(),
+            key: None,
+        });
+        registry.ingest(&key, owner, stored).unwrap();
+
+        // The listener must be gone from the track — its mpsc::Sender is
+        // released, so the subscriber's `events.recv()` returns `None`
+        // and the subscribe task ends. Retaining it would leak the
+        // subscription slot and pin `active_subscribers` above the
+        // configured limit.
+        assert_eq!(
+            registry.test_listener_count(&key),
+            0,
+            "slow listener must be removed from the track so its \
+             subscription can wind down"
+        );
+        assert_eq!(
+            registry.subscriber_stats().len(),
+            0,
+            "subscriber_stats reflects only live listeners; closed \
+             listeners are dropped immediately to release the relay-side \
+             mpsc::Sender"
+        );
+
+        // The historical accounting is preserved on the per-track
+        // projection AND on the process-wide cumulative. The latter
+        // is the source of truth for the top-level
+        // `RelayStatsResponse.queued_fanout_objects` /
+        // `subscriber_queue_dropped_*` / `slow_subscribers` /
+        // `slow_subscriber_disconnects` fields and MUST survive track
+        // eviction — see the next assertion.
+        let track_stats = registry.track_stats();
+        assert_eq!(track_stats.len(), 1);
+        // `slow_subscribers` is cumulative on purpose — the signaling
+        // pressure controller subtracts the previous tick's value to
+        // detect sustained pressure, so emitting an instantaneous count
+        // here would collapse to zero on every quiet snapshot.
+        assert_eq!(
+            track_stats[0].slow_subscribers, 1,
+            "track slow_subscribers must be cumulative (sum of slow_events)"
+        );
+        assert_eq!(track_stats[0].subscriber_queue_dropped_delta, 1);
+
+        let sums = registry.test_cumulative();
+        assert_eq!(
+            sums.slow_subscribers, 1,
+            "top-level slow_subscribers must be bumped in tandem with the \
+             per-track counter, not derived from live listeners"
+        );
+        assert_eq!(
+            sums.slow_subscriber_disconnects, 1,
+            "top-level slow_subscriber_disconnects records the unique \
+             closed transition on the listener"
+        );
+        // Round 5: a relay-initiated listener removal must also advance
+        // the top-level `dropped_subscribers` counter — otherwise the
+        // web demo's `断开的观看者` column stays at 0 even when the
+        // relay has been actively shedding slow subscribers.
+        assert_eq!(
+            sums.dropped_subscribers, 1,
+            "dropped_subscribers must be bumped in lockstep with the \
+             slow-drop branch in Registry::ingest"
+        );
+        assert_eq!(sums.queued_fanout_objects, 0);
+        assert_eq!(sums.subscriber_queue_dropped_delta, 1);
+
+        // Issue 2: evictions must not erase the cumulative counter.
+        // The per-track `TrackCounters` is dropped with the track, but
+        // the registry-level `cumulative` is independent of the track's
+        // lifetime. A slow event bumped on a track that later gets
+        // evicted (e.g. when `MAX_TRACKS` is reached and a different
+        // unused track is reclaimed) must still be reported in the
+        // top-level /stats response — otherwise the signaling pressure
+        // controller's `RelayStatsWindow` delta collapses to zero and
+        // the admin overview's slow_viewers column appears empty.
+        registry.test_remove_track(&key);
+
+        // Per-track view: gone (the track was evicted).
+        assert_eq!(registry.track_stats().len(), 0);
+        // Process-wide view: unchanged. This is the contract the wire
+        // promises — `slow_subscribers` / `slow_subscriber_disconnects`
+        // / `dropped_subscribers` / `subscriber_queue_dropped_*` /
+        // `queued_fanout_objects` are documented as monotonic from
+        // relay start.
+        let sums_after_evict = registry.test_cumulative();
+        assert_eq!(
+            sums_after_evict.slow_subscribers, 1,
+            "top-level slow_subscribers must survive the eviction of the \
+             originating track"
+        );
+        assert_eq!(sums_after_evict.slow_subscriber_disconnects, 1);
+        assert_eq!(
+            sums_after_evict.dropped_subscribers, 1,
+            "top-level dropped_subscribers must survive the eviction of \
+             the originating track"
+        );
+        assert_eq!(sums_after_evict.subscriber_queue_dropped_delta, 1);
+    }
+
+    /// Issue 3: `subscriber_stats.queued_bytes` is the field the
+    /// signaling `relay_track_pressure` reads and compares against
+    /// 262_144 / 786_432 byte thresholds. It MUST report payload bytes
+    /// only — NOT the cache-budget `Stored::bytes()` value, which folds
+    /// in properties, the 256-byte fixed overhead, and a 2× multiplier
+    /// for datagrams. Reporting the over-counted value here would trip
+    /// the Congested threshold prematurely for any subscriber receiving
+    /// small payloads (e.g. datagrams) and silently corrupt the
+    /// pressure adaptation signal.
+    #[test]
+    fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
+        let mut registry = storage::Registry::default();
+        let owner = uuid::Uuid::new_v4();
+        let key = key();
+        registry.test_publish(key.clone(), owner);
+
+        // A live listener with room to receive the full object.
+        let (sender, mut receiver) = mpsc::channel::<Event>(64);
+        let session = uuid::Uuid::new_v4();
+        let request = 5;
+        registry.test_add_listener(&key, sender, session, request);
+
+        // Build an object with a measurable payload + a property so the
+        // cache-basis (`Stored::bytes()`) is meaningfully larger than
+        // the payload basis. The signaling threshold is in payload
+        // bytes, so the snapshot MUST report the payload basis only.
+        const PAYLOAD_LEN: usize = 1024;
+        let mut obj = object(4, 0);
+        obj.priority = 200; // delta bucket so cached FFI priorities match
+        obj.payload = vec![0xAB; PAYLOAD_LEN];
+        obj.properties.push(Property {
+            kind: 0x0E, // delivery timeout
+            value: PropertyValue::VarInt(60),
+        });
+        let stored = Arc::new(Stored {
+            object: obj,
+            header: Some(wire::SubgroupHeader {
+                track_alias: 2,
+                group_id: 4,
+                subgroup_id: wire::SubgroupIdMode::Explicit(7),
+                priority: Some(200),
+                properties: true,
+                end_of_group: false,
+                first_object: true,
+            }),
+            datagram: None,
+            first: true,
+            received: std::time::Instant::now(),
+            key: None,
+        });
+        registry.ingest(&key, owner, stored.clone()).unwrap();
+
+        // The listener is live and the object was successfully fanned
+        // out — its `queued_payload_bytes` should be exactly the
+        // payload length, and `subscriber_stats.queued_bytes` should
+        // reflect that, NOT the cache-budget over-counted value.
+        let stats = registry.subscriber_stats();
+        assert_eq!(stats.len(), 1);
+        let subscriber = &stats[0];
+        assert_eq!(
+            subscriber.queued_bytes, PAYLOAD_LEN as u64,
+            "subscriber_stats.queued_bytes must use the payload-only \
+             basis — signaling compares this against 262_144/786_432 \
+             byte pressure thresholds"
+        );
+
+        // Drop the queued event (simulates the consumer processing it
+        // off the channel). The Queued::drop must decrement both
+        // queued_bytes (cache basis) and queued_payload_bytes
+        // (signaling basis) — leaving `subscriber.queued_bytes` back
+        // at zero and confirming the two atomics stay in lockstep.
+        let event = receiver.try_recv().expect("event enqueued");
+        drop(event);
+        let stats_after = registry.subscriber_stats();
+        assert_eq!(
+            stats_after[0].queued_bytes, 0,
+            "Queued::drop must roll back both the cache-budget and the \
+             payload-only depth atomics"
+        );
     }
 }

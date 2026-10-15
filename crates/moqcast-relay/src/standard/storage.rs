@@ -1,12 +1,14 @@
 use super::Session;
+use moqcast_core::protocol::{RelaySubscriberStats, RelayTrackStats};
 use moqcast_transport::moqt::{self as wire, protocol as p};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Deref,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
+    time::Instant,
 };
 use tokio::sync::mpsc;
 
@@ -30,6 +32,13 @@ pub(super) struct Stored {
     pub datagram: Option<wire::Datagram>,
     pub first: bool,
     pub received: std::time::Instant,
+    /// Source (namespace, track) this object belongs to. Wrapped in an
+    /// `Arc` so a single namespace/track allocation is shared across every
+    /// object on the same stream — payload bytes can be megabytes in
+    /// degenerate cases and cloning it per object would silently multiply
+    /// the track cache cost. `None` only for unit tests that don't
+    /// exercise fanout attribution.
+    pub key: Option<Arc<Key>>,
 }
 impl Stored {
     fn bytes(&self) -> usize {
@@ -49,8 +58,23 @@ impl Stored {
 }
 pub(super) struct Queued {
     stored: Arc<Stored>,
-    budget: Arc<AtomicUsize>,
+    // Two parallel depth atomics so the per-listener accounting can be
+    // reported on the basis the consumer expects:
+    // - `queued_bytes` uses `Stored::bytes()` (cache budget basis) and
+    //   gates the relay's QUEUE_BYTES overflow check. Folds in
+    //   properties, the 256-byte fixed overhead, and the datagram
+    //   2× multiplier — never compared against the signaling pressure
+    //   controller's payload thresholds.
+    // - `queued_payload_bytes` uses only `object.payload.len()` and is
+    //   what `subscriber_stats.queued_bytes` exposes. The signaling
+    //   `relay_pressure_policy` reads this field and compares it
+    //   directly against 262_144 (Congested) / 786_432 (Severe), so
+    //   any over-counting here would trip pressure prematurely.
+    queued_bytes: Arc<AtomicU64>,
+    queued_payload_bytes: Arc<AtomicU64>,
+    queued_objects: Arc<AtomicU64>,
     bytes: usize,
+    payload_bytes: u64,
 }
 impl Deref for Queued {
     type Target = Stored;
@@ -60,7 +84,14 @@ impl Deref for Queued {
 }
 impl Drop for Queued {
     fn drop(&mut self) {
-        self.budget.fetch_sub(self.bytes, Ordering::Relaxed);
+        // Mirror the broadcast's `fetch_add` so a locally-dropped Queued
+        // (channel closed before the receiver took it) leaves the depth
+        // atomics at exactly the value they had before the add.
+        self.queued_bytes
+            .fetch_sub(self.bytes as u64, Ordering::Relaxed);
+        self.queued_payload_bytes
+            .fetch_sub(self.payload_bytes, Ordering::Relaxed);
+        self.queued_objects.fetch_sub(1, Ordering::Relaxed);
     }
 }
 pub(super) enum Event {
@@ -73,7 +104,63 @@ struct Listener {
     session: uuid::Uuid,
     request: u64,
     sender: mpsc::Sender<Event>,
-    budget: Arc<AtomicUsize>,
+    // Per-subscriber queue depth — decremented when the consumer drops the Queued.
+    // `queued_bytes` uses the cache-budget basis (Stored::bytes(), which
+    // folds in properties, the 256-byte overhead, and the datagram 2×
+    // multiplier) and gates the QUEUE_BYTES overflow check. It is
+    // **internal-only** — `subscriber_stats.queued_bytes` exposes the
+    // payload-only basis via `queued_payload_bytes` so the signaling
+    // pressure controller compares a sensible number against
+    // 262_144 / 786_432 byte thresholds.
+    queued_bytes: Arc<AtomicU64>,
+    queued_payload_bytes: Arc<AtomicU64>,
+    queued_objects: Arc<AtomicU64>,
+    // Cumulative counters — read at snapshot time.
+    total_queued_objects: AtomicU64,
+    dropped_delta: AtomicU64,
+    dropped_non_delta: AtomicU64,
+    slow_strikes: AtomicU32,
+    slow_events: AtomicU64,
+    connected_at: Instant,
+    /// Set when the listener's per-call broadcast already routed it into
+    /// the slow path. Subsequent ingests skip the listener entirely
+    /// (no depth accounting, no try_send) and the relay-side listener
+    /// struct is removed from `Track::listeners` at the end of the
+    /// broadcast call. The corresponding `mpsc::Sender` is dropped
+    /// with it, so the subscriber's `events.recv()` returns `None` and
+    /// its subscribe task breaks — finally reaping the `Subscription`
+    /// and decrementing `Registry::subscribers`. Without this, a
+    /// slow listener would block on `events.recv()` forever, leak the
+    /// subscription slot, and tie up a publisher stream's resources.
+    closed: bool,
+}
+#[derive(Default, Clone)]
+struct TrackCounters {
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    ingested_datagram_objects: u64,
+    ingested_datagram_bytes: u64,
+    fanout_datagram_objects: u64,
+    fanout_datagram_send_failures: u64,
+    fanout_stream_objects: u64,
+    queued_fanout_objects: u64,
+    subscriber_queue_dropped_delta: u64,
+    subscriber_queue_dropped_non_delta: u64,
+    /// Cumulative number of times a subscriber on this track went slow —
+    /// either because the per-listener byte budget overflowed or because
+    /// the delivery channel was closed mid-broadcast. Accumulated on the
+    /// `Track` itself rather than derived from the live `listener`s so
+    /// the field stays monotonic even when individual subscriptions drop
+    /// and their listeners are reaped.
+    slow_subscribers: u64,
+    /// Cumulative number of transitions of `listener.closed` from
+    /// `false` to `true` triggered by a slow event. Distinct from
+    /// `slow_subscribers` because a listener can only ever close once
+    /// per subscription, even if it overflows the byte budget on
+    /// multiple ingests in the same call.
+    slow_subscriber_disconnects: u64,
 }
 #[derive(Default)]
 pub(super) struct Track {
@@ -90,12 +177,30 @@ pub(super) struct Track {
     expected: Option<u64>,
     completed_streams: u64,
     listeners: Vec<Listener>,
+    counters: TrackCounters,
 }
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) tracks: HashMap<Key, Track>,
     bytes: usize,
     subscribers: usize,
+    /// Process-wide cumulative queue / drop / slow counters. These
+    /// are the source of truth for the `RelayStatsResponse` top-level
+    /// fields (`queued_fanout_objects`, `subscriber_queue_dropped_*`,
+    /// `slow_subscribers`, `slow_subscriber_disconnects`) and the
+    /// signaling `RelayStatsWindow` treats them as monotonic — a
+    /// decreasing value would be misread as a counter reset and
+    /// collapse the pressure delta to zero.
+    ///
+    /// The corresponding per-track fields on `TrackCounters` are
+    /// *projections* used by the per-track /stats breakdown. They
+    /// disappear when a track is evicted (e.g. once the registry
+    /// hits `MAX_TRACKS` and an unused track is dropped to make room
+    /// for a new publication). The top-level fields must NOT depend
+    /// on any individual track's lifetime, so they live here and are
+    /// bumped in tandem with their per-track counterparts at every
+    /// call site in `Registry::ingest`.
+    cumulative: CumulativeCounters,
 }
 impl Registry {
     pub fn active_publishers(&self) -> u64 {
@@ -124,6 +229,47 @@ impl Registry {
     #[cfg(test)]
     pub fn test_publish(&mut self, key: Key, owner: uuid::Uuid) {
         self.tracks.entry(key).or_default().owner = Some(owner);
+    }
+    #[cfg(test)]
+    pub fn test_add_listener(
+        &mut self,
+        key: &Key,
+        sender: mpsc::Sender<Event>,
+        session: uuid::Uuid,
+        request: u64,
+    ) {
+        self.tracks.get_mut(key).unwrap().listeners.push(Listener {
+            session,
+            request,
+            sender,
+            queued_bytes: Arc::new(AtomicU64::new(0)),
+            queued_payload_bytes: Arc::new(AtomicU64::new(0)),
+            queued_objects: Arc::new(AtomicU64::new(0)),
+            total_queued_objects: AtomicU64::new(0),
+            dropped_delta: AtomicU64::new(0),
+            dropped_non_delta: AtomicU64::new(0),
+            slow_strikes: AtomicU32::new(0),
+            slow_events: AtomicU64::new(0),
+            connected_at: Instant::now(),
+            closed: false,
+        });
+    }
+    #[cfg(test)]
+    pub fn test_listener_count(&self, key: &Key) -> usize {
+        self.tracks.get(key).map(|t| t.listeners.len()).unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub fn test_remove_track(&mut self, key: &Key) {
+        if let Some(track) = self.tracks.remove(key) {
+            self.bytes = self.bytes.saturating_sub(track.bytes);
+        }
+    }
+    /// Process-wide cumulative queue / drop / slow counters. Test-only
+    /// because the production path goes through `aggregate_sums`, which
+    /// returns the same fields in the wire-facing `AggregateSums` shape.
+    #[cfg(test)]
+    pub fn test_cumulative(&self) -> AggregateSums {
+        self.aggregate_sums()
     }
     pub fn snapshot(&self, key: &Key) -> Option<TrackSnapshot> {
         self.tracks.get(key).map(|t| TrackSnapshot {
@@ -219,6 +365,16 @@ impl Registry {
             t.terminal = Some(location)
         }
         let size = stored.bytes();
+        let is_datagram = stored.datagram.is_some();
+        let is_delta = stored.object.priority >= 128;
+        // Per-track ingest counters and aggregate top-level counters
+        // (`stats.ingested_*`) MUST agree on the byte basis; otherwise the
+        // admin sharding overview totals would not match the per-track
+        // breakdown. Payload bytes are the only honest choice — the
+        // `Stored::bytes()` helper used for cache accounting folds in
+        // overhead (properties, datagram doubling) that fanout bytes on
+        // either side does not include.
+        let payload_bytes = stored.object.payload.len() as u64;
 
         if stored
             .object
@@ -228,18 +384,158 @@ impl Registry {
         {
             anyhow::bail!("mandatory track property in object")
         }
-        t.listeners.retain(|listener| {
-            if listener.budget.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES {
-                listener.budget.fetch_sub(size, Ordering::Relaxed);
-                return false;
+
+        // Bump per-track ingest counters using the same byte basis as the
+        // top-level aggregate.
+        t.counters.ingested_objects += 1;
+        t.counters.ingested_bytes += payload_bytes;
+        if is_datagram {
+            t.counters.ingested_datagram_objects += 1;
+            t.counters.ingested_datagram_bytes += payload_bytes;
+        }
+
+        // Fan the object out to each listener; record per-subscriber queue
+        // depth and any drops so the relay pressure controller and admin
+        // overview have real numbers to join on.
+        //
+        // A listener that overflows its byte budget or whose delivery
+        // channel is closed mid-broadcast is dropped at the end of this
+        // iteration — its `mpsc::Sender` is released, the subscriber's
+        // `events.recv()` returns `None` on the next poll, the subscribe
+        // task exits the `None` arm, and `Subscription::drop` reaps the
+        // listener (no-op — already gone) and decrements
+        // `Registry::subscribers`. Without this, slow subscribers would
+        // hold their subscription slot forever, leak the publisher
+        // stream's resources, and pin the active-subscribers count above
+        // the configured limit.
+        //
+        // The historical slow / dropped accounting for the dropped
+        // listener is preserved via the `Registry::cumulative` fields
+        // (and the per-track `TrackCounters` projections) — both are
+        // bumped in lockstep below and live on the `Registry` /
+        // `Track`, not on the listener struct, so they survive listener
+        // removal.
+        let mut keep: Vec<Listener> = Vec::with_capacity(t.listeners.len());
+        for mut listener in t.listeners.drain(..) {
+            if listener.closed {
+                keep.push(listener);
+                continue;
             }
+            // Cache-budget basis is the gate for overflow: includes
+            // properties, the 256-byte fixed overhead, and the datagram
+            // 2× multiplier. We compare against `QUEUE_BYTES` so the
+            // budget is consistent with the cache accounting the
+            // listener's queued_bytes is also tracking.
+            let queued = listener
+                .queued_bytes
+                .fetch_add(size as u64, Ordering::Relaxed)
+                + size as u64;
+            if queued > QUEUE_BYTES as u64 {
+                listener
+                    .queued_bytes
+                    .fetch_sub(size as u64, Ordering::Relaxed);
+                if is_delta {
+                    listener.dropped_delta.fetch_add(1, Ordering::Relaxed);
+                    t.counters.subscriber_queue_dropped_delta += 1;
+                    self.cumulative.subscriber_queue_dropped_delta += 1;
+                } else {
+                    listener.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
+                    t.counters.subscriber_queue_dropped_non_delta += 1;
+                    self.cumulative.subscriber_queue_dropped_non_delta += 1;
+                }
+                listener.slow_strikes.fetch_add(1, Ordering::Relaxed);
+                listener.slow_events.fetch_add(1, Ordering::Relaxed);
+                t.counters.slow_subscribers += 1;
+                self.cumulative.slow_subscribers += 1;
+                t.counters.slow_subscriber_disconnects += 1;
+                self.cumulative.slow_subscriber_disconnects += 1;
+                // The relay is forcibly removing the listener (it
+                // exhausted its per-listener byte budget). The web
+                // demo's `断开的观看者` column reads
+                // `RelayStatsResponse.dropped_subscribers` directly, so
+                // this counter has to be bumped here in addition to
+                // the slow-event counters above. Bumped at every
+                // relay-initiated removal so the field stays in
+                // lockstep with the per-listener closure rate.
+                self.cumulative.dropped_subscribers += 1;
+                // Drop the listener on this slow event. The mpsc::Sender
+                // is released with it — the subscribe side's `events.recv()`
+                // returns `None` and its task ends via the `None` arm.
+                // Cumulative counters we just bumped are unaffected
+                // because they live on the Registry/Track, not on the
+                // listener struct.
+                listener.closed = true;
+                continue;
+            }
+            listener.queued_objects.fetch_add(1, Ordering::Relaxed);
+            // Payload-only basis — this is the depth the signaling
+            // pressure controller reads from `subscriber_stats` and
+            // compares against 262_144/786_432 byte thresholds. Bumping
+            // it from the same single source as `queued_bytes` keeps
+            // the two views in lockstep without a second accounting pass.
+            listener
+                .queued_payload_bytes
+                .fetch_add(payload_bytes, Ordering::Relaxed);
+            listener
+                .total_queued_objects
+                .fetch_add(1, Ordering::Relaxed);
             let queued = Queued {
                 stored: stored.clone(),
-                budget: listener.budget.clone(),
+                queued_bytes: listener.queued_bytes.clone(),
+                queued_payload_bytes: listener.queued_payload_bytes.clone(),
+                queued_objects: listener.queued_objects.clone(),
                 bytes: size,
+                payload_bytes,
             };
-            listener.sender.try_send(Event::Object(queued)).is_ok()
-        });
+            match listener.sender.try_send(Event::Object(queued)) {
+                Ok(()) => {
+                    t.counters.queued_fanout_objects += 1;
+                    self.cumulative.queued_fanout_objects += 1;
+                    keep.push(listener);
+                }
+                Err(_) => {
+                    // The unsent `queued` is dropped locally, which
+                    // already ran `fetch_sub` on `queued_objects`,
+                    // `queued_bytes`, and `queued_payload_bytes` via
+                    // `Queued::drop`. Rolling those back again would
+                    // drive the atomics below zero. Only
+                    // `total_queued_objects` — never touched by
+                    // `Queued::drop` — needs an explicit rollback
+                    // because the object never reached the consumer.
+                    listener
+                        .total_queued_objects
+                        .fetch_sub(1, Ordering::Relaxed);
+                    if is_delta {
+                        listener.dropped_delta.fetch_add(1, Ordering::Relaxed);
+                        t.counters.subscriber_queue_dropped_delta += 1;
+                        self.cumulative.subscriber_queue_dropped_delta += 1;
+                    } else {
+                        listener.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
+                        t.counters.subscriber_queue_dropped_non_delta += 1;
+                        self.cumulative.subscriber_queue_dropped_non_delta += 1;
+                    }
+                    listener.slow_strikes.fetch_add(1, Ordering::Relaxed);
+                    listener.slow_events.fetch_add(1, Ordering::Relaxed);
+                    t.counters.slow_subscribers += 1;
+                    self.cumulative.slow_subscribers += 1;
+                    t.counters.slow_subscriber_disconnects += 1;
+                    self.cumulative.slow_subscriber_disconnects += 1;
+                    // Same accounting as the byte-budget branch: the
+                    // delivery channel was closed mid-broadcast, the
+                    // subscriber can't accept more, and the relay
+                    // drops the listener — so the demo's
+                    // `dropped_subscribers` total must advance.
+                    self.cumulative.dropped_subscribers += 1;
+                    // Drop the listener — same rationale as the budget
+                    // branch: the channel is broken and the subscription
+                    // must end. The cumulative counters we just bumped
+                    // are the only historical record of the slow event.
+                    listener.closed = true;
+                    continue;
+                }
+            }
+        }
+        t.listeners = keep;
         // Oversized objects may be forwarded if within queue policy, but never
         // consume more than the fixed per-track cache allowance.
         if size <= TRACK_BYTES {
@@ -276,6 +572,31 @@ impl Registry {
             }
         }
         Ok(())
+    }
+    /// Record a successful fanout to a subscriber. Bumps the per-track
+    /// `fanout_*` counters and is a no-op when the track has already been
+    /// dropped (the publisher registration race window).
+    pub(super) fn record_fanout(&mut self, key: &Key, payload_bytes: u64, as_datagram: bool) {
+        let Some(track) = self.tracks.get_mut(key) else {
+            return;
+        };
+        let c = &mut track.counters;
+        c.fanout_objects += 1;
+        c.fanout_bytes += payload_bytes;
+        if as_datagram {
+            c.fanout_datagram_objects += 1;
+        } else {
+            c.fanout_stream_objects += 1;
+        }
+    }
+    /// Record a failed datagram fanout. Bumps the per-track
+    /// `fanout_datagram_send_failures` counter; the track must still be
+    /// registered for the counter to be attributed.
+    pub(super) fn record_datagram_send_failure(&mut self, key: &Key) {
+        let Some(track) = self.tracks.get_mut(key) else {
+            return;
+        };
+        track.counters.fanout_datagram_send_failures += 1;
     }
     pub fn fetch_snapshot(
         &self,
@@ -536,7 +857,16 @@ impl Subscription {
                 session: session.id,
                 request,
                 sender,
-                budget: Arc::new(AtomicUsize::new(0)),
+                queued_bytes: Arc::new(AtomicU64::new(0)),
+                queued_payload_bytes: Arc::new(AtomicU64::new(0)),
+                queued_objects: Arc::new(AtomicU64::new(0)),
+                total_queued_objects: AtomicU64::new(0),
+                dropped_delta: AtomicU64::new(0),
+                dropped_non_delta: AtomicU64::new(0),
+                slow_strikes: AtomicU32::new(0),
+                slow_events: AtomicU64::new(0),
+                connected_at: Instant::now(),
+                closed: false,
             });
             registry.subscribers += 1;
             (receiver, snapshot)
@@ -567,6 +897,159 @@ impl Drop for Subscription {
         }
         registry.subscribers = registry.subscribers.saturating_sub(1);
     }
+}
+
+fn namespace_string(namespace: &wire::Namespace) -> String {
+    namespace
+        .iter()
+        .map(|segment| String::from_utf8_lossy(segment).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+fn track_string(track: &wire::TrackName) -> String {
+    String::from_utf8_lossy(track).into_owned()
+}
+fn subscriber_id(session: uuid::Uuid, request: u64) -> u64 {
+    let bytes = session.as_bytes();
+    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    lo.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(hi)
+        .wrapping_add(request)
+}
+
+impl Registry {
+    /// Per-track counters as exposed to the signaling/admin consumers.
+    /// Includes any track that has been registered (currently publishing or
+    /// being subscribed to), even if it has not yet produced traffic.
+    pub(super) fn track_stats(&self) -> Vec<RelayTrackStats> {
+        self.tracks
+            .iter()
+            .map(|(key, track)| {
+                let c = &track.counters;
+                RelayTrackStats {
+                    namespace: namespace_string(&key.namespace),
+                    track: track_string(&key.track),
+                    ingested_objects: c.ingested_objects,
+                    ingested_bytes: c.ingested_bytes,
+                    fanout_objects: c.fanout_objects,
+                    fanout_bytes: c.fanout_bytes,
+                    queued_fanout_objects: c.queued_fanout_objects,
+                    subscriber_queue_dropped_delta: c.subscriber_queue_dropped_delta,
+                    subscriber_queue_dropped_non_delta: c.subscriber_queue_dropped_non_delta,
+                    // Cumulative on the track itself, NOT a sum of live
+                    // `listener.slow_events`. The signaling
+                    // `RelayStatsWindow` treats this as monotonic and
+                    // computes deltas against the previous snapshot, so a
+                    // value that drops when subscriptions disconnect
+                    // would be mis-read as a counter reset and break the
+                    // pressure window.
+                    slow_subscribers: c.slow_subscribers,
+                    ingested_datagram_objects: c.ingested_datagram_objects,
+                    ingested_datagram_bytes: c.ingested_datagram_bytes,
+                    fanout_datagram_objects: c.fanout_datagram_objects,
+                    fanout_datagram_send_failures: c.fanout_datagram_send_failures,
+                    fanout_stream_objects: c.fanout_stream_objects,
+                }
+            })
+            .collect()
+    }
+    /// Per-subscriber counters as exposed to the signaling/admin consumers.
+    /// Includes every listener still attached to a track — both the open
+    /// ones and the recently-closed ones (whose budget overflowed or whose
+    /// channel died during broadcast). The latter are kept around for one
+    /// or more snapshot cycles so the slow-strike / dropped accounting
+    /// actually reaches the consumer.
+    pub(super) fn subscriber_stats(&self) -> Vec<RelaySubscriberStats> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (key, track) in &self.tracks {
+            let namespace = namespace_string(&key.namespace);
+            let track_name = track_string(&key.track);
+            for listener in &track.listeners {
+                let connected_seconds = now
+                    .saturating_duration_since(listener.connected_at)
+                    .as_secs();
+                out.push(RelaySubscriberStats {
+                    subscriber_id: subscriber_id(listener.session, listener.request),
+                    namespace: namespace.clone(),
+                    track: track_name.clone(),
+                    connected_seconds,
+                    queued_objects: listener.queued_objects.load(Ordering::Relaxed),
+                    // Payload-only basis — the signaling
+                    // `relay_track_pressure` compares this against
+                    // 262_144 / 786_432 byte thresholds. Reporting the
+                    // cache-budget basis (`queued_bytes`) here would
+                    // mis-state every payload by the properties +
+                    // 256-byte overhead + datagram 2× multiplier, tripping
+                    // the Congested threshold prematurely.
+                    queued_bytes: listener.queued_payload_bytes.load(Ordering::Relaxed),
+                    slow_strikes: listener.slow_strikes.load(Ordering::Relaxed),
+                    total_queued_objects: listener.total_queued_objects.load(Ordering::Relaxed),
+                    dropped_delta: listener.dropped_delta.load(Ordering::Relaxed),
+                    dropped_non_delta: listener.dropped_non_delta.load(Ordering::Relaxed),
+                    slow_events: listener.slow_events.load(Ordering::Relaxed),
+                    closed: listener.closed,
+                });
+            }
+        }
+        out
+    }
+
+    /// Process-wide cumulative sums of the per-track queue / slow
+    /// counters. The wire contract documents these as relay-level
+    /// counters — monotonic, from relay start, never reset.
+    ///
+    /// The accounting is duplicated on each `Track` (for the per-track
+    /// /stats breakdown) and on the `Registry` (so the totals survive
+    /// when a track is evicted under the `MAX_TRACKS` cap). Reads from
+    /// `self.cumulative` directly so the values never decrease just
+    /// because a track was reaped, and so the slow / drop / disconnect
+    /// deltas that the signaling `RelayStatsWindow` consumes stay
+    /// non-decreasing across evictions.
+    pub(super) fn aggregate_sums(&self) -> AggregateSums {
+        AggregateSums {
+            queued_fanout_objects: self.cumulative.queued_fanout_objects,
+            subscriber_queue_dropped_delta: self.cumulative.subscriber_queue_dropped_delta,
+            subscriber_queue_dropped_non_delta: self.cumulative.subscriber_queue_dropped_non_delta,
+            slow_subscribers: self.cumulative.slow_subscribers,
+            slow_subscriber_disconnects: self.cumulative.slow_subscriber_disconnects,
+            dropped_subscribers: self.cumulative.dropped_subscribers,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct AggregateSums {
+    pub(super) queued_fanout_objects: u64,
+    pub(super) subscriber_queue_dropped_delta: u64,
+    pub(super) subscriber_queue_dropped_non_delta: u64,
+    pub(super) slow_subscribers: u64,
+    pub(super) slow_subscriber_disconnects: u64,
+    /// Subscribers forcibly removed by the relay — currently the
+    /// union of the byte-budget overflow and the delivery-channel
+    /// closed paths in `Registry::ingest`. Distinct from
+    /// `slow_subscriber_disconnects` in intent: the latter is the
+    /// narrow "transition triggered by a slow event" count, while
+    /// this is the broad "relay initiated the close" total that the
+    /// web demo's `断开的观看者` column reads from
+    /// `RelayStatsResponse.dropped_subscribers`.
+    pub(super) dropped_subscribers: u64,
+}
+
+/// Process-wide cumulative counter snapshot. The relay bumps these
+/// in `Registry::ingest` in lockstep with the per-track `TrackCounters`
+/// fields so the top-level `RelayStatsResponse` fields never have to
+/// re-derive from per-track projections — and never decrease when a
+/// track is evicted.
+#[derive(Default, Clone, Copy)]
+struct CumulativeCounters {
+    queued_fanout_objects: u64,
+    subscriber_queue_dropped_delta: u64,
+    subscriber_queue_dropped_non_delta: u64,
+    slow_subscribers: u64,
+    slow_subscriber_disconnects: u64,
+    dropped_subscribers: u64,
 }
 
 pub(super) struct TrackSnapshot {
