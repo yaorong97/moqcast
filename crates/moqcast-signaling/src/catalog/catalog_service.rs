@@ -112,8 +112,16 @@ impl CatalogService {
         self.registry.lock().ok()?.snapshot_with_revision(room)
     }
 
-    pub(crate) fn publisher_for_track(&self, room: &RoomKey, track: &str) -> Option<String> {
-        self.registry.lock().ok()?.publisher_for_track(room, track)
+    pub(crate) fn publisher_publishes_track(
+        &self,
+        room: &RoomKey,
+        publisher_id: &str,
+        track: &str,
+    ) -> bool {
+        self.registry
+            .lock()
+            .ok()
+            .is_some_and(|registry| registry.publisher_publishes_track(room, publisher_id, track))
     }
 
     pub(crate) fn registry_snapshot(&self) -> Option<RoomRegistry> {

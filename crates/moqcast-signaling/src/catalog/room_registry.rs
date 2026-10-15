@@ -93,10 +93,38 @@ impl RoomRegistry {
         })
     }
 
-    pub(crate) fn publisher_for_track(&self, room: &RoomKey, track: &str) -> Option<String> {
-        self.rooms.get(room)?.tracks.values().find_map(|owned| {
-            (owned.entry.track == track).then(|| owned.entry.namespace.publisher_id.clone())
-        })
+    /// Returns `true` when `publisher_id` is the owner of a track named
+    /// `track` in `room`.
+    ///
+    /// Multiple publishers in the same room can legitimately publish
+    /// tracks with the same name (e.g. several cameras all exposing
+    /// `camera/main/video`). The previous `find_map(|owned|
+    /// owned.entry.track == track)` returned whichever matching
+    /// publisher the `HashMap` happened to iterate first, which made
+    /// the result non-deterministic from the caller's point of view.
+    /// The QoE / keyframe request validators used the returned
+    /// publisher to compare against the subscriber's bound publisher
+    /// and would randomly reject reports/requests whenever the bound
+    /// publisher was not the one the HashMap surfaced first.
+    ///
+    /// The lookup is now scoped to a single `publisher_id` — the
+    /// predicate either confirms "this specific publisher publishes
+    /// this track in this room" or it doesn't, so the answer is
+    /// independent of catalog iteration order.
+    pub(crate) fn publisher_publishes_track(
+        &self,
+        room: &RoomKey,
+        publisher_id: &str,
+        track: &str,
+    ) -> bool {
+        self.rooms
+            .get(room)
+            .map(|state| {
+                state.tracks.values().any(|owned| {
+                    owned.entry.namespace.publisher_id == publisher_id && owned.entry.track == track
+                })
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn remove_session_tracks(
@@ -238,5 +266,66 @@ mod tests {
             registry.snapshot_with_revision(&room("live_123")),
             Some((2, Vec::new()))
         );
+    }
+
+    /// Regression for the `publisher_for_track` bug: when several
+    /// publishers in the same room publish a track with the same
+    /// name, the lookup is supposed to be scoped to the calling
+    /// publisher. The previous `find_map(|owned| owned.entry.track ==
+    /// track)` returned whichever matching publisher the
+    /// `HashMap` happened to iterate first, so a subscriber bound to
+    /// a *different* publisher would have its QoE reports and
+    /// keyframe requests randomly rejected whenever the catalog
+    /// iteration order put the bound publisher second.
+    ///
+    /// The new `publisher_publishes_track(room, publisher_id, track)`
+    /// is a predicate scoped to a single publisher, so the answer
+    /// depends only on whether the named publisher has registered
+    /// the track — not on catalog iteration order. This test
+    /// populates two publishers with the same track name and
+    /// verifies each lookup returns the right truth value.
+    #[test]
+    fn publisher_publishes_track_is_scoped_to_publisher_id() {
+        let mut registry = RoomRegistry::default();
+        let live_room = room("live_123");
+        let track_name = "camera/main/video";
+        registry.publish_track(&live_room, track("publisher-1", track_name), Uuid::new_v4());
+        registry.publish_track(&live_room, track("publisher-2", track_name), Uuid::new_v4());
+        registry.publish_track(
+            &live_room,
+            track("publisher-1", "screen/main/video"),
+            Uuid::new_v4(),
+        );
+
+        // The bound publisher IS publishing the track — accept.
+        assert!(
+            registry.publisher_publishes_track(&live_room, "publisher-1", track_name),
+            "publisher-1 owns `camera/main/video`"
+        );
+        assert!(
+            registry.publisher_publishes_track(&live_room, "publisher-2", track_name),
+            "publisher-2 owns `camera/main/video`"
+        );
+
+        // The bound publisher does NOT publish this specific track
+        // name (publisher-2 only registered `camera/main/video`).
+        assert!(
+            !registry.publisher_publishes_track(&live_room, "publisher-2", "screen/main/video"),
+            "publisher-2 never registered `screen/main/video`"
+        );
+
+        // Track name no one publishes — reject.
+        assert!(
+            !registry.publisher_publishes_track(&live_room, "publisher-1", "unknown/track"),
+            "no publisher registered `unknown/track`"
+        );
+
+        // Room no one joined — reject (no false positives from
+        // another room's catalog entries).
+        assert!(!registry.publisher_publishes_track(
+            &room("other_room"),
+            "publisher-1",
+            track_name,
+        ));
     }
 }

@@ -178,22 +178,40 @@ fn target_publisher_for_keyframe_request(
             ..
         }) if connection.role == SessionRole::Subscriber => {
             let expected_publisher_id = &connection.publisher_id;
+            // The request either names a target publisher explicitly
+            // or — by convention — targets the publisher the
+            // subscriber is bound to. When neither is the bound
+            // publisher, reject without touching the catalog. (The
+            // previous code only checked publisher identity and used
+            // a `find_map` on `(room, track)` as a backstop, but
+            // multiple publishers can share a track name in the same
+            // room, so the backstop returned whichever publisher the
+            // HashMap iterated first — almost always not the bound
+            // publisher — and rejected the request for a real
+            // publisher.)
             let requested_publisher_id = publisher_id
                 .clone()
-                .or_else(|| publisher_for_track(catalog, &connection.room, track));
-            if requested_publisher_id.as_deref() == Some(expected_publisher_id) {
-                info!(
-                    event = "video.keyframe.request",
-                    session_id = %connection.session_id,
-                    publisher_id = expected_publisher_id,
-                    track = %track,
-                    requested_by = "subscriber",
-                    "keyframe request accepted"
-                );
-                Some(expected_publisher_id.clone())
-            } else {
-                None
+                .unwrap_or_else(|| connection.publisher_id.clone());
+            if requested_publisher_id != *expected_publisher_id {
+                return None;
             }
+            // The request targets the right publisher. Confirm that
+            // publisher actually publishes this track before we
+            // forward the request — otherwise we would amplify a
+            // stale or misnamed client request into a fanout for a
+            // track the publisher has not registered.
+            if !catalog.publisher_publishes_track(&connection.room, expected_publisher_id, track) {
+                return None;
+            }
+            info!(
+                event = "video.keyframe.request",
+                session_id = %connection.session_id,
+                publisher_id = expected_publisher_id,
+                track = %track,
+                requested_by = "subscriber",
+                "keyframe request accepted"
+            );
+            Some(expected_publisher_id.clone())
         }
         _ => None,
     }
@@ -282,13 +300,16 @@ fn report_matches_connection(
     connection: &AuthenticatedConnection,
     catalog: &CatalogService,
 ) -> bool {
+    // The report's `publisher_id` (when supplied) must match the
+    // publisher the subscriber is bound to. Track ownership in the
+    // catalog is then verified against the *bound* publisher, not
+    // whichever publisher a `find_map` on `(room, track)` happens to
+    // surface first — multiple publishers in the same room can share
+    // a track name and the old lookup returned a non-deterministic
+    // answer, which caused the QoE controller to drop reports for
+    // perfectly valid publisher/track pairs.
     reported_publisher_id.is_none_or(|publisher_id| publisher_id == connection.publisher_id)
-        && publisher_for_track(catalog, &connection.room, track)
-            .is_none_or(|publisher_id| publisher_id == connection.publisher_id)
-}
-
-fn publisher_for_track(catalog: &CatalogService, room: &RoomKey, track: &str) -> Option<String> {
-    catalog.publisher_for_track(room, track)
+        && catalog.publisher_publishes_track(&connection.room, &connection.publisher_id, track)
 }
 
 #[cfg(test)]
@@ -436,6 +457,19 @@ mod tests {
     #[test]
     fn qoe_dispatch_normalizes_identity_before_logging_and_adaptation() {
         let subscriber = connection("subscriber", "publisher-1");
+        let registry = catalog(RoomRegistry::default());
+        // Register the track on the bound publisher so the catalog
+        // ownership check (which now scopes the lookup to the bound
+        // publisher, not "any publisher in the room") accepts the
+        // QoE report. Before the fix, the empty catalog would have
+        // returned `None` from the lookup and the report would have
+        // been accepted on the permissive fallback — a stale track
+        // name would have escaped detection.
+        registry.publish_track(
+            &subscriber.room,
+            subscriber.session_id,
+            track("publisher-1", "camera/main/video"),
+        );
         let mut qoe = report("spoofed-session", "camera/main/video");
         qoe.context.publisher_id = None;
         qoe.video.decode_errors = 3;
@@ -444,7 +478,7 @@ mod tests {
         let outcome = dispatch_client_event(
             &parse_client_event(&wire).expect("valid QoE event"),
             &subscriber,
-            &catalog(RoomRegistry::default()),
+            &registry,
             &controller,
         );
         let normalized = outcome.subscriber_qoe.expect("accepted QoE report");
@@ -518,6 +552,16 @@ mod tests {
         let wire = client_event_json(publisher_telemetry_event());
         let event = parse_client_event(&wire).expect("valid telemetry event");
         let registry = catalog(RoomRegistry::default());
+        // Register the track on the bound publisher so the catalog
+        // ownership check accepts the telemetry. Pre-fix the
+        // permissive "no entry = accept" fallback would have
+        // accepted telemetry for tracks the publisher never
+        // registered.
+        registry.publish_track(
+            &publisher.room,
+            publisher.session_id,
+            track("publisher-1", "camera/main/video"),
+        );
         let controller = Mutex::new(QoeController::default());
         let outcome = dispatch_client_event(&event, &publisher, &registry, &controller);
         let telemetry = outcome.publisher_telemetry.expect("accepted telemetry");
@@ -546,12 +590,27 @@ mod tests {
             &controller,
         );
         assert!(denied.publisher_telemetry.is_none());
+        // Track ownership: publisher-1 doesn't own `screen/main/video`
+        // (only publisher-2 does), so telemetry for that track is
+        // denied by the scoped lookup. The pre-fix `find_map` on
+        // `(room, track)` would have returned publisher-2 and
+        // denied for the wrong reason — the lookup was not scoped
+        // to the bound publisher.
         registry.publish_track(
             &publisher.room,
             publisher.session_id,
-            track("publisher-2", "camera/main/video"),
+            track("publisher-2", "screen/main/video"),
         );
-        let denied = dispatch_client_event(&event, &publisher, &registry, &controller);
+        let other_track_event = {
+            let mut telemetry = (**match &event {
+                SignalingClientEvent::PublisherTelemetryReport(t) => t,
+                _ => unreachable!("event is a telemetry report"),
+            })
+            .clone();
+            telemetry.identity.track = "screen/main/video".to_string();
+            SignalingClientEvent::PublisherTelemetryReport(Box::new(telemetry))
+        };
+        let denied = dispatch_client_event(&other_track_event, &publisher, &registry, &controller);
         assert!(denied.publisher_telemetry.is_none());
     }
 
