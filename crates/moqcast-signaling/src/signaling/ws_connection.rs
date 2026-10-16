@@ -43,7 +43,7 @@ pub(crate) async fn ws_handler(
     let connection_id = Uuid::new_v4();
     let session_record = state
         .sessions
-        .lock()
+        .write()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .claim_connection_with_ticket(&session_id, ticket, connection_id)
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -81,7 +81,7 @@ pub(crate) async fn ws_handler(
         .max_write_buffer_size(1024 * 1024)
         .on_failed_upgrade(move |error| {
             warn!(%error, "signaling websocket upgrade failed");
-            if let Ok(mut sessions) = cleanup_state.sessions.lock() {
+            if let Ok(mut sessions) = cleanup_state.sessions.write() {
                 let _ = sessions.remove_if_connection(&cleanup_session_id, cleanup_connection_id);
             }
         })
@@ -257,13 +257,13 @@ fn room_snapshot_for(state: &AppState, room: &RoomKey) -> String {
 }
 
 fn connection_is_current(state: &AppState, connection: &AuthenticatedConnection) -> bool {
-    state.sessions.lock().ok().is_some_and(|sessions| {
+    state.sessions.read().ok().is_some_and(|sessions| {
         sessions.is_current_connection(&connection.session_id, connection.connection_id)
     })
 }
 
 fn touch_session(state: &AppState, session_id: &Uuid) {
-    if let Ok(mut sessions) = state.sessions.lock() {
+    if let Ok(sessions) = state.sessions.read() {
         sessions.touch(session_id);
     }
 }

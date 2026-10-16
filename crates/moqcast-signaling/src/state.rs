@@ -4,13 +4,22 @@ use crate::{
     session::auth::SessionCreationAuthConfig, session::session_registry::SessionRegistry,
     session::session_service::SessionService, signaling::event_hub::RoomEventHub,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::watch;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) session_service: Arc<SessionService>,
-    pub(crate) sessions: Arc<Mutex<SessionRegistry>>,
+    /// `Arc<RwLock<SessionRegistry>>` so concurrent WS frames on
+    /// different sessions don't serialize behind a single
+    /// `Mutex`. The hot read path (`connection_is_current`,
+    /// `touch_session`) only needs a read lock for the HashMap
+    /// structure; per-record mutations take a per-record
+    /// interior-mutable lock on the `last_seen_at` field. The
+    /// map lock itself is only taken for write when admitting,
+    /// inserting, or removing sessions — which are infrequent
+    /// relative to per-frame lookups.
+    pub(crate) sessions: Arc<RwLock<SessionRegistry>>,
     pub(crate) events: Arc<RoomEventHub>,
     pub(crate) catalog: Arc<CatalogService>,
     pub(crate) qoe_controller: Arc<Mutex<QoeController>>,

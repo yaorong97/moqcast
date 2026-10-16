@@ -6,13 +6,25 @@ use crate::{
         server_event_json, ServerSignalingEvent, SignalingEnvelope, TrackCatalogEntry,
     },
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 /// Owns the catalog commit boundary: revision assignment, mutation, broadcast order and
 /// persistence are completed while one registry lock is held.
 pub(crate) struct CatalogService {
-    registry: Mutex<RoomRegistry>,
+    /// `RwLock<Arc<RoomRegistry>>` lets concurrent read paths
+    /// (`registry_snapshot`, `snapshot_with_revision`,
+    /// `publisher_publishes_track`, `allow_keyframe_request`)
+    /// take a shared lock for an O(1) `Arc::clone` instead of a
+    /// full deep clone — the catalog is read on every
+    /// `relay_pressure_controller` tick, every `/admin/overview`
+    /// request, every `/metrics` probe, and every WS upgrade, so a
+    /// `Mutex<RoomRegistry>` was the hot path. The `Arc` is
+    /// replaceable: mutations write a new `Arc<RoomRegistry>` and
+    /// swap it into the lock, so existing readers keep their
+    /// snapshot of the previous state without ever blocking a
+    /// writer.
+    registry: RwLock<Arc<RoomRegistry>>,
     events: Arc<RoomEventHub>,
     persistence: Option<RoomRevisionPersistence>,
 }
@@ -24,7 +36,7 @@ impl CatalogService {
         persistence: Option<RoomRevisionPersistence>,
     ) -> Self {
         Self {
-            registry: Mutex::new(registry),
+            registry: RwLock::new(Arc::new(registry)),
             events,
             persistence,
         }
@@ -90,28 +102,29 @@ impl CatalogService {
         publisher_id: &str,
         owner_session_id: Uuid,
     ) -> usize {
-        let Ok(mut registry) = self.registry.lock() else {
+        let Ok(snapshot) = self.with_mutated_registry(|registry| {
+            registry.remove_session_tracks(room, publisher_id, owner_session_id)
+        }) else {
             tracing::warn!("room registry lock poisoned; skipping publisher cleanup");
             return 0;
         };
-        let mutations = registry.remove_session_tracks(room, publisher_id, owner_session_id);
-        for mutation in &mutations {
+        for mutation in &snapshot {
             self.broadcast(
                 room,
                 ServerSignalingEvent::TrackUnpublished(mutation.clone()),
             );
         }
-        if !mutations.is_empty() {
-            self.enqueue_snapshot(&registry);
+        if !snapshot.is_empty() {
+            self.enqueue_snapshot();
         }
-        mutations.len()
+        snapshot.len()
     }
 
     pub(crate) fn snapshot_with_revision(
         &self,
         room: &RoomKey,
     ) -> Option<(u64, Vec<TrackCatalogEntry>)> {
-        self.registry.lock().ok()?.snapshot_with_revision(room)
+        self.registry.read().ok()?.snapshot_with_revision(room)
     }
 
     pub(crate) fn publisher_publishes_track(
@@ -121,7 +134,7 @@ impl CatalogService {
         track: &str,
     ) -> bool {
         self.registry
-            .lock()
+            .read()
             .ok()
             .is_some_and(|registry| registry.publisher_publishes_track(room, publisher_id, track))
     }
@@ -132,17 +145,33 @@ impl CatalogService {
         publisher: &str,
         track: &str,
     ) -> bool {
-        self.registry.lock().ok().is_some_and(|mut registry| {
-            registry.allow_keyframe_request(room, publisher, track, std::time::Instant::now())
-        })
+        // `allow_keyframe_request` mutates the registry's last-
+        // request timestamp. Take a write lock and use
+        // `Arc::make_mut` so the mutation lands on the live
+        // `Arc<RoomRegistry>` whenever the strong count is 1, and
+        // copies (and re-swap) when an external reader is still
+        // holding the previous snapshot — which is the same
+        // COW pattern `with_mutated_registry` uses.
+        let mut guard = match self.registry.write() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        Arc::make_mut(&mut *guard).allow_keyframe_request(
+            room,
+            publisher,
+            track,
+            std::time::Instant::now(),
+        )
     }
 
-    pub(crate) fn registry_snapshot(&self) -> Option<RoomRegistry> {
-        self.registry.lock().ok().map(|registry| registry.clone())
+    /// O(1) `Arc::clone` snapshot. Callers iterate via
+    /// `Arc::as_ref()` (or convert to `&RoomRegistry` via `&*`).
+    pub(crate) fn registry_snapshot(&self) -> Option<Arc<RoomRegistry>> {
+        self.registry.read().ok().map(|guard| Arc::clone(&*guard))
     }
 
     pub(crate) fn is_available(&self) -> bool {
-        self.registry.lock().is_ok()
+        self.registry.read().is_ok()
     }
 
     pub(crate) async fn shutdown_and_flush(&self) -> anyhow::Result<()> {
@@ -152,7 +181,29 @@ impl CatalogService {
         let snapshot = self
             .registry_snapshot()
             .ok_or_else(|| anyhow::anyhow!("room registry lock poisoned during shutdown"))?;
-        persistence.shutdown_and_flush(snapshot).await
+        // The persistence API takes a `RoomRegistry` by value
+        // (its `watch::Sender<Option<RoomRegistry>>` carries an
+        // owned snapshot). Unwrap the `Arc` when it's the only
+        // remaining owner — fall back to a clone for the common
+        // case where readers still hold a clone.
+        let owned = Arc::try_unwrap(snapshot).unwrap_or_else(|arc| (*arc).clone());
+        persistence.shutdown_and_flush(owned).await
+    }
+
+    /// Apply `mutation` to a clone of the current registry and
+    /// swap the new `Arc<RoomRegistry>` into the lock. The
+    /// `Arc::clone` of the prior state is released as the write
+    /// guard drops, but readers that already cloned a reference
+    /// keep theirs — the catalog never blocks a reader mid-iteration.
+    fn with_mutated_registry<F, R>(&self, mutation: F) -> Result<R, ()>
+    where
+        F: FnOnce(&mut RoomRegistry) -> R,
+    {
+        let mut guard = self.registry.write().map_err(|_| ())?;
+        let mut next = (**guard).clone();
+        let result = mutation(&mut next);
+        *guard = Arc::new(next);
+        Ok(result)
     }
 
     fn commit(
@@ -160,15 +211,16 @@ impl CatalogService {
         room: &RoomKey,
         mutation: impl FnOnce(&mut RoomRegistry) -> Option<ServerSignalingEvent>,
     ) -> bool {
-        let Ok(mut registry) = self.registry.lock() else {
-            tracing::warn!("room registry lock poisoned; dropping catalog mutation");
-            return false;
-        };
-        let Some(event) = mutation(&mut registry) else {
-            return false;
+        let event = match self.with_mutated_registry(|registry| mutation(registry)) {
+            Ok(Some(event)) => event,
+            Ok(None) => return false,
+            Err(()) => {
+                tracing::warn!("room registry lock poisoned; dropping catalog mutation");
+                return false;
+            }
         };
         self.broadcast(room, event);
-        self.enqueue_snapshot(&registry);
+        self.enqueue_snapshot();
         true
     }
 
@@ -177,24 +229,31 @@ impl CatalogService {
         room: &RoomKey,
         mutation: impl FnOnce(&mut RoomRegistry) -> bool,
     ) -> bool {
-        let Ok(mut registry) = self.registry.lock() else {
-            tracing::warn!("room registry lock poisoned; dropping catalog mutation");
-            return false;
-        };
-        if !mutation(&mut registry) {
+        let (broadcast_event, mutated) =
+            match self.with_mutated_registry(|registry| (mutation(registry), registry.clone())) {
+                Ok((true, registry)) => {
+                    let (revision, tracks) = match registry.snapshot_with_revision(room) {
+                        Some(snapshot) => snapshot,
+                        None => return false,
+                    };
+                    let event = ServerSignalingEvent::RoomSnapshot(
+                        crate::signaling::ws_protocol::RoomSnapshot { revision, tracks },
+                    );
+                    (Some(event), true)
+                }
+                Ok((false, _)) => (None, false),
+                Err(()) => {
+                    tracing::warn!("room registry lock poisoned; dropping catalog mutation");
+                    return false;
+                }
+            };
+        if !mutated {
             return false;
         }
-        let Some((revision, tracks)) = registry.snapshot_with_revision(room) else {
-            return false;
-        };
-        self.broadcast(
-            room,
-            ServerSignalingEvent::RoomSnapshot(crate::signaling::ws_protocol::RoomSnapshot {
-                revision,
-                tracks,
-            }),
-        );
-        self.enqueue_snapshot(&registry);
+        if let Some(event) = broadcast_event {
+            self.broadcast(room, event);
+        }
+        self.enqueue_snapshot();
         true
     }
 
@@ -206,10 +265,21 @@ impl CatalogService {
         });
     }
 
-    fn enqueue_snapshot(&self, registry: &RoomRegistry) {
-        if let Some(persistence) = self.persistence.as_ref() {
-            persistence.enqueue(registry.clone());
-        }
+    /// Enqueue the *current* registry snapshot to the persistence
+    /// worker. Reads the `Arc<RoomRegistry>` from under the lock
+    /// and hands the persistence layer an owned clone — the
+    /// `watch::Sender<Option<RoomRegistry>>` keeps an owned
+    /// snapshot, not an `Arc`. The two dereferences peel off the
+    /// `RwLockReadGuard` and the `Arc` in turn.
+    fn enqueue_snapshot(&self) {
+        let Some(persistence) = self.persistence.as_ref() else {
+            return;
+        };
+        let snapshot = match self.registry.read().ok() {
+            Some(guard) => (**guard).clone(),
+            None => return,
+        };
+        persistence.enqueue(snapshot);
     }
 }
 

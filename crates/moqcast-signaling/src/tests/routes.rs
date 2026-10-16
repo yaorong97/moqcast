@@ -31,7 +31,7 @@ async fn http_routes_create_and_delete_a_session() {
         serde_json::from_slice(&body).expect("deserialize create-session response");
     assert!(state
         .sessions
-        .lock()
+        .read()
         .expect("session registry lock")
         .get(&session.session_id)
         .is_some());
@@ -51,7 +51,7 @@ async fn http_routes_create_and_delete_a_session() {
     assert_eq!(delete_response.status(), StatusCode::OK);
     assert!(state
         .sessions
-        .lock()
+        .read()
         .expect("session registry lock")
         .get(&session.session_id)
         .is_none());
@@ -76,7 +76,7 @@ async fn create_session_reports_an_unavailable_registry() {
     let state = integration_state();
     let sessions = Arc::clone(&state.sessions);
     let _ = std::thread::spawn(move || {
-        let _guard = sessions.lock().expect("lock session registry");
+        let _guard = sessions.write().expect("lock session registry");
         panic!("poison session registry for the test");
     })
     .join();
@@ -187,7 +187,7 @@ async fn websocket_route_publishes_and_cleans_up_a_track() {
         loop {
             let session_removed = state
                 .sessions
-                .lock()
+                .read()
                 .expect("session registry lock")
                 .get(&session.session_id)
                 .is_none();
@@ -331,7 +331,7 @@ async fn delete_session_clears_a_live_but_expired_session() {
     // expires_at in the past, active_connection_id set (so the
     // janitor would also skip it).
     {
-        let mut registry = state.sessions.lock().expect("registry lock");
+        let mut registry = state.sessions.write().expect("registry lock");
         let record = registry
             .sessions
             .get_mut(&session.session_id)
@@ -343,7 +343,7 @@ async fn delete_session_clears_a_live_but_expired_session() {
     // Pre-conditions: TTL-filtered `get` hides it, raw field
     // access still sees it. Catalog is empty (no tracks published).
     {
-        let registry = state.sessions.lock().expect("registry lock");
+        let registry = state.sessions.read().expect("registry lock");
         assert!(registry.get(&session.session_id).is_none());
         assert!(registry.sessions.contains_key(&session.session_id));
     }
@@ -363,7 +363,7 @@ async fn delete_session_clears_a_live_but_expired_session() {
     assert_eq!(delete_response.status(), StatusCode::OK);
 
     // Post-conditions: registry is empty for this session.
-    let registry = state.sessions.lock().expect("registry lock");
+    let registry = state.sessions.read().expect("registry lock");
     assert!(!registry.sessions.contains_key(&session.session_id));
 }
 
@@ -399,7 +399,7 @@ async fn delete_session_admin_secret_clears_an_expired_live_session() {
 
     // Plant the live-but-expired state.
     {
-        let mut registry = state.sessions.lock().expect("registry lock");
+        let mut registry = state.sessions.write().expect("registry lock");
         let record = registry
             .sessions
             .get_mut(&session.session_id)
@@ -427,7 +427,7 @@ async fn delete_session_admin_secret_clears_an_expired_live_session() {
         .expect("delete-session response");
     assert_eq!(delete_response.status(), StatusCode::OK);
 
-    let registry = state.sessions.lock().expect("registry lock");
+    let registry = state.sessions.read().expect("registry lock");
     assert!(!registry.sessions.contains_key(&session.session_id));
 }
 
@@ -462,7 +462,7 @@ async fn concurrent_session_creations_cannot_overrun_user_quota() {
             .count(),
         16
     );
-    assert_eq!(state.sessions.lock().unwrap().sessions.len(), 16);
+    assert_eq!(state.sessions.read().unwrap().sessions.len(), 16);
 }
 
 #[tokio::test(start_paused = true)]
@@ -484,7 +484,7 @@ async fn stalled_http_body_times_out_without_creating_a_session() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(response.headers()["connection"], "close");
-    assert!(state.sessions.lock().unwrap().sessions.is_empty());
+    assert!(state.sessions.read().unwrap().sessions.is_empty());
 }
 
 #[tokio::test]
@@ -497,7 +497,7 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
     ] {
         let state = integration_state();
         let session_id = Uuid::new_v4();
-        state.sessions.lock().unwrap().sessions.insert(
+        state.sessions.write().unwrap().sessions.insert(
             session_id,
             session_record(session_id, SessionRole::Publisher, "publisher-1"),
         );
@@ -551,7 +551,7 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
         tokio::time::timeout(Duration::from_secs(2), async {
             while state
                 .sessions
-                .lock()
+                .read()
                 .unwrap()
                 .sessions
                 .contains_key(&session_id)
@@ -585,5 +585,5 @@ async fn oversized_session_request_is_rejected_before_session_creation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(state.sessions.lock().unwrap().sessions.is_empty());
+    assert!(state.sessions.read().unwrap().sessions.is_empty());
 }

@@ -7,7 +7,7 @@ pub(crate) async fn healthz() -> &'static str {
 
 pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
     if *state.shutdown.borrow()
-        || state.sessions.lock().is_err()
+        || state.sessions.read().is_err()
         || !state.catalog.is_available()
         || state.qoe_controller.lock().is_err()
     {
@@ -19,7 +19,7 @@ pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str
 pub(crate) async fn metrics(State(state): State<AppState>) -> String {
     let active_sessions = state
         .sessions
-        .lock()
+        .read()
         .map(|sessions| sessions.sessions.len())
         .unwrap_or_default();
     let (rooms, tracks) = state
@@ -61,7 +61,7 @@ mod tests {
         state::AppState,
     };
     use moqcast_core::SessionRole;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
     use uuid::Uuid;
 
     #[test]
@@ -87,7 +87,7 @@ mod tests {
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
             }),
-            sessions: Arc::new(Mutex::new(sessions)),
+            sessions: Arc::new(RwLock::new(sessions)),
             events: Arc::clone(&events),
             catalog: Arc::new(CatalogService::new(rooms, events, None)),
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
@@ -117,7 +117,7 @@ mod tests {
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
             }),
-            sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+            sessions: Arc::new(RwLock::new(SessionRegistry::default())),
             events: Arc::clone(&events),
             catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),

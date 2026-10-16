@@ -4,6 +4,7 @@ use moqcast_base::rate_limit::TokenBucket;
 use moqcast_core::{CreateSessionRequest, CreateSessionResponse, SessionRole};
 use std::{
     collections::HashMap,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -13,7 +14,6 @@ const MAX_TENANT_SESSIONS: usize = 4096;
 const MAX_ROOM_SESSIONS: usize = 1024;
 const MAX_USER_SESSIONS: usize = 16;
 
-#[derive(Clone)]
 pub(crate) struct SessionRecord {
     pub(crate) session_id: Uuid,
     pub(crate) room: RoomKey,
@@ -28,7 +28,46 @@ pub(crate) struct SessionRecord {
     /// every successful Pong round-trip. Read by `drain_idle` so
     /// the janitor can reap half-open connections that never
     /// produced a FIN/RST.
-    pub(crate) last_seen_at: Instant,
+    ///
+    /// Wrapped in a `Mutex<Instant>` so the per-frame `touch` can
+    /// take the registry's `RwLock` *read* lock to look up the
+    /// record, drop the registry lock, and then mutate the
+    /// timestamp without ever serialising with concurrent reads
+    /// on unrelated sessions. Prior to this change the entire
+    /// `Mutex<SessionRegistry>` was held for the duration of
+    /// `touch`, so N concurrent WS frames on N different sessions
+    /// became serialised.
+    pub(crate) last_seen_at: Mutex<Instant>,
+}
+
+impl Clone for SessionRecord {
+    /// Manual `Clone` because `Mutex<Instant>` does not
+    /// implement `Clone`. The clone takes a snapshot of the
+    /// current timestamp under the interior lock; if the lock is
+    /// poisoned we fall back to `Instant::now()` so the cloned
+    /// record still has a well-defined (and conservative —
+    /// "just now") timestamp rather than panicking. Only the
+    /// janitor and snapshot paths call `clone`, so a stale
+    /// "now" on poison does not affect the per-frame `touch`
+    /// hot path.
+    fn clone(&self) -> Self {
+        let last_seen_at = self
+            .last_seen_at
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_else(|_| Instant::now());
+        Self {
+            session_id: self.session_id,
+            room: self.room.clone(),
+            role: self.role,
+            publisher_id: self.publisher_id.clone(),
+            user_id: self.user_id.clone(),
+            signaling_ticket: self.signaling_ticket.clone(),
+            active_connection_id: self.active_connection_id,
+            expires_at: self.expires_at,
+            last_seen_at: Mutex::new(last_seen_at),
+        }
+    }
 }
 
 pub(crate) struct SessionRegistry {
@@ -97,7 +136,7 @@ impl SessionRegistry {
                 signaling_ticket: Some(response.signaling_ticket.clone()),
                 active_connection_id: None,
                 expires_at,
-                last_seen_at: Instant::now(),
+                last_seen_at: Mutex::new(Instant::now()),
             },
         );
     }
@@ -151,7 +190,9 @@ impl SessionRegistry {
         }
         record.signaling_ticket = None;
         record.active_connection_id = Some(connection_id);
-        record.last_seen_at = Instant::now();
+        if let Ok(mut last_seen) = record.last_seen_at.lock() {
+            *last_seen = Instant::now();
+        }
         Some(record.clone())
     }
 
@@ -192,9 +233,16 @@ impl SessionRegistry {
     /// Update the liveness timestamp for a record. No-op if
     /// missing. Called from the WS handler on every received
     /// frame and on every Pong response.
-    pub(crate) fn touch(&mut self, session_id: &Uuid) {
-        if let Some(record) = self.sessions.get_mut(session_id) {
-            record.last_seen_at = Instant::now();
+    ///
+    /// The `RwLock<SessionRegistry>` contract means `touch` is
+    /// called under a *read* lock by the WS handler — only the
+    /// interior `Mutex<Instant>` is taken for writing. Concurrent
+    /// touches on different sessions are no longer serialised.
+    pub(crate) fn touch(&self, session_id: &Uuid) {
+        if let Some(record) = self.sessions.get(session_id) {
+            if let Ok(mut last_seen) = record.last_seen_at.lock() {
+                *last_seen = Instant::now();
+            }
         }
     }
 
@@ -212,8 +260,14 @@ impl SessionRegistry {
             .sessions
             .iter()
             .filter_map(|(session_id, record)| {
+                let last_seen = record
+                    .last_seen_at
+                    .lock()
+                    .ok()
+                    .map(|guard| *guard)
+                    .unwrap_or(now);
                 (record.active_connection_id.is_some()
-                    && now.duration_since(record.last_seen_at) >= idle_threshold)
+                    && now.duration_since(last_seen) >= idle_threshold)
                     .then_some(*session_id)
             })
             .collect::<Vec<_>>();
@@ -437,13 +491,13 @@ mod tests {
 
         let quiet_id = Uuid::new_v4();
         let mut quiet = session_record(quiet_id, SessionRole::Publisher, "publisher-1");
-        quiet.last_seen_at = now - Duration::from_secs(60);
+        *quiet.last_seen_at.lock().unwrap() = now - Duration::from_secs(60);
         quiet.active_connection_id = Some(Uuid::new_v4());
         registry.sessions.insert(quiet_id, quiet);
 
         let fresh_id = Uuid::new_v4();
         let mut fresh = session_record(fresh_id, SessionRole::Publisher, "publisher-2");
-        fresh.last_seen_at = now;
+        *fresh.last_seen_at.lock().unwrap() = now;
         fresh.active_connection_id = Some(Uuid::new_v4());
         registry.sessions.insert(fresh_id, fresh);
 
@@ -460,7 +514,7 @@ mod tests {
         let now = Instant::now();
         let idle_id = Uuid::new_v4();
         let mut idle = session_record(idle_id, SessionRole::Publisher, "publisher-1");
-        idle.last_seen_at = now - Duration::from_secs(60);
+        *idle.last_seen_at.lock().unwrap() = now - Duration::from_secs(60);
         idle.active_connection_id = None;
         registry.sessions.insert(idle_id, idle);
 
@@ -475,7 +529,7 @@ mod tests {
         let now = Instant::now();
         let id = Uuid::new_v4();
         let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
-        record.last_seen_at = now - Duration::from_secs(5);
+        *record.last_seen_at.lock().unwrap() = now - Duration::from_secs(5);
         record.active_connection_id = Some(Uuid::new_v4());
         registry.sessions.insert(id, record);
 
@@ -488,20 +542,32 @@ mod tests {
     fn touch_updates_last_seen_at() {
         let mut registry = SessionRegistry::default();
         let id = Uuid::new_v4();
-        let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
-        record.last_seen_at = Instant::now() - Duration::from_secs(60);
+        let record = session_record(id, SessionRole::Publisher, "publisher-1");
+        *record.last_seen_at.lock().unwrap() = Instant::now() - Duration::from_secs(60);
         registry.sessions.insert(id, record);
-        let before = registry.sessions.get(&id).unwrap().last_seen_at;
+        let before = *registry
+            .sessions
+            .get(&id)
+            .unwrap()
+            .last_seen_at
+            .lock()
+            .unwrap();
         // Yield to ensure the clock advances measurably on coarse timers.
         std::thread::sleep(Duration::from_millis(5));
         registry.touch(&id);
-        let after = registry.sessions.get(&id).unwrap().last_seen_at;
+        let after = *registry
+            .sessions
+            .get(&id)
+            .unwrap()
+            .last_seen_at
+            .lock()
+            .unwrap();
         assert!(after > before);
     }
 
     #[test]
     fn touch_is_noop_for_missing_session() {
-        let mut registry = SessionRegistry::default();
+        let registry = SessionRegistry::default();
         registry.touch(&Uuid::new_v4());
         assert!(registry.sessions.is_empty());
     }
@@ -510,8 +576,8 @@ mod tests {
     fn claim_connection_with_ticket_resets_last_seen_at() {
         let mut registry = SessionRegistry::default();
         let id = Uuid::new_v4();
-        let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
-        record.last_seen_at = Instant::now() - Duration::from_secs(60);
+        let record = session_record(id, SessionRole::Publisher, "publisher-1");
+        *record.last_seen_at.lock().unwrap() = Instant::now() - Duration::from_secs(60);
         registry.sessions.insert(id, record);
 
         let claimed = registry
@@ -519,9 +585,16 @@ mod tests {
             .expect("claim succeeds");
         // The returned clone must reflect the fresh timestamp; the
         // registry entry must match it.
-        assert!(claimed.last_seen_at > Instant::now() - Duration::from_secs(5));
-        let stored = registry.sessions.get(&id).unwrap().last_seen_at;
-        assert_eq!(stored, claimed.last_seen_at);
+        let claimed_at = *claimed.last_seen_at.lock().unwrap();
+        assert!(claimed_at > Instant::now() - Duration::from_secs(5));
+        let stored = *registry
+            .sessions
+            .get(&id)
+            .unwrap()
+            .last_seen_at
+            .lock()
+            .unwrap();
+        assert_eq!(stored, claimed_at);
     }
 
     #[test]

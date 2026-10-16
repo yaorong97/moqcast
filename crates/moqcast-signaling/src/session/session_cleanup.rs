@@ -11,7 +11,7 @@ use crate::{
 use moqcast_core::SessionRole;
 
 pub(crate) fn cleanup_socket_session(state: &AppState, connection: &AuthenticatedConnection) {
-    let Some(record) = state.sessions.lock().ok().and_then(|mut sessions| {
+    let Some(record) = state.sessions.write().ok().and_then(|mut sessions| {
         sessions.remove_if_connection(&connection.session_id, connection.connection_id)
     }) else {
         return;
@@ -22,7 +22,7 @@ pub(crate) fn cleanup_socket_session(state: &AppState, connection: &Authenticate
 pub(crate) fn cleanup_session_record(state: &AppState, record: &SessionRecord) {
     let removed = state
         .sessions
-        .lock()
+        .write()
         .ok()
         .and_then(|mut sessions| sessions.remove(&record.session_id));
     if let Some(record) = removed {

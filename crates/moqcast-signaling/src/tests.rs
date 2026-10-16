@@ -32,7 +32,7 @@ use moqcast_core::{
     OPAQUE_OBJECT_FORMAT,
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
@@ -165,7 +165,7 @@ pub(crate) fn session_record(
         signaling_ticket: Some("test-ticket".to_string()),
         active_connection_id: None,
         expires_at: Instant::now() + Duration::from_secs(3_600),
-        last_seen_at: Instant::now(),
+        last_seen_at: std::sync::Mutex::new(Instant::now()),
     }
 }
 
@@ -268,7 +268,7 @@ fn integration_state() -> AppState {
             token_ttl_seconds: 3600,
             max_video_profile: VideoProfilePolicy::default(),
         }),
-        sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+        sessions: Arc::new(RwLock::new(SessionRegistry::default())),
         events: Arc::clone(&events),
         catalog: Arc::new(CatalogService::new(
             RoomRegistry::default(),

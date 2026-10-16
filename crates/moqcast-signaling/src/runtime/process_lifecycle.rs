@@ -66,7 +66,7 @@ fn prune_expired_state(state: &AppState) {
     let now = Instant::now();
     let expired_sessions = state
         .sessions
-        .lock()
+        .write()
         .map(|mut sessions| sessions.drain_expired(now))
         .unwrap_or_default();
     if !expired_sessions.is_empty() {
@@ -86,7 +86,7 @@ fn prune_expired_state(state: &AppState) {
     // this pass requires `active_connection_id.is_some()`.
     let idle_sessions = state
         .sessions
-        .lock()
+        .write()
         .map(|mut sessions| sessions.drain_idle(now, IDLE_CONNECTION_THRESHOLD))
         .unwrap_or_default();
     if !idle_sessions.is_empty() {
@@ -115,7 +115,7 @@ mod tests {
         signaling::event_hub::RoomEventHub, state::AppState,
     };
     use std::{
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, RwLock},
         time::Duration,
     };
 
@@ -130,7 +130,7 @@ mod tests {
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
             }),
-            sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+            sessions: Arc::new(RwLock::new(SessionRegistry::default())),
             events: Arc::clone(&events),
             catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
@@ -172,7 +172,7 @@ mod tests {
                 token_ttl_seconds: 3600,
                 max_video_profile: VideoProfilePolicy::default(),
             }),
-            sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+            sessions: Arc::new(RwLock::new(SessionRegistry::default())),
             events: Arc::clone(&events),
             catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
             qoe_controller: Arc::new(Mutex::new(QoeController::default())),
@@ -191,7 +191,7 @@ mod tests {
         // that would arise from a network drop without FIN/RST.
         state
             .sessions
-            .lock()
+            .write()
             .expect("registry lock")
             .sessions
             .insert(
@@ -205,7 +205,7 @@ mod tests {
                     signaling_ticket: None,
                     active_connection_id: Some(Uuid::new_v4()),
                     expires_at: now + Duration::from_secs(3600),
-                    last_seen_at: stale,
+                    last_seen_at: std::sync::Mutex::new(stale),
                 },
             );
 
@@ -214,7 +214,7 @@ mod tests {
         assert!(
             !state
                 .sessions
-                .lock()
+                .read()
                 .expect("registry lock")
                 .sessions
                 .contains_key(&session_id),

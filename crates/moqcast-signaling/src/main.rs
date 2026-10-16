@@ -4,7 +4,7 @@ use axum::{
     Router,
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 use tokio::net::TcpListener;
@@ -96,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
                 max_bitrate_bps: args.max_video_bitrate_bps,
             },
         }),
-        sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+        sessions: Arc::new(RwLock::new(SessionRegistry::default())),
         events: Arc::clone(&events),
         catalog: Arc::new(CatalogService::new(
             rooms,

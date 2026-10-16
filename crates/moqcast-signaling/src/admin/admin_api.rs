@@ -88,7 +88,7 @@ pub(crate) async fn admin_overview(
         .catalog
         .registry_snapshot()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(build_admin_overview(&rooms, relay, pressure)))
+    Ok(Json(build_admin_overview(rooms.as_ref(), relay, pressure)))
 }
 
 pub(crate) fn build_admin_overview(

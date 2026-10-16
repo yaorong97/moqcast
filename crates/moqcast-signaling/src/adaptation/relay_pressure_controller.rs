@@ -48,7 +48,7 @@ fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
     let room_registry = match state.catalog.registry_snapshot() {
         Some(registry) => registry,
         None => {
-            warn!("room registry lock poisoned; skipping relay pressure update");
+            warn!("room registry read lock poisoned; skipping relay pressure update");
             return;
         }
     };

@@ -44,7 +44,7 @@ pub(crate) async fn create_session(
     validate_session_request(&request)?;
     let mut sessions = state
         .sessions
-        .lock()
+        .write()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     sessions.admit(&request, Instant::now())?;
     let response = state
@@ -162,7 +162,7 @@ pub(crate) async fn delete_session(
     };
     if let Some(record) = state
         .sessions
-        .lock()
+        .read()
         .ok()
         .and_then(|sessions| sessions.get_raw(&session_id))
     {
