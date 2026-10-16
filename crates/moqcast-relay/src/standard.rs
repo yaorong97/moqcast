@@ -14,7 +14,10 @@ use std::{
     time::Duration,
 };
 use storage::{Event, Key, Publication, Stored, Subscription, TrackSnapshot};
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{mpsc, Notify},
+    task::JoinSet,
+};
 use wtransport::{
     stream::{RecvStream, SendStream},
     Connection, VarInt,
@@ -30,6 +33,18 @@ pub struct StandardRelayState {
     limits: RelayLimits,
     fetch_slots: Arc<tokio::sync::Semaphore>,
     stats: Mutex<moqcast_core::protocol::RelayStatsResponse>,
+    /// Global "a track was just created" notify. Publishers call
+    /// `notify_waiters()` after `Publication::register` succeeds so
+    /// subscribers blocked in the rendezvous loop (which can fire
+    /// before the publisher's track entry exists) can re-check the
+    /// registry. The per-track `Arc<Notify>` on `Track::notify` only
+    /// exists once the entry does, so it cannot cover the
+    /// "subscriber arrived first" race. The thundering-herd
+    /// reduction from the per-track notify is preserved for the
+    /// post-`REQUEST_OK` drain, which is the hot path under load;
+    /// this global notify is only consulted by the rendezvous loop
+    /// which has at most a few concurrent waiters per room.
+    created: Notify,
 }
 impl StandardRelayState {
     pub fn snapshot(&self) -> moqcast_core::protocol::RelayStatsResponse {
@@ -74,6 +89,7 @@ impl StandardRelayState {
             stats: Mutex::new(moqcast_core::protocol::RelayStatsResponse::default()),
             limits,
             fetch_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            created: Notify::new(),
         }
     }
 }
@@ -367,6 +383,18 @@ async fn publish(
                 return reject(&mut send, code, "publication rejected").await;
             }
         };
+    // Wake any subscribers blocked in the rendezvous loop waiting
+    // for this track entry to exist. The per-track `Notify` cannot
+    // do this job because it lives on the `Track` entry which
+    // didn't exist until `Publication::register` just created it;
+    // subscribers that arrived before the publisher registered
+    // would otherwise be turned away with `0x10`. Firing the
+    // global notify here is the rendezvous counterpart of the
+    // per-track wake at `REQUEST_OK` below; the per-track wake
+    // covers the "drain after publish" case (track already
+    // existed), this one covers the "subscriber arrived first"
+    // case.
+    session.state.created.notify_waiters();
     let forward = request
         .parameters
         .iter()
@@ -488,6 +516,20 @@ impl Filter {
             && self.end_group.is_none_or(|end| obj.group_id <= end)
     }
 }
+
+/// Outcome of one iteration of the subscribe rendezvous loop.
+/// Distinguishes "the publisher is on its way" (`Woke`) from
+/// "we gave up waiting" (`TimedOut`, only arm that should call
+/// `reject(2, ...)`) from "the peer went away" (`PeerClosed`,
+/// which must return `Ok(())` so a normal client disconnect
+/// during rendezvous doesn't produce a misleading timeout
+/// reject-write on a half-closed stream).
+enum RendezvousOutcome {
+    Woke,
+    TimedOut,
+    PeerClosed,
+}
+
 async fn subscribe(
     session: Arc<Session>,
     mut send: SendStream,
@@ -519,23 +561,80 @@ async fn subscribe(
         // notify *this* track's `Notify` so we don't get spurious
         // wakeups for unrelated tracks that the prior global
         // `Notify` design produced.
+        //
+        // The per-track `Notify` only exists once the track entry
+        // does — it lives on the `Track` struct. When a subscriber
+        // arrives before the publisher registers, the per-track
+        // lookup returns `None` and we additionally arm the global
+        // `state.created` notify (woken by the publisher right after
+        // it inserts the entry) so the rendezvous still progresses.
         let notify = {
             let registry = session.state.inner.lock().unwrap();
             registry.tracks.get(&key).map(|t| Arc::clone(&t.notify))
         };
-        let Some(notify) = notify else {
-            // Track entry is gone — refuse the subscription so the
-            // caller doesn't park on a `Notify` that will never fire.
-            return reject(&mut send, 0x10, "track is not registered").await;
-        };
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+        // Arm *both* the global and per-track notify futures before
+        // `Subscription::register`. The arm must happen before the
+        // call: a `notify_waiters()` that lands between the registry
+        // read and the `enable()` would otherwise be lost. The
+        // `tokio::pin!` reborrows a fresh `Notified` future on every
+        // iteration so any prior `notify_waiters()` is honored.
+        let created_notified = session.state.created.notified();
+        tokio::pin!(created_notified);
+        created_notified.as_mut().enable();
         match Subscription::register(session.clone(), key.clone(), request.request_id) {
             Ok(result) => break result,
             Err(0x10) if rendezvous > 0 => {
-                tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>return reject(&mut send,2,"publisher rendezvous timed out").await,_=send.stopped()=>return Ok(()),_=session.connection.closed()=>return Ok(())}
+                // The track entry is not yet present (or has no
+                // owner). Wait for either a "track was created"
+                // wake (publisher just registered), a per-track
+                // wake (publisher flipped `REQUEST_OK` or the
+                // entry was refreshed), the rendezvous deadline,
+                // or the connection closing. The loop retries
+                // `Subscription::register` on every iteration so
+                // any number of publishers can register in
+                // sequence and we only stop when one of them
+                // sticks.
+                //
+                // `PeerClosed` covers the two arms that mean
+                // "the subscriber went away" — `send.stopped()`
+                // (the bi-stream's send half is finished or
+                // reset) and `session.connection.closed()` (the
+                // whole QUIC connection is gone). Pre-refactor
+                // these were `return Ok(())`; collapsing them
+                // into the timeout arm produced a spurious
+                // "publisher rendezvous timed out" reject-write
+                // attempt on a half-closed stream and a
+                // `tracing::debug!(%error,"standard request ended")`
+                // log noise on every normal client disconnect.
+                let rendezvous_outcome = match notify.as_ref() {
+                    Some(track_notify) => {
+                        let track_notified = track_notify.notified();
+                        tokio::pin!(track_notified);
+                        track_notified.as_mut().enable();
+                        tokio::select! {
+                            _ = &mut created_notified => RendezvousOutcome::Woke,
+                            _ = &mut track_notified => RendezvousOutcome::Woke,
+                            _ = tokio::time::sleep_until(deadline) => RendezvousOutcome::TimedOut,
+                            _ = send.stopped() => RendezvousOutcome::PeerClosed,
+                            _ = session.connection.closed() => RendezvousOutcome::PeerClosed,
+                        }
+                    }
+                    None => tokio::select! {
+                        _ = &mut created_notified => RendezvousOutcome::Woke,
+                        _ = tokio::time::sleep_until(deadline) => RendezvousOutcome::TimedOut,
+                        _ = send.stopped() => RendezvousOutcome::PeerClosed,
+                        _ = session.connection.closed() => RendezvousOutcome::PeerClosed,
+                    },
+                };
+                match rendezvous_outcome {
+                    RendezvousOutcome::Woke => {} // loop and retry `Subscription::register`
+                    RendezvousOutcome::TimedOut => {
+                        return reject(&mut send, 2, "publisher rendezvous timed out").await;
+                    }
+                    RendezvousOutcome::PeerClosed => return Ok(()),
+                }
             }
+            Err(0x10) => return reject(&mut send, 0x10, "track is not registered").await,
             Err(code) => return reject(&mut send, code, "subscription rejected").await,
         }
     };
@@ -1217,6 +1316,19 @@ mod tests {
     use tokio::sync::mpsc;
     use wire::{Location, Object, ObjectStatus, Property, PropertyValue};
 
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn namespace() -> Namespace {
         Namespace {
             tenant_id: "tenant".into(),
@@ -1779,6 +1891,277 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// P1 #1 regression: a subscriber that arrives before the
+    /// publisher has registered the track must rendezvous on the
+    /// publisher's forthcoming `Publication::register` and
+    /// successfully admit the subscription, instead of being
+    /// turned away with `0x10` "track is not registered". Pre-fix,
+    /// the per-track `Arc<Notify>` lived on the `Track` entry
+    /// (created by `Publication::register`), so the
+    /// "track entry missing" branch at the start of `subscribe()`
+    /// rejected the subscription outright. The fix re-introduces
+    /// a global `state.created: Notify` that the publisher wakes
+    /// right after `Publication::register` succeeds; the
+    /// subscriber waits on it in the rendezvous loop and re-tries
+    /// `Subscription::register` on every wake.
+    #[tokio::test]
+    async fn subscriber_rendezvouses_when_publisher_late_to_register() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // One relay server, two clients (subscriber first,
+            // publisher second). They share the same
+            // `StandardRelayState` so the publisher's
+            // `state.created.notify_waiters()` lands on the
+            // subscriber's rendezvous loop.
+            let state = Arc::new(StandardRelayState::default());
+            let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
+            let digest = identity.certificate_chain().as_slice()[0].hash();
+            let server = Arc::new(
+                wtransport::Endpoint::server(
+                    wtransport::ServerConfig::builder()
+                        .with_bind_address("127.0.0.1:0".parse().unwrap())
+                        .with_identity(identity)
+                        .build(),
+                )
+                .unwrap(),
+            );
+            let client = Arc::new(
+                wtransport::Endpoint::client(
+                    wtransport::ClientConfig::builder()
+                        .with_bind_default()
+                        .with_server_certificate_hashes([digest])
+                        .build(),
+                )
+                .unwrap(),
+            );
+            let url = format!(
+                "https://localhost:{}/moq",
+                server.local_addr().unwrap().port()
+            );
+            // First connection: subscriber.
+            let sub_server = {
+                let server = Arc::clone(&server);
+                tokio::spawn(
+                    async move { server.accept().await.await.unwrap().accept().await.unwrap() },
+                )
+            };
+            let sub_client = client.connect(url.clone()).await.unwrap();
+            let sub_server = sub_server.await.unwrap();
+            let sub_handler = tokio::spawn(handle_standard_connection(
+                sub_server,
+                state.clone(),
+                namespace(),
+                SessionRole::Subscriber,
+            ));
+            let _sub_control = setup(&sub_client).await;
+            let key = key();
+            // SUBSCRIBE with a 5s rendezvous so we have plenty of
+            // time for the publisher to come up.
+            let (mut sub_send, mut sub_recv) = sub_client.open_bi().await.unwrap().await.unwrap();
+            let subscribe = p::Request {
+                request_id: 2,
+                track_alias: None,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                parameters: vec![p::Parameter {
+                    kind: 4,
+                    value: p::ParameterValue::VarInt(5_000),
+                }],
+                track_properties: Vec::new(),
+            };
+            sub_send
+                .write_all(&p::encode_subscribe(&subscribe).unwrap())
+                .await
+                .unwrap();
+            // Subscriber is now sitting in the rendezvous loop.
+            // With the fix in place it waits for `state.created`
+            // (the global "track was created" notify); pre-fix it
+            // would have been rejected with 0x10 immediately and
+            // the bi-stream would be closed.
+            // Now connect the publisher. The publisher's
+            // `Publication::register` should fire
+            // `state.created.notify_waiters()`, the subscriber's
+            // rendezvous loop should wake, retry
+            // `Subscription::register`, and get a SUBSCRIBE_OK
+            // back.
+            //
+            // The `loopback` helper is one-shot (one server
+            // endpoint, one accept), so we manually drive the
+            // second accept with the same `server` and `client`
+            // endpoints already created above.
+            let pub_server = {
+                let server = Arc::clone(&server);
+                tokio::spawn(
+                    async move { server.accept().await.await.unwrap().accept().await.unwrap() },
+                )
+            };
+            let pub_client = client.connect(url).await.unwrap();
+            let pub_server = pub_server.await.unwrap();
+            let pub_handler = tokio::spawn(handle_standard_connection(
+                pub_server,
+                state.clone(),
+                namespace(),
+                SessionRole::Publisher,
+            ));
+            let _pub_control = setup(&pub_client).await;
+            let (mut pub_send, mut pub_recv) = pub_client.open_bi().await.unwrap().await.unwrap();
+            let publish = p::Request {
+                request_id: 0,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(11),
+                parameters: Vec::new(),
+                track_properties: Vec::new(),
+            };
+            pub_send
+                .write_all(&p::encode_publish(&publish).unwrap())
+                .await
+                .unwrap();
+            p::decode_request_ok(&read_control(&mut pub_recv).await.unwrap()).unwrap();
+            // The subscriber's rendezvous should now admit the
+            // subscription. Wait for SUBSCRIBE_OK; if the bug is
+            // present, the subscriber timed out with 0x10
+            // already and the receive side of the bi-stream is
+            // closed.
+            let reply = tokio::time::timeout(Duration::from_secs(5), read_control(&mut sub_recv))
+                .await
+                .expect("subscribe rendezvous did not complete in time")
+                .expect("subscribe reply");
+            // The relay's first subscription gets alias 0
+            // (`next_alias` starts at 0 and `fetch_add(1)` returns
+            // the prior value). The decode just needs to succeed.
+            let (_alias, _params, _props) =
+                p::decode_subscribe_ok(&reply).expect("SUBSCRIBE_OK frame");
+            sub_client.close(VarInt::from_u32(0), b"complete");
+            pub_client.close(VarInt::from_u32(0), b"complete");
+            let _ = sub_handler.await.unwrap();
+            let _ = pub_handler.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// P2 #1 regression: a subscriber that disconnects *during*
+    /// the rendezvous window must make `handle_request` return
+    /// `Ok(())`, not `Err`.
+    ///
+    /// Pre-fix, the `send.stopped()` / `connection.closed()` arms
+    /// of the rendezvous `select!` were mapped to `Err(())` and
+    /// then unconditionally called
+    /// `reject(&mut send, 2, "publisher rendezvous timed out")`.
+    /// Writing to the already-stopped stream fails, so `reject`
+    /// returned `Err`, `handle_request` propagated it, and the
+    /// request task logged
+    /// `tracing::debug!(%error,"standard request ended")` on every
+    /// normal client unsubscribe.
+    ///
+    /// Asserting that the parent connection task exits is *not*
+    /// enough — it exits under both behaviours. This test drives
+    /// `handle_request` directly (the test module can see it) and
+    /// asserts on its `Result`, which is exactly the value the fix
+    /// changes. The captured tracing output is a second,
+    /// independent check that the misleading log is gone.
+    #[tokio::test]
+    async fn subscriber_disconnect_during_rendezvous_is_clean_exit() {
+        // `tracing_subscriber::set_default` is thread-local, and
+        // `#[tokio::test]` runs a current-thread runtime, so the
+        // tasks spawned below share this subscriber.
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer_output = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || LogWriter(Arc::clone(&writer_output)))
+            .finish();
+        let _log_guard = tracing::subscriber::set_default(subscriber);
+
+        // `stop_recv` selects which rendezvous arm the peer close
+        // exercises: `true` stops only the client's receive half
+        // (fires `send.stopped()` while the connection stays up);
+        // `false` closes the whole connection (fires
+        // `connection.closed()` and `send.stopped()`).
+        for stop_recv in [true, false] {
+            output.lock().unwrap().clear();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+                // Build the `Session` by hand so `handle_request`
+                // can be driven directly and its `Result` asserted,
+                // instead of being swallowed by the spawn in
+                // `handle_standard_connection`.
+                let session = Arc::new(Session {
+                    connection: server.clone(),
+                    state: Arc::new(StandardRelayState::default()),
+                    namespace: p::business_namespace(&namespace()),
+                    role: SessionRole::Subscriber,
+                    id: uuid::Uuid::new_v4(),
+                    requests: Mutex::new(HashSet::new()),
+                    aliases: Mutex::new(HashMap::new()),
+                    retired_aliases: Mutex::new(HashSet::new()),
+                    subscriptions: Mutex::new(HashMap::new()),
+                    next_alias: std::sync::atomic::AtomicU64::new(0),
+                    fetches: std::sync::atomic::AtomicUsize::new(0),
+                });
+                let relay = tokio::spawn(async move {
+                    let (send, recv) = server.accept_bi().await.unwrap();
+                    handle_request(session, send, recv).await
+                });
+                let (mut sub_send, sub_recv) = client.open_bi().await.unwrap().await.unwrap();
+                let key = key();
+                // 10s rendezvous — long enough that we always
+                // disconnect *during* the wait, never by timeout.
+                let subscribe = p::Request {
+                    request_id: 2,
+                    track_alias: None,
+                    namespace: key.namespace.clone(),
+                    track: key.track.clone(),
+                    parameters: vec![p::Parameter {
+                        kind: 4,
+                        value: p::ParameterValue::VarInt(10_000),
+                    }],
+                    track_properties: Vec::new(),
+                };
+                sub_send
+                    .write_all(&p::encode_subscribe(&subscribe).unwrap())
+                    .await
+                    .unwrap();
+                // Let the relay reach the rendezvous loop before
+                // pulling the connection out from under it.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if stop_recv {
+                    sub_recv.stop(VarInt::from_u32(0));
+                } else {
+                    client.close(VarInt::from_u32(0), b"complete");
+                }
+                // The fix: `handle_request` returns `Ok(())` via
+                // the `PeerClosed` arm. Pre-fix this was `Err`
+                // from the failed `reject()` write, which is the
+                // regression this test pins down.
+                let result = tokio::time::timeout(Duration::from_secs(5), relay)
+                    .await
+                    .expect("handle_request did not exit after subscriber disconnect")
+                    .expect("handle_request join");
+                assert!(
+                    result.is_ok(),
+                    "subscriber disconnect during rendezvous must exit cleanly (stop_recv={stop_recv}), got {result:?}"
+                );
+            })
+            .await
+            .unwrap();
+            // Independent check: the misleading debug log is gone.
+            let logs = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+            assert!(
+                !logs.contains("standard request ended"),
+                "must not log 'standard request ended' for a normal subscriber disconnect \
+                 (stop_recv={stop_recv}); captured: {logs:?}"
+            );
+            assert!(
+                !logs.contains("publisher rendezvous timed out"),
+                "must not attempt the rendezvous-timeout reject after a peer close \
+                 (stop_recv={stop_recv}); captured: {logs:?}"
+            );
+        }
     }
 
     #[test]

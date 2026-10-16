@@ -102,18 +102,41 @@ impl CatalogService {
         publisher_id: &str,
         owner_session_id: Uuid,
     ) -> usize {
-        let Ok(snapshot) = self.with_mutated_registry(|registry| {
-            registry.remove_session_tracks(room, publisher_id, owner_session_id)
-        }) else {
-            tracing::warn!("room registry lock poisoned; skipping publisher cleanup");
-            return 0;
+        // Hold the write lock across the broadcast loop, same
+        // discipline as `commit()` and `commit_batch()`: a
+        // concurrent `commit()` (e.g. another publisher's
+        // `publish_track`) can otherwise win the race, enqueue
+        // its higher-revision `TrackPublished` first, and the
+        // receiver's revision-based de-duplication permanently
+        // drops our lower-revision `TrackUnpublished`. The
+        // broadcast channel's internal lock is held only for
+        // each `send` call, so holding the registry write lock
+        // across the whole loop keeps the per-track revision
+        // sequence in lockstep with the broadcast order.
+        let snapshot = {
+            let mut guard = match self.registry.write() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    tracing::warn!("room registry lock poisoned; skipping publisher cleanup");
+                    return 0;
+                }
+            };
+            // COW: clone-on-write through `Arc::make_mut` so
+            // readers holding a clone of the prior `Arc` keep
+            // their reference and the mutation lands in a fresh
+            // allocation. This mirrors the COW pattern
+            // `with_mutated_registry` uses.
+            let registry: &mut RoomRegistry = Arc::make_mut(&mut *guard);
+            let snapshot = registry.remove_session_tracks(room, publisher_id, owner_session_id);
+            for mutation in &snapshot {
+                self.broadcast(
+                    room,
+                    ServerSignalingEvent::TrackUnpublished(mutation.clone()),
+                );
+            }
+            drop(guard);
+            snapshot
         };
-        for mutation in &snapshot {
-            self.broadcast(
-                room,
-                ServerSignalingEvent::TrackUnpublished(mutation.clone()),
-            );
-        }
         if !snapshot.is_empty() {
             self.enqueue_snapshot();
         }
@@ -190,36 +213,34 @@ impl CatalogService {
         persistence.shutdown_and_flush(owned).await
     }
 
-    /// Apply `mutation` to a clone of the current registry and
-    /// swap the new `Arc<RoomRegistry>` into the lock. The
-    /// `Arc::clone` of the prior state is released as the write
-    /// guard drops, but readers that already cloned a reference
-    /// keep theirs — the catalog never blocks a reader mid-iteration.
-    fn with_mutated_registry<F, R>(&self, mutation: F) -> Result<R, ()>
-    where
-        F: FnOnce(&mut RoomRegistry) -> R,
-    {
-        let mut guard = self.registry.write().map_err(|_| ())?;
-        let mut next = (**guard).clone();
-        let result = mutation(&mut next);
-        *guard = Arc::new(next);
-        Ok(result)
-    }
-
     fn commit(
         &self,
         room: &RoomKey,
         mutation: impl FnOnce(&mut RoomRegistry) -> Option<ServerSignalingEvent>,
     ) -> bool {
-        let event = match self.with_mutated_registry(|registry| mutation(registry)) {
-            Ok(Some(event)) => event,
-            Ok(None) => return false,
-            Err(()) => {
+        // The "mutation + broadcast" sequence is one critical
+        // section: if we drop the write lock between them, a
+        // concurrent `commit()` for the same room can win the
+        // race, enqueue its higher-revision broadcast first, and
+        // the receiver will permanently drop our lower-revision
+        // event as stale. Hold the write lock across the
+        // broadcast call so the catalog's revision sequence is
+        // exactly the order the broadcast channel observes.
+        let mut guard = match self.registry.write() {
+            Ok(guard) => guard,
+            Err(_) => {
                 tracing::warn!("room registry lock poisoned; dropping catalog mutation");
                 return false;
             }
         };
+        let mut next = (**guard).clone();
+        let event = match mutation(&mut next) {
+            Some(event) => event,
+            None => return false,
+        };
+        *guard = Arc::new(next);
         self.broadcast(room, event);
+        drop(guard);
         self.enqueue_snapshot();
         true
     }
@@ -229,30 +250,35 @@ impl CatalogService {
         room: &RoomKey,
         mutation: impl FnOnce(&mut RoomRegistry) -> bool,
     ) -> bool {
-        let (broadcast_event, mutated) =
-            match self.with_mutated_registry(|registry| (mutation(registry), registry.clone())) {
-                Ok((true, registry)) => {
-                    let (revision, tracks) = match registry.snapshot_with_revision(room) {
-                        Some(snapshot) => snapshot,
-                        None => return false,
-                    };
-                    let event = ServerSignalingEvent::RoomSnapshot(
-                        crate::signaling::ws_protocol::RoomSnapshot { revision, tracks },
-                    );
-                    (Some(event), true)
-                }
-                Ok((false, _)) => (None, false),
-                Err(()) => {
-                    tracing::warn!("room registry lock poisoned; dropping catalog mutation");
-                    return false;
-                }
-            };
-        if !mutated {
+        // Same critical-section discipline as `commit()`: the
+        // broadcast of the snapshot revision must land in the
+        // broadcast channel in the same order as the registry
+        // mutations. Without holding the write lock across the
+        // broadcast, two concurrent batches can produce snapshot
+        // events whose revisions are out of order.
+        let mut guard = match self.registry.write() {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::warn!("room registry lock poisoned; dropping catalog mutation");
+                return false;
+            }
+        };
+        let mut next = (**guard).clone();
+        if !mutation(&mut next) {
             return false;
         }
-        if let Some(event) = broadcast_event {
-            self.broadcast(room, event);
-        }
+        *guard = Arc::new(next);
+        let (revision, tracks) = match (**guard).snapshot_with_revision(room) {
+            Some(snapshot) => snapshot,
+            None => return false,
+        };
+        let event =
+            ServerSignalingEvent::RoomSnapshot(crate::signaling::ws_protocol::RoomSnapshot {
+                revision,
+                tracks,
+            });
+        self.broadcast(room, event);
+        drop(guard);
         self.enqueue_snapshot();
         true
     }
@@ -287,6 +313,7 @@ impl CatalogService {
 mod tests {
     use super::*;
     use crate::tests::{room, track};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn catalog_events_and_snapshots_share_one_revision_order() {
@@ -315,5 +342,184 @@ mod tests {
             assert_eq!(event.revision, expected_revision);
         }
         assert_eq!(catalog.snapshot_with_revision(&room).unwrap().0, 2);
+    }
+
+    /// P1 #3 regression: `remove_session_tracks` (the publisher
+    /// cleanup path) used `with_mutated_registry`, which released
+    /// the write lock before broadcasting. A concurrent
+    /// `commit()` from a different publisher could win the
+    /// broadcast race, enqueue its higher-revision
+    /// `TrackPublished` first, and the receiver's revision-based
+    /// de-duplication would permanently drop the cleanup's
+    /// lower-revision `TrackUnpublished`. The fix holds the write
+    /// lock across the broadcast loop. This test interleaves
+    /// `publish_track` and `remove_session_tracks` for the same
+    /// room on disjoint publishers and asserts the broadcast
+    /// sequence is strictly monotonic.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_publish_and_cleanup_broadcast_in_revision_order() {
+        let events = Arc::new(RoomEventHub::new(128));
+        let room = room("live_123");
+        let mut receiver = events.subscribe(&room);
+        let catalog = Arc::new(CatalogService::new(
+            RoomRegistry::default(),
+            Arc::clone(&events),
+            None,
+        ));
+        // Two publisher identities so the cleanup path
+        // (publisher_id == "publisher-1") never accidentally
+        // drops tracks owned by the other.
+        const N_PUBLISH: usize = 32;
+        const N_CLEANUP: usize = 32;
+        let owner_p1 = Uuid::new_v4();
+        let owner_p2 = Uuid::new_v4();
+        let mut handles = Vec::with_capacity(N_PUBLISH + N_CLEANUP);
+        for i in 0..N_PUBLISH {
+            let catalog = Arc::clone(&catalog);
+            let room = room.clone();
+            // Half the tracks go to publisher-1 (cleanup target),
+            // half to publisher-2 (stays alive).
+            let (owner, publisher_id) = if i % 2 == 0 {
+                (owner_p1, "publisher-1")
+            } else {
+                (owner_p2, "publisher-2")
+            };
+            handles.push(tokio::spawn(async move {
+                let entry = track(publisher_id, &format!("camera/main/video/{i}"));
+                catalog.publish_track(&room, owner, entry);
+            }));
+        }
+        for handle in handles.drain(..) {
+            handle.await.expect("publish task");
+        }
+        // Now race `remove_session_tracks` against a fresh
+        // burst of `publish_track` calls. The cleanup targets
+        // publisher-1 (half the registered tracks); the publish
+        // burst targets publisher-2. The interleaving stresses
+        // the broadcast-order race that the fix closes.
+        for _ in 0..N_CLEANUP {
+            let catalog = Arc::clone(&catalog);
+            let room = room.clone();
+            handles.push(tokio::spawn(async move {
+                catalog.remove_session_tracks(&room, "publisher-1", owner_p1);
+            }));
+        }
+        for i in 0..N_PUBLISH {
+            let catalog = Arc::clone(&catalog);
+            let room = room.clone();
+            handles.push(tokio::spawn(async move {
+                let entry = track("publisher-2", &format!("camera/main/video/round2/{i}"));
+                catalog.publish_track(&room, owner_p2, entry);
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("racing task");
+        }
+        // Drain broadcast events and assert revision order. We
+        // expect at least N_PUBLISH * 2 events (publish burst +
+        // publish burst + cleanup unpublishes).
+        let mut last_revision = 0u64;
+        let mut count = 0usize;
+        // Bound the drain so a regression doesn't hang the test.
+        let expected_min = N_PUBLISH;
+        loop {
+            let envelope =
+                match tokio::time::timeout(Duration::from_millis(500), receiver.recv()).await {
+                    Ok(Ok(envelope)) => envelope,
+                    // Lagged: we missed events; that's fine for the
+                    // monotonic check on what we do see.
+                    Ok(Err(_)) => break,
+                    Err(_) => break,
+                };
+            let message = serde_json::from_str::<
+                crate::signaling::ws_protocol::ServerSignalingMessage,
+            >(&envelope.text)
+            .expect("parse catalog event");
+            let revision = match message.event {
+                crate::signaling::ws_protocol::ServerSignalingEvent::TrackPublished(ev) => {
+                    ev.revision
+                }
+                crate::signaling::ws_protocol::ServerSignalingEvent::TrackUnpublished(ev) => {
+                    ev.revision
+                }
+                _ => continue,
+            };
+            assert!(
+                revision > last_revision,
+                "revision must be strictly monotonic, got {} after {}",
+                revision,
+                last_revision,
+            );
+            last_revision = revision;
+            count += 1;
+            if count >= expected_min {
+                // Keep draining briefly to catch any straggler
+                // that would violate the invariant.
+            }
+        }
+        assert!(
+            count >= expected_min,
+            "expected at least {expected_min} catalog events, got {count}"
+        );
+    }
+
+    /// P1 #2 regression: two concurrent `commit()` calls for the
+    /// same room must broadcast their events in revision order.
+    /// Pre-fix, `commit()` dropped the write lock before
+    /// `broadcast()`, so a higher-revision event could be enqueued
+    /// in the broadcast channel before a lower-revision one and
+    /// the receiver would drop the lower-revision event as stale
+    /// based on its `revision` field. The fix holds the write
+    /// lock across `broadcast()`; this test fans out N concurrent
+    /// `publish_track` calls and asserts the broadcast sequence is
+    /// strictly monotonic.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_commits_broadcast_in_revision_order() {
+        let events = Arc::new(RoomEventHub::new(64));
+        let room = room("live_123");
+        let mut receiver = events.subscribe(&room);
+        let catalog = Arc::new(CatalogService::new(
+            RoomRegistry::default(),
+            Arc::clone(&events),
+            None,
+        ));
+        const N: usize = 32;
+        let owner = Uuid::new_v4();
+        let mut handles = Vec::with_capacity(N);
+        for i in 0..N {
+            let catalog = Arc::clone(&catalog);
+            let room = room.clone();
+            handles.push(tokio::spawn(async move {
+                let entry = track("publisher-1", &format!("camera/main/video/{i}"));
+                catalog.publish_track(&room, owner, entry);
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("publish task");
+        }
+        let mut last_revision = 0u64;
+        for _ in 0..N {
+            let envelope = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("receive catalog event before timeout")
+                .expect("catalog event");
+            let message = serde_json::from_str::<
+                crate::signaling::ws_protocol::ServerSignalingMessage,
+            >(&envelope.text)
+            .expect("parse catalog event");
+            let crate::signaling::ws_protocol::ServerSignalingEvent::TrackPublished(event) =
+                message.event
+            else {
+                panic!("expected track.published event");
+            };
+            assert!(
+                event.revision > last_revision,
+                "revision must be strictly monotonic, got {} after {}",
+                event.revision,
+                last_revision,
+            );
+            last_revision = event.revision;
+        }
+        assert_eq!(last_revision, N as u64);
     }
 }
