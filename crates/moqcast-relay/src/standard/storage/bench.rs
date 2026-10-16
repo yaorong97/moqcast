@@ -61,7 +61,7 @@ impl QueueBench {
 
     pub fn subscribe(self: &Arc<Self>) -> anyhow::Result<Subscriber> {
         let session = uuid::Uuid::new_v4();
-        let (receiver, _) = self
+        let (receiver, _, _) = self
             .registry
             .lock()
             .unwrap()
@@ -91,7 +91,6 @@ impl QueueBench {
             datagram: None,
             first: true,
             received: Instant::now(),
-            key: Some(self.key.clone()),
         }))
     }
 

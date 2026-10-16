@@ -44,6 +44,7 @@ async fn main() -> anyhow::Result<()> {
         max_subscribers: args.max_subscribers,
         max_tracks_per_namespace: args.max_tracks_per_namespace,
         max_fetch_requests_per_subscriber: args.max_fetch_requests_per_subscriber,
+        max_tracks: args.max_tracks,
     }));
     let media_token_secret = args.media_token_secret.clone();
     let stats_token = args.stats_token.filter(|token| !token.trim().is_empty());

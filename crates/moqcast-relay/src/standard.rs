@@ -14,10 +14,7 @@ use std::{
     time::Duration,
 };
 use storage::{Event, Key, Publication, Stored, Subscription, TrackSnapshot};
-use tokio::{
-    sync::{mpsc, Notify},
-    task::JoinSet,
-};
+use tokio::{sync::mpsc, task::JoinSet};
 use wtransport::{
     stream::{RecvStream, SendStream},
     Connection, VarInt,
@@ -31,7 +28,6 @@ const MAX_OBJECT_STREAMS: usize = 128;
 pub struct StandardRelayState {
     inner: Mutex<storage::Registry>,
     limits: RelayLimits,
-    changed: Notify,
     fetch_slots: Arc<tokio::sync::Semaphore>,
     stats: Mutex<moqcast_core::protocol::RelayStatsResponse>,
 }
@@ -77,7 +73,6 @@ impl StandardRelayState {
             inner: Mutex::new(storage::Registry::default()),
             stats: Mutex::new(moqcast_core::protocol::RelayStatsResponse::default()),
             limits,
-            changed: Notify::new(),
             fetch_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         }
     }
@@ -396,11 +391,22 @@ async fn publish(
         Vec::new()
     };
     send.write_all(&p::encode_request_ok(&ack, &[])?).await?;
-    session.state.changed.notify_waiters();
+    // Wake only the waiters for *this* track. Under the registry
+    // lock so the waker (here) and the future-side waiter
+    // (`subscribe`'s `track.notify.notified()`) coordinate on the
+    // same `Arc<Notify>` — without the lock the `notified()`
+    // handle could be picked up before the `notify_waiters()` is
+    // issued and the wakeup would be lost.
+    {
+        let registry = session.state.inner.lock().unwrap();
+        if let Some(track) = registry.tracks.get(&key) {
+            track.notify.notify_waiters();
+        }
+    }
     let mut messages = ControlReader::spawn(recv);
     tokio::select! {
         _=send.stopped()=>{},
-        next=messages.next()=>{if let Ok(bytes)=next {if p::decode_control_type(&bytes)?!=p::PUBLISH_DONE {session.close_protocol("unexpected publication message");anyhow::bail!("unexpected publication message")}let done=p::decode_publish_done(&bytes)?;publication.finish(done.stream_count);let deadline=tokio::time::Instant::now()+IO_TIMEOUT;while !publication.complete(){tokio::select!{_=session.state.changed.notified()=>{},_=tokio::time::sleep_until(deadline)=>break,_=session.connection.closed()=>break}}}},
+        next=messages.next()=>{if let Ok(bytes)=next {if p::decode_control_type(&bytes)?!=p::PUBLISH_DONE {session.close_protocol("unexpected publication message");anyhow::bail!("unexpected publication message")}let done=p::decode_publish_done(&bytes)?;publication.finish(done.stream_count);let deadline=tokio::time::Instant::now()+IO_TIMEOUT;while !publication.complete(){let notify={let registry=session.state.inner.lock().unwrap();registry.tracks.get(&key).map(|t|Arc::clone(&t.notify))};let Some(notify)=notify else {break};let notified=notify.notified();tokio::pin!(notified);notified.as_mut().enable();tokio::select!{_=notified=>{},_=tokio::time::sleep_until(deadline)=>break,_=session.connection.closed()=>break}}}},
         _=session.connection.closed()=>{},
     }
     drop(publication);
@@ -505,8 +511,24 @@ async fn subscribe(
         })
         .unwrap_or(0);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(rendezvous);
-    let (subscription, mut events, snapshot) = loop {
-        let notified = session.state.changed.notified();
+    let (subscription, mut events, snapshot, track_counters) = loop {
+        // Per-track rendezvous. Look up the `Arc<Notify>` for this
+        // key under the registry lock, drop the lock, and await the
+        // wake on the cloned handle. The publisher's `REQUEST_OK`
+        // and the `finish_stream` / `IncomingStream::drop` paths all
+        // notify *this* track's `Notify` so we don't get spurious
+        // wakeups for unrelated tracks that the prior global
+        // `Notify` design produced.
+        let notify = {
+            let registry = session.state.inner.lock().unwrap();
+            registry.tracks.get(&key).map(|t| Arc::clone(&t.notify))
+        };
+        let Some(notify) = notify else {
+            // Track entry is gone — refuse the subscription so the
+            // caller doesn't park on a `Notify` that will never fire.
+            return reject(&mut send, 0x10, "track is not registered").await;
+        };
+        let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         match Subscription::register(session.clone(), key.clone(), request.request_id) {
@@ -550,6 +572,7 @@ async fn subscribe(
         alias,
         filter.priority,
         session.state.clone(),
+        track_counters,
     );
     let mut messages = ControlReader::spawn(recv);
     loop {
@@ -578,6 +601,18 @@ struct LiveOutput {
     state: Arc<StandardRelayState>,
     streams: HashMap<(u64, u64), (SendStream, wire::SubgroupWriter)>,
     stream_count: u64,
+    /// Shared per-track `TrackCounters` stashed here at
+    /// `LiveOutput::new` time. Lets `send` bump
+    /// `fanout_objects` / `fanout_bytes` /
+    /// `fanout_datagram_*` / `fanout_stream_objects` /
+    /// `fanout_datagram_send_failures` with a single
+    /// `Relaxed` fetch_add — no registry lock. The same
+    /// `Arc` lives on `Track::counters`, so a slow-drop
+    /// branch in `Registry::ingest` and a fanout
+    /// success/failure branch in `LiveOutput::send`
+    /// coordinate through plain atomic increments on a
+    /// shared allocation, not a Mutex.
+    track_counters: Arc<storage::TrackCounters>,
 }
 impl LiveOutput {
     fn new(
@@ -585,6 +620,7 @@ impl LiveOutput {
         alias: u64,
         priority: u8,
         state: Arc<StandardRelayState>,
+        track_counters: Arc<storage::TrackCounters>,
     ) -> Self {
         Self {
             connection,
@@ -593,6 +629,7 @@ impl LiveOutput {
             state,
             streams: HashMap::new(),
             stream_count: 0,
+            track_counters,
         }
     }
     async fn send(&mut self, stored: &Stored) -> anyhow::Result<()> {
@@ -603,28 +640,24 @@ impl LiveOutput {
             d.track_alias = self.alias;
             // Attribute the send failure to the source track before
             // short-circuiting, so the per-track counter reflects the
-            // attempt even when the wire call fails.
-            if let Some(key) = &stored.key {
-                if self
-                    .connection
-                    .send_datagram(d.encode(wire::Limits::default())?)
-                    .is_err()
-                {
-                    self.state
-                        .inner
-                        .lock()
-                        .unwrap()
-                        .record_datagram_send_failure(key);
-                    self.state
-                        .stats
-                        .lock()
-                        .unwrap()
-                        .fanout_datagram_send_failures += 1;
-                    anyhow::bail!("datagram send failed");
-                }
-            } else {
-                self.connection
-                    .send_datagram(d.encode(wire::Limits::default())?)?;
+            // attempt even when the wire call fails. Lock-free
+            // fetch_add on the shared `Arc<TrackCounters>` —
+            // previously this took `state.inner.lock()` per
+            // subscriber per object.
+            if self
+                .connection
+                .send_datagram(d.encode(wire::Limits::default())?)
+                .is_err()
+            {
+                self.track_counters
+                    .fanout_datagram_send_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.state
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .fanout_datagram_send_failures += 1;
+                anyhow::bail!("datagram send failed");
             }
             {
                 let mut stats = self.state.stats.lock().unwrap();
@@ -632,13 +665,15 @@ impl LiveOutput {
                 stats.fanout_bytes += payload_bytes;
                 stats.fanout_datagram_objects += 1;
             }
-            if let Some(key) = &stored.key {
-                self.state
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .record_fanout(key, payload_bytes, true);
-            }
+            self.track_counters
+                .fanout_objects
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.track_counters
+                .fanout_bytes
+                .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+            self.track_counters
+                .fanout_datagram_objects
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         let subgroup = stored
@@ -674,13 +709,18 @@ impl LiveOutput {
         stats.fanout_bytes += payload_bytes;
         stats.fanout_stream_objects += 1;
         drop(stats);
-        if let Some(track_key) = &stored.key {
-            self.state
-                .inner
-                .lock()
-                .unwrap()
-                .record_fanout(track_key, payload_bytes, false);
-        }
+        // Lock-free fanout counter bumps via the shared
+        // `Arc<TrackCounters>`. No more `state.inner.lock()`
+        // per subscriber per object on the hot path.
+        self.track_counters
+            .fanout_objects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.track_counters
+            .fanout_bytes
+            .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.track_counters
+            .fanout_stream_objects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     fn reset(&mut self, group: u64, subgroup: u64) {
@@ -714,13 +754,6 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
     let mut reader = wire::SubgroupReader::new(wire::Limits::default());
     let mut buffer = vec![0; 16384];
     let mut key = None;
-    // Source `Key` shared across every `Stored` produced on this stream.
-    // Holding an `Arc` means the per-stream allocation is amortised to one
-    // copy regardless of how many objects the publisher pushes, and the
-    // `Stored` cache cost stays inside the existing `TRACK_BYTES` budget
-    // instead of being inflated by per-object copies of multi-KiB binary
-    // namespaces and track names.
-    let mut stream_key: Option<Arc<Key>> = None;
     let mut first = true;
     // Flip ONLY when `reader.header()` returns Some(_),
     // i.e. SubgroupHeader::parse has succeeded. Tracking
@@ -783,10 +816,6 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
                 if key.is_none() {
                     anyhow::bail!("unknown incoming track alias")
                 }
-                // Reuse the per-publish `Arc<Key>` registered by
-                // `publish()` instead of allocating another `Arc` per
-                // stream header.
-                stream_key = Some(key.as_ref().unwrap().0.clone());
                 // SubgroupHeader is now fully parsed —
                 // flip the flag here, not on first byte.
                 // Subsequent reads drop the timeout.
@@ -839,7 +868,6 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
                 datagram: None,
                 first: first && header.first_object,
                 received: std::time::Instant::now(),
-                key: stream_key.clone(),
             });
             storage::validate_properties(&stored.object.properties)?;
             first = false;
@@ -874,7 +902,8 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
             .lock()
             .unwrap()
             .finish_stream(&key, generation, group, subgroup);
-        session.state.changed.notify_waiters()
+        // `finish_stream` wakes the per-track `Notify` itself; no
+        // global notifier to invoke here.
     }
     Ok(())
 }
@@ -906,13 +935,14 @@ struct IncomingStream {
 impl Drop for IncomingStream {
     fn drop(&mut self) {
         if !self.finished {
+            // `reset_stream` wakes the per-track `Notify` itself
+            // when the stream was actually removed from the track.
             self.session.state.inner.lock().unwrap().reset_stream(
                 &self.key,
                 self.generation,
                 self.group,
                 self.subgroup,
             );
-            self.session.state.changed.notify_waiters();
         }
     }
 }
@@ -940,14 +970,12 @@ fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyh
     // deliver thousands of datagrams per second; copying the full
     // namespace + track bytes on each one put the cache budget outside
     // what `Stored::bytes()` actually accounts for.
-    let stream_key = key_arc.clone();
     let stored = Arc::new(Stored {
         object: datagram.object.clone(),
         header: None,
         datagram: Some(datagram),
         first: true,
         received: std::time::Instant::now(),
-        key: Some(stream_key),
     });
     let payload_len = stored.object.payload.len() as u64;
     session
@@ -1231,7 +1259,6 @@ mod tests {
             datagram: None,
             first: true,
             received: std::time::Instant::now(),
-            key: None,
         })
     }
     fn registry() -> (storage::Registry, uuid::Uuid, Key) {
@@ -2312,7 +2339,6 @@ mod tests {
             datagram: None,
             first: true,
             received: std::time::Instant::now(),
-            key: None,
         });
         registry.ingest(&key, owner, stored).unwrap();
 
@@ -2458,7 +2484,6 @@ mod tests {
             datagram: None,
             first: true,
             received: std::time::Instant::now(),
-            key: None,
         });
         registry.ingest(&key, owner, stored.clone()).unwrap();
 

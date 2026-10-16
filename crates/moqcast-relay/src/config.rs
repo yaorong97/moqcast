@@ -70,6 +70,14 @@ pub(super) struct Args {
     )]
     pub(super) max_tracks_per_namespace: usize,
 
+    /// Process-wide cap on distinct tracks held by the relay. When
+    /// exceeded, the registry evicts an idle track to make room. The
+    /// cache size (`CACHE_BYTES`) and per-track budget are independent.
+    /// Mirrors `RelayLimits::default().max_tracks` — duplicated here
+    /// because the binary uses the value before the lib is linked.
+    #[arg(long, env = "MOQCAST_RELAY_MAX_TRACKS", default_value_t = 256)]
+    pub(super) max_tracks: usize,
+
     /// Maximum distinct FETCH request IDs accepted over one subscription.
     #[arg(
         long,

@@ -10,7 +10,7 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 #[cfg(feature = "bench")]
 pub mod bench;
@@ -20,8 +20,6 @@ const TRACK_BYTES: usize = 8 * 1024 * 1024;
 const TRACK_OBJECTS: usize = 4096;
 const QUEUE_BYTES: usize = 1024 * 1024;
 const QUEUE_OBJECTS: usize = 256;
-// Includes binary keys and up to 64 KiB of track properties per track.
-const MAX_TRACKS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
@@ -35,13 +33,6 @@ pub(super) struct Stored {
     pub datagram: Option<wire::Datagram>,
     pub first: bool,
     pub received: std::time::Instant,
-    /// Source (namespace, track) this object belongs to. Wrapped in an
-    /// `Arc` so a single namespace/track allocation is shared across every
-    /// object on the same stream — payload bytes can be megabytes in
-    /// degenerate cases and cloning it per object would silently multiply
-    /// the track cache cost. `None` only for unit tests that don't
-    /// exercise fanout attribution.
-    pub key: Option<Arc<Key>>,
 }
 impl Stored {
     fn bytes(&self) -> usize {
@@ -125,6 +116,21 @@ struct Listener {
     slow_strikes: AtomicU32,
     slow_events: AtomicU64,
     connected_at: Instant,
+    /// Shared reference to the parent `Track`'s per-track
+    /// `TrackCounters`. The subscriber-side `LiveOutput::send` bumps
+    /// `fanout_*` and `fanout_datagram_*` on this `Arc` directly
+    /// without ever taking the registry lock — the prior design took
+    /// `state.inner.lock()` once *per subscriber per object* just to
+    /// attribute the fanout, which serialized every track's ingest
+    /// behind the registry mutex. With the `Arc` the count is
+    /// amortised to a single `Relaxed` fetch_add.
+    ///
+    /// `LiveOutput` keeps its own clone of this `Arc`; the
+    /// `Listener`'s copy is here as a backstop and to make the
+    /// `Arc` lifetime unambiguous (the field is intentionally never
+    /// read in `Listener` itself).
+    #[allow(dead_code)]
+    track_counters: Arc<TrackCounters>,
     /// Set when the listener's per-call broadcast already routed it into
     /// the slow path. Subsequent ingests skip the listener entirely
     /// (no depth accounting, no try_send) and the relay-side listener
@@ -137,35 +143,120 @@ struct Listener {
     /// subscription slot, and tie up a publisher stream's resources.
     closed: bool,
 }
-#[derive(Default, Clone)]
-struct TrackCounters {
-    ingested_objects: u64,
-    ingested_bytes: u64,
-    fanout_objects: u64,
-    fanout_bytes: u64,
-    ingested_datagram_objects: u64,
-    ingested_datagram_bytes: u64,
-    fanout_datagram_objects: u64,
-    fanout_datagram_send_failures: u64,
-    fanout_stream_objects: u64,
-    queued_fanout_objects: u64,
-    subscriber_queue_dropped_delta: u64,
-    subscriber_queue_dropped_non_delta: u64,
+/// Per-track counters exposed to the /stats breakdown. Every field
+/// is an `AtomicU64` so the publisher-side ingest path (inside the
+/// registry lock) and the per-subscriber fanout path (lock-free)
+/// can both bump them without contending on a single mutex. The
+/// counter set is duplicated on `Registry::cumulative` for the
+/// process-wide fields (`queued_fanout_objects`, the slow / drop
+/// counts) so those survive when a track is evicted under the
+/// `max_tracks` cap.
+///
+/// All fields are monotonically increasing via `fetch_add`. Reads
+/// use `Relaxed` ordering because the projection to
+/// `RelayTrackStats` is an instantaneous snapshot, not a synchronising
+/// publish — the signaling pressure controller samples the field on
+/// its own tick and treats any later decrease as a counter reset.
+pub(super) struct TrackCounters {
+    pub(super) ingested_objects: AtomicU64,
+    pub(super) ingested_bytes: AtomicU64,
+    pub(super) fanout_objects: AtomicU64,
+    pub(super) fanout_bytes: AtomicU64,
+    pub(super) ingested_datagram_objects: AtomicU64,
+    pub(super) ingested_datagram_bytes: AtomicU64,
+    pub(super) fanout_datagram_objects: AtomicU64,
+    pub(super) fanout_datagram_send_failures: AtomicU64,
+    pub(super) fanout_stream_objects: AtomicU64,
+    pub(super) queued_fanout_objects: AtomicU64,
+    pub(super) subscriber_queue_dropped_delta: AtomicU64,
+    pub(super) subscriber_queue_dropped_non_delta: AtomicU64,
     /// Cumulative number of times a subscriber on this track went slow —
     /// either because the per-listener byte budget overflowed or because
     /// the delivery channel was closed mid-broadcast. Accumulated on the
     /// `Track` itself rather than derived from the live `listener`s so
     /// the field stays monotonic even when individual subscriptions drop
     /// and their listeners are reaped.
-    slow_subscribers: u64,
+    pub(super) slow_subscribers: AtomicU64,
     /// Cumulative number of transitions of `listener.closed` from
     /// `false` to `true` triggered by a slow event. Distinct from
     /// `slow_subscribers` because a listener can only ever close once
     /// per subscription, even if it overflows the byte budget on
     /// multiple ingests in the same call.
-    slow_subscriber_disconnects: u64,
+    pub(super) slow_subscriber_disconnects: AtomicU64,
 }
-#[derive(Default)]
+
+impl Default for TrackCounters {
+    fn default() -> Self {
+        Self {
+            ingested_objects: AtomicU64::new(0),
+            ingested_bytes: AtomicU64::new(0),
+            fanout_objects: AtomicU64::new(0),
+            fanout_bytes: AtomicU64::new(0),
+            ingested_datagram_objects: AtomicU64::new(0),
+            ingested_datagram_bytes: AtomicU64::new(0),
+            fanout_datagram_objects: AtomicU64::new(0),
+            fanout_datagram_send_failures: AtomicU64::new(0),
+            fanout_stream_objects: AtomicU64::new(0),
+            queued_fanout_objects: AtomicU64::new(0),
+            subscriber_queue_dropped_delta: AtomicU64::new(0),
+            subscriber_queue_dropped_non_delta: AtomicU64::new(0),
+            slow_subscribers: AtomicU64::new(0),
+            slow_subscriber_disconnects: AtomicU64::new(0),
+        }
+    }
+}
+
+impl TrackCounters {
+    /// Snapshot every counter into the wire-shaped struct. Reads use
+    /// `Relaxed` because the values are monotonic and the consumer
+    /// (`RelayTrackStats` projection in `Registry::track_stats`)
+    /// treats them as a point-in-time observation, not a
+    /// synchronising publish.
+    pub(super) fn snapshot(&self) -> RelayTrackCountersSnapshot {
+        RelayTrackCountersSnapshot {
+            ingested_objects: self.ingested_objects.load(Ordering::Relaxed),
+            ingested_bytes: self.ingested_bytes.load(Ordering::Relaxed),
+            fanout_objects: self.fanout_objects.load(Ordering::Relaxed),
+            fanout_bytes: self.fanout_bytes.load(Ordering::Relaxed),
+            ingested_datagram_objects: self.ingested_datagram_objects.load(Ordering::Relaxed),
+            ingested_datagram_bytes: self.ingested_datagram_bytes.load(Ordering::Relaxed),
+            fanout_datagram_objects: self.fanout_datagram_objects.load(Ordering::Relaxed),
+            fanout_datagram_send_failures: self
+                .fanout_datagram_send_failures
+                .load(Ordering::Relaxed),
+            fanout_stream_objects: self.fanout_stream_objects.load(Ordering::Relaxed),
+            queued_fanout_objects: self.queued_fanout_objects.load(Ordering::Relaxed),
+            subscriber_queue_dropped_delta: self
+                .subscriber_queue_dropped_delta
+                .load(Ordering::Relaxed),
+            subscriber_queue_dropped_non_delta: self
+                .subscriber_queue_dropped_non_delta
+                .load(Ordering::Relaxed),
+            slow_subscribers: self.slow_subscribers.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Plain (non-atomic) snapshot of `TrackCounters`. Mirrors the wire
+/// fields used by `Registry::track_stats`. Cheap to clone and free of
+/// atomics, so a caller holding a snapshot doesn't keep the backing
+/// `Arc<TrackCounters>` alive.
+#[derive(Default, Clone, Copy)]
+pub(super) struct RelayTrackCountersSnapshot {
+    pub(super) ingested_objects: u64,
+    pub(super) ingested_bytes: u64,
+    pub(super) fanout_objects: u64,
+    pub(super) fanout_bytes: u64,
+    pub(super) ingested_datagram_objects: u64,
+    pub(super) ingested_datagram_bytes: u64,
+    pub(super) fanout_datagram_objects: u64,
+    pub(super) fanout_datagram_send_failures: u64,
+    pub(super) fanout_stream_objects: u64,
+    pub(super) queued_fanout_objects: u64,
+    pub(super) subscriber_queue_dropped_delta: u64,
+    pub(super) subscriber_queue_dropped_non_delta: u64,
+    pub(super) slow_subscribers: u64,
+}
 pub(super) struct Track {
     owner: Option<uuid::Uuid>,
     properties: Vec<wire::Property>,
@@ -180,13 +271,77 @@ pub(super) struct Track {
     expected: Option<u64>,
     completed_streams: u64,
     listeners: Vec<Listener>,
-    counters: TrackCounters,
+    /// Per-track change notification. Publisher and subscriber
+    /// waiters pick up this `Arc<Notify>` under the registry lock,
+    /// drop the lock, and `notified().enable()` on the cloned
+    /// handle. The waker (publisher / subscriber / datagram
+    /// ingest / `finish_stream` / `IncomingStream::drop`) calls
+    /// `track.notify.notify_waiters()` directly so only the
+    /// waiters for *this* track are woken. The prior design used
+    /// a single global `Notify` and woke every waiter on every
+    /// track change, which produced O(publishers × subscribers)
+    /// wasted wakeups under load.
+    pub(super) notify: Arc<Notify>,
+    /// Shared with every `Listener` of this track. The publisher-side
+    /// ingest path bumps `ingested_*` while holding the registry
+    /// lock, the subscriber-side fanout path bumps `fanout_*` and
+    /// the slow / drop fields without taking the lock. Cloning the
+    /// `Arc` into each `Listener` is what makes the per-subscriber
+    /// counters lock-free.
+    counters: Arc<TrackCounters>,
+}
+
+impl Default for Track {
+    /// Manual `Default` so each `Track` gets its own
+    /// `Arc<Notify>` and `Arc<TrackCounters>` — deriving
+    /// `Default` would not know to construct the `Arc<Notify>`.
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Track {
+    /// Construct an empty track with a fresh per-track `Notify` and
+    /// `TrackCounters`. Used by the test-only publisher
+    /// helper (`test_publish`) and by `Publication::register` when
+    /// it has to allocate a `Track` entry. Avoids `#[derive(Default)]`
+    /// because `Notify` is not `Default` in older `tokio` versions
+    /// and we need a distinct `Arc<Notify>` per track.
+    fn empty() -> Self {
+        Self {
+            owner: None,
+            properties: Vec::new(),
+            largest: None,
+            ended: false,
+            terminal: None,
+            objects: BTreeMap::new(),
+            bytes: 0,
+            order: VecDeque::new(),
+            streams: HashSet::new(),
+            closed_streams: HashSet::new(),
+            expected: None,
+            completed_streams: 0,
+            listeners: Vec::new(),
+            notify: Arc::new(Notify::new()),
+            counters: Arc::new(TrackCounters::default()),
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) tracks: HashMap<Key, Track>,
     bytes: usize,
     subscribers: usize,
+    /// Round-robin eviction queue. Holds the keys of every track that
+    /// currently has at least one object in the global cache, in
+    /// insertion order. The global `CACHE_BYTES` eviction loop walks
+    /// this queue head-to-tail, popping one object per visit before
+    /// re-queueing the track at the tail. The result is fair
+    /// pressure on every active track: a hot track can no longer
+    /// absorb the entire eviction budget while cold tracks starve.
+    /// Stale entries (referencing tracks that have been removed) are
+    /// tolerated and skipped lazily on the next eviction pass.
+    eviction_order: VecDeque<Key>,
     /// Process-wide cumulative queue / drop / slow counters. These
     /// are the source of truth for the `RelayStatsResponse` top-level
     /// fields (`queued_fanout_objects`, `subscriber_queue_dropped_*`,
@@ -198,7 +353,7 @@ pub(super) struct Registry {
     /// The corresponding per-track fields on `TrackCounters` are
     /// *projections* used by the per-track /stats breakdown. They
     /// disappear when a track is evicted (e.g. once the registry
-    /// hits `MAX_TRACKS` and an unused track is dropped to make room
+    /// hits `max_tracks` and an unused track is dropped to make room
     /// for a new publication). The top-level fields must NOT depend
     /// on any individual track's lifetime, so they live here and are
     /// bumped in tandem with their per-track counterparts at every
@@ -212,7 +367,7 @@ impl Registry {
         session_id: uuid::Uuid,
         request: u64,
         max_subscribers: usize,
-    ) -> Result<(mpsc::Receiver<Event>, TrackSnapshot), u64> {
+    ) -> Result<(mpsc::Receiver<Event>, TrackSnapshot, Arc<TrackCounters>), u64> {
         if self.subscribers >= max_subscribers {
             return Err(0);
         }
@@ -232,6 +387,7 @@ impl Registry {
             start: wire::Location::default(),
         };
         let (sender, receiver) = mpsc::channel(QUEUE_OBJECTS);
+        let track_counters = Arc::clone(&track.counters);
         track.listeners.push(Listener {
             session: session_id,
             request,
@@ -245,10 +401,12 @@ impl Registry {
             slow_strikes: AtomicU32::new(0),
             slow_events: AtomicU64::new(0),
             connected_at: Instant::now(),
+            track_counters,
             closed: false,
         });
         self.subscribers += 1;
-        Ok((receiver, snapshot))
+        let counters = Arc::clone(&track.counters);
+        Ok((receiver, snapshot, counters))
     }
 
     fn unsubscribe(&mut self, key: &Key, session_id: uuid::Uuid, request: u64) {
@@ -258,6 +416,18 @@ impl Registry {
                 .retain(|l| !(l.session == session_id && l.request == request));
         }
         self.subscribers = self.subscribers.saturating_sub(1);
+    }
+
+    /// Record a track's presence in the round-robin eviction queue. The
+    /// queue is a `VecDeque<Key>` walked in FIFO order; entries are
+    /// pushed when a track newly acquires a cached object and popped
+    /// when its cache is fully drained. Tracks that are removed from
+    /// the registry (e.g. on `MAX_TRACKS` overflow) are spliced out so
+    /// the queue cannot hold a stale `Key`.
+    fn note_track_has_objects(&mut self, key: &Key) {
+        if !self.eviction_order.iter().any(|k| k == key) {
+            self.eviction_order.push_back(key.clone());
+        }
     }
 
     pub fn active_publishers(&self) -> u64 {
@@ -285,7 +455,7 @@ impl Registry {
     }
     #[cfg(test)]
     pub fn test_publish(&mut self, key: Key, owner: uuid::Uuid) {
-        self.tracks.entry(key).or_default().owner = Some(owner);
+        self.tracks.entry(key).or_insert_with(Track::empty).owner = Some(owner);
     }
     #[cfg(test)]
     pub fn test_add_listener(
@@ -295,7 +465,9 @@ impl Registry {
         session: uuid::Uuid,
         request: u64,
     ) {
-        self.tracks.get_mut(key).unwrap().listeners.push(Listener {
+        let track = self.tracks.get_mut(key).unwrap();
+        let track_counters = Arc::clone(&track.counters);
+        track.listeners.push(Listener {
             session,
             request,
             sender,
@@ -308,6 +480,7 @@ impl Registry {
             slow_strikes: AtomicU32::new(0),
             slow_events: AtomicU64::new(0),
             connected_at: Instant::now(),
+            track_counters,
             closed: false,
         });
     }
@@ -319,6 +492,7 @@ impl Registry {
     pub fn test_remove_track(&mut self, key: &Key) {
         if let Some(track) = self.tracks.remove(key) {
             self.bytes = self.bytes.saturating_sub(track.bytes);
+            self.eviction_order.retain(|k| k != key);
         }
     }
     /// Process-wide cumulative queue / drop / slow counters. Test-only
@@ -378,11 +552,17 @@ impl Registry {
                 t.closed_streams.insert(keep);
             }
             broadcast(t, || Event::Fin { group, subgroup });
-            if t.expected
-                .is_some_and(|count| t.streams.is_empty() && t.completed_streams >= count)
-            {
+            let done = t
+                .expected
+                .is_some_and(|count| t.streams.is_empty() && t.completed_streams >= count);
+            if done {
                 broadcast(t, || Event::Done);
             }
+            // Wake any publisher waiting on this track's
+            // completion. Cheap when no one is waiting
+            // (notify_waiters is a no-op in that case) and
+            // avoids the global-NOTIFY thundering herd.
+            t.notify.notify_waiters();
         }
     }
     pub fn reset_stream(&mut self, key: &Key, owner: uuid::Uuid, group: u64, subgroup: u64) {
@@ -390,6 +570,7 @@ impl Registry {
             if t.owner == Some(owner) && t.streams.remove(&(group, subgroup)) {
                 t.completed_streams += 1;
                 broadcast(t, || Event::Reset { group, subgroup });
+                t.notify.notify_waiters();
             }
         }
     }
@@ -443,12 +624,25 @@ impl Registry {
         }
 
         // Bump per-track ingest counters using the same byte basis as the
-        // top-level aggregate.
-        t.counters.ingested_objects += 1;
-        t.counters.ingested_bytes += payload_bytes;
+        // top-level aggregate. `t.counters` is shared with every
+        // subscriber's `Listener` so the per-subscriber fanout path can
+        // bump `fanout_*` without re-locking the registry — but the
+        // ingest-side fields below are still incremented under the
+        // registry lock. `fetch_add` with `Relaxed` is the same
+        // cost as `+= 1` once the type is `AtomicU64`; using the
+        // atomic API keeps the field type uniform and avoids
+        // needing a separate plain snapshot for the lock-held path.
+        t.counters.ingested_objects.fetch_add(1, Ordering::Relaxed);
+        t.counters
+            .ingested_bytes
+            .fetch_add(payload_bytes, Ordering::Relaxed);
         if is_datagram {
-            t.counters.ingested_datagram_objects += 1;
-            t.counters.ingested_datagram_bytes += payload_bytes;
+            t.counters
+                .ingested_datagram_objects
+                .fetch_add(1, Ordering::Relaxed);
+            t.counters
+                .ingested_datagram_bytes
+                .fetch_add(payload_bytes, Ordering::Relaxed);
         }
 
         // Fan the object out to each listener; record per-subscriber queue
@@ -493,18 +687,24 @@ impl Registry {
                     .fetch_sub(size as u64, Ordering::Relaxed);
                 if is_delta {
                     listener.dropped_delta.fetch_add(1, Ordering::Relaxed);
-                    t.counters.subscriber_queue_dropped_delta += 1;
+                    t.counters
+                        .subscriber_queue_dropped_delta
+                        .fetch_add(1, Ordering::Relaxed);
                     self.cumulative.subscriber_queue_dropped_delta += 1;
                 } else {
                     listener.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
-                    t.counters.subscriber_queue_dropped_non_delta += 1;
+                    t.counters
+                        .subscriber_queue_dropped_non_delta
+                        .fetch_add(1, Ordering::Relaxed);
                     self.cumulative.subscriber_queue_dropped_non_delta += 1;
                 }
                 listener.slow_strikes.fetch_add(1, Ordering::Relaxed);
                 listener.slow_events.fetch_add(1, Ordering::Relaxed);
-                t.counters.slow_subscribers += 1;
+                t.counters.slow_subscribers.fetch_add(1, Ordering::Relaxed);
                 self.cumulative.slow_subscribers += 1;
-                t.counters.slow_subscriber_disconnects += 1;
+                t.counters
+                    .slow_subscriber_disconnects
+                    .fetch_add(1, Ordering::Relaxed);
                 self.cumulative.slow_subscriber_disconnects += 1;
                 // The relay is forcibly removing the listener (it
                 // exhausted its per-listener byte budget). The web
@@ -546,7 +746,9 @@ impl Registry {
             };
             match listener.sender.try_send(Event::Object(queued)) {
                 Ok(()) => {
-                    t.counters.queued_fanout_objects += 1;
+                    t.counters
+                        .queued_fanout_objects
+                        .fetch_add(1, Ordering::Relaxed);
                     self.cumulative.queued_fanout_objects += 1;
                     keep.push(listener);
                 }
@@ -564,18 +766,24 @@ impl Registry {
                         .fetch_sub(1, Ordering::Relaxed);
                     if is_delta {
                         listener.dropped_delta.fetch_add(1, Ordering::Relaxed);
-                        t.counters.subscriber_queue_dropped_delta += 1;
+                        t.counters
+                            .subscriber_queue_dropped_delta
+                            .fetch_add(1, Ordering::Relaxed);
                         self.cumulative.subscriber_queue_dropped_delta += 1;
                     } else {
                         listener.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
-                        t.counters.subscriber_queue_dropped_non_delta += 1;
+                        t.counters
+                            .subscriber_queue_dropped_non_delta
+                            .fetch_add(1, Ordering::Relaxed);
                         self.cumulative.subscriber_queue_dropped_non_delta += 1;
                     }
                     listener.slow_strikes.fetch_add(1, Ordering::Relaxed);
                     listener.slow_events.fetch_add(1, Ordering::Relaxed);
-                    t.counters.slow_subscribers += 1;
+                    t.counters.slow_subscribers.fetch_add(1, Ordering::Relaxed);
                     self.cumulative.slow_subscribers += 1;
-                    t.counters.slow_subscriber_disconnects += 1;
+                    t.counters
+                        .slow_subscriber_disconnects
+                        .fetch_add(1, Ordering::Relaxed);
                     self.cumulative.slow_subscriber_disconnects += 1;
                     // Same accounting as the byte-budget branch: the
                     // delivery channel was closed mid-broadcast, the
@@ -596,6 +804,7 @@ impl Registry {
         // Oversized objects may be forwarded if within queue policy, but never
         // consume more than the fixed per-track cache allowance.
         if size <= TRACK_BYTES {
+            let was_empty = t.objects.is_empty();
             t.objects.insert(location, stored);
             t.order.push_back(location);
             t.bytes += size;
@@ -610,50 +819,36 @@ impl Registry {
                     self.bytes -= size;
                 }
             }
+            if !t.objects.is_empty() && was_empty {
+                self.note_track_has_objects(key);
+            }
         }
+        // Round-robin global eviction: pop the head of `eviction_order`,
+        // drop one object from that track, and re-queue it at the tail
+        // if it still has objects. Every active track gets visited in
+        // FIFO order so a hot publisher can't drain the budget while a
+        // cold one starves. Stale keys (track removed) are skipped
+        // lazily; the loop terminates when the queue is empty.
         while self.bytes > CACHE_BYTES {
-            let key = self
-                .tracks
-                .iter()
-                .find(|(_, t)| !t.objects.is_empty())
-                .map(|(k, _)| k.clone());
-            let Some(key) = key else { break };
-            let t = self.tracks.get_mut(&key).unwrap();
-            let Some(location) = t.order.pop_front() else {
+            let Some(key) = self.eviction_order.pop_front() else {
                 break;
+            };
+            let Some(t) = self.tracks.get_mut(&key) else {
+                continue;
+            };
+            let Some(location) = t.order.pop_front() else {
+                continue;
             };
             if let Some(object) = t.objects.remove(&location) {
                 let size = object.bytes();
                 t.bytes -= size;
                 self.bytes -= size;
             }
+            if !t.objects.is_empty() {
+                self.eviction_order.push_back(key);
+            }
         }
         Ok(())
-    }
-    /// Record a successful fanout to a subscriber. Bumps the per-track
-    /// `fanout_*` counters and is a no-op when the track has already been
-    /// dropped (the publisher registration race window).
-    pub(super) fn record_fanout(&mut self, key: &Key, payload_bytes: u64, as_datagram: bool) {
-        let Some(track) = self.tracks.get_mut(key) else {
-            return;
-        };
-        let c = &mut track.counters;
-        c.fanout_objects += 1;
-        c.fanout_bytes += payload_bytes;
-        if as_datagram {
-            c.fanout_datagram_objects += 1;
-        } else {
-            c.fanout_stream_objects += 1;
-        }
-    }
-    /// Record a failed datagram fanout. Bumps the per-track
-    /// `fanout_datagram_send_failures` counter; the track must still be
-    /// registered for the counter to be attributed.
-    pub(super) fn record_datagram_send_failure(&mut self, key: &Key) {
-        let Some(track) = self.tracks.get_mut(key) else {
-            return;
-        };
-        track.counters.fanout_datagram_send_failures += 1;
     }
     pub fn fetch_snapshot(
         &self,
@@ -775,6 +970,7 @@ impl Publication {
         generation: uuid::Uuid,
         request: &p::Request,
     ) -> Result<Self, u64> {
+        let max_tracks = session.state.limits.max_tracks;
         {
             let mut registry = session.state.inner.lock().unwrap();
             if let Some(t) = registry.tracks.get(&key) {
@@ -792,7 +988,7 @@ impl Publication {
             {
                 return Err(0);
             }
-            if !registry.tracks.contains_key(&key) && registry.tracks.len() >= MAX_TRACKS {
+            if !registry.tracks.contains_key(&key) && registry.tracks.len() >= max_tracks {
                 let unused = registry
                     .tracks
                     .iter()
@@ -800,13 +996,17 @@ impl Publication {
                     .map(|(key, _)| key.clone());
                 if let Some(unused) = unused {
                     if let Some(track) = registry.tracks.remove(&unused) {
-                        registry.bytes -= track.bytes
+                        registry.bytes -= track.bytes;
+                        registry.eviction_order.retain(|k| k != &unused);
                     }
                 } else {
                     return Err(0);
                 }
             }
-            let track = registry.tracks.entry(key.clone()).or_default();
+            let track = registry
+                .tracks
+                .entry(key.clone())
+                .or_insert_with(Track::empty);
             track.owner = Some(generation);
             track.properties = request.track_properties.clone();
             let previous_largest = track.largest;
@@ -874,8 +1074,10 @@ impl Drop for Publication {
                 track.owner = None;
                 broadcast(track, || Event::Done);
             }
+            // Wake only the waiters for this track (any subscriber
+            // rendezvousing on `Track::notify` for this `key`).
+            track.notify.notify_waiters();
         }
-        self.session.state.changed.notify_waiters();
     }
 }
 pub(super) struct Subscription {
@@ -888,8 +1090,16 @@ impl Subscription {
         session: Arc<Session>,
         key: Key,
         request: u64,
-    ) -> Result<(Self, mpsc::Receiver<Event>, TrackSnapshot), u64> {
-        let (receiver, snapshot) = session.state.inner.lock().unwrap().subscribe(
+    ) -> Result<
+        (
+            Self,
+            mpsc::Receiver<Event>,
+            TrackSnapshot,
+            Arc<TrackCounters>,
+        ),
+        u64,
+    > {
+        let (receiver, snapshot, track_counters) = session.state.inner.lock().unwrap().subscribe(
             &key,
             session.id,
             request,
@@ -903,6 +1113,7 @@ impl Subscription {
             },
             receiver,
             snapshot,
+            track_counters,
         ))
     }
 }
@@ -948,17 +1159,17 @@ impl Registry {
         self.tracks
             .iter()
             .map(|(key, track)| {
-                let c = &track.counters;
+                let snap = track.counters.snapshot();
                 RelayTrackStats {
                     namespace: namespace_string(&key.namespace),
                     track: track_string(&key.track),
-                    ingested_objects: c.ingested_objects,
-                    ingested_bytes: c.ingested_bytes,
-                    fanout_objects: c.fanout_objects,
-                    fanout_bytes: c.fanout_bytes,
-                    queued_fanout_objects: c.queued_fanout_objects,
-                    subscriber_queue_dropped_delta: c.subscriber_queue_dropped_delta,
-                    subscriber_queue_dropped_non_delta: c.subscriber_queue_dropped_non_delta,
+                    ingested_objects: snap.ingested_objects,
+                    ingested_bytes: snap.ingested_bytes,
+                    fanout_objects: snap.fanout_objects,
+                    fanout_bytes: snap.fanout_bytes,
+                    queued_fanout_objects: snap.queued_fanout_objects,
+                    subscriber_queue_dropped_delta: snap.subscriber_queue_dropped_delta,
+                    subscriber_queue_dropped_non_delta: snap.subscriber_queue_dropped_non_delta,
                     // Cumulative on the track itself, NOT a sum of live
                     // `listener.slow_events`. The signaling
                     // `RelayStatsWindow` treats this as monotonic and
@@ -966,12 +1177,12 @@ impl Registry {
                     // value that drops when subscriptions disconnect
                     // would be mis-read as a counter reset and break the
                     // pressure window.
-                    slow_subscribers: c.slow_subscribers,
-                    ingested_datagram_objects: c.ingested_datagram_objects,
-                    ingested_datagram_bytes: c.ingested_datagram_bytes,
-                    fanout_datagram_objects: c.fanout_datagram_objects,
-                    fanout_datagram_send_failures: c.fanout_datagram_send_failures,
-                    fanout_stream_objects: c.fanout_stream_objects,
+                    slow_subscribers: snap.slow_subscribers,
+                    ingested_datagram_objects: snap.ingested_datagram_objects,
+                    ingested_datagram_bytes: snap.ingested_datagram_bytes,
+                    fanout_datagram_objects: snap.fanout_datagram_objects,
+                    fanout_datagram_send_failures: snap.fanout_datagram_send_failures,
+                    fanout_stream_objects: snap.fanout_stream_objects,
                 }
             })
             .collect()
