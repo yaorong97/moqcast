@@ -9,6 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tracing::debug;
 
 use crate::linux::{
     build_audio_encoder, build_node_element, build_video_encoder, build_video_parser, element,
@@ -111,7 +112,7 @@ impl VideoCapture {
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     if !saw_first_sample_for_callback.swap(true, Ordering::Relaxed) {
-                        println!("video appsink produced first sample");
+                        debug!("video appsink produced first sample");
                     }
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
@@ -142,7 +143,7 @@ impl VideoCapture {
             &encoder_factory,
             &normalized_video_codec(&config.video.encoding),
         );
-        println!(
+        debug!(
             "video encoder capabilities factory={} bitrate={} fps={} profile={}",
             encoder_factory, capabilities.bitrate, capabilities.fps, capabilities.profile,
         );
@@ -224,7 +225,7 @@ impl VideoCapture {
         }
         self.video_rate.set_property("max-rate", target_fps as i32);
         self.applied_fps = target_fps;
-        println!(
+        debug!(
             "native congestion state={} fps={} scale={}permille",
             decision.state.as_str(),
             target_fps,
@@ -262,7 +263,7 @@ impl VideoCapture {
         };
         if updated {
             self.applied_bitrate_bps = target_bitrate_bps;
-            println!(
+            debug!(
                 "native congestion state={} bitrate={}bps scale={}permille rate_limit_bps={}",
                 decision.state.as_str(),
                 target_bitrate_bps,
@@ -287,7 +288,7 @@ impl VideoCapture {
             .build();
         let event = gst::event::CustomUpstream::new(structure);
         if self.encoder.send_event(event) {
-            println!(
+            debug!(
                 "requested GStreamer force-key-unit on {}",
                 self.encoder_factory
             );

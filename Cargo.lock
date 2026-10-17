@@ -1195,6 +1195,7 @@ dependencies = [
  "clap",
  "gstreamer",
  "gstreamer-app",
+ "moqcast-base",
  "moqcast-client",
  "moqcast-core",
  "reqwest",
@@ -1202,6 +1203,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

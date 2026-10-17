@@ -122,6 +122,14 @@ cargo run -p moqcast-linux --bin moqcast-linux-publish -- \
   --config apps/linux/config/publish.toml
 ```
 
+客户端默认只输出错误和重连信息，正常的媒体收发、编码器状态和播放状态使用
+`debug` 级别记录。排查媒体链路时可显式开启：
+
+```bash
+RUST_LOG=moqcast_linux=debug cargo run -p moqcast-linux --bin moqcast-linux-publish -- \
+  --config apps/linux/config/publish.toml
+```
+
 如果你只是要切换设备和编码参数，通常只需要复制一份配置文件再改 TOML，不需要改命令行或源码。
 
 ## Web 双向互测

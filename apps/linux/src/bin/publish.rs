@@ -24,10 +24,10 @@ pub(crate) mod linux {
     use gstreamer::prelude::*;
     use moqcast_client::{
         encode_mca1_audio_payload, media_object, normalize_codec_name, AudioPayloadConfig,
-        NativeAudioProfile, NativeClient, NativeClientConfig, NativeObjectTransport,
-        NativePendingMedia, NativePublishOutcome, NativePublisherControlEvent,
-        NativePublisherSession, NativePublisherSessionConfig, NativeReconnectPolicy,
-        NativeSenderControllerConfig, NativeVideoProfile,
+        NativeAudioProfile, NativeClient, NativeClientConfig, NativePendingMedia,
+        NativePublishOutcome, NativePublisherControlEvent, NativePublisherSession,
+        NativePublisherSessionConfig, NativeReconnectPolicy, NativeSenderControllerConfig,
+        NativeVideoProfile,
     };
     use moqcast_core::{
         MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
@@ -40,6 +40,7 @@ pub(crate) mod linux {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::sync::mpsc;
+    use tracing::debug;
 
     use super::publish_capture::{AudioCapture, CapturedFrame, VideoCapture};
     use super::publish_config::*;
@@ -47,13 +48,12 @@ pub(crate) mod linux {
 
     pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
     pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 128;
-    const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
-    const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
     const DEBUG_PREFIX_LEN: usize = 12;
     const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
     #[tokio::main]
     pub async fn run() -> Result<()> {
+        moqcast_base::logging::init_logging("linux-publish", "moqcast_linux=info")?;
         let args = Args::parse();
         let config = load_config(&args.config)?;
 
@@ -78,7 +78,7 @@ pub(crate) mod linux {
             None
         };
 
-        println!(
+        debug!(
             "publishing video source={} codec={} {}x{}@{}fps bitrate={}bps rate_control={}{}",
             config.video.source.factory,
             normalized_video_codec(&config.video.encoding),
@@ -110,7 +110,7 @@ pub(crate) mod linux {
                 Ok(mut publisher_session) => {
                     attempt = 0;
                     publisher_session.set_media_rate_control_mode(config.rate_control.mode);
-                    println!(
+                    debug!(
                         "publisher session connected publisher_id={}; endpoint={}; viewers can subscribe to {}",
                         publisher_session.publisher_id(),
                         publisher_session.endpoint(),
@@ -226,21 +226,19 @@ pub(crate) mod linux {
                                 PayloadKind::EncodedVideoChunk,
                                 payload,
                             );
-                            if should_debug_media(video_sequence, VIDEO_DEBUG_LOG_INTERVAL) {
-                                println!(
-                                    "video object seq={} group={} object={} key={} bytes={} duration_us={:?} prefix={}",
-                                    video_sequence,
-                                    object.header.group_id,
-                                    object.header.object_id,
-                                    is_keyframe,
-                                    object.payload.len(),
-                                    object.header.duration_us,
-                                    hex_prefix(&object.payload)
-                                );
-                            }
+                            debug!(
+                                sequence = video_sequence,
+                                group = object.header.group_id,
+                                object = object.header.object_id,
+                                key = is_keyframe,
+                                bytes = object.payload.len(),
+                                duration_us = ?object.header.duration_us,
+                                prefix = %hex_prefix(&object.payload),
+                                "video object"
+                            );
                             let write_started_at = Instant::now();
                             let outcome = publisher_session.send_with_outcome(&object).await?;
-                            report_publish_outcome("video", video_sequence, outcome);
+                            report_publish_outcome(video_sequence, outcome);
                             metrics.record(
                                 outcome,
                                 object_age_ms(object.header.timing.capture_timestamp_us),
@@ -279,18 +277,6 @@ pub(crate) mod linux {
                                 packet.as_slice(),
                                 audio_payload_config(encoding),
                             )?;
-                            if should_debug_media(audio_sequence, AUDIO_DEBUG_LOG_INTERVAL) {
-                                println!(
-                                    "audio object seq={} object={} packet_bytes={} payload_bytes={} duration_us={:?} packet_prefix={} payload_prefix={}",
-                                    audio_sequence,
-                                    audio_object_id,
-                                    packet.len(),
-                                    payload.len(),
-                                    duration_us,
-                                    hex_prefix(&packet),
-                                    hex_prefix(&payload)
-                                );
-                            }
                             let object = media_object(
                                 audio_track,
                                 0,
@@ -301,9 +287,19 @@ pub(crate) mod linux {
                                 PayloadKind::EncodedAudioBatch,
                                 payload,
                             );
+                            debug!(
+                                sequence = audio_sequence,
+                                object = object.header.object_id,
+                                packet_bytes = packet.len(),
+                                payload_bytes = object.payload.len(),
+                                duration_us = ?object.header.duration_us,
+                                packet_prefix = %hex_prefix(&packet),
+                                payload_prefix = %hex_prefix(&object.payload),
+                                "audio object"
+                            );
                             let write_started_at = Instant::now();
                             let outcome = publisher_session.send_with_outcome(&object).await?;
-                            report_publish_outcome("audio", audio_sequence, outcome);
+                            report_publish_outcome(audio_sequence, outcome);
                             metrics.record(
                                 outcome,
                                 object_age_ms(object.header.timing.capture_timestamp_us),
@@ -319,7 +315,7 @@ pub(crate) mod linux {
                     let pending = publisher_session.pending_media();
                     metrics.observe_pending(pending.objects);
                     if let Some(rate) = publisher_session.media_rate_estimate() {
-                        println!(
+                        debug!(
                             "native rate_control mode={} state={} target={}bps capacity={} confidence={} source={} reasons={}",
                             config.rate_control.mode.as_str(),
                             rate.state.as_str(),
@@ -369,7 +365,7 @@ pub(crate) mod linux {
     ) {
         match event {
             NativePublisherControlEvent::KeyframeRequest(request) => {
-                println!(
+                debug!(
                     "publisher control keyframe_request publisher_id={} track={} reason={} requested_by={}",
                     request.publisher_id.as_deref().unwrap_or(""),
                     request.track,
@@ -379,14 +375,14 @@ pub(crate) mod linux {
                 if request.track == video_track {
                     video_capture.request_keyframe();
                 } else {
-                    println!(
+                    debug!(
                         "ignoring keyframe request for non-video track {}; configured video track is {video_track}",
                         request.track,
                     );
                 }
             }
             NativePublisherControlEvent::AdaptationRequest(request) => {
-                println!(
+                debug!(
                     "publisher control adaptation_request publisher_id={} track={} target_state={} source={} reason={} samples={}/{} severe={} score={}/{}",
                     request.publisher_id,
                     request.track,
@@ -416,38 +412,21 @@ pub(crate) mod linux {
         }
     }
 
-    fn report_publish_outcome(kind: &str, sequence: u64, outcome: NativePublishOutcome) {
+    fn report_publish_outcome(sequence: u64, outcome: NativePublishOutcome) {
         match outcome {
             NativePublishOutcome::Sent {
                 transport,
                 wire_bytes,
                 congestion,
-            } => {
-                let transport = match transport {
-                    NativeObjectTransport::Datagram => "datagram",
-                    NativeObjectTransport::Stream {
-                        datagram_fallback: true,
-                    } => "stream(fallback)",
-                    NativeObjectTransport::Stream {
-                        datagram_fallback: false,
-                    } => "stream",
-                };
-                if should_debug_media(
-                    sequence,
-                    if kind == "video" {
-                        VIDEO_DEBUG_LOG_INTERVAL
-                    } else {
-                        AUDIO_DEBUG_LOG_INTERVAL
-                    },
-                ) {
-                    println!(
-                        "{kind} send seq={sequence} transport={transport} wire_bytes={wire_bytes} congestion={}",
-                        congestion.state.as_str(),
-                    );
-                }
-            }
+            } => debug!(
+                sequence,
+                ?transport,
+                wire_bytes,
+                congestion = congestion.state.as_str(),
+                "media object sent"
+            ),
             NativePublishOutcome::DroppedVideoDelta { age_ms, congestion } => {
-                println!(
+                eprintln!(
                     "video delta dropped by shared policy seq={sequence} age_ms={age_ms} congestion={}",
                     congestion.state.as_str(),
                 );
@@ -601,7 +580,7 @@ pub(crate) mod linux {
         } else {
             "hardware preferred"
         };
-        println!("video encoder selected: {factory} ({selection})");
+        debug!("video encoder selected: {factory} ({selection})");
 
         match codec.as_str() {
             "vp8" if factory == "vp8enc" => {
@@ -753,7 +732,7 @@ pub(crate) mod linux {
                 return;
             }
             match src_pad.link(&sink_pad) {
-                Ok(_) => println!(
+                Ok(_) => debug!(
                     "GStreamer {label} decodebin linked {} -> {}",
                     src_pad.name(),
                     sink_pad.name()
@@ -799,7 +778,7 @@ pub(crate) mod linux {
                             .src()
                             .is_some_and(|source| source.type_().name() == "GstPipeline") =>
                     {
-                        println!(
+                        debug!(
                             "GStreamer {label} state {:?} -> {:?}",
                             state.old(),
                             state.current()
@@ -816,10 +795,6 @@ pub(crate) mod linux {
             .name(name)
             .build()
             .with_context(|| format!("create GStreamer {factory} element"))
-    }
-
-    fn should_debug_media(sequence: u64, interval: u64) -> bool {
-        sequence < 5 || (interval != 0 && sequence.is_multiple_of(interval))
     }
 
     fn hex_prefix(bytes: &[u8]) -> String {

@@ -17,6 +17,7 @@ path = "src/bin/publish.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+moqcast-base = { path = "../../crates/moqcast-base" }
 moqcast-client = { path = "../../crates/moqcast-client" }
 moqcast-core = { path = "../../crates/moqcast-core" }
 reqwest.workspace = true
@@ -24,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 toml = "0.8"
+tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gstreamer = "0.23"

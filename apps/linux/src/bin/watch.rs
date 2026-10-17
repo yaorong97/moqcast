@@ -30,10 +30,9 @@ mod linux {
     use moqcast_core::{MediaObjectHeader, PayloadKind};
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tracing::debug;
 
     const PLAYOUT_MAX_QUEUE_US: u64 = 80_000;
-    const VIDEO_DEBUG_LOG_INTERVAL: u64 = 30;
-    const AUDIO_DEBUG_LOG_INTERVAL: u64 = 50;
     const DEBUG_PREFIX_LEN: usize = 12;
     const QOE_REPORT_INTERVAL: Duration = Duration::from_secs(2);
     const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(800);
@@ -53,6 +52,7 @@ mod linux {
 
     #[tokio::main]
     pub async fn run() -> Result<()> {
+        moqcast_base::logging::init_logging("linux-watch", "moqcast_linux=info")?;
         let args = Args::parse();
         let config = load_config(&args.config)?;
 
@@ -65,7 +65,7 @@ mod linux {
         if !config.video.enabled {
             bail!("video.enabled=false is not supported; the watch client requires a video track");
         }
-        println!(
+        debug!(
             "connected to video track {} codec={}; waiting for a keyframe",
             config.video.track,
             normalized_video_codec(&config.video)
@@ -73,7 +73,7 @@ mod linux {
 
         if audio_enabled(&config) {
             let audio_track = audio_track(&config)?;
-            println!(
+            debug!(
                 "connected to audio track {} codec={}; waiting for audio packets",
                 audio_track,
                 normalized_audio_codec(audio_config_ref(&config)?)
@@ -88,7 +88,7 @@ mod linux {
             {
                 Ok(mut subscriber_session) => {
                     attempt = 0;
-                    println!(
+                    debug!(
                         "subscriber WebTransport connected to {}",
                         subscriber_session.endpoint()
                     );
@@ -272,7 +272,7 @@ mod linux {
         }
         subscriber_session.request_keyframe(track, reason).await?;
         *last_requested = Some(Instant::now());
-        println!("requested publisher keyframe track={track} reason={reason}");
+        debug!("requested publisher keyframe track={track} reason={reason}");
         Ok(())
     }
 
@@ -318,18 +318,16 @@ mod linux {
         fn push_video(&mut self, header: &MediaObjectHeader, payload: &[u8]) -> Result<()> {
             let received = self.video_objects;
             self.video_objects = received.saturating_add(1);
-            if should_debug_media(received, VIDEO_DEBUG_LOG_INTERVAL) {
-                println!(
-                    "watch video object n={} group={} object={} priority={:?} bytes={} duration_us={:?} prefix={}",
-                    received,
-                    header.group_id,
-                    header.object_id,
-                    header.priority,
-                    payload.len(),
-                    header.duration_us,
-                    hex_prefix(payload)
-                );
-            }
+            debug!(
+                sequence = received,
+                group = header.group_id,
+                object = header.object_id,
+                priority = ?header.priority,
+                bytes = payload.len(),
+                duration_us = ?header.duration_us,
+                prefix = %hex_prefix(payload),
+                "video object received"
+            );
             self.last_video_timestamp_us = Some(header.timing.capture_timestamp_us);
             let origin = *self
                 .timeline_origin_us
@@ -346,19 +344,16 @@ mod linux {
             let audio = decode_audio_payload(payload)?;
             let received = self.audio_objects;
             self.audio_objects = received.saturating_add(1);
-            if should_debug_media(received, AUDIO_DEBUG_LOG_INTERVAL) {
-                println!(
-                    "watch audio object n={} group={} object={} bytes={} duration_us={:?} config={}Hz/{}ch packet_prefix={}",
-                    received,
-                    header.group_id,
-                    header.object_id,
-                    payload.len(),
-                    header.duration_us,
-                    audio.config.sample_rate,
-                    audio.config.channels,
-                    hex_prefix(audio.packet)
-                );
-            }
+            debug!(
+                sequence = received,
+                group = header.group_id,
+                object = header.object_id,
+                bytes = payload.len(),
+                duration_us = ?header.duration_us,
+                config = format!("{}Hz/{}ch", audio.config.sample_rate, audio.config.channels),
+                packet_prefix = %hex_prefix(audio.packet),
+                "audio object received"
+            );
             let needs_reconfigure = match self.audio.as_ref() {
                 Some((configured, _)) => *configured != audio.config,
                 None => true,
@@ -377,7 +372,7 @@ mod linux {
                         &self.audio_decoder_properties,
                     )?,
                 ));
-                println!(
+                debug!(
                     "configured audio playout: {} Hz / {} channels",
                     audio.config.sample_rate, audio.config.channels
                 );
@@ -611,10 +606,6 @@ mod linux {
                 .build(),
             _ => gst::Caps::new_empty(),
         }
-    }
-
-    fn should_debug_media(sequence: u64, interval: u64) -> bool {
-        sequence < 5 || (interval != 0 && sequence.is_multiple_of(interval))
     }
 
     fn hex_prefix(bytes: &[u8]) -> String {
