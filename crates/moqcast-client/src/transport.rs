@@ -13,8 +13,14 @@ use anyhow::{Context, Result};
 use moqcast_core::CreateSessionResponse;
 use moqcast_transport::moqt;
 use reqwest::Url;
+use std::{
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+};
 use wtransport::{
-    endpoint::endpoint_side::Client as EndpointClient, ClientConfig, Connection, Endpoint,
+    config::{DnsLookupFuture, DnsResolver, IpBindConfig},
+    endpoint::endpoint_side::Client as EndpointClient,
+    ClientConfig, Connection, Endpoint,
 };
 
 pub(crate) struct NativeConnection {
@@ -40,18 +46,7 @@ impl NativeConnection {
             }
         }
 
-        let config = if allow_insecure_certificate {
-            ClientConfig::builder()
-                .with_bind_default()
-                .with_no_cert_validation()
-                .build()
-        } else {
-            ClientConfig::builder()
-                .with_bind_default()
-                .with_native_certs()
-                .build()
-        };
-        let endpoint = Endpoint::client(config).context("create WebTransport endpoint")?;
+        let endpoint = create_client_endpoint(&media_url, allow_insecure_certificate)?;
         let mut options = wtransport::endpoint::ConnectOptions::builder(media_url.as_str());
         options = options.add_header("wt-available-protocols", "\"moqt-18\"");
         let connection = endpoint
@@ -66,6 +61,71 @@ impl NativeConnection {
             connection,
             endpoint,
             control_streams,
+        })
+    }
+}
+
+fn create_client_endpoint(
+    media_url: &Url,
+    allow_insecure_certificate: bool,
+) -> Result<Endpoint<EndpointClient>> {
+    let host = media_url.host_str().context("media endpoint has no host")?;
+    let bind = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => IpBindConfig::InAddrAnyV4,
+        Ok(IpAddr::V6(_)) => IpBindConfig::InAddrAnyV6,
+        Err(_) => IpBindConfig::InAddrAnyDual,
+    };
+    client_endpoint_with_fallback(bind, allow_insecure_certificate, Endpoint::client)
+}
+
+fn client_endpoint_with_fallback(
+    bind: IpBindConfig,
+    allow_insecure_certificate: bool,
+    mut create: impl FnMut(ClientConfig) -> std::io::Result<Endpoint<EndpointClient>>,
+) -> Result<Endpoint<EndpointClient>> {
+    match create(client_config(bind, allow_insecure_certificate)) {
+        Ok(endpoint) => Ok(endpoint),
+        Err(error) if matches!(bind, IpBindConfig::InAddrAnyDual) => {
+            // Some embedded kernels do not support IPv6 sockets. Retry only
+            // endpoint creation; TLS and WebTransport errors remain errors.
+            tracing::debug!(%error, "dual-stack endpoint unavailable; trying IPv4");
+            create(client_config(
+                IpBindConfig::InAddrAnyV4,
+                allow_insecure_certificate,
+            ))
+            .with_context(|| {
+                format!("create IPv4 WebTransport endpoint after dual-stack bind failed: {error}")
+            })
+        }
+        Err(error) => Err(error).context("create WebTransport endpoint"),
+    }
+}
+
+fn client_config(bind: IpBindConfig, allow_insecure_certificate: bool) -> ClientConfig {
+    let builder = ClientConfig::builder().with_bind_config(bind);
+    let mut config = if allow_insecure_certificate {
+        builder.with_no_cert_validation().build()
+    } else {
+        builder.with_native_certs().build()
+    };
+    if matches!(bind, IpBindConfig::InAddrAnyV4) {
+        config.set_dns_resolver(Ipv4DnsResolver);
+    }
+    config
+}
+
+#[derive(Debug)]
+struct Ipv4DnsResolver;
+
+impl DnsResolver for Ipv4DnsResolver {
+    fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+        let host = host.to_owned();
+        Box::pin(async move {
+            // Keep the original URL hostname for SNI, certificate validation,
+            // and CONNECT authority, but avoid selecting AAAA on an IPv4 socket.
+            Ok(tokio::net::lookup_host(host)
+                .await?
+                .find(SocketAddr::is_ipv4))
         })
     }
 }
@@ -160,6 +220,138 @@ mod tests {
                 allowed_video_profiles: Vec::new(),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn ipv4_endpoint_does_not_require_ipv6() -> Result<()> {
+        let endpoint = create_client_endpoint(&Url::parse("https://127.0.0.1:4443/moq")?, true)?;
+        assert!(endpoint.local_addr()?.is_ipv4());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hostname_falls_back_to_ipv4_when_dual_stack_is_unavailable() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address("127.0.0.1:0".parse()?)
+                    .with_identity(Identity::self_signed(["localhost"])?)
+                    .build(),
+            )?;
+            let mut attempts = 0;
+            let client =
+                client_endpoint_with_fallback(IpBindConfig::InAddrAnyDual, true, |config| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "test kernel has no IPv6 support",
+                        ));
+                    }
+                    Endpoint::client(config)
+                })?;
+            assert_eq!(attempts, 2);
+            assert!(client.local_addr()?.is_ipv4());
+            let authority = format!("localhost:{}", server.local_addr()?.port());
+            let url = format!("https://{authority}/moq?token=test-token");
+            let (_connection, _peer) = tokio::try_join!(
+                async { Ok::<_, anyhow::Error>(client.connect(url).await?) },
+                async {
+                    let request = server.accept().await.await?;
+                    assert_eq!(request.authority(), authority);
+                    assert_eq!(request.path(), "/moq?token=test-token");
+                    Ok::<_, anyhow::Error>(request.accept().await?)
+                },
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_does_not_fall_back_to_ipv4() -> Result<()> {
+        let mut attempts = 0;
+        let result = client_endpoint_with_fallback(IpBindConfig::InAddrAnyV6, true, |_| {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "IPv6 disabled",
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ipv4_fallback_preserves_certificate_validation() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address("127.0.0.1:0".parse()?)
+                    .with_identity(Identity::self_signed(["localhost"])?)
+                    .build(),
+            )?;
+            let mut attempts = 0;
+            let client =
+                client_endpoint_with_fallback(IpBindConfig::InAddrAnyDual, false, |config| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "test kernel has no IPv6 support",
+                        ));
+                    }
+                    Endpoint::client(config)
+                })?;
+            let url = format!("https://localhost:{}/moq", server.local_addr()?.port());
+            let (result, request) =
+                tokio::join!(client.connect(url), async { server.accept().await.await });
+            assert!(
+                result.is_err(),
+                "untrusted self-signed certificate must be rejected"
+            );
+            assert!(request.is_err(), "TLS must fail before CONNECT is accepted");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn standard_connect_supports_ipv6_and_dual_stack_hostnames() -> Result<()> {
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            eprintln!("skipping IPv6 connection test: IPv6 loopback is unavailable");
+            return Ok(());
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for hostname in [false, true] {
+                let server = Endpoint::server(
+                    ServerConfig::builder()
+                        .with_bind_config(IpBindConfig::InAddrAnyDual, 0)
+                        .with_identity(Identity::self_signed(["localhost", "::1"])?)
+                        .build(),
+                )?;
+                let authority = if hostname {
+                    format!("localhost:{}", server.local_addr()?.port())
+                } else {
+                    format!("[::1]:{}", server.local_addr()?.port())
+                };
+                let url = Url::parse(&format!("https://{authority}/moq"))?;
+                let endpoint = create_client_endpoint(&url, true)?;
+                assert!(endpoint.local_addr()?.is_ipv6());
+                let session = session(url.to_string());
+                let (_connection, _peer) =
+                    tokio::try_join!(NativeConnection::connect(&session, false, true), async {
+                        let request = server.accept().await.await?;
+                        assert_eq!(request.authority(), authority);
+                        let peer = request.accept().await?;
+                        let streams = establish_moqt_session(&peer).await?;
+                        Ok::<_, anyhow::Error>((peer, streams))
+                    },)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     #[tokio::test]
