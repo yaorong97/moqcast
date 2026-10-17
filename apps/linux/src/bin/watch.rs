@@ -427,7 +427,15 @@ mod linux {
             let convert = element("videoconvert", "moqcast_video_convert")?;
             let sink = build_node_element(&config.sink, "moqcast_video_sink")?;
             sink.set_property("sync", false);
-            Self::assemble(source, &[queue, decoder, convert, sink])
+            let mut downstream = vec![queue];
+            if normalized_video_codec(config) == "h264" {
+                // Media objects carry Annex-B H.264 access units. Parse the
+                // NAL units before handing them to the decoder so SPS/PPS
+                // state is tracked across buffers.
+                downstream.push(element("h264parse", "moqcast_video_parser")?);
+            }
+            downstream.extend([decoder, convert, sink]);
+            Self::assemble(source, &downstream)
         }
 
         fn audio(
@@ -594,7 +602,13 @@ mod linux {
     fn video_caps(config: &VideoWatchConfig) -> gst::Caps {
         match normalized_video_codec(config).as_str() {
             "vp8" => gst::Caps::builder("video/x-vp8").build(),
-            "h264" => gst::Caps::builder("video/x-h264").build(),
+            // The publisher sends each encoded object as one Annex-B access
+            // unit (AUD/SPS/PPS followed by the frame NAL units).  Keep the
+            // format explicit so avdec_h264 can accept appsrc caps.
+            "h264" => gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build(),
             _ => gst::Caps::new_empty(),
         }
     }

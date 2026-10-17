@@ -611,7 +611,7 @@ pub(crate) mod linux {
             }
             "h264" if factory == "x264enc" => {
                 encoder.set_property("bitrate", encoding.bitrate_bps / 1_000);
-                encoder.set_property("key-int-max", encoding.fps as i32);
+                encoder.set_property("key-int-max", encoding.fps);
                 encoder.set_property_from_str("tune", "zerolatency");
                 encoder.set_property_from_str("speed-preset", "ultrafast");
             }
@@ -840,6 +840,32 @@ pub(crate) mod linux {
 
     fn object_age_ms(capture_timestamp_us: u64) -> u64 {
         wall_clock_timestamp_us().saturating_sub(capture_timestamp_us) / 1_000
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn x264_encoder_initializes_with_configured_keyframe_interval() {
+            gst::init().expect("initialize GStreamer");
+            if gst::ElementFactory::find("x264enc").is_none() {
+                eprintln!("skipping x264 encoder test: x264enc plugin is not installed");
+                return;
+            }
+            let encoding = VideoEncodingConfig {
+                codec: "h264".to_string(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate_bps: 1_000_000,
+                encoder_factory: Some("x264enc".to_string()),
+                encoder_properties: BTreeMap::new(),
+            };
+
+            let encoder = build_video_encoder(&encoding).expect("initialize x264 encoder");
+            assert_eq!(encoder.property::<u32>("key-int-max"), 30);
+            assert_eq!(encoder.property::<u32>("bitrate"), 1_000);
+        }
     }
 }
 
