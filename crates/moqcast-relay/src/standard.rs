@@ -1558,7 +1558,7 @@ mod tests {
         wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>,
         wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
     ) {
-        let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
+        let identity = wtransport::Identity::self_signed(["127.0.0.1"]).unwrap();
         let digest = identity.certificate_chain().as_slice()[0].hash();
         let server = wtransport::Endpoint::server(
             wtransport::ServerConfig::builder()
@@ -1569,18 +1569,20 @@ mod tests {
         .unwrap();
         let client = wtransport::Endpoint::client(
             wtransport::ClientConfig::builder()
-                .with_bind_default()
+                .with_bind_address("127.0.0.1:0".parse().unwrap())
                 .with_server_certificate_hashes([digest])
                 .build(),
         )
         .unwrap();
-        let url = format!(
-            "https://localhost:{}/moq",
-            server.local_addr().unwrap().port()
-        );
+        // Match the IPv4 listener without depending on localhost DNS ordering.
+        let url = format!("https://{}/moq", server.local_addr().unwrap());
         let accepted = async { server.accept().await.await.unwrap().accept().await.unwrap() };
         let connected = client.connect(url);
-        let (server_conn, client_conn) = tokio::join!(accepted, connected);
+        let (server_conn, client_conn) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accepted, connected)
+        })
+        .await
+        .expect("loopback connection did not complete within 5s");
         (server_conn, client_conn.unwrap(), server, client)
     }
     #[tokio::test]
@@ -1914,7 +1916,7 @@ mod tests {
             // `state.created.notify_waiters()` lands on the
             // subscriber's rendezvous loop.
             let state = Arc::new(StandardRelayState::default());
-            let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
+            let identity = wtransport::Identity::self_signed(["127.0.0.1"]).unwrap();
             let digest = identity.certificate_chain().as_slice()[0].hash();
             let server = Arc::new(
                 wtransport::Endpoint::server(
@@ -1928,16 +1930,13 @@ mod tests {
             let client = Arc::new(
                 wtransport::Endpoint::client(
                     wtransport::ClientConfig::builder()
-                        .with_bind_default()
+                        .with_bind_address("127.0.0.1:0".parse().unwrap())
                         .with_server_certificate_hashes([digest])
                         .build(),
                 )
                 .unwrap(),
             );
-            let url = format!(
-                "https://localhost:{}/moq",
-                server.local_addr().unwrap().port()
-            );
+            let url = format!("https://{}/moq", server.local_addr().unwrap());
             // First connection: subscriber.
             let sub_server = {
                 let server = Arc::clone(&server);
