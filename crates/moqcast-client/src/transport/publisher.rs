@@ -591,7 +591,7 @@ impl Publisher {
         Ok(())
     }
 
-    fn record_write_sample(&mut self, elapsed: Duration) {
+    pub(crate) fn record_write_sample(&mut self, elapsed: Duration) {
         self.write_samples_ms.push(elapsed.as_millis() as u64);
         const WRITE_SAMPLE_WINDOW: usize = 64;
         if self.write_samples_ms.len() > WRITE_SAMPLE_WINDOW {
@@ -783,6 +783,21 @@ impl Publisher {
         );
         true
     }
+
+    /// Test-only helper: pre-inserts a track alias so the severe-promote
+    /// path can arm the dependency gate without going through the MOQT
+    /// `PUBLISH` wire step. Real shells always publish before sending
+    /// objects, so this shortcut is reserved for unit tests.
+    #[cfg(test)]
+    fn add_test_alias(&mut self, track: TrackName, alias: u64) {
+        self.aliases.insert(track, alias);
+    }
+
+    /// Test-only helper: peeks at the dependency gate state for assertions.
+    #[cfg(test)]
+    fn is_awaiting_keyframe_for_test(&self, track: &TrackName) -> bool {
+        self.awaiting_keyframe.is_awaiting(track)
+    }
 }
 
 /// Background FIN task launched by `Publisher::finish_subgroup`. The task
@@ -870,6 +885,7 @@ impl AwaitingKeyframe {
 
 #[cfg(test)]
 mod tests {
+    use super::super::read_control_message;
     use super::ClosedSubgroups;
 
     #[test]
@@ -958,5 +974,162 @@ mod tests {
         gate.clear(&video);
         gate.clear(&video);
         assert!(gate.is_empty());
+    }
+
+    /// End-to-end severe-p95 promotion: a stalled write that crosses
+    /// `severe_write_p95_ms` must (1) raise the congestion state to Severe
+    /// and (2) arm the dependency gate for every published track. The next
+    /// video delta for an armed track is then dropped with reason =
+    /// Dependency, mirroring the Web sender's
+    /// `PublisherAdaptationController::promoteCongestionImmediately` +
+    /// `requireFreshVideoKeyframe` pair.
+    #[tokio::test]
+    async fn severe_write_p95_promotes_state_and_arms_dependency_gate() -> anyhow::Result<()> {
+        use crate::{
+            media_object, NativeDropReason, NativePublishOutcome, NativeSenderController,
+            NativeSenderControllerConfig,
+        };
+        use moqcast_core::{
+            MediaCongestionPolicy, MediaCongestionState, MediaProtocolVersion, Namespace,
+            ObjectPriority, PayloadKind, RoomId, SelectedCapabilities, TrackName, UserId,
+            PROTOCOL_SCHEMA_VERSION,
+        };
+        use moqcast_transport::moqt::protocol;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use wtransport::{ClientConfig, Endpoint, Identity, ServerConfig};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // 1. Server endpoint with self-signed cert on a random port.
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address("127.0.0.1:0".parse()?)
+                    .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
+                    .build(),
+            )?;
+            let server_addr = server.local_addr()?;
+            // The `client` endpoint is built but `NativeConnection::connect`
+            // constructs its own internal endpoint; this handle is just a
+            // placeholder so the test scope holds a single connection.
+            let _client = Endpoint::client(
+                ClientConfig::builder()
+                    .with_bind_default()
+                    .with_no_cert_validation()
+                    .build(),
+            )?;
+
+            // 2. Server task: accept, do the MOQT SETUP handshake, then
+            //    wait for the client to close. The dependency check
+            //    fires on the client before any wire write, so the server
+            //    does not need to handle PUBLISH.
+            let server_task = tokio::spawn(async move {
+                let request = server.accept().await.await?;
+                let peer = request
+                    .accept_with_headers([("wt-protocol", "\"moqt-18\"")])
+                    .await?;
+                let mut peer_setup = peer.accept_uni().await?;
+                let setup_msg = read_control_message(&mut peer_setup).await?;
+                protocol::decode_setup(&setup_msg)?;
+                let mut our_setup = peer.open_uni().await?.await?;
+                our_setup
+                    .write_all(&protocol::encode_setup("moqcast-test/0.1")?)
+                    .await?;
+                let _ = peer.closed().await;
+                Ok::<_, anyhow::Error>(())
+            });
+
+            // 3. Build the session response and connect through the
+            //    normal `NativeConnection::connect` path so the SETUP
+            //    handshake matches production.
+            let session = moqcast_core::CreateSessionResponse {
+                schema_version: PROTOCOL_SCHEMA_VERSION,
+                session_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+                endpoint: format!("https://{}/moq", server_addr),
+                namespace: Namespace {
+                    tenant_id: "test".into(),
+                    room_id: RoomId("opaque".into()),
+                    publisher_id: UserId("publisher".into()),
+                },
+                token: "test-token".into(),
+                signaling_ticket: "ticket".into(),
+                media_certificate_hash: None,
+                congestion_policy: MediaCongestionPolicy::default(),
+                selected: SelectedCapabilities {
+                    transport: "webtransport".into(),
+                    moq_draft: "draft-18".into(),
+                    object_format: "opaque-test".into(),
+                    media_protocol: MediaProtocolVersion::Moqt,
+                    video_codec: None,
+                    audio_codec: None,
+                    allowed_video_profiles: Vec::new(),
+                },
+            };
+            let conn = super::super::NativeConnection::connect(&session, false, true).await?;
+            let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+            let mut publisher = conn
+                .into_publisher(session.namespace.clone(), controller)
+                .await?;
+
+            // 4. Pre-insert the video alias so the shed path arms the
+            //    gate. The wire PUBLISH step is the only thing skipped.
+            let video_track_str = "camera/main/video";
+            let video_track_name = TrackName(video_track_str.into());
+            publisher.add_test_alias(video_track_name.clone(), 0);
+
+            assert_eq!(publisher.congestion_state(), MediaCongestionState::Normal);
+            assert!(!publisher.is_awaiting_keyframe_for_test(&video_track_name));
+
+            // 5. Stalled write that crosses the default severe p95
+            //    (250ms). The +100ms margin keeps the test stable across
+            //    runners where `Instant::now()` quantisation matters.
+            let severe_p95 = publisher.congestion_policy().thresholds.severe_write_p95_ms;
+            publisher.record_write_sample(Duration::from_millis(severe_p95 + 100));
+
+            // 6. Verify the promote+arm chain.
+            assert_eq!(publisher.congestion_state(), MediaCongestionState::Severe);
+            assert!(publisher.is_awaiting_keyframe_for_test(&video_track_name));
+
+            // 7. Send a video delta. The dependency guard at the top of
+            //    `send_with_outcome` must return early with reason =
+            //    Dependency before touching the wire.
+            let capture_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64;
+            let object = media_object(
+                video_track_str,
+                0,
+                0,
+                capture_ts,
+                Some(33_000),
+                ObjectPriority::VideoDelta,
+                PayloadKind::EncodedVideoChunk,
+                vec![0u8; 100],
+            );
+            let outcome = publisher.send_with_outcome(&object).await?;
+
+            match outcome {
+                NativePublishOutcome::DroppedVideoDelta {
+                    reason: NativeDropReason::Dependency,
+                    congestion,
+                    ..
+                } => {
+                    assert_eq!(congestion.state, MediaCongestionState::Severe);
+                }
+                other => panic!("expected Dependency drop, got {other:?}"),
+            }
+
+            // 8. The gate stays armed until a keyframe is queued. The
+            //    full wire path is exercised in the linux shell
+            //    integration test; here we confirm the gate is sticky
+            //    after the drop.
+            assert!(publisher.is_awaiting_keyframe_for_test(&video_track_name));
+
+            // 9. The server task may still be holding the connection;
+            //    dropping the JoinHandle lets it be reaped when the test
+            //    runtime exits.
+            drop(server_task);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 }

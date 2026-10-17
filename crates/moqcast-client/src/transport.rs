@@ -168,7 +168,9 @@ async fn establish_moqt_session(connection: &Connection) -> Result<MoqtControlSt
 }
 
 /// Read exactly one full-vi64 standard control frame, retaining the stream.
-async fn read_control_message(stream: &mut wtransport::stream::RecvStream) -> Result<Vec<u8>> {
+pub(super) async fn read_control_message(
+    stream: &mut wtransport::stream::RecvStream,
+) -> Result<Vec<u8>> {
     let mut message = Vec::new();
     loop {
         let mut byte = [0];
