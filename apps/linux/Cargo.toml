@@ -17,7 +17,7 @@ path = "src/bin/publish.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-moqcast-base = { path = "../../crates/moqcast-base" }
+moqcast-base = { path = "../../crates/moqcast-base", features = ["shutdown"] }
 moqcast-client = { path = "../../crates/moqcast-client" }
 moqcast-core = { path = "../../crates/moqcast-core" }
 reqwest.workspace = true

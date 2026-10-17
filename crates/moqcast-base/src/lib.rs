@@ -8,3 +8,6 @@ pub mod logging;
 #[cfg(feature = "http-server")]
 pub mod http_server;
 pub mod rate_limit;
+
+#[cfg(feature = "shutdown")]
+pub mod shutdown;

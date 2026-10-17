@@ -21,6 +21,7 @@ mod linux {
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
+    use moqcast_base::shutdown::CtrlCSignal;
     use moqcast_client::{
         decode_mca1_audio_payload, normalize_codec_name, AudioPayloadConfig, NativeAudioProfile,
         NativeClient, NativeClientConfig, NativeMediaJitterBuffer, NativeReconnectPolicy,
@@ -55,6 +56,7 @@ mod linux {
         moqcast_base::logging::init_logging("linux-watch", "moqcast_linux=info")?;
         let args = Args::parse();
         let config = load_config(&args.config)?;
+        let ctrl_c = CtrlCSignal::listen();
 
         let signaling_url = reqwest::Url::parse(&config.session.signaling_url)
             .context("invalid session.signaling_url")?;
@@ -82,20 +84,32 @@ mod linux {
         let reconnect = NativeReconnectPolicy::default();
         let mut attempt = 0;
         loop {
-            match client
-                .start_subscriber_session(subscriber_session_config(&config))
-                .await
-            {
+            let session = tokio::select! {
+                signal = ctrl_c.wait() => return signal.map_err(Into::into),
+                session = client.start_subscriber_session(subscriber_session_config(&config)) => session,
+            };
+            match session {
                 Ok(mut subscriber_session) => {
                     attempt = 0;
                     debug!(
                         "subscriber WebTransport connected to {}",
                         subscriber_session.endpoint()
                     );
-                    let result = run_media(&mut subscriber_session, &mut player, &config).await;
-                    let _ = subscriber_session.finish().await;
+                    let result =
+                        run_media(&mut subscriber_session, &mut player, &config, &ctrl_c).await;
+                    if result.as_ref().is_ok_and(|shutdown| *shutdown) {
+                        // Ctrl+C is a local shutdown. Dropping the session
+                        // immediately avoids waiting for the signaling drain
+                        // timeout while the media stream is still active.
+                        drop(subscriber_session);
+                        return Ok(());
+                    }
+                    let _ = tokio::select! {
+                        signal = ctrl_c.wait() => return signal.map_err(Into::into),
+                        result = subscriber_session.finish() => result,
+                    };
                     match result {
-                        Ok(()) => return Ok(()),
+                        Ok(_) => return Ok(()),
                         Err(error) => eprintln!("subscriber connection ended: {error:#}"),
                     }
                 }
@@ -105,7 +119,7 @@ mod linux {
             attempt = attempt.saturating_add(1);
             eprintln!("retrying subscriber session in {} ms", delay.as_millis());
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(()),
+                signal = ctrl_c.wait() => return signal.map_err(Into::into),
                 _ = tokio::time::sleep(delay) => {}
             }
         }
@@ -115,7 +129,8 @@ mod linux {
         subscriber_session: &mut NativeSubscriberSession,
         player: &mut MediaPlayer,
         config: &WatchConfig,
-    ) -> Result<()> {
+        ctrl_c: &CtrlCSignal,
+    ) -> Result<bool> {
         let started_at = Instant::now();
         let mut metrics = WatchMetrics {
             // A late subscriber must never try to feed a delta frame into a
@@ -130,6 +145,10 @@ mod linux {
         qoe_tick.tick().await;
         loop {
             let object = tokio::select! {
+                signal = ctrl_c.wait() => {
+                    signal?;
+                    return Ok(true);
+                },
                 object = subscriber_session.next() => object?,
                 _ = qoe_tick.tick() => {
                     let video_jitter_stats = video_jitter.stats();
@@ -144,7 +163,13 @@ mod linux {
                         video_jitter_stats.skipped_gaps,
                         audio_jitter_stats.dropped_late_objects,
                     );
-                    subscriber_session.send_qoe_report(&report).await?;
+                    tokio::select! {
+                        signal = ctrl_c.wait() => {
+                            signal?;
+                            return Ok(true);
+                        },
+                        result = subscriber_session.send_qoe_report(&report) => result?,
+                    }
                     metrics.last_report_at = Some(Instant::now());
                     continue;
                 }
@@ -169,26 +194,36 @@ mod linux {
                         } else if metrics.waiting_for_keyframe {
                             metrics.video_decode_gap_count =
                                 metrics.video_decode_gap_count.saturating_add(1);
-                            maybe_request_keyframe(
-                                subscriber_session,
-                                &config.video.track,
-                                "waiting_for_keyframe",
-                                &mut last_keyframe_request,
-                            )
-                            .await?;
+                            tokio::select! {
+                                signal = ctrl_c.wait() => {
+                                    signal?;
+                                    return Ok(true);
+                                },
+                                result = maybe_request_keyframe(
+                                    subscriber_session,
+                                    &config.video.track,
+                                    "waiting_for_keyframe",
+                                    &mut last_keyframe_request,
+                                ) => result?,
+                            }
                             continue;
                         }
                         if let Err(error) = player.push_video(&object.header, &object.payload) {
                             metrics.decode_errors = metrics.decode_errors.saturating_add(1);
                             metrics.waiting_for_keyframe = true;
                             eprintln!("video playout rejected object: {error:#}");
-                            maybe_request_keyframe(
-                                subscriber_session,
-                                &config.video.track,
-                                "video_decode_error",
-                                &mut last_keyframe_request,
-                            )
-                            .await?;
+                            tokio::select! {
+                                signal = ctrl_c.wait() => {
+                                    signal?;
+                                    return Ok(true);
+                                },
+                                result = maybe_request_keyframe(
+                                    subscriber_session,
+                                    &config.video.track,
+                                    "video_decode_error",
+                                    &mut last_keyframe_request,
+                                ) => result?,
+                            }
                         } else {
                             metrics.video_frames = metrics.video_frames.saturating_add(1);
                             metrics.first_frame_at.get_or_insert_with(Instant::now);

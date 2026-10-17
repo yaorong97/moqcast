@@ -22,6 +22,7 @@ pub(crate) mod linux {
     use clap::Parser;
     use gstreamer as gst;
     use gstreamer::prelude::*;
+    use moqcast_base::shutdown::CtrlCSignal;
     use moqcast_client::{
         encode_mca1_audio_payload, media_object, normalize_codec_name, AudioPayloadConfig,
         NativeAudioProfile, NativeClient, NativeClientConfig, NativePendingMedia,
@@ -56,6 +57,7 @@ pub(crate) mod linux {
         moqcast_base::logging::init_logging("linux-publish", "moqcast_linux=info")?;
         let args = Args::parse();
         let config = load_config(&args.config)?;
+        let ctrl_c = CtrlCSignal::listen();
 
         let signaling_url = reqwest::Url::parse(&config.session.signaling_url)
             .context("invalid session.signaling_url")?;
@@ -103,10 +105,11 @@ pub(crate) mod linux {
         let reconnect = NativeReconnectPolicy::default();
         let mut attempt = 0;
         let result = loop {
-            match client
-                .start_publisher_session(publisher_session_config(&config)?)
-                .await
-            {
+            let session = tokio::select! {
+                signal = ctrl_c.wait() => break signal.map_err(Into::into),
+                session = client.start_publisher_session(publisher_session_config(&config)?) => session,
+            };
+            match session {
                 Ok(mut publisher_session) => {
                     attempt = 0;
                     publisher_session.set_media_rate_control_mode(config.rate_control.mode);
@@ -123,11 +126,27 @@ pub(crate) mod linux {
                         &mut video_capture,
                         &config,
                         Arc::clone(&queued_capture_bytes),
+                        &ctrl_c,
                     )
                     .await;
-                    let finish_result = publisher_session.finish().await;
+                    if session_result.as_ref().is_ok_and(|shutdown| *shutdown) {
+                        // Ctrl+C is an explicit local shutdown. Stop the
+                        // capture threads before dropping the WebTransport
+                        // session instead of waiting for every pending FIN
+                        // and signaling close handshake to complete.
+                        video_capture.shutdown();
+                        if let Some(capture) = audio_capture.as_mut() {
+                            capture.shutdown();
+                        }
+                        drop(publisher_session);
+                        break Ok(());
+                    }
+                    let finish_result = tokio::select! {
+                        signal = ctrl_c.wait() => break signal.map_err(Into::into),
+                        result = publisher_session.finish() => result,
+                    };
                     match session_result {
-                        Ok(()) => break finish_result,
+                        Ok(_) => break finish_result,
                         Err(error) => eprintln!("publisher connection ended: {error:#}"),
                     }
                 }
@@ -137,7 +156,7 @@ pub(crate) mod linux {
             attempt = attempt.saturating_add(1);
             eprintln!("retrying publisher session in {} ms", delay.as_millis());
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => break Ok(()),
+                signal = ctrl_c.wait() => break signal.map_err(Into::into),
                 _ = tokio::time::sleep(delay) => {}
             }
         };
@@ -156,7 +175,8 @@ pub(crate) mod linux {
         video_capture: &mut VideoCapture,
         config: &PublishConfig,
         queued_capture_bytes: Arc<AtomicUsize>,
-    ) -> Result<()> {
+        ctrl_c: &CtrlCSignal,
+    ) -> Result<bool> {
         let mut group_id = 0_u64;
         let mut video_object_id = 0_u64;
         let mut video_sequence = 0_u64;
@@ -177,8 +197,9 @@ pub(crate) mod linux {
 
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    return Ok(())
+                signal = ctrl_c.wait() => {
+                    signal?;
+                    return Ok(true);
                 }
                 event = publisher_session.next_control_event() => {
                     let Some(event) = event? else {
@@ -237,7 +258,13 @@ pub(crate) mod linux {
                                 "video object"
                             );
                             let write_started_at = Instant::now();
-                            let outcome = publisher_session.send_with_outcome(&object).await?;
+                            let outcome = tokio::select! {
+                                signal = ctrl_c.wait() => {
+                                    signal?;
+                                    return Ok(true);
+                                },
+                                outcome = publisher_session.send_with_outcome(&object) => outcome?,
+                            };
                             report_publish_outcome(video_sequence, outcome);
                             metrics.record(
                                 outcome,
@@ -298,7 +325,13 @@ pub(crate) mod linux {
                                 "audio object"
                             );
                             let write_started_at = Instant::now();
-                            let outcome = publisher_session.send_with_outcome(&object).await?;
+                            let outcome = tokio::select! {
+                                signal = ctrl_c.wait() => {
+                                    signal?;
+                                    return Ok(true);
+                                },
+                                outcome = publisher_session.send_with_outcome(&object) => outcome?,
+                            };
                             report_publish_outcome(audio_sequence, outcome);
                             metrics.record(
                                 outcome,
@@ -349,7 +382,13 @@ pub(crate) mod linux {
                         started_at,
                         pending,
                     );
-                    publisher_session.send_telemetry(&report).await?;
+                    tokio::select! {
+                        signal = ctrl_c.wait() => {
+                            signal?;
+                            return Ok(true);
+                        },
+                        result = publisher_session.send_telemetry(&report) => result?,
+                    }
                     metrics.last_report_at = Some(Instant::now());
                 }
             }
@@ -816,6 +855,7 @@ pub(crate) mod linux {
     fn object_age_ms(capture_timestamp_us: u64) -> u64 {
         wall_clock_timestamp_us().saturating_sub(capture_timestamp_us) / 1_000
     }
+
     #[cfg(test)]
     mod tests {
         use super::*;
