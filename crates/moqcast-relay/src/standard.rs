@@ -893,8 +893,7 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
                     // supervisor will call close_protocol.
                     recv.stop(VarInt::from_u32(1));
                     return Err(anyhow::anyhow!(
-                        "object stream header did not complete within {:?}",
-                        IO_TIMEOUT
+                        "object stream header did not complete within {IO_TIMEOUT:?}"
                     ));
                 }
             }
