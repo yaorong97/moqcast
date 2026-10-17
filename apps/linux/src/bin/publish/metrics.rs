@@ -12,6 +12,7 @@ pub(crate) struct PublisherMetrics {
     dropped_video_delta_objects: u64,
     dropped_pending_limit_objects: u64,
     dropped_severe_congestion_objects: u64,
+    dropped_dependency_objects: u64,
     datagram_preferred_objects: u64,
     datagram_fallback_objects: u64,
     stream_sent_objects: u64,
@@ -60,7 +61,9 @@ impl PublisherMetrics {
                     }
                 }
             }
-            NativePublishOutcome::DroppedVideoDelta { reason, .. } => {
+            NativePublishOutcome::DroppedVideoDelta {
+                reason, congestion, ..
+            } => {
                 self.dropped_objects = self.dropped_objects.saturating_add(1);
                 self.dropped_video_delta_objects =
                     self.dropped_video_delta_objects.saturating_add(1);
@@ -71,8 +74,22 @@ impl PublisherMetrics {
                             self.dropped_pending_limit_objects.saturating_add(1);
                     }
                     NativeDropReason::Dependency => {
-                        self.dropped_severe_congestion_objects =
-                            self.dropped_severe_congestion_objects.saturating_add(1);
+                        // A Dependency drop arrives either because the SDK
+                        // promoted to Severe (the shed action) or because
+                        // the next delta arrived while the gate is still
+                        // armed. The current congestion state disambiguates
+                        // them so the Web-equivalent telemetry counters
+                        // stay split: `drop_reason_severe_congestion`
+                        // counts the shed action, `drop_reason_dependency`
+                        // counts the waiting-for-keyframe drops that
+                        // follow.
+                        if congestion.state == moqcast_core::MediaCongestionState::Severe {
+                            self.dropped_severe_congestion_objects =
+                                self.dropped_severe_congestion_objects.saturating_add(1);
+                        } else {
+                            self.dropped_dependency_objects =
+                                self.dropped_dependency_objects.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -126,9 +143,11 @@ impl PublisherMetrics {
             drop_reason_object_age: self
                 .dropped_video_delta_objects
                 .saturating_sub(self.dropped_pending_limit_objects)
-                .saturating_sub(self.dropped_severe_congestion_objects),
+                .saturating_sub(self.dropped_severe_congestion_objects)
+                .saturating_sub(self.dropped_dependency_objects),
             drop_reason_writer_slow: 0,
             drop_reason_severe_congestion: self.dropped_severe_congestion_objects,
+            drop_reason_dependency: self.dropped_dependency_objects,
             datagram_preferred_objects: self.datagram_preferred_objects,
             datagram_fallback_objects: self.datagram_fallback_objects,
             stream_sent_objects: self.stream_sent_objects,

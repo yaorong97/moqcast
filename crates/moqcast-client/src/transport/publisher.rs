@@ -58,6 +58,7 @@ impl NativeConnection {
             latest_media_rate_estimate: None,
             last_media_rate_observation_at: None,
             congestion_clock: Instant::now(),
+            awaiting_keyframe: AwaitingKeyframe::default(),
             _control_streams: self.control_streams,
         })
     }
@@ -115,6 +116,12 @@ pub struct Publisher {
     /// per publisher keeps their clocks aligned.
     congestion_clock: Instant,
     pending_media: NativePendingMedia,
+    /// Tracks waiting for a fresh keyframe after a severe or dependency
+    /// drop. Mirrors the Web sender's `state.adaptation.video
+    /// .dropDeltasUntilKeyframe`: any video delta whose track is in this
+    /// set is dropped with `DroppedVideoDelta { reason: Dependency, .. }`
+    /// until a keyframe is sent on that track.
+    awaiting_keyframe: AwaitingKeyframe,
     _control_streams: MoqtControlStreams,
 }
 
@@ -280,6 +287,20 @@ impl Publisher {
         // from the tracker just observed above, so this reflects the
         // current `video_delta_max_age_ms` policy.
         let age_ms = object_age_ms(object.header.timing.capture_timestamp_us);
+        // Per-track dependency gate: after a severe or dependency drop the
+        // shell is asked for a new keyframe. Until it produces one, any
+        // additional video delta for the same track is dropped so the wire
+        // never advertises a frame the decoder cannot decode. Mirrors the
+        // Web sender's `state.adaptation.video.dropDeltasUntilKeyframe`.
+        if object.header.priority == ObjectPriority::VideoDelta
+            && self.awaiting_keyframe.is_awaiting(&object.header.track)
+        {
+            return Ok(NativePublishOutcome::DroppedVideoDelta {
+                age_ms,
+                reason: NativeDropReason::Dependency,
+                congestion: update.decision,
+            });
+        }
         if object.header.priority == ObjectPriority::VideoDelta
             && update
                 .decision
@@ -341,6 +362,12 @@ impl Publisher {
             self.aliases.insert(object.header.track.clone(), alias);
             alias
         };
+        // A successfully queued keyframe clears the dependency gate for
+        // the track. Audio never arms the gate, so the removal is a no-op
+        // for non-video tracks.
+        if object.header.priority == ObjectPriority::VideoKeyframe {
+            self.awaiting_keyframe.clear(&object.header.track);
+        }
         let max_datagram_size = self.connection.max_datagram_size().unwrap_or(0);
         let decision = self.controller.decide_with_congestion(
             object.header.priority,
@@ -692,11 +719,12 @@ impl Publisher {
         &self.endpoint
     }
 
-    /// Drops every in-flight subgroup stream for the given track and records
-    /// the dropped object as part of `first_fin_error` only when the FIN
-    /// itself failed. Mirrors the Web sender's `resetReliableTrackWriter`
-    /// semantics so severe-congestion recovery is consistent across
-    /// platforms.
+    /// Drops every in-flight subgroup stream for the given track and arms
+    /// the dependency gate so subsequent video deltas for the same track
+    /// are dropped until a keyframe is published. Mirrors the Web sender's
+    /// `resetReliableTrackWriter` plus the
+    /// `state.adaptation.video.dropDeltasUntilKeyframe` flag: the wire
+    /// stream is reset *and* the queue is paused until the shell re-keys.
     fn shed_pending_video_after_drop(&mut self, track: &TrackName) {
         let keys: Vec<_> = self
             .opaque_streams
@@ -709,13 +737,31 @@ impl Publisher {
                 let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
             }
         }
+        self.awaiting_keyframe.arm(track.clone());
     }
 
     /// Local equivalent of the Web sender's `requireFreshVideoKeyframe`:
-    /// promote the congestion state immediately when a write has crossed the
-    /// severe p95 threshold, and discard the in-flight subgroup so the next
-    /// video delta waits for a keyframe. Returns `true` when the shell
-    /// should send a force-key-unit event to its encoder.
+    /// shed the in-flight subgroup for the track so the next delta waits
+    /// for a keyframe, but do **not** touch the congestion state machine.
+    /// Returns `true` so the shell knows to send a force-key-unit event to
+    /// its encoder. Use this when the application (Android FFI, debug
+    /// tooling) explicitly wants a re-key without raising the congestion
+    /// state.
+    pub fn request_local_keyframe(&mut self, track: &TrackName) -> bool {
+        if !self.aliases.contains_key(track) {
+            return false;
+        }
+        self.shed_pending_video_after_drop(track);
+        tracing::info!(track = %track.0, "native publisher shed pending video for local keyframe request");
+        true
+    }
+
+    /// Severe-congestion self-recovery path. Promotes the state to Severe
+    /// without waiting for `promote_hold_ms`, sheds every published track's
+    /// in-flight subgroup, and arms the dependency gate on each. Returns
+    /// `true` when the shell must ask the encoder for a keyframe. Distinct
+    /// from `request_local_keyframe` so the two write-stall vs. explicit
+    /// events remain observable in logs and metrics.
     pub fn promote_severe_after_writer_stall(&mut self) -> bool {
         let now_ms = self.congestion_clock.elapsed().as_millis() as u64;
         let before = self.congestion_tracker.state();
@@ -794,6 +840,34 @@ impl ClosedSubgroups {
     }
 }
 
+/// Per-track set of "needs a keyframe before more deltas" flags. Mirrors
+/// the Web sender's `state.adaptation.video.dropDeltasUntilKeyframe`: the
+/// publisher's pre-send gate blocks video deltas for tracks in this set
+/// until a keyframe is sent, and the shed path arms it.
+#[derive(Default)]
+struct AwaitingKeyframe {
+    tracks: std::collections::HashSet<TrackName>,
+}
+
+impl AwaitingKeyframe {
+    fn is_awaiting(&self, track: &TrackName) -> bool {
+        self.tracks.contains(track)
+    }
+
+    fn arm(&mut self, track: TrackName) {
+        self.tracks.insert(track);
+    }
+
+    fn clear(&mut self, track: &TrackName) {
+        self.tracks.remove(track);
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ClosedSubgroups;
@@ -843,5 +917,46 @@ mod tests {
         assert!(closed.contains(&(1, 7)));
         assert!(!closed.contains(&(1, 5)));
         assert!(!closed.contains(&(1, 6)));
+    }
+
+    #[test]
+    fn awaiting_keyframe_gate_starts_clear_and_is_per_track() {
+        let mut gate = super::AwaitingKeyframe::default();
+        let video = super::TrackName("camera/main/video".into());
+        let audio = super::TrackName("microphone/main/audio".into());
+
+        assert!(gate.is_empty());
+        assert!(!gate.is_awaiting(&video));
+        assert!(!gate.is_awaiting(&audio));
+
+        gate.arm(video.clone());
+        assert!(gate.is_awaiting(&video));
+        assert!(!gate.is_awaiting(&audio));
+        assert!(!gate.is_empty());
+    }
+
+    #[test]
+    fn awaiting_keyframe_gate_clears_only_the_published_track() {
+        let mut gate = super::AwaitingKeyframe::default();
+        let video = super::TrackName("camera/main/video".into());
+        let second = super::TrackName("screen/main/video".into());
+
+        gate.arm(video.clone());
+        gate.arm(second.clone());
+        gate.clear(&video);
+        assert!(!gate.is_awaiting(&video));
+        assert!(gate.is_awaiting(&second));
+    }
+
+    #[test]
+    fn awaiting_keyframe_gate_clear_is_idempotent() {
+        let mut gate = super::AwaitingKeyframe::default();
+        let video = super::TrackName("camera/main/video".into());
+        gate.clear(&video);
+        assert!(!gate.is_awaiting(&video));
+        gate.arm(video.clone());
+        gate.clear(&video);
+        gate.clear(&video);
+        assert!(gate.is_empty());
     }
 }

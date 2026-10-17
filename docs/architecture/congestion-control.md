@@ -93,3 +93,48 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 | Relay 统计投影 | [`stats.rs`](../../crates/moqcast-relay/src/stats.rs) |
 | Signaling QoE 聚合 | [`qoe_controller.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_controller.rs) |
 | Relay 统计轮询 | [`relay_stats.rs`](../../crates/moqcast-signaling/src/relay_stats.rs) |
+
+## Native 发送 SDK 表面与 Web 对位
+
+下表把本次为对齐 Web 行为新增或重写的 Native 发送 SDK 入口列出，并指明其
+Web 端对位函数。`Publisher` / `NativePublisherSession` 的内部状态字段
+不在表中，但 `AwaitingKeyframe` 这种**与状态机耦合的小结构**会单独说明。
+
+| Native 入口 | 位置 | Web 对位 | 备注 |
+|---|---|---|---|
+| `NativeSenderController::video_delta_drop_reason` | [`sender.rs`](../../crates/moqcast-client/src/sender.rs) | `senderControllerDecision` (`apps/web-demo/src/media/publisher-congestion-policy.ts`) | 共享 `object_age` / `pending_limit` 判定；`MAX_PENDING_MEDIA_BYTES = 2 MiB` 与 Web `pending.bytes` 上限一致 |
+| `NativePublishOutcome::DroppedVideoDelta { reason, congestion, age_ms }` | [`sender.rs`](../../crates/moqcast-client/src/sender.rs) | `PublisherSendController.recordDrop(priority, reason)` | 三个 reason（`ObjectAge` / `PendingLimit` / `Dependency`）覆盖 Web 的 `drop_reason_*` 全部路径 |
+| `NativePublishOutcome::requires_keyframe()` | 同上 | 隐式：Web 走 `requireFreshVideoKeyframe` | 给 shell 一个单一入口判断"是否要 force-key-unit" |
+| `Publisher::shed_pending_video_after_drop` | [`transport/publisher.rs`](../../crates/moqcast-client/src/transport/publisher.rs) | `resetReliableTrackWriter` (`publisher-send-controller.ts`) | 取消该 track 的 in-flight subgroup，并 arm dependency gate |
+| `Publisher::request_local_keyframe` | 同上 | `requireFreshVideoKeyframe` | shell 显式调；不影响状态机 |
+| `Publisher::promote_severe_after_writer_stall` | 同上 | `promoteCongestionImmediately` (`adaptation.ts`) | SDK 内部用：写 p95 跨过 `severe_write_p95_ms` 时调用；不动 telemetry counter 的 `drop_reason_severe_congestion` |
+| `NativePublisherSession::request_local_keyframe` | [`session/publisher.rs`](../../crates/moqcast-client/src/session/publisher.rs) | `PublisherSendController.requireFreshVideoKeyframe` | shell 暴露给调用方，per-track |
+| `NativePublisherSession::promote_severe_after_writer_stall` | 同上 | — | 保留给 SDK 内部使用，shell 不应主动调 |
+| `AwaitingKeyframe` | 同上 | `state.adaptation.video.dropDeltasUntilKeyframe` | per-track `HashSet<TrackName>`，shed 时 arm、keyframe 写入时 clear |
+| `MediaCongestionTracker::promote_immediately` | [`congestion.rs`](../../crates/moqcast-core/src/congestion.rs) | `PublisherAdaptationController.promoteCongestionImmediately` | 单次样本突破 severe p95 时使用；仍受 `recovery_hold_ms` 约束以避免反复降级 |
+| `drop_reason_dependency` / `drop_reason_severe_congestion` | [`signaling/messages.rs`](../../crates/moqcast-client/src/signaling/messages.rs) | Web telemetry 同名字段 | Linux shell 在 metrics 层按 `congestion.state == Severe` 拆分两种 reason |
+
+### 同一对象被多次丢弃时的事务语义
+
+一次 `send_with_outcome` 只会返回一种 drop reason；优先级为：
+`dependency` (gate 仍 armed) → `object_age` → `pending_limit` → `severe`。
+含义是：
+
+1. **dependency** 永远优先：只要 track 在 `AwaitingKeyframe` 中，所有 video
+   delta 直接走 `Dependency` reason，不再评估 age / pending。这是与 Web
+   `shouldDropBeforeSend` 顺序一致的处理。
+2. **object_age** 优先于 **pending_limit**：age 是受政策强约束的硬截止
+   (`video_delta_max_age_ms`)，pending 是受运行期波动影响的软上限。
+3. **severe** 是最后一道 guard：发生在 age / pending 都没命中但状态机被
+   升到 severe 的场景，shed 动作同时 arm dependency gate，下一帧 delta
+   走 `dependency`。
+
+修改或新增 Native drop 路径时，请同步：
+
+- `NativeDropReason` 枚举和它的 `as_str()`；
+- `apps/linux/src/bin/publish/metrics.rs` 的 `record` 分支（按 reason
+  累计独立 counter）；
+- `NativePublisherTelemetryReport` 字段（`drop_reason_*`）；
+- Web 端 `drop_reason_*` 字段的命名保持一致（snake_case 同名），不要
+  在某端重新起名。
+

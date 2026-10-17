@@ -3,7 +3,7 @@
 use anyhow::Result;
 use moqcast_core::{
     CreateSessionResponse, MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionState,
-    MediaRateControlMode, MediaRateEstimate, MediaRatePolicy, SessionRole,
+    MediaRateControlMode, MediaRateEstimate, MediaRatePolicy, SessionRole, TrackName,
 };
 use moqcast_transport::media::MediaObject;
 use std::time::Duration;
@@ -200,12 +200,22 @@ impl NativePublisherSession {
     }
 
     /// Local equivalent of the Web sender's `requireFreshVideoKeyframe`:
-    /// promotes the publisher's congestion state to severe and discards the
-    /// in-flight subgroup stream so the next delta waits for a keyframe.
-    /// The platform shell must then send a force-key-unit event to its
+    /// sheds the in-flight subgroup for the given track and arms the
+    /// dependency gate so the next video delta waits for a keyframe. The
+    /// platform shell must then send a force-key-unit event to its
     /// encoder, just as the Web shell asks `VideoEncoder` for a new keyframe.
-    /// Returns `true` when the state was raised and the shell must re-key.
-    pub fn request_local_keyframe(&mut self, _track: &str) -> bool {
+    /// Returns `true` when the SDK performed the shed; the shell must
+    /// still ask its encoder for a fresh IDR.
+    pub fn request_local_keyframe(&mut self, track: &str) -> bool {
+        self.publisher
+            .request_local_keyframe(&TrackName(track.to_string()))
+    }
+
+    /// Severe-congestion self-recovery path. Reserved for the SDK's own
+    /// write-stall detection; platform shells should prefer
+    /// `request_local_keyframe` so the two events stay observable in logs
+    /// and metrics.
+    pub fn promote_severe_after_writer_stall(&mut self) -> bool {
         self.publisher.promote_severe_after_writer_stall()
     }
 
