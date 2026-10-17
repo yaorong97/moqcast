@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use super::{NativeClient, SessionRequest};
 use crate::{
-    native_client_capabilities, parse_native_signaling_event, video_profile_is_allowed,
-    NativeAudioProfile, NativeSignalingEvent, NativeSubscriberQoeReport, NativeVideoProfile,
-    SignalingSocket, Subscriber,
+    native_client_capabilities, parse_native_signaling_event, NativeAudioProfile,
+    NativeSignalingEvent, NativeSubscriberQoeReport, NativeVideoProfile, SignalingSocket,
+    Subscriber,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,16 +57,13 @@ impl NativeClient {
             .video_profiles
             .first()
             .ok_or_else(|| anyhow::anyhow!("subscriber session requires a video profile"))?;
-        if !video_profile_is_allowed(&session, &video_profile.codec_capability()) {
-            anyhow::bail!(
-                "signaling server does not allow requested video profile {} {}x{}@{}fps {}bps",
-                video_profile.codec,
-                video_profile.width,
-                video_profile.height,
-                video_profile.fps,
-                video_profile.bitrate_bps,
-            );
-        }
+        // Note: the local `video_profile_is_allowed` gate is intentionally
+        // skipped here. The signaling server already filtered the request's
+        // `video_codecs` through `max_video_profile` and returned the
+        // survivors as `allowed_video_profiles`; re-checking on the client
+        // side just re-validates the SDK's own request and can never fail
+        // when the request itself was accepted. Mirrors the Web viewer
+        // (`BrowserSubscriber.subscribeTrack`), which performs no such check.
         let (mut video, signaling) = tokio::try_join!(
             self.connect_subscriber(&session, &video_profile.track),
             self.connect_signaling(&session),

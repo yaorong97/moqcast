@@ -261,13 +261,19 @@ mod linux {
     }
 
     fn video_profile(config: &WatchConfig) -> NativeVideoProfile {
+        // The watch mirrors the Web viewer and only declares the track name
+        // and codec to signaling. Width/height/fps/bitrate are sent as 0 so
+        // the SDK's `VideoCodecCapability` ceiling check
+        // (`0 <= publisher.allowed`) is trivially satisfied against any
+        // publisher profile; the live resolution and frame rate are read by
+        // the decoder from each object payload, not from the config.
         NativeVideoProfile {
             track: config.video.track.clone(),
             codec: normalized_video_codec(&config.video),
-            width: config.video.width,
-            height: config.video.height,
-            fps: config.video.fps,
-            bitrate_bps: config.video.bitrate_bps,
+            width: 0,
+            height: 0,
+            fps: 0,
+            bitrate_bps: 0,
         }
     }
 

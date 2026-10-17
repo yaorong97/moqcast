@@ -9,13 +9,7 @@ insecure = false
 [video]
 enabled = true
 track = "camera/main/video"
-codec = "vp8"
-# The requested profile is sent through the shared SDK capabilities and must
-# satisfy the same signaling policy that the Web viewer receives.
-width = 1280
-height = 720
-fps = 30
-bitrate_bps = 1000000
+codec = "h264"
 
 # decoder_factory = "v4l2slvp8dec"
 

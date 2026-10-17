@@ -42,14 +42,6 @@ pub(crate) struct VideoWatchConfig {
     pub(crate) track: String,
     #[serde(default = "default_video_codec")]
     pub(crate) codec: String,
-    #[serde(default = "default_video_width")]
-    pub(crate) width: u32,
-    #[serde(default = "default_video_height")]
-    pub(crate) height: u32,
-    #[serde(default = "default_video_fps")]
-    pub(crate) fps: u32,
-    #[serde(default = "default_video_bitrate_bps")]
-    pub(crate) bitrate_bps: u32,
     #[serde(default)]
     pub(crate) decoder_factory: Option<String>,
     #[serde(default)]
@@ -99,22 +91,6 @@ fn default_audio_track() -> String {
 
 fn default_video_codec() -> String {
     "vp8".to_string()
-}
-
-fn default_video_width() -> u32 {
-    1280
-}
-
-fn default_video_height() -> u32 {
-    720
-}
-
-fn default_video_fps() -> u32 {
-    30
-}
-
-fn default_video_bitrate_bps() -> u32 {
-    1_000_000
 }
 
 fn default_audio_codec() -> String {
