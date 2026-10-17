@@ -446,9 +446,7 @@ mod tests {
             };
             assert!(
                 revision > last_revision,
-                "revision must be strictly monotonic, got {} after {}",
-                revision,
-                last_revision,
+                "revision must be strictly monotonic, got {revision} after {last_revision}",
             );
             last_revision = revision;
             count += 1;

@@ -1043,7 +1043,7 @@ mod tests {
             let session = moqcast_core::CreateSessionResponse {
                 schema_version: PROTOCOL_SCHEMA_VERSION,
                 session_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
-                endpoint: format!("https://{}/moq", server_addr),
+                endpoint: format!("https://{server_addr}/moq"),
                 namespace: Namespace {
                     tenant_id: "test".into(),
                     room_id: RoomId("opaque".into()),
