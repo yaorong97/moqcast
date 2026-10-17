@@ -1,0 +1,63 @@
+[session]
+signaling_url = "http://10.42.0.1:8080/"
+tenant_id = "demo"
+room_id = "live_123"
+user_id = "linux_camera"
+# Temporary camera test against the local self-signed Relay certificate.
+insecure = true
+
+[transport]
+# Match Web SDK default. Audio is always datagram-preferred; keyframes stay on
+# reliable streams. Set video delta to "datagram_first" only for controlled
+# experiments; oversized objects automatically fall back to subgroup streams.
+video_delta_mode = "stream_first"
+
+[rate_control]
+# `shadow` computes and logs a shared SDK recommendation without changing the
+# encoder. Use `enforced` only for controlled weak-network tests; `off` skips
+# rate estimation. QUIC's own congestion control remains enabled in all modes.
+mode = "shadow"
+
+[video]
+track = "camera/main/video"
+
+[video.source]
+factory = "v4l2src"
+
+[video.source.properties]
+device = "/dev/video12"
+
+[video.encoding]
+codec = "h264"
+encoder_factory = "mpph264enc"
+width = 3840
+height = 2160
+fps = 30
+bitrate_bps = 3000000
+
+# RV1126B MPP properties. Keep bps and gop aligned with bitrate_bps and fps.
+[video.encoding.encoder_properties]
+bps = 3000000
+gop = 30
+rc-mode = "cbr"
+header-mode = "each-idr"
+
+[audio]
+enabled = false
+track = "microphone/main/audio"
+
+[audio.source]
+factory = "pulsesrc"
+
+[audio.source.properties]
+# device = "alsa_input.usb-Your_Device"
+
+[audio.encoding]
+codec = "opus"
+sample_rate = 48000
+channels = 1
+bitrate_bps = 48000
+frame_duration_ms = 20
+
+# Uncomment to override the default software encoder for this codec.
+# encoder_factory = "opusenc"
