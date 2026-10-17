@@ -25,7 +25,7 @@ pub(crate) mod linux {
     use moqcast_base::shutdown::CtrlCSignal;
     use moqcast_client::{
         encode_mca1_audio_payload, media_object, normalize_codec_name, AudioPayloadConfig,
-        NativeAudioProfile, NativeClient, NativeClientConfig, NativePendingMedia,
+        NativeAudioProfile, NativeClient, NativeClientConfig, NativeDropReason, NativePendingMedia,
         NativePublishOutcome, NativePublisherControlEvent, NativePublisherSession,
         NativePublisherSessionConfig, NativeReconnectPolicy, NativeSenderControllerConfig,
         NativeVideoProfile,
@@ -271,6 +271,21 @@ pub(crate) mod linux {
                                 object_age_ms(object.header.timing.capture_timestamp_us),
                                 write_started_at.elapsed().as_millis() as u64,
                             );
+                            if outcome.requires_keyframe() {
+                                // The SDK already shed the in-flight subgroup
+                                // when it dropped this delta. Ask GStreamer
+                                // for a fresh keyframe so the next delta is
+                                // sent inside a new group.
+                                if matches!(
+                                    outcome,
+                                    NativePublishOutcome::DroppedVideoDelta {
+                                        reason: NativeDropReason::Dependency | NativeDropReason::ObjectAge,
+                                        ..
+                                    }
+                                ) {
+                                    video_capture.request_keyframe();
+                                }
+                            }
                             let applied_bitrate_bps = video_capture.apply_rate_control(
                                 outcome_congestion_decision(outcome),
                                 publisher_session.media_rate_estimate(),
@@ -464,12 +479,17 @@ pub(crate) mod linux {
                 congestion = congestion.state.as_str(),
                 "media object sent"
             ),
-            NativePublishOutcome::DroppedVideoDelta { age_ms, congestion } => {
-                eprintln!(
-                    "video delta dropped by shared policy seq={sequence} age_ms={age_ms} congestion={}",
-                    congestion.state.as_str(),
-                );
-            }
+            NativePublishOutcome::DroppedVideoDelta {
+                age_ms,
+                reason,
+                congestion,
+            } => debug!(
+                sequence,
+                reason = reason.as_str(),
+                age_ms,
+                congestion = congestion.state.as_str(),
+                "video delta dropped by shared policy"
+            ),
         }
     }
 

@@ -1,5 +1,6 @@
 use moqcast_client::{
-    NativeObjectTransport, NativePendingMedia, NativePublishOutcome, NativePublisherTelemetryReport,
+    NativeDropReason, NativeObjectTransport, NativePendingMedia, NativePublishOutcome,
+    NativePublisherTelemetryReport,
 };
 use std::time::Instant;
 
@@ -9,6 +10,8 @@ pub(crate) struct PublisherMetrics {
     sent_objects: u64,
     dropped_objects: u64,
     dropped_video_delta_objects: u64,
+    dropped_pending_limit_objects: u64,
+    dropped_severe_congestion_objects: u64,
     datagram_preferred_objects: u64,
     datagram_fallback_objects: u64,
     stream_sent_objects: u64,
@@ -57,10 +60,21 @@ impl PublisherMetrics {
                     }
                 }
             }
-            NativePublishOutcome::DroppedVideoDelta { .. } => {
+            NativePublishOutcome::DroppedVideoDelta { reason, .. } => {
                 self.dropped_objects = self.dropped_objects.saturating_add(1);
                 self.dropped_video_delta_objects =
                     self.dropped_video_delta_objects.saturating_add(1);
+                match reason {
+                    NativeDropReason::ObjectAge => {}
+                    NativeDropReason::PendingLimit => {
+                        self.dropped_pending_limit_objects =
+                            self.dropped_pending_limit_objects.saturating_add(1);
+                    }
+                    NativeDropReason::Dependency => {
+                        self.dropped_severe_congestion_objects =
+                            self.dropped_severe_congestion_objects.saturating_add(1);
+                    }
+                }
             }
         }
     }
@@ -108,9 +122,13 @@ impl PublisherMetrics {
             dropped_objects: self.dropped_objects,
             dropped_video_delta_objects: self.dropped_video_delta_objects,
             drop_reason_writer_missing: 0,
-            drop_reason_pending_limit: 0,
-            drop_reason_object_age: self.dropped_video_delta_objects,
+            drop_reason_pending_limit: self.dropped_pending_limit_objects,
+            drop_reason_object_age: self
+                .dropped_video_delta_objects
+                .saturating_sub(self.dropped_pending_limit_objects)
+                .saturating_sub(self.dropped_severe_congestion_objects),
             drop_reason_writer_slow: 0,
+            drop_reason_severe_congestion: self.dropped_severe_congestion_objects,
             datagram_preferred_objects: self.datagram_preferred_objects,
             datagram_fallback_objects: self.datagram_fallback_objects,
             stream_sent_objects: self.stream_sent_objects,

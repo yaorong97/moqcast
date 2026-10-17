@@ -272,6 +272,33 @@ impl MediaCongestionTracker {
             candidate_age_ms,
         }
     }
+
+    /// Promotes without waiting for `promote_hold_ms`. Reserved for a single
+    /// unambiguous sample, such as one write exceeding the severe p95
+    /// threshold. Never lowers the state; recovery keeps its normal hold.
+    pub fn promote_immediately(
+        &mut self,
+        policy: &MediaCongestionPolicy,
+        now_ms: u64,
+        target: MediaCongestionState,
+    ) -> MediaCongestionUpdate {
+        let previous_state = self.state;
+        let dwell_ms = now_ms.saturating_sub(self.state_since_ms);
+        let changed = target.rank() > self.state.rank();
+        if changed {
+            self.state = target;
+            self.state_since_ms = now_ms;
+            self.candidate_state = None;
+        }
+        MediaCongestionUpdate {
+            previous_state,
+            desired_state: target,
+            decision: policy.decision_for_state(self.state),
+            changed,
+            dwell_ms,
+            candidate_age_ms: 0,
+        }
+    }
 }
 
 impl MediaCongestionPolicy {

@@ -113,6 +113,39 @@ iOS 不应复制 `moqcast-client` 已有的 session、token、MOQT 或拥塞决�
 
 此表定义验收场景，不表示各端已经通过。当前实现进度见 [Roadmap](../planning/roadmap.md)。
 
+## 拥塞控制与发送策略的端到端对齐
+
+Web 与 Linux 都使用同一份 `MediaCongestionPolicy`（由 Signaling 下发），
+对 `normal / guarded / congested / severe` 四态、滞回窗口
+（`promote_hold_ms = 500ms`、`recovery_hold_ms = 15s`）、写 p95、pending objects/bytes、
+RTT、丢包和 PTO 阈值的处理保持一致；每帧编码对象映射为
+`ObjectPriority::{Audio, VideoKeyframe, VideoDelta}` + `PayloadKind::{EncodedAudioBatch, EncodedVideoChunk}`。
+发送循环共用以下语义：
+
+- Audio packet 永远 datagram-preferred；keyframe 永远 reliable stream。
+- VideoDelta 在 `stream_first` / `datagram_first` 两种模式下都保留 datagram → stream 退避。
+- `MediaCongestionTracker` 内的 `recovery_hold_ms` / `promote_hold_ms` 由 core
+  拥有，Web 的 `PublisherAdaptationController` 与 Native 的 `Publisher` 都
+  通过它升级或恢复状态，决策对外行为一致。
+- `NativeSenderController::video_delta_drop_reason` 与 Web 的
+  `senderControllerDecision` 在 `object_age` 与 `pending_limit` 两个 reason
+  上行为一致；两侧都把 `2 * 1024 * 1024` 作为共享 pending 字节预算。
+
+下表列出当前两端**有意保留**的差异，以及为什么这样设计：
+
+| 行为 | Web | Linux/Native | 原因 |
+|---|---|---|---|
+| Pending 字节上限（`2 MiB`） | `PublisherSendController.sendObject` 强制 | `Publisher::send_with_outcome` 强制 | 关闭过去 "Linux 仅看 objects 计数" 的能力缺口 |
+| Severe 拥塞下的本地恢复 | `shedSevereCongestion` 清空非 audio 队列并触发 `requireFreshVideoKeyframe` | `Publisher::promote_severe_after_writer_stall` + `shed_pending_video_after_drop` + `NativePublisherSession::request_local_keyframe` 让 shell 调 `force-key-unit` | Web 在 JS 里 reset writer，Native 走 SDK reset subgroup stream + shell 重新发起 IDR |
+| 写超时取消 inflight | `setTimeout` 取消 `InflightObject` | `record_write_sample` 监测 p95，单次 `severe_write_p95_ms` 触发 promote severe | Rust SDK 尚无对 `wtransport::SendStream::write_all` 的超时 API |
+| Profile 重配延迟 | `profile_min_switch_interval_ms` / `profile_upgrade_hold_ms` 通过 `PublisherAdaptationController` | Linux shell 在 encoder 端直接重写属性，未接入 `profile_min_switch_interval_ms` | GStreamer property 写入是 O(1) 的，Web `VideoEncoder.configure` 重置 encoder 状态更贵 |
+| Stream 模型 | 每次可靠 object 一个 unidirectional stream | 同组 object 复用同一个 subgroup stream | 两侧分别在 `transport/standard-media.ts` 与 `transport/publisher.rs` 内完成，分组语义对齐但生命周期不同 |
+
+新增/调整这些差异时，请同步更新本节，并相应修改
+`apps/web-demo/src/media/publisher-congestion-policy.ts` 与
+`crates/moqcast-client/src/sender.rs` 与 `transport/publisher.rs`，
+不要让一端在核心策略里独自进化。
+
 ## 每个平台的最低验收
 
 1. 与 Web 完成 publish 和 subscribe 双向互通；

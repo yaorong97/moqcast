@@ -157,6 +157,7 @@ pub struct NativePublisherTelemetryReport {
     pub drop_reason_pending_limit: u64,
     pub drop_reason_object_age: u64,
     pub drop_reason_writer_slow: u64,
+    pub drop_reason_severe_congestion: u64,
     pub datagram_preferred_objects: u64,
     pub datagram_fallback_objects: u64,
     pub stream_sent_objects: u64,

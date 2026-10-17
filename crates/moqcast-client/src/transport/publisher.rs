@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, Endpoint};
 
 use crate::{
-    object_age_ms, packet_loss_per_mille, percentile_ms, NativeObjectTransport, NativePendingMedia,
-    NativePublishOutcome, NativeSenderController, NativeTransportFeedback, NativeTransportMetrics,
+    object_age_ms, packet_loss_per_mille, percentile_ms, NativeDropReason, NativeObjectTransport,
+    NativePendingMedia, NativePublishOutcome, NativeSenderController, NativeTransportFeedback,
+    NativeTransportMetrics, MAX_PENDING_MEDIA_BYTES,
 };
 
 use super::{read_control_message, MoqtControlStreams, NativeConnection};
@@ -285,8 +286,49 @@ impl Publisher {
                 .video_delta_max_age_ms
                 .is_some_and(|max_age_ms| age_ms >= max_age_ms)
         {
+            self.shed_pending_video_after_drop(&object.header.track);
             return Ok(NativePublishOutcome::DroppedVideoDelta {
                 age_ms,
+                reason: NativeDropReason::ObjectAge,
+                congestion: update.decision,
+            });
+        }
+        // Apply the shared pending-bytes and pending-objects limits in
+        // addition to age. This closes the previous gap where the Web sender
+        // dropped on a 2 MB byte ceiling and the native sender did not.
+        if object.header.priority == ObjectPriority::VideoDelta
+            && (self.pending_media.objects + 1
+                > update.decision.pending_limit.min(
+                    self.controller
+                        .policy()
+                        .queue_limits
+                        .max_pending_objects
+                        .saturating_sub(1),
+                )
+                || self
+                    .pending_media
+                    .bytes
+                    .saturating_add(object.payload.len())
+                    > MAX_PENDING_MEDIA_BYTES)
+        {
+            self.shed_pending_video_after_drop(&object.header.track);
+            return Ok(NativePublishOutcome::DroppedVideoDelta {
+                age_ms,
+                reason: NativeDropReason::PendingLimit,
+                congestion: update.decision,
+            });
+        }
+        // Severe congestion: drop every video delta in the group and force the
+        // shell to request a keyframe. This matches the Web sender's
+        // `shedSevereCongestion` semantics so both sides self-recover the
+        // same way instead of waiting on a remote keyframe request.
+        if object.header.priority == ObjectPriority::VideoDelta
+            && update.decision.state == MediaCongestionState::Severe
+        {
+            self.shed_pending_video_after_drop(&object.header.track);
+            return Ok(NativePublishOutcome::DroppedVideoDelta {
+                age_ms,
+                reason: NativeDropReason::Dependency,
                 congestion: update.decision,
             });
         }
@@ -319,6 +361,24 @@ impl Publisher {
                     congestion: update.decision,
                 });
             }
+        }
+        // Audio: when the byte ceiling is already saturated, refuse new audio
+        // packets so a brief stalled write cannot grow the pending budget
+        // without bound. The Web sender keeps audio in a separate lane and
+        // caps it at three packets; here we use the same 2 MB byte budget so
+        // backpressure is consistent across platforms.
+        if object.header.priority == ObjectPriority::Audio
+            && self
+                .pending_media
+                .bytes
+                .saturating_add(object.payload.len())
+                > MAX_PENDING_MEDIA_BYTES
+        {
+            return Ok(NativePublishOutcome::DroppedVideoDelta {
+                age_ms,
+                reason: NativeDropReason::PendingLimit,
+                congestion: update.decision,
+            });
         }
         // Stream fallback: encode, hand to the per-track subgroup pipeline,
         // and report whether the controller had wanted a datagram. A true
@@ -510,6 +570,17 @@ impl Publisher {
         if self.write_samples_ms.len() > WRITE_SAMPLE_WINDOW {
             self.write_samples_ms.remove(0);
         }
+        // One stalled write that crosses the severe p95 threshold promotes
+        // the state without waiting for `promote_hold_ms`. The next delta is
+        // then dropped by the pre-send severe guard so the shell's encoder
+        // can re-key without piling more objects on the wire.
+        let severe_p95 = self.controller.policy().thresholds.severe_write_p95_ms;
+        let sample_ms = elapsed.as_millis() as u64;
+        if sample_ms >= severe_p95
+            && self.congestion_tracker.state() != MediaCongestionState::Severe
+        {
+            self.promote_severe_after_writer_stall();
+        }
     }
     async fn publish_track(&mut self, track: TrackName, alias: u64) -> Result<()> {
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
@@ -619,6 +690,52 @@ impl Publisher {
 
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
         &self.endpoint
+    }
+
+    /// Drops every in-flight subgroup stream for the given track and records
+    /// the dropped object as part of `first_fin_error` only when the FIN
+    /// itself failed. Mirrors the Web sender's `resetReliableTrackWriter`
+    /// semantics so severe-congestion recovery is consistent across
+    /// platforms.
+    fn shed_pending_video_after_drop(&mut self, track: &TrackName) {
+        let keys: Vec<_> = self
+            .opaque_streams
+            .keys()
+            .filter(|(track_name, _, _)| track_name == track)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some((_, mut stream)) = self.opaque_streams.remove(&key) {
+                let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+            }
+        }
+    }
+
+    /// Local equivalent of the Web sender's `requireFreshVideoKeyframe`:
+    /// promote the congestion state immediately when a write has crossed the
+    /// severe p95 threshold, and discard the in-flight subgroup so the next
+    /// video delta waits for a keyframe. Returns `true` when the shell
+    /// should send a force-key-unit event to its encoder.
+    pub fn promote_severe_after_writer_stall(&mut self) -> bool {
+        let now_ms = self.congestion_clock.elapsed().as_millis() as u64;
+        let before = self.congestion_tracker.state();
+        let update = self.congestion_tracker.promote_immediately(
+            &self.controller.policy(),
+            now_ms,
+            MediaCongestionState::Severe,
+        );
+        if !update.changed {
+            return false;
+        }
+        let tracks: Vec<TrackName> = self.aliases.keys().cloned().collect();
+        for track in tracks {
+            self.shed_pending_video_after_drop(&track);
+        }
+        tracing::info!(
+            before = before.as_str(),
+            "native publisher promoted congestion to severe after writer stall"
+        );
+        true
     }
 }
 

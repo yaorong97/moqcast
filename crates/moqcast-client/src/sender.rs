@@ -152,6 +152,41 @@ impl NativeSenderController {
         self.policy
     }
 
+    pub fn video_delta_transport_mode(&self) -> VideoDeltaTransportMode {
+        self.config.video_delta_transport_mode
+    }
+
+    /// Mirrors the Web sender's pre-send drop rules for an independent video
+    /// delta: an expired object, an object count at the state's pending limit,
+    /// or a pending byte budget that this object would exceed. Audio and
+    /// keyframes are never dropped by this rule.
+    pub fn video_delta_drop_reason(
+        &self,
+        decision: &MediaCongestionDecision,
+        object_age_ms: u64,
+        pending: NativePendingMedia,
+        payload_bytes: usize,
+    ) -> Option<NativeDropReason> {
+        if decision
+            .video_delta_max_age_ms
+            .is_some_and(|max_age_ms| object_age_ms >= max_age_ms)
+        {
+            return Some(NativeDropReason::ObjectAge);
+        }
+        let pending_limit = decision.pending_limit.min(
+            self.policy
+                .queue_limits
+                .max_pending_objects
+                .saturating_sub(1),
+        );
+        if pending.objects >= pending_limit
+            || pending.bytes.saturating_add(payload_bytes) > MAX_PENDING_MEDIA_BYTES
+        {
+            return Some(NativeDropReason::PendingLimit);
+        }
+        None
+    }
+
     pub fn observe_congestion(
         &self,
         tracker: &mut MediaCongestionTracker,
@@ -165,6 +200,33 @@ impl NativeSenderController {
 
 pub type NativeCongestionState = MediaCongestionState;
 pub type NativeCongestionTracker = MediaCongestionTracker;
+
+/// Upper bound on media bytes waiting to be written, matching the Web sender.
+pub const MAX_PENDING_MEDIA_BYTES: usize = 2 * 1024 * 1024;
+
+/// Why the SDK declined to send a video delta. Matches the Web drop reasons
+/// reported in publisher telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDropReason {
+    /// The delta is older than the current state's `video_delta_max_age_ms`.
+    ObjectAge,
+    /// Pending objects or bytes reached the current state's limit.
+    PendingLimit,
+    /// An earlier delta in the group was dropped, or severe congestion cut
+    /// the group; the track waits for the next keyframe.
+    Dependency,
+}
+
+impl NativeDropReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ObjectAge => "object_age",
+            Self::PendingLimit => "pending_limit",
+            Self::Dependency => "dependency",
+        }
+    }
+}
+
 /// Outcome of publishing one media object, including transport and congestion decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativePublishOutcome {
@@ -173,10 +235,29 @@ pub enum NativePublishOutcome {
         wire_bytes: usize,
         congestion: MediaCongestionDecision,
     },
+    /// The delta was not sent and later deltas of the track are dropped until
+    /// a keyframe is published. The platform shell should ask its encoder for
+    /// a keyframe, as the Web sender does.
     DroppedVideoDelta {
         age_ms: u64,
+        reason: NativeDropReason,
         congestion: MediaCongestionDecision,
     },
+}
+
+impl NativePublishOutcome {
+    pub const fn congestion(&self) -> MediaCongestionDecision {
+        match self {
+            Self::Sent { congestion, .. } | Self::DroppedVideoDelta { congestion, .. } => {
+                *congestion
+            }
+        }
+    }
+
+    /// `true` when the shell must request a keyframe to resume the track.
+    pub const fn requires_keyframe(&self) -> bool {
+        matches!(self, Self::DroppedVideoDelta { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,5 +473,67 @@ mod tests {
         assert!(audio.prefer_datagram);
         assert!(!keyframe.prefer_datagram);
         assert!(delta.prefer_datagram);
+    }
+
+    fn decision_for_state(state: MediaCongestionState) -> MediaCongestionDecision {
+        MediaCongestionPolicy::default().decision_for_state(state)
+    }
+
+    #[test]
+    fn video_delta_drop_reason_triggers_on_age() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+        let decision = decision_for_state(MediaCongestionState::Guarded);
+        let pending = NativePendingMedia {
+            objects: 0,
+            bytes: 0,
+            oldest_age_ms: 0,
+        };
+
+        assert_eq!(
+            controller.video_delta_drop_reason(&decision, 1_000, pending, 1_000),
+            Some(NativeDropReason::ObjectAge),
+        );
+    }
+
+    #[test]
+    fn video_delta_drop_reason_enforces_pending_count_and_bytes() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+        let decision = decision_for_state(MediaCongestionState::Congested);
+        let pending = NativePendingMedia {
+            objects: decision.pending_limit,
+            bytes: 0,
+            oldest_age_ms: 0,
+        };
+        assert_eq!(
+            controller.video_delta_drop_reason(&decision, 10, pending, 1),
+            Some(NativeDropReason::PendingLimit),
+        );
+
+        let byte_budget = NativePendingMedia {
+            objects: 0,
+            bytes: MAX_PENDING_MEDIA_BYTES,
+            oldest_age_ms: 0,
+        };
+        assert_eq!(
+            controller.video_delta_drop_reason(&decision, 0, byte_budget, 1),
+            Some(NativeDropReason::PendingLimit),
+        );
+    }
+
+    #[test]
+    fn video_delta_drop_reason_caps_pending_objects_below_state_limit() {
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+        // Severe caps objects at 1; max-pending - 1 is also 7. The effective
+        // limit must be the smaller of the two, not max-pending-1.
+        let decision = decision_for_state(MediaCongestionState::Severe);
+        let pending = NativePendingMedia {
+            objects: decision.pending_limit,
+            bytes: 0,
+            oldest_age_ms: 0,
+        };
+        assert_eq!(
+            controller.video_delta_drop_reason(&decision, 0, pending, 1),
+            Some(NativeDropReason::PendingLimit),
+        );
     }
 }

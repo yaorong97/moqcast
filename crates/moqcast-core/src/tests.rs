@@ -420,6 +420,48 @@ fn congestion_tracker_applies_shared_promotion_and_recovery_holds() {
 }
 
 #[test]
+fn congestion_tracker_immediate_promotion_skips_hold_but_never_lowers() {
+    let mut policy = MediaCongestionPolicy::default();
+    policy.timing.recovery_hold_ms = 200;
+    let healthy_signals = MediaCongestionSignals {
+        write_p95_ms: 0,
+        pending_objects: 0,
+        oldest_object_age_ms: 0,
+    };
+    let mut tracker = MediaCongestionTracker::new(0);
+
+    let promoted = tracker.promote_immediately(&policy, 10, MediaCongestionState::Severe);
+    assert!(promoted.changed);
+    assert_eq!(promoted.decision.state, MediaCongestionState::Severe);
+
+    let lower = tracker.promote_immediately(&policy, 20, MediaCongestionState::Guarded);
+    assert!(!lower.changed);
+    assert_eq!(lower.decision.state, MediaCongestionState::Severe);
+
+    // Recovery after an immediate promotion still uses the normal hold.
+    tracker.observe(
+        &policy,
+        20,
+        healthy_signals,
+        MediaTransportSignals::default(),
+    );
+    let held = tracker.observe(
+        &policy,
+        219,
+        healthy_signals,
+        MediaTransportSignals::default(),
+    );
+    assert_eq!(held.decision.state, MediaCongestionState::Severe);
+    let recovered = tracker.observe(
+        &policy,
+        220,
+        healthy_signals,
+        MediaTransportSignals::default(),
+    );
+    assert_eq!(recovered.decision.state, MediaCongestionState::Normal);
+}
+
+#[test]
 fn media_rate_controller_uses_capacity_only_when_the_sender_is_limited() {
     let mut controller =
         MediaRateController::new(MediaRatePolicy::default(), MediaCongestionPolicy::default());

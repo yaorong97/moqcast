@@ -199,6 +199,16 @@ impl NativePublisherSession {
         self.publisher.set_transport_feedback(feedback);
     }
 
+    /// Local equivalent of the Web sender's `requireFreshVideoKeyframe`:
+    /// promotes the publisher's congestion state to severe and discards the
+    /// in-flight subgroup stream so the next delta waits for a keyframe.
+    /// The platform shell must then send a force-key-unit event to its
+    /// encoder, just as the Web shell asks `VideoEncoder` for a new keyframe.
+    /// Returns `true` when the state was raised and the shell must re-key.
+    pub fn request_local_keyframe(&mut self, _track: &str) -> bool {
+        self.publisher.promote_severe_after_writer_stall()
+    }
+
     pub fn set_media_rate_control_mode(&mut self, mode: MediaRateControlMode) {
         self.publisher.set_media_rate_control_mode(mode);
     }
