@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, ServerConfig};
 
 mod config;
@@ -111,7 +111,11 @@ async fn main() -> anyhow::Result<()> {
                     )
                     .await
                     {
-                        error!(%error, "connection handler failed");
+                        if is_expected_connection_shutdown(&error) {
+                            debug!(%error, "standard connection closed");
+                        } else {
+                            error!(%error, "connection handler failed");
+                        }
                     }
                 }
                 Err(error) => warn!(%error, "WebTransport handshake failed"),
@@ -158,6 +162,23 @@ fn diagnostic_path(path: &str) -> &str {
 
 fn log_rejected_session(path: &str, error: &anyhow::Error) {
     warn!(%error, path = diagnostic_path(path), "rejecting WebTransport session");
+}
+
+/// A peer closing a WebTransport connection can race with the relay's control
+/// stream writer. Those races surface as `stream stopped` or `not connected`
+/// even though all session tasks are being torn down normally.
+fn is_expected_connection_shutdown(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    [
+        "standard control send stopped: stream stopped (code: 0)",
+        "standard control send stopped: not connected",
+        "connection closed by peer",
+        "connection locally closed",
+        "connection timed out",
+        "not connected",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 #[cfg(test)]
@@ -257,5 +278,19 @@ mod tests {
         assert!(!log.contains(&encoded_token));
         assert!(!log.contains("token="));
         assert!(!log.contains("private-fragment"));
+    }
+
+    #[test]
+    fn normal_connection_shutdown_is_not_logged_as_error() {
+        for message in [
+            "standard control send stopped: stream stopped (code: 0)",
+            "standard control send stopped: not connected",
+            "connection closed by peer: application close",
+        ] {
+            assert!(is_expected_connection_shutdown(&anyhow::anyhow!(message)));
+        }
+        assert!(!is_expected_connection_shutdown(&anyhow::anyhow!(
+            "unexpected standard control message"
+        )));
     }
 }
