@@ -132,7 +132,7 @@ Web 端对位函数。`Publisher` / `NativePublisherSession` 的内部状态字�
 修改或新增 Native drop 路径时，请同步：
 
 - `NativeDropReason` 枚举和它的 `as_str()`；
-- `apps/linux/src/bin/publish/metrics.rs` 的 `record` 分支（按 reason
+- `crates/moqcast-client/src/publisher_metrics.rs` 的 `record` 分支（按 reason
   累计独立 counter）；
 - `NativePublisherTelemetryReport` 字段（`drop_reason_*`）；
 - Web 端 `drop_reason_*` 字段的命名保持一致（snake_case 同名），不要

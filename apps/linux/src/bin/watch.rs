@@ -5,17 +5,22 @@
 //! decoder boundary. A TOML config file describes session, subscribed tracks,
 //! decoder selection, and playout sinks.
 
-#[cfg(target_os = "linux")]
-#[path = "watch/config.rs"]
-mod watch_config;
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, clap::Parser)]
+#[command(name = "moqcast-linux-watch")]
+struct Args {
+    #[arg(long, default_value = "apps/linux/config/watch.toml")]
+    config: std::path::PathBuf,
+}
+
 #[cfg(target_os = "linux")]
 #[path = "watch/metrics.rs"]
 mod watch_metrics;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::watch_config::*;
     use super::watch_metrics::WatchMetrics;
+    use super::Args;
     use anyhow::{anyhow, bail, Context, Result};
     use clap::Parser;
     use gstreamer as gst;
@@ -24,17 +29,20 @@ mod linux {
     use moqcast_base::shutdown::CtrlCSignal;
     use moqcast_client::{
         decode_mca1_audio_payload, normalize_codec_name, AudioPayloadConfig, NativeAudioProfile,
-        NativeClient, NativeClientConfig, NativeMediaJitterBuffer, NativeReconnectPolicy,
-        NativeSubscriberSession, NativeSubscriberSessionConfig, NativeVideoProfile,
-        ReceivedMediaObject,
+        NativeMediaJitterBuffer, NativeReconnectPolicy, NativeSubscriberSession,
+        NativeSubscriberSessionConfig, NativeVideoProfile, ReceivedMediaObject,
     };
     use moqcast_core::{MediaObjectHeader, PayloadKind};
+    use moqcast_linux::config::{
+        load_watch_config, AudioWatchConfig, ElementNodeConfig, VideoWatchConfig, WatchConfig,
+    };
+    use moqcast_linux::diagnostics::{capture_latency_ms, hex_prefix};
+    use moqcast_linux::gst_elements::{apply_element_properties, build_node_element, element};
     use std::collections::BTreeMap;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
     use tracing::debug;
 
     const PLAYOUT_MAX_QUEUE_US: u64 = 80_000;
-    const DEBUG_PREFIX_LEN: usize = 12;
     const QOE_REPORT_INTERVAL: Duration = Duration::from_secs(2);
     const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(800);
     const MEDIA_REORDER_WINDOW: usize = 3;
@@ -55,14 +63,10 @@ mod linux {
     pub async fn run() -> Result<()> {
         moqcast_base::logging::init_logging("linux-watch", "moqcast_linux=info")?;
         let args = Args::parse();
-        let config = load_config(&args.config)?;
+        let config = load_watch_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
 
-        let signaling_url = reqwest::Url::parse(&config.session.signaling_url)
-            .context("invalid session.signaling_url")?;
-        let mut client_config = NativeClientConfig::new(signaling_url);
-        client_config.allow_insecure_certificate = config.session.insecure;
-        let client = NativeClient::new(client_config);
+        let client = config.session.common.client()?;
         let mut player = MediaPlayer::new(&config)?;
         if !config.video.enabled {
             bail!("video.enabled=false is not supported; the watch client requires a video track");
@@ -170,7 +174,6 @@ mod linux {
                         },
                         result = subscriber_session.send_qoe_report(&report) => result?,
                     }
-                    metrics.last_report_at = Some(Instant::now());
                     continue;
                 }
                 _ = tokio::time::sleep(SIGNALING_CHECK_INTERVAL) => {
@@ -251,9 +254,9 @@ mod linux {
 
     fn subscriber_session_config(config: &WatchConfig) -> NativeSubscriberSessionConfig {
         NativeSubscriberSessionConfig {
-            tenant_id: config.session.tenant_id.clone(),
-            room_id: config.session.room_id.clone(),
-            user_id: config.session.user_id.clone(),
+            tenant_id: config.session.common.tenant_id.clone(),
+            room_id: config.session.common.room_id.clone(),
+            user_id: config.session.common.user_id.clone(),
             publisher_id: config.session.publisher_id.clone(),
             video_profiles: vec![video_profile(config)],
             audio_profiles: audio_profiles(config),
@@ -291,15 +294,6 @@ mod linux {
             })
             .into_iter()
             .collect()
-    }
-
-    fn capture_latency_ms(capture_timestamp_us: u64) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|now| now.as_micros() as u64)
-            .unwrap_or(capture_timestamp_us)
-            .saturating_sub(capture_timestamp_us)
-            / 1_000
     }
 
     async fn maybe_request_keyframe(
@@ -605,36 +599,6 @@ mod linux {
         Ok(decoder)
     }
 
-    fn build_node_element(config: &ElementNodeConfig, name: &str) -> Result<gst::Element> {
-        let element = element(&config.factory, name)?;
-        apply_element_properties(&element, &config.properties)?;
-        Ok(element)
-    }
-
-    fn apply_element_properties(
-        element: &gst::Element,
-        properties: &BTreeMap<String, toml::Value>,
-    ) -> Result<()> {
-        for (key, value) in properties {
-            let rendered = property_value_as_string(value)?;
-            element.set_property_from_str(key, &rendered);
-        }
-        Ok(())
-    }
-
-    fn property_value_as_string(value: &toml::Value) -> Result<String> {
-        match value {
-            toml::Value::String(value) => Ok(value.clone()),
-            toml::Value::Integer(value) => Ok(value.to_string()),
-            toml::Value::Float(value) => Ok(value.to_string()),
-            toml::Value::Boolean(value) => Ok(value.to_string()),
-            toml::Value::Datetime(value) => Ok(value.to_string()),
-            toml::Value::Array(_) | toml::Value::Table(_) => {
-                bail!("nested arrays/tables are not supported in GStreamer property maps")
-            }
-        }
-    }
-
     fn video_caps(config: &VideoWatchConfig) -> gst::Caps {
         match normalized_video_codec(config).as_str() {
             "vp8" => gst::Caps::builder("video/x-vp8").build(),
@@ -649,15 +613,6 @@ mod linux {
         }
     }
 
-    fn hex_prefix(bytes: &[u8]) -> String {
-        bytes
-            .iter()
-            .take(DEBUG_PREFIX_LEN)
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     fn appsrc(name: &str, caps: &gst::Caps) -> Result<gst_app::AppSrc> {
         let source = element("appsrc", name)?
             .downcast::<gst_app::AppSrc>()
@@ -667,13 +622,6 @@ mod linux {
         source.set_property("format", gst::Format::Time);
         source.set_property("block", false);
         Ok(source)
-    }
-
-    fn element(factory: &str, name: &str) -> Result<gst::Element> {
-        gst::ElementFactory::make(factory)
-            .name(name)
-            .build()
-            .with_context(|| format!("create GStreamer {factory} element"))
     }
 
     fn decode_audio_payload(payload: &[u8]) -> Result<AudioPayload<'_>> {
@@ -714,4 +662,20 @@ fn main() -> anyhow::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("moqcast-linux-watch can only be built and run on Linux")
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::Args;
+    use clap::Parser;
+    use std::path::Path;
+
+    #[test]
+    fn config_path_keeps_default_and_accepts_override() {
+        let args = Args::try_parse_from(["moqcast-linux-watch"]).unwrap();
+        assert_eq!(args.config, Path::new("apps/linux/config/watch.toml"));
+        let args =
+            Args::try_parse_from(["moqcast-linux-watch", "--config", "custom-watch.toml"]).unwrap();
+        assert_eq!(args.config, Path::new("custom-watch.toml"));
+    }
 }

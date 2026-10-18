@@ -1,6 +1,7 @@
 use moqcast_client::NativeSubscriberQoeReport;
 use moqcast_core::MediaObjectHeader;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use moqcast_linux::diagnostics::capture_latency_ms;
+use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct WatchMetrics {
@@ -13,7 +14,6 @@ pub(super) struct WatchMetrics {
     pub(crate) waiting_for_keyframe: bool,
     pub(crate) first_frame_at: Option<Instant>,
     pub(crate) last_capture_timestamp_us: Option<u64>,
-    pub(super) last_report_at: Option<Instant>,
 }
 
 impl WatchMetrics {
@@ -67,13 +67,4 @@ impl WatchMetrics {
             relay_subscriber_slow_strikes: None,
         }
     }
-}
-
-fn capture_latency_ms(capture_timestamp_us: u64) -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|now| now.as_micros() as u64)
-        .unwrap_or(capture_timestamp_us)
-        .saturating_sub(capture_timestamp_us)
-        / 1_000
 }

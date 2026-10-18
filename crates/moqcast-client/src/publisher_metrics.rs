@@ -1,13 +1,19 @@
-use moqcast_client::{
+//! Backend-independent publisher telemetry aggregation.
+//!
+//! Callers supply the elapsed time of the complete send operation. These samples
+//! remain separate from the transport's internal write timings used for congestion
+//! control. Reports retain the caller's session lifetime and sampling boundaries.
+
+use crate::{
     NativeDropReason, NativeObjectTransport, NativePendingMedia, NativePublishOutcome,
     NativePublisherTelemetryReport,
 };
 use std::time::Instant;
 
+/// Publisher counters accumulated over the caller's reporting lifetime.
 #[derive(Default)]
-pub(crate) struct PublisherMetrics {
+pub struct NativePublisherMetrics {
     sent_bytes: u64,
-    sent_objects: u64,
     dropped_objects: u64,
     dropped_video_delta_objects: u64,
     dropped_pending_limit_objects: u64,
@@ -21,16 +27,11 @@ pub(crate) struct PublisherMetrics {
     max_pending_objects: usize,
     last_object_age_ms: Option<u64>,
     adaptation_requests_received: u64,
-    pub(crate) last_report_at: Option<Instant>,
 }
 
-impl PublisherMetrics {
-    pub(crate) fn record(
-        &mut self,
-        outcome: NativePublishOutcome,
-        object_age_ms: u64,
-        write_ms: u64,
-    ) {
+impl NativePublisherMetrics {
+    /// Record the complete send operation; only sent objects contribute a timing sample.
+    pub fn record(&mut self, outcome: NativePublishOutcome, object_age_ms: u64, write_ms: u64) {
         self.last_object_age_ms = Some(object_age_ms);
         self.max_object_age_ms = self.max_object_age_ms.max(object_age_ms);
         match outcome {
@@ -39,7 +40,6 @@ impl PublisherMetrics {
                 wire_bytes,
                 ..
             } => {
-                self.sent_objects = self.sent_objects.saturating_add(1);
                 self.sent_bytes = self.sent_bytes.saturating_add(wire_bytes as u64);
                 self.write_samples_ms.push(write_ms);
                 if self.write_samples_ms.len() > 64 {
@@ -96,11 +96,11 @@ impl PublisherMetrics {
         }
     }
 
-    pub(crate) fn observe_pending(&mut self, objects: usize) {
+    pub fn observe_pending(&mut self, objects: usize) {
         self.max_pending_objects = self.max_pending_objects.max(objects);
     }
 
-    pub(crate) fn telemetry_report(
+    pub fn telemetry_report(
         &self,
         track: String,
         video_delta_transport_mode: String,
@@ -112,15 +112,6 @@ impl PublisherMetrics {
         let elapsed_seconds = started_at.elapsed().as_secs_f64().max(0.001);
         let mut samples = self.write_samples_ms.clone();
         samples.sort_unstable();
-        let percentile = |quantile: f64| -> f64 {
-            if samples.is_empty() {
-                return 0.0;
-            }
-            let index = ((samples.len() as f64 * quantile).ceil() as usize)
-                .saturating_sub(1)
-                .min(samples.len() - 1);
-            samples[index] as f64
-        };
         NativePublisherTelemetryReport {
             track,
             video_delta_transport_mode,
@@ -131,8 +122,8 @@ impl PublisherMetrics {
             pending_bytes: pending.bytes,
             max_pending_objects: self.max_pending_objects,
             last_write_ms: self.write_samples_ms.last().map(|value| *value as f64),
-            write_p50_ms: percentile(0.50),
-            write_p95_ms: percentile(0.95),
+            write_p50_ms: crate::sender::sorted_percentile_ms(&samples, 0.50) as f64,
+            write_p95_ms: crate::sender::sorted_percentile_ms(&samples, 0.95) as f64,
             max_write_ms: samples.last().copied().unwrap_or_default() as f64,
             last_object_age_ms: self.last_object_age_ms.map(|value| value as f64),
             max_object_age_ms: self.max_object_age_ms as f64,
@@ -157,7 +148,115 @@ impl PublisherMetrics {
         }
     }
 
-    pub(crate) fn record_adaptation_request(&mut self) {
+    pub fn record_adaptation_request(&mut self) {
         self.adaptation_requests_received = self.adaptation_requests_received.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moqcast_core::{MediaCongestionPolicy, MediaCongestionState};
+
+    fn report(metrics: &NativePublisherMetrics) -> NativePublisherTelemetryReport {
+        metrics.telemetry_report(
+            "camera/main/video".into(),
+            "stream_first".into(),
+            "normal".into(),
+            "h264 1280x720@30 1000000bps".into(),
+            Instant::now(),
+            NativePendingMedia {
+                objects: 2,
+                bytes: 123,
+                oldest_age_ms: 0,
+            },
+        )
+    }
+
+    fn sent(transport: NativeObjectTransport) -> NativePublishOutcome {
+        NativePublishOutcome::Sent {
+            transport,
+            wire_bytes: 100,
+            congestion: MediaCongestionPolicy::default()
+                .decision_for_state(MediaCongestionState::Normal),
+        }
+    }
+
+    #[test]
+    fn preserves_transport_and_drop_reason_accounting() {
+        let mut metrics = NativePublisherMetrics::default();
+        for transport in [
+            NativeObjectTransport::Datagram,
+            NativeObjectTransport::Stream {
+                datagram_fallback: false,
+            },
+            NativeObjectTransport::Stream {
+                datagram_fallback: true,
+            },
+        ] {
+            metrics.record(sent(transport), 10, 5);
+        }
+        for (reason, state) in [
+            (NativeDropReason::ObjectAge, MediaCongestionState::Normal),
+            (
+                NativeDropReason::PendingLimit,
+                MediaCongestionState::Guarded,
+            ),
+            (NativeDropReason::Dependency, MediaCongestionState::Severe),
+            (NativeDropReason::Dependency, MediaCongestionState::Guarded),
+        ] {
+            metrics.record(
+                NativePublishOutcome::DroppedVideoDelta {
+                    age_ms: 20,
+                    reason,
+                    congestion: MediaCongestionPolicy::default().decision_for_state(state),
+                },
+                20,
+                999,
+            );
+        }
+        metrics.observe_pending(5);
+        metrics.observe_pending(2);
+        metrics.record_adaptation_request();
+        let report = report(&metrics);
+        assert_eq!(report.datagram_preferred_objects, 2);
+        assert_eq!(report.datagram_fallback_objects, 1);
+        assert_eq!(report.stream_sent_objects, 2);
+        assert_eq!(report.dropped_objects, 4);
+        assert_eq!(report.dropped_video_delta_objects, 4);
+        assert_eq!(report.drop_reason_object_age, 1);
+        assert_eq!(report.drop_reason_pending_limit, 1);
+        assert_eq!(report.drop_reason_severe_congestion, 1);
+        assert_eq!(report.drop_reason_dependency, 1);
+        assert_eq!(report.pending_objects, 2);
+        assert_eq!(report.pending_bytes, 123);
+        assert_eq!(report.max_pending_objects, 5);
+        assert_eq!(report.last_object_age_ms, Some(20.0));
+        assert_eq!(report.max_object_age_ms, 20.0);
+        assert_eq!(report.write_p95_ms, 5.0);
+        assert_eq!(report.qoe_adaptation_requests_received, 1);
+    }
+
+    #[test]
+    fn write_quantiles_use_the_latest_64_successful_send_samples() {
+        let mut metrics = NativePublisherMetrics::default();
+        let empty = report(&metrics);
+        assert_eq!(empty.last_write_ms, None);
+        assert_eq!(empty.write_p50_ms, 0.0);
+        assert_eq!(empty.write_p95_ms, 0.0);
+        assert_eq!(empty.max_write_ms, 0.0);
+        let transport = NativeObjectTransport::Stream {
+            datagram_fallback: false,
+        };
+        metrics.record(sent(transport), 0, 999);
+        for write_ms in 1..=64 {
+            metrics.record(sent(transport), 0, write_ms);
+        }
+        let report = report(&metrics);
+        assert_eq!(report.last_write_ms, Some(64.0));
+        assert_eq!(report.write_p50_ms, 32.0);
+        assert_eq!(report.write_p95_ms, 61.0);
+        assert_eq!(report.max_write_ms, 64.0);
+        assert_eq!(report.stream_sent_objects, 65);
     }
 }

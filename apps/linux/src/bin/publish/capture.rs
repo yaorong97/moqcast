@@ -12,11 +12,12 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::linux::{
-    build_audio_encoder, build_node_element, build_video_encoder, build_video_parser, element,
-    enabled_audio, link_decodebin_to, normalized_video_codec, spawn_bus_logger, video_source_caps,
-    AUDIO_CAPTURE_QUEUE_CAPACITY, VIDEO_CAPTURE_QUEUE_CAPACITY,
+    build_audio_encoder, build_video_encoder, build_video_parser, link_decodebin_to,
+    normalized_video_codec, spawn_bus_logger, video_source_caps, AUDIO_CAPTURE_QUEUE_CAPACITY,
+    VIDEO_CAPTURE_QUEUE_CAPACITY,
 };
-use crate::publish_config::PublishConfig;
+use moqcast_linux::config::{enabled_audio, PublishConfig};
+use moqcast_linux::gst_elements::{build_node_element, element};
 
 pub(crate) enum CapturedFrame {
     Video {

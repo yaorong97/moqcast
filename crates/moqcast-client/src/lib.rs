@@ -7,6 +7,7 @@
 mod audio_payload;
 mod jitter;
 mod media;
+mod publisher_metrics;
 mod reconnect;
 mod sender;
 mod session;
@@ -16,6 +17,7 @@ mod transport;
 pub use audio_payload::*;
 pub use jitter::*;
 pub use media::*;
+pub use publisher_metrics::*;
 pub use reconnect::*;
 pub use sender::*;
 pub use session::*;

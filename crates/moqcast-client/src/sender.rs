@@ -38,11 +38,16 @@ pub(crate) fn packet_loss_per_mille(
 /// so the result is a value that actually appears in the input. Used to feed
 /// `write_p95_ms` into the congestion tracker; an empty window yields 0.
 pub(crate) fn percentile_ms(values: &[u64], quantile: f64) -> u64 {
-    if values.is_empty() {
-        return 0;
-    }
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
+    sorted_percentile_ms(&sorted, quantile)
+}
+
+/// The input must be sorted in ascending order.
+pub(crate) fn sorted_percentile_ms(sorted: &[u64], quantile: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
     let index = ((sorted.len() as f64 * quantile).ceil() as usize)
         .saturating_sub(1)
         .min(sorted.len() - 1);

@@ -54,6 +54,7 @@ Rust 的 `moqcast_transport::moqt` 只处理控制消息与 opaque object framin
 |---|---|
 | [`media.rs`](../../crates/moqcast-client/src/media.rs) | 音视频 profile、能力协商、track catalog 与媒体对象构造 |
 | [`sender.rs`](../../crates/moqcast-client/src/sender.rs) | stream/datagram 决策、拥塞策略适配、发送结果与传输反馈 |
+| [`publisher_metrics.rs`](../../crates/moqcast-client/src/publisher_metrics.rs) | 发布端 telemetry 计数、丢弃原因与发送耗时聚合；保留调用方与传输内部不同的计时边界 |
 | [`jitter.rs`](../../crates/moqcast-client/src/jitter.rs) | 有界序号重排与缺失对象跳过 |
 | [`reconnect.rs`](../../crates/moqcast-client/src/reconnect.rs) | 重试间隔与退避上限 |
 | [`audio_payload.rs`](../../crates/moqcast-client/src/audio_payload.rs) | MCA1 音频载荷配置与封装、解析 |

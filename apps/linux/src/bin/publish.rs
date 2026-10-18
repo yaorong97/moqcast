@@ -5,15 +5,17 @@
 //! Linux shell can swap x64/arm64-friendly source and encoder nodes without
 //! rewriting the publishing loop.
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, clap::Parser)]
+#[command(name = "moqcast-linux-publish")]
+struct Args {
+    #[arg(long, default_value = "apps/linux/config/publish.toml")]
+    config: std::path::PathBuf,
+}
+
 #[cfg(target_os = "linux")]
 #[path = "publish/capture.rs"]
 mod publish_capture;
-#[cfg(target_os = "linux")]
-#[path = "publish/config.rs"]
-mod publish_config;
-#[cfg(target_os = "linux")]
-#[path = "publish/metrics.rs"]
-mod publish_metrics;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
@@ -25,15 +27,14 @@ pub(crate) mod linux {
     use moqcast_base::shutdown::CtrlCSignal;
     use moqcast_client::{
         encode_mca1_audio_payload, media_object, normalize_codec_name, AudioPayloadConfig,
-        NativeAudioProfile, NativeClient, NativeClientConfig, NativeDropReason, NativePendingMedia,
-        NativePublishOutcome, NativePublisherControlEvent, NativePublisherSession,
+        NativeAudioProfile, NativeDropReason, NativePendingMedia, NativePublishOutcome,
+        NativePublisherControlEvent, NativePublisherMetrics, NativePublisherSession,
         NativePublisherSessionConfig, NativeReconnectPolicy, NativeSenderControllerConfig,
         NativeVideoProfile,
     };
     use moqcast_core::{
         MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
     };
-    use std::collections::BTreeMap;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -44,26 +45,26 @@ pub(crate) mod linux {
     use tracing::debug;
 
     use super::publish_capture::{AudioCapture, CapturedFrame, VideoCapture};
-    use super::publish_config::*;
-    use super::publish_metrics::PublisherMetrics;
+    use super::Args;
+    use moqcast_linux::config::{
+        enabled_audio, load_publish_config, AudioEncodingConfig, PublishConfig,
+        VideoDeltaTransportModeConfig, VideoEncodingConfig,
+    };
+    use moqcast_linux::diagnostics::hex_prefix;
+    use moqcast_linux::gst_elements::{apply_element_properties, element};
 
     pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
     pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 128;
-    const DEBUG_PREFIX_LEN: usize = 12;
     const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
     #[tokio::main]
     pub async fn run() -> Result<()> {
         moqcast_base::logging::init_logging("linux-publish", "moqcast_linux=info")?;
         let args = Args::parse();
-        let config = load_config(&args.config)?;
+        let config = load_publish_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
 
-        let signaling_url = reqwest::Url::parse(&config.session.signaling_url)
-            .context("invalid session.signaling_url")?;
-        let mut client_config = NativeClientConfig::new(signaling_url);
-        client_config.allow_insecure_certificate = config.session.insecure;
-        let client = NativeClient::new(client_config);
+        let client = config.session.client()?;
 
         let (video_sender, video_receiver) = mpsc::channel(VIDEO_CAPTURE_QUEUE_CAPACITY);
         let (audio_sender, audio_receiver) = mpsc::channel(AUDIO_CAPTURE_QUEUE_CAPACITY);
@@ -191,7 +192,7 @@ pub(crate) mod linux {
             .map(|audio| audio_default_duration_us(audio.encoding.as_ref().expect("validated")))
             .unwrap_or(20_000);
         let started_at = Instant::now();
-        let mut metrics = PublisherMetrics::default();
+        let mut metrics = NativePublisherMetrics::default();
         let mut telemetry_tick = tokio::time::interval(TELEMETRY_REPORT_INTERVAL);
         telemetry_tick.tick().await;
 
@@ -404,7 +405,6 @@ pub(crate) mod linux {
                         },
                         result = publisher_session.send_telemetry(&report) => result?,
                     }
-                    metrics.last_report_at = Some(Instant::now());
                 }
             }
         }
@@ -553,21 +553,6 @@ pub(crate) mod linux {
             .collect())
     }
 
-    pub(crate) fn enabled_audio(config: &PublishConfig) -> Result<Option<&AudioPublishConfig>> {
-        match config.audio.as_ref() {
-            Some(audio) if audio.enabled => {
-                if audio.source.is_none() {
-                    bail!("audio.source is required when audio.enabled=true");
-                }
-                if audio.encoding.is_none() {
-                    bail!("audio.encoding is required when audio.enabled=true");
-                }
-                Ok(Some(audio))
-            }
-            _ => Ok(None),
-        }
-    }
-
     fn audio_enabled(config: &PublishConfig) -> bool {
         matches!(config.audio.as_ref(), Some(audio) if audio.enabled)
     }
@@ -700,41 +685,6 @@ pub(crate) mod linux {
         Ok(encoder)
     }
 
-    pub(crate) fn build_node_element(
-        config: &ElementNodeConfig,
-        name: &str,
-    ) -> Result<gst::Element> {
-        let element = element(&config.factory, name)?;
-        apply_element_properties(&element, &config.properties)
-            .with_context(|| format!("apply properties to {}", config.factory))?;
-        Ok(element)
-    }
-
-    fn apply_element_properties(
-        element: &gst::Element,
-        properties: &BTreeMap<String, toml::Value>,
-    ) -> Result<()> {
-        for (key, value) in properties {
-            let rendered = property_value_as_string(value)
-                .with_context(|| format!("render property {key}"))?;
-            element.set_property_from_str(key, &rendered);
-        }
-        Ok(())
-    }
-
-    fn property_value_as_string(value: &toml::Value) -> Result<String> {
-        match value {
-            toml::Value::String(value) => Ok(value.clone()),
-            toml::Value::Integer(value) => Ok(value.to_string()),
-            toml::Value::Float(value) => Ok(value.to_string()),
-            toml::Value::Boolean(value) => Ok(value.to_string()),
-            toml::Value::Datetime(value) => Ok(value.to_string()),
-            toml::Value::Array(_) | toml::Value::Table(_) => {
-                bail!("nested arrays/tables are not supported in GStreamer property maps")
-            }
-        }
-    }
-
     fn audio_default_duration_us(encoding: &AudioEncodingConfig) -> u64 {
         u64::from(encoding.frame_duration_ms) * 1_000
     }
@@ -849,22 +799,6 @@ pub(crate) mod linux {
         }))
     }
 
-    pub(crate) fn element(factory: &str, name: &str) -> Result<gst::Element> {
-        gst::ElementFactory::make(factory)
-            .name(name)
-            .build()
-            .with_context(|| format!("create GStreamer {factory} element"))
-    }
-
-    fn hex_prefix(bytes: &[u8]) -> String {
-        bytes
-            .iter()
-            .take(DEBUG_PREFIX_LEN)
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     fn wall_clock_timestamp_us() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -879,6 +813,7 @@ pub(crate) mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::collections::BTreeMap;
 
         #[test]
         fn x264_encoder_initializes_with_configured_keyframe_interval() {
@@ -912,4 +847,21 @@ fn main() -> anyhow::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("moqcast-linux-publish can only be built and run on Linux")
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::Args;
+    use clap::Parser;
+    use std::path::Path;
+
+    #[test]
+    fn config_path_keeps_default_and_accepts_override() {
+        let args = Args::try_parse_from(["moqcast-linux-publish"]).unwrap();
+        assert_eq!(args.config, Path::new("apps/linux/config/publish.toml"));
+        let args =
+            Args::try_parse_from(["moqcast-linux-publish", "--config", "custom-publish.toml"])
+                .unwrap();
+        assert_eq!(args.config, Path::new("custom-publish.toml"));
+    }
 }
