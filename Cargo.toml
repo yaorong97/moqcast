@@ -7,7 +7,7 @@ members = [
   "apps/android/native",
   "crates/moqcast-signaling",
   "crates/moqcast-relay",
-  "apps/linux",
+  "apps/cli",
   "tools/protocol-schema",
   "tools/relay-bench",
 ]

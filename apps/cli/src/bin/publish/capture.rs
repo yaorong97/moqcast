@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::linux::{
+use crate::app::{
     build_audio_encoder, build_video_encoder, build_video_parser, link_decodebin_to,
     normalized_video_codec, spawn_bus_logger, video_source_caps, AUDIO_CAPTURE_QUEUE_CAPACITY,
     VIDEO_CAPTURE_QUEUE_CAPACITY,
 };
-use moqcast_linux::config::{enabled_audio, PublishConfig};
-use moqcast_linux::gst_elements::{build_node_element, element};
+use moqcast_cli::config::{enabled_audio, PublishConfig};
+use moqcast_cli::gst_elements::{build_node_element, element};
 
 pub(crate) enum CapturedFrame {
     Video {

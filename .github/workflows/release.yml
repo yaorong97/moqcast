@@ -1,4 +1,4 @@
-name: Release Ubuntu client
+name: Release Ubuntu CLI
 
 on:
   push:
@@ -36,7 +36,7 @@ jobs:
         env:
           LINUX_TARGET: linux-x64
         run: |
-          sh scripts/release/build-linux-client-deb.sh '${{ steps.version.outputs.cargo }}'
+          sh scripts/release/package-linux-cli-deb.sh '${{ steps.version.outputs.cargo }}'
       - uses: actions/upload-artifact@v4
         with:
           name: moqcast-linux-client-deb-amd64

@@ -109,4 +109,4 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 - [客户端架构与跨端验收](../architecture/client.md)
 - [公网拥塞控制方案](../architecture/congestion-control.md)
 - [公网压测记录模板](../testing/public-test-record.md)
-- [服务端部署](../deployment/server.md)与 [Linux 客户端部署](../deployment/linux-client.md)
+- [服务端部署](../deployment/server.md)与 [Linux CLI 部署](../deployment/linux-cli.md)

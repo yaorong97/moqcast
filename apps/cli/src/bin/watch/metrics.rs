@@ -1,6 +1,6 @@
+use moqcast_cli::diagnostics::capture_latency_ms;
 use moqcast_client::NativeSubscriberQoeReport;
 use moqcast_core::MediaObjectHeader;
-use moqcast_linux::diagnostics::capture_latency_ms;
 use std::time::Instant;
 
 #[derive(Default)]

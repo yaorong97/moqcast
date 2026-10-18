@@ -1156,6 +1156,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "moqcast-cli"
+version = "0.2.16"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gstreamer",
+ "gstreamer-app",
+ "moqcast-base",
+ "moqcast-client",
+ "moqcast-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+]
+
+[[package]]
 name = "moqcast-client"
 version = "0.2.16"
 dependencies = [
@@ -1185,25 +1204,6 @@ dependencies = [
  "thiserror 1.0.69",
  "time",
  "uuid",
-]
-
-[[package]]
-name = "moqcast-linux"
-version = "0.2.16"
-dependencies = [
- "anyhow",
- "clap",
- "gstreamer",
- "gstreamer-app",
- "moqcast-base",
- "moqcast-client",
- "moqcast-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "toml 0.8.23",
- "tracing",
 ]
 
 [[package]]

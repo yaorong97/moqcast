@@ -1,6 +1,6 @@
 //! Exercise both CLI configuration schemas without requiring GStreamer.
 
-use moqcast_linux::config::{enabled_audio, load_publish_config, load_watch_config, WatchConfig};
+use moqcast_cli::config::{enabled_audio, load_publish_config, load_watch_config, WatchConfig};
 use std::path::Path;
 
 #[test]

@@ -1,15 +1,15 @@
-//! Linux native watch client for the current MoqCast Web MVP.
+//! Native watch client for the current MoqCast Web MVP.
 //!
-//! `moqcast-client` owns signaling and WebTransport. This Linux shell uses
+//! `moqcast-client` owns signaling and WebTransport. This native shell uses
 //! GStreamer `appsrc` so each MoqCast object remains one encoded frame at the
 //! decoder boundary. A TOML config file describes session, subscribed tracks,
 //! decoder selection, and playout sinks.
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, clap::Parser)]
-#[command(name = "moqcast-linux-watch")]
+#[command(name = "moqcast-watch")]
 struct Args {
-    #[arg(long, default_value = "apps/linux/config/watch.toml")]
+    #[arg(long, default_value = "apps/cli/config/watch.toml")]
     config: std::path::PathBuf,
 }
 
@@ -18,7 +18,7 @@ struct Args {
 mod watch_metrics;
 
 #[cfg(target_os = "linux")]
-mod linux {
+mod app {
     use super::watch_metrics::WatchMetrics;
     use super::Args;
     use anyhow::{anyhow, bail, Context, Result};
@@ -27,17 +27,17 @@ mod linux {
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
     use moqcast_base::shutdown::CtrlCSignal;
+    use moqcast_cli::config::{
+        load_watch_config, AudioWatchConfig, ElementNodeConfig, VideoWatchConfig, WatchConfig,
+    };
+    use moqcast_cli::diagnostics::{capture_latency_ms, hex_prefix};
+    use moqcast_cli::gst_elements::{apply_element_properties, build_node_element, element};
     use moqcast_client::{
         decode_mca1_audio_payload, normalize_codec_name, AudioPayloadConfig, NativeAudioProfile,
         NativeMediaJitterBuffer, NativeReconnectPolicy, NativeSubscriberSession,
         NativeSubscriberSessionConfig, NativeVideoProfile, ReceivedMediaObject,
     };
     use moqcast_core::{MediaObjectHeader, PayloadKind};
-    use moqcast_linux::config::{
-        load_watch_config, AudioWatchConfig, ElementNodeConfig, VideoWatchConfig, WatchConfig,
-    };
-    use moqcast_linux::diagnostics::{capture_latency_ms, hex_prefix};
-    use moqcast_linux::gst_elements::{apply_element_properties, build_node_element, element};
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
     use tracing::debug;
@@ -61,7 +61,7 @@ mod linux {
 
     #[tokio::main]
     pub async fn run() -> Result<()> {
-        moqcast_base::logging::init_logging("linux-watch", "moqcast_linux=info")?;
+        moqcast_base::logging::init_logging("watch", "moqcast_cli=info,moqcast_watch=info")?;
         let args = Args::parse();
         let config = load_watch_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
@@ -656,12 +656,12 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
-    linux::run()
+    app::run()
 }
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("moqcast-linux-watch can only be built and run on Linux")
+    anyhow::bail!("moqcast-watch currently supports Linux only")
 }
 
 #[cfg(test)]
@@ -672,10 +672,10 @@ mod cli_tests {
 
     #[test]
     fn config_path_keeps_default_and_accepts_override() {
-        let args = Args::try_parse_from(["moqcast-linux-watch"]).unwrap();
-        assert_eq!(args.config, Path::new("apps/linux/config/watch.toml"));
+        let args = Args::try_parse_from(["moqcast-watch"]).unwrap();
+        assert_eq!(args.config, Path::new("apps/cli/config/watch.toml"));
         let args =
-            Args::try_parse_from(["moqcast-linux-watch", "--config", "custom-watch.toml"]).unwrap();
+            Args::try_parse_from(["moqcast-watch", "--config", "custom-watch.toml"]).unwrap();
         assert_eq!(args.config, Path::new("custom-watch.toml"));
     }
 }

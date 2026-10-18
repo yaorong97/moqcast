@@ -14,12 +14,12 @@ depends:
   - gstreamer1.0-plugins-good
   - gstreamer1.0-plugins-bad
 contents:
-  - src: __STAGING__/usr/bin/moqcast-linux-watch
-    dst: /usr/bin/moqcast-linux-watch
+  - src: __STAGING__/usr/bin/moqcast-watch
+    dst: /usr/bin/moqcast-watch
     file_info:
       mode: 0755
-  - src: __STAGING__/usr/bin/moqcast-linux-publish
-    dst: /usr/bin/moqcast-linux-publish
+  - src: __STAGING__/usr/bin/moqcast-publish
+    dst: /usr/bin/moqcast-publish
     file_info:
       mode: 0755
   - src: __STAGING__/etc/moqcast/linux/watch.toml.example

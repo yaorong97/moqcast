@@ -76,11 +76,12 @@ Web SDK 的公开入口是 `packages/web-sdk/src/index.ts`，当前由 Web Demo 
 公开 API、最小发布/观看示例见 [Web SDK](../../packages/web-sdk/README.md)，内部模块边界见
 [Web 架构](web-demo.md)。
 
-## Linux
+## CLI
 
-Linux publisher/watch 使用 GStreamer，并通过 TOML 替换 source、encoder、decoder 和
-sink。协议与发送策略由 `moqcast-client` 提供。发布制品和配置见
-[Linux 客户端](../platforms/linux.md)。
+`apps/cli` 中的 publisher/watch 使用 GStreamer，并通过 TOML 替换 source、encoder、decoder 和
+sink。协议与发送策略由 `moqcast-client` 提供。通用用法见
+[MoqCast CLI](../../apps/cli/README.md)。当前仅支持 Linux，构建与设备适配见
+[Linux 平台文档](../platforms/linux.md)，打包安装见 [Linux CLI 部署](../deployment/linux-cli.md)。
 
 ## Android
 

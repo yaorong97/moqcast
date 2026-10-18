@@ -28,7 +28,8 @@ Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
 - [Signaling 架构](docs/architecture/signaling.md)
 - [Relay 架构](docs/architecture/relay.md)
 - [服务端部署](docs/deployment/server.md)
-- [Linux 客户端部署](docs/deployment/linux-client.md)
+- [CLI 发布与观看](apps/cli/README.md)
+- [Linux CLI 部署](docs/deployment/linux-cli.md)
 - [Roadmap](docs/planning/roadmap.md)
 
 ## 协议代码生成
@@ -62,4 +63,4 @@ docker compose -f deploy/docker-compose.public.yml up -d
 
 ### Ubuntu 客户端
 
-Ubuntu 原生客户端的 `.deb` 发版与安装见 [Linux 客户端部署](docs/deployment/linux-client.md)。
+Ubuntu 原生客户端的 `.deb` 发版与安装见 [Linux CLI 部署](docs/deployment/linux-cli.md)。

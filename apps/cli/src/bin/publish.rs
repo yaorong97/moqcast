@@ -1,15 +1,15 @@
-//! Linux native camera publisher for the current MoqCast Web MVP.
+//! Native camera publisher for the current MoqCast Web MVP.
 //!
 //! GStreamer owns capture and encoding. A TOML config file describes session,
 //! track names, source nodes, encoder selection, and media parameters so the
-//! Linux shell can swap x64/arm64-friendly source and encoder nodes without
+//! Native shell can swap platform-specific source and encoder nodes without
 //! rewriting the publishing loop.
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, clap::Parser)]
-#[command(name = "moqcast-linux-publish")]
+#[command(name = "moqcast-publish")]
 struct Args {
-    #[arg(long, default_value = "apps/linux/config/publish.toml")]
+    #[arg(long, default_value = "apps/cli/config/publish.toml")]
     config: std::path::PathBuf,
 }
 
@@ -18,7 +18,7 @@ struct Args {
 mod publish_capture;
 
 #[cfg(target_os = "linux")]
-pub(crate) mod linux {
+pub(crate) mod app {
 
     use anyhow::{anyhow, bail, Context, Result};
     use clap::Parser;
@@ -46,12 +46,12 @@ pub(crate) mod linux {
 
     use super::publish_capture::{AudioCapture, CapturedFrame, VideoCapture};
     use super::Args;
-    use moqcast_linux::config::{
+    use moqcast_cli::config::{
         enabled_audio, load_publish_config, AudioEncodingConfig, PublishConfig,
         VideoDeltaTransportModeConfig, VideoEncodingConfig,
     };
-    use moqcast_linux::diagnostics::hex_prefix;
-    use moqcast_linux::gst_elements::{apply_element_properties, element};
+    use moqcast_cli::diagnostics::hex_prefix;
+    use moqcast_cli::gst_elements::{apply_element_properties, element};
 
     pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
     pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 128;
@@ -59,7 +59,7 @@ pub(crate) mod linux {
 
     #[tokio::main]
     pub async fn run() -> Result<()> {
-        moqcast_base::logging::init_logging("linux-publish", "moqcast_linux=info")?;
+        moqcast_base::logging::init_logging("publish", "moqcast_cli=info,moqcast_publish=info")?;
         let args = Args::parse();
         let config = load_publish_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
@@ -841,12 +841,12 @@ pub(crate) mod linux {
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
-    linux::run()
+    app::run()
 }
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("moqcast-linux-publish can only be built and run on Linux")
+    anyhow::bail!("moqcast-publish currently supports Linux only")
 }
 
 #[cfg(test)]
@@ -857,11 +857,10 @@ mod cli_tests {
 
     #[test]
     fn config_path_keeps_default_and_accepts_override() {
-        let args = Args::try_parse_from(["moqcast-linux-publish"]).unwrap();
-        assert_eq!(args.config, Path::new("apps/linux/config/publish.toml"));
+        let args = Args::try_parse_from(["moqcast-publish"]).unwrap();
+        assert_eq!(args.config, Path::new("apps/cli/config/publish.toml"));
         let args =
-            Args::try_parse_from(["moqcast-linux-publish", "--config", "custom-publish.toml"])
-                .unwrap();
+            Args::try_parse_from(["moqcast-publish", "--config", "custom-publish.toml"]).unwrap();
         assert_eq!(args.config, Path::new("custom-publish.toml"));
     }
 }

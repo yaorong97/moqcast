@@ -1,4 +1,4 @@
-//! Shared configuration and media helpers for the Linux publish/watch CLIs.
+//! Shared configuration and media helpers for the native publish/watch CLIs.
 
 pub mod config;
 pub mod diagnostics;

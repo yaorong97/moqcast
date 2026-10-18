@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Build and package the CLI for Debian/Ubuntu.
+# Usage: sh scripts/release/package-linux-cli-deb.sh [version]
+
 ROOT_DIR=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 # shellcheck disable=SC1091
 . "$ROOT_DIR/scripts/release/linux-target.sh"
@@ -35,21 +38,21 @@ rm -rf "$STAGING_ROOT/usr"
 mkdir -p "$STAGING_ROOT/usr/bin"
 
 cd "$ROOT_DIR"
-cargo build --locked --release --target "$RUST_TARGET" -p moqcast-linux \
-  --bin moqcast-linux-watch --bin moqcast-linux-publish
+cargo build --locked --release --target "$RUST_TARGET" -p moqcast-cli \
+  --bin moqcast-watch --bin moqcast-publish
 
-cp "$BINARY_DIR/moqcast-linux-watch" "$STAGING_ROOT/usr/bin/"
-cp "$BINARY_DIR/moqcast-linux-publish" "$STAGING_ROOT/usr/bin/"
-cp apps/linux/config/watch.toml "$STAGING_ROOT/etc/moqcast/linux/watch.toml.example"
-cp apps/linux/config/publish.toml "$STAGING_ROOT/etc/moqcast/linux/publish.toml.example"
+cp "$BINARY_DIR/moqcast-watch" "$STAGING_ROOT/usr/bin/"
+cp "$BINARY_DIR/moqcast-publish" "$STAGING_ROOT/usr/bin/"
+cp apps/cli/config/watch.toml "$STAGING_ROOT/etc/moqcast/linux/watch.toml.example"
+cp apps/cli/config/publish.toml "$STAGING_ROOT/etc/moqcast/linux/publish.toml.example"
 
 sed \
   -e "s|__ARCH__|$ARCH|g" \
   -e "s|__VERSION__|$DEBIAN_VERSION|g" \
   -e "s|__STAGING__|$STAGING_ROOT|g" \
-  scripts/release/packaging/linux-client.nfpm.yaml.tpl > "$CONFIG_ROOT/linux-client.yaml"
+  scripts/release/packaging/linux-cli-deb.nfpm.yaml.tpl > "$CONFIG_ROOT/linux-cli-deb.yaml"
 
-nfpm package --packager deb --config "$CONFIG_ROOT/linux-client.yaml" \
+nfpm package --packager deb --config "$CONFIG_ROOT/linux-cli-deb.yaml" \
   --target "$OUTPUT_ROOT/moqcast-linux-client_${DEBIAN_VERSION}_${ARCH}.deb"
 
 printf 'cargo_version=%s\n' "$VERSION"

@@ -2,11 +2,11 @@
 set -eu
 
 # Usage:
-#   sh scripts/release/build-linux-client.sh [x64|arm64] [release|debug] [bin ...]
+#   sh scripts/release/build-linux-cli.sh [x64|arm64] [release|debug] [bin ...]
 #
 # Command-line arguments override LINUX_TARGET and PROFILE.
 # Defaults to x64 and release when neither is specified.
-# With no bin arguments, both Linux client binaries are built.
+# With no bin arguments, both CLI binaries are built for Linux.
 # ARM64 uses the Buildroot SDK at SDK_ROOT (default: /opt/sdk).
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
@@ -107,7 +107,7 @@ if [ "$PROFILE" = "release" ]; then
 fi
 
 cd "$ROOT_DIR"
-cargo build --locked --target "$RUST_TARGET" -p moqcast-linux "$@"
+cargo build --locked --target "$RUST_TARGET" -p moqcast-cli "$@"
 
 printf 'target=%s\n' "$TARGET"
 printf 'rust_target=%s\n' "$RUST_TARGET"
