@@ -38,6 +38,25 @@ fn existing_example_configs_keep_their_values() {
 }
 
 #[test]
+fn macos_configs_use_native_devices_and_compatible_media_profiles() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
+    let publish = load_publish_config(&root.join("publish_macos.toml")).unwrap();
+    let watch = load_watch_config(&root.join("watch_macos.toml")).unwrap();
+    assert_eq!(publish.video.source.factory, "avfvideosrc");
+    assert!(!publish.video.source.properties.contains_key("device"));
+    let audio = enabled_audio(&publish).unwrap().unwrap();
+    assert_eq!(audio.source.as_ref().unwrap().factory, "osxaudiosrc");
+    assert_eq!(
+        publish.video.encoding.encoder_factory.as_deref(),
+        Some("x264enc")
+    );
+    assert_eq!(publish.video.encoding.codec, watch.video.codec);
+    assert_eq!(publish.video.track, watch.video.track);
+    assert_eq!(audio.track, watch.audio.as_ref().unwrap().track);
+    assert_eq!(watch.audio.unwrap().sink.factory, "osxaudiosink");
+}
+
+#[test]
 fn flattened_watch_session_preserves_required_fields_and_defaults() {
     let minimal = r#"
 [session]

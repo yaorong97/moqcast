@@ -1,10 +1,12 @@
 # MoqCast CLI
 
-最后更新：2026-10-18。
+最后更新：2026-10-24。
 
 `moqcast-cli` 提供 `moqcast-publish` 和 `moqcast-watch` 两个原生命令行客户端，使用 Rust 客户端 SDK 和 GStreamer 完成发布与观看。
 
-当前仅支持 Linux，macOS 和 Windows 尚未接入。默认采集配置使用 Linux 的 V4L2 和 PulseAudio。平台依赖、编译和设备适配见 [Linux 平台文档](../../docs/platforms/linux.md)，`.deb` 打包和安装见 [Linux CLI 部署](../../docs/deployment/linux-cli.md)。
+当前接入 Linux 和 macOS ARM64（Apple Silicon），两端均使用 GStreamer。macOS 首版默认使用软件 H.264 编解码，VideoToolbox 编码可选，实机媒体验收仍待完成；暂不支持 Intel Mac 和 Windows。平台依赖、编译和设备适配见 [Linux 平台文档](../../docs/platforms/linux.md)与 [macOS 平台文档](../../docs/platforms/macos.md)，`.deb` 打包和安装见 [Linux CLI 部署](../../docs/deployment/linux-cli.md)。
+
+未传 `--config` 时，Linux 使用 `config/publish.toml` / `config/watch.toml`，macOS 使用 `config/publish_macos.toml` / `config/watch_macos.toml`，路径均相对仓库根目录。macOS 发布配置使用 AVFoundation 摄像头和 CoreAudio 麦克风；下文显式引用 Linux 配置的发布命令，在 Mac 上请替换为 `publish_macos.toml`。
 
 下文命令均从仓库根目录执行，先按平台文档安装构建和媒体依赖。通过安装包使用时，直接运行 `moqcast-publish` 或 `moqcast-watch`，并用 `--config` 指定配置文件。
 

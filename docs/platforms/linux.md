@@ -4,7 +4,7 @@
 
 本文说明 CLI 在 Linux 上的依赖、编译和采集设备适配。通用的发布、观看、配置、日志和 Web 互操作用法见 [MoqCast CLI](../../apps/cli/README.md)。
 
-Cargo 包名为 `moqcast-cli`，命令名为 `moqcast-publish` 和 `moqcast-watch`。当前运行支持仍限于 Linux。
+Cargo 包名为 `moqcast-cli`，命令名为 `moqcast-publish` 和 `moqcast-watch`。macOS ARM64 首版接入见 [macOS 平台文档](macos.md)。
 
 开发机默认构建 Ubuntu `amd64`，也支持使用 `/opt/sdk` 中的 Buildroot 工具链交叉构建 Linux `arm64` 客户端。
 

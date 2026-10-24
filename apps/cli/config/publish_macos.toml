@@ -1,0 +1,48 @@
+[session]
+signaling_url = "http://127.0.0.1:8080/"
+tenant_id = "demo"
+room_id = "live_123"
+user_id = "macos_camera"
+insecure = false
+
+[transport]
+video_delta_mode = "stream_first"
+
+[rate_control]
+mode = "shadow"
+
+[video]
+track = "camera/main/video"
+
+[video.source]
+factory = "avfvideosrc"
+
+[video.source.properties]
+# Use the default camera. Inspect the installed plugin before selecting a
+# device: device selection properties vary between GStreamer versions.
+
+[video.encoding]
+codec = "h264"
+width = 1280
+height = 720
+fps = 30
+bitrate_bps = 1000000
+# Software baseline supports the existing dynamic bitrate/FPS controller.
+encoder_factory = "x264enc"
+# Optional VideoToolbox path: encoder_factory = "vtenc_h264"
+# It receives low-latency settings, but live bitrate/FPS changes are not yet
+# enabled for VideoToolbox. Validate hardware and Web interop on the target Mac.
+
+[audio]
+enabled = true
+track = "microphone/main/audio"
+
+[audio.source]
+factory = "osxaudiosrc"
+
+[audio.encoding]
+codec = "opus"
+sample_rate = 48000
+channels = 1
+bitrate_bps = 48000
+frame_duration_ms = 20

@@ -5,23 +5,26 @@
 //! Native shell can swap platform-specific source and encoder nodes without
 //! rewriting the publishing loop.
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64"),
+    test
+))]
 #[derive(Debug, clap::Parser)]
 #[command(name = "moqcast-publish")]
 struct Args {
-    #[arg(long, default_value = "apps/cli/config/publish.toml")]
+    #[arg(long, default_value = moqcast_cli::platform::DEFAULT_PUBLISH_CONFIG)]
     config: std::path::PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "publish/capture.rs"]
 mod publish_capture;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod app {
 
     use anyhow::{anyhow, bail, Context, Result};
-    use clap::Parser;
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use moqcast_base::shutdown::CtrlCSignal;
@@ -58,9 +61,8 @@ pub(crate) mod app {
     const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
     #[tokio::main]
-    pub async fn run() -> Result<()> {
+    pub async fn run(args: Args) -> Result<()> {
         moqcast_base::logging::init_logging("publish", "moqcast_cli=info,moqcast_publish=info")?;
-        let args = Args::parse();
         let config = load_publish_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
 
@@ -611,11 +613,10 @@ pub(crate) mod app {
 
     pub(crate) fn build_video_encoder(encoding: &VideoEncodingConfig) -> Result<gst::Element> {
         let codec = normalized_video_codec(encoding);
-        let factory = encoding
-            .encoder_factory
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or(select_default_video_encoder_factory(&codec)?);
+        let factory = match &encoding.encoder_factory {
+            Some(factory) => factory.clone(),
+            None => select_default_video_encoder_factory(&codec)?,
+        };
         let encoder = element(&factory, "moqcast_video_encoder")?;
         let selection = if encoding.encoder_factory.is_some() {
             "configured"
@@ -637,6 +638,12 @@ pub(crate) mod app {
                 encoder.set_property("key-int-max", encoding.fps);
                 encoder.set_property_from_str("tune", "zerolatency");
                 encoder.set_property_from_str("speed-preset", "ultrafast");
+            }
+            "h264" if matches!(factory.as_str(), "vtenc_h264" | "vtenc_h264_hw") => {
+                encoder.set_property("bitrate", (encoding.bitrate_bps / 1_000).max(1));
+                encoder.set_property("max-keyframe-interval", encoding.fps as i32);
+                encoder.set_property("realtime", true);
+                encoder.set_property("allow-frame-reordering", false);
             }
             _ => {}
         }
@@ -836,17 +843,90 @@ pub(crate) mod app {
             assert_eq!(encoder.property::<u32>("key-int-max"), 30);
             assert_eq!(encoder.property::<u32>("bitrate"), 1_000);
         }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[test]
+        #[ignore = "requires the GStreamer applemedia plugin"]
+        fn videotoolbox_encoder_initializes_for_realtime_h264() {
+            gst::init().expect("initialize GStreamer");
+            let path =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/publish_macos.toml");
+            let mut config = load_publish_config(&path).unwrap();
+            config.video.encoding.encoder_factory = Some("vtenc_h264".into());
+            let encoder = build_video_encoder(&config.video.encoding)
+                .expect("initialize VideoToolbox encoder properties");
+            assert_eq!(encoder.property::<u32>("bitrate"), 1_000);
+            assert_eq!(encoder.property::<i32>("max-keyframe-interval"), 30);
+            assert!(encoder.property::<bool>("realtime"));
+            assert!(!encoder.property::<bool>("allow-frame-reordering"));
+        }
+
+        #[test]
+        #[ignore = "requires GStreamer runtime plugins: videotestsrc, x264enc, h264parse"]
+        fn synthetic_capture_emits_annex_b_keyframes() {
+            let path =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/publish_macos.toml");
+            let mut config = load_publish_config(&path).unwrap();
+            config.video.source.factory = "videotestsrc".into();
+            config
+                .video
+                .source
+                .properties
+                .insert("is-live".into(), true.into());
+            config.video.encoding.width = 320;
+            config.video.encoding.height = 240;
+            let (sender, mut receiver) = mpsc::channel(4);
+            let mut capture = VideoCapture::start(&config, sender, Arc::new(AtomicUsize::new(0)))
+                .expect("start synthetic H.264 capture");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let keyframe = loop {
+                if let Ok(CapturedFrame::Video {
+                    payload,
+                    is_keyframe: true,
+                    ..
+                }) = receiver.try_recv()
+                {
+                    break payload;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no keyframe from synthetic capture"
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            capture.shutdown();
+            assert!(
+                keyframe.starts_with(&[0, 0, 0, 1]) || keyframe.starts_with(&[0, 0, 1]),
+                "expected Annex-B start code, got {:?}",
+                &keyframe[..keyframe.len().min(8)]
+            );
+            // h264parse must repeat SPS/PPS with keyframes for late subscribers.
+            assert!(
+                keyframe
+                    .windows(4)
+                    .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7),
+                "missing SPS"
+            );
+            assert!(
+                keyframe
+                    .windows(4)
+                    .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 8),
+                "missing PPS"
+            );
+        }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn main() -> anyhow::Result<()> {
-    app::run()
+    use clap::Parser;
+    let args = Args::parse();
+    moqcast_cli::platform::run(move || app::run(args))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("moqcast-publish currently supports Linux only")
+    anyhow::bail!("moqcast-publish supports Linux and macOS ARM64 only")
 }
 
 #[cfg(test)]
@@ -858,7 +938,10 @@ mod cli_tests {
     #[test]
     fn config_path_keeps_default_and_accepts_override() {
         let args = Args::try_parse_from(["moqcast-publish"]).unwrap();
-        assert_eq!(args.config, Path::new("apps/cli/config/publish.toml"));
+        assert_eq!(
+            args.config,
+            Path::new(moqcast_cli::platform::DEFAULT_PUBLISH_CONFIG)
+        );
         let args =
             Args::try_parse_from(["moqcast-publish", "--config", "custom-publish.toml"]).unwrap();
         assert_eq!(args.config, Path::new("custom-publish.toml"));

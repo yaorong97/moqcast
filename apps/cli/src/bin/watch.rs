@@ -5,24 +5,27 @@
 //! decoder boundary. A TOML config file describes session, subscribed tracks,
 //! decoder selection, and playout sinks.
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64"),
+    test
+))]
 #[derive(Debug, clap::Parser)]
 #[command(name = "moqcast-watch")]
 struct Args {
-    #[arg(long, default_value = "apps/cli/config/watch.toml")]
+    #[arg(long, default_value = moqcast_cli::platform::DEFAULT_WATCH_CONFIG)]
     config: std::path::PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "watch/metrics.rs"]
 mod watch_metrics;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod app {
     use super::watch_metrics::WatchMetrics;
     use super::Args;
     use anyhow::{anyhow, bail, Context, Result};
-    use clap::Parser;
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
@@ -60,9 +63,8 @@ mod app {
     }
 
     #[tokio::main]
-    pub async fn run() -> Result<()> {
+    pub async fn run(args: Args) -> Result<()> {
         moqcast_base::logging::init_logging("watch", "moqcast_cli=info,moqcast_watch=info")?;
-        let args = Args::parse();
         let config = load_watch_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
 
@@ -654,14 +656,16 @@ mod app {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn main() -> anyhow::Result<()> {
-    app::run()
+    use clap::Parser;
+    let args = Args::parse();
+    moqcast_cli::platform::run(move || app::run(args))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("moqcast-watch currently supports Linux only")
+    anyhow::bail!("moqcast-watch supports Linux and macOS ARM64 only")
 }
 
 #[cfg(test)]
@@ -673,7 +677,10 @@ mod cli_tests {
     #[test]
     fn config_path_keeps_default_and_accepts_override() {
         let args = Args::try_parse_from(["moqcast-watch"]).unwrap();
-        assert_eq!(args.config, Path::new("apps/cli/config/watch.toml"));
+        assert_eq!(
+            args.config,
+            Path::new(moqcast_cli::platform::DEFAULT_WATCH_CONFIG)
+        );
         let args =
             Args::try_parse_from(["moqcast-watch", "--config", "custom-watch.toml"]).unwrap();
         assert_eq!(args.config, Path::new("custom-watch.toml"));

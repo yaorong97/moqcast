@@ -76,6 +76,16 @@ impl VideoCapture {
         sink.set_property("sync", false);
         sink.set_property("max-buffers", VIDEO_CAPTURE_QUEUE_CAPACITY as u32);
         sink.set_property("drop", true);
+        if normalized_video_codec(&config.video.encoding) == "h264" {
+            // VideoToolbox emits AVC. Require h264parse to convert to the
+            // Annex-B access units consumed by both native and Web viewers.
+            sink.set_caps(Some(
+                &gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build(),
+            ));
+        }
 
         if let Some(parser) = parser.as_ref() {
             pipeline.add_many([

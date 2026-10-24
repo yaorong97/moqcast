@@ -80,8 +80,9 @@ Web SDK 的公开入口是 `packages/web-sdk/src/index.ts`，当前由 Web Demo 
 
 `apps/cli` 中的 publisher/watch 使用 GStreamer，并通过 TOML 替换 source、encoder、decoder 和
 sink。协议与发送策略由 `moqcast-client` 提供。通用用法见
-[MoqCast CLI](../../apps/cli/README.md)。当前仅支持 Linux，构建与设备适配见
-[Linux 平台文档](../platforms/linux.md)，打包安装见 [Linux CLI 部署](../deployment/linux-cli.md)。
+[MoqCast CLI](../../apps/cli/README.md)。Linux 与 macOS ARM64 共用 GStreamer 媒体管线；Mac 通过
+GStreamer 的 Cocoa 主线程入口启动 Tokio 应用，使用独立默认配置。构建与设备适配见
+[Linux 平台文档](../platforms/linux.md)与 [macOS 平台文档](../platforms/macos.md)，打包安装见 [Linux CLI 部署](../deployment/linux-cli.md)。
 
 ## Android
 

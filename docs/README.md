@@ -31,6 +31,7 @@
 | 协议 | [MOQT 生态评估与标准化路线](protocol/moqt-ecosystem-assessment.md) | Cloudflare `moq-rs` 对照、互操作差距和标准化分阶段路线 |
 | 应用 | [MoqCast CLI](../apps/cli/README.md) | 发布、观看、配置、日志与 Web 互操作 |
 | 平台 | [Linux](platforms/linux.md) | Linux 依赖、构建、采集设备与嵌入式适配 |
+| 平台 | [macOS ARM64](platforms/macos.md) | Apple Silicon CLI 依赖、构建、权限和实机验收 |
 | 平台 | [Android](platforms/android.md) | Android 构建和设备验收边界 |
 | 部署 | [服务端部署](deployment/server.md) | Docker Compose、镜像发布、运维和观测 |
 | 部署 | [Linux CLI 部署](deployment/linux-cli.md) | Ubuntu `.deb` 构建、发布和安装 |

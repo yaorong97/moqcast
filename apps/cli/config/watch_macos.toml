@@ -1,0 +1,24 @@
+[session]
+signaling_url = "http://127.0.0.1:8080/"
+tenant_id = "demo"
+room_id = "live_123"
+user_id = "macos_viewer"
+publisher_id = "web_abc123"
+insecure = false
+
+[video]
+enabled = true
+track = "camera/main/video"
+codec = "h264"
+decoder_factory = "avdec_h264"
+
+[video.sink]
+factory = "autovideosink"
+
+[audio]
+enabled = true
+track = "microphone/main/audio"
+codec = "opus"
+
+[audio.sink]
+factory = "osxaudiosink"

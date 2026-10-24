@@ -4,10 +4,14 @@ set -eu
 # Operator-driven CLI/Web interop smoke test. It does not change network
 # settings; publish-web starts the capture devices from PUBLISH_CONFIG.
 # For watch-web, start Signaling/Relay and a Web Demo publisher first, then
-# copy the publisher_id into WATCH_CONFIG. The CLI currently supports Linux.
+# copy the publisher_id into WATCH_CONFIG.
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-watch_config=${WATCH_CONFIG:-"$repo_root/apps/cli/config/watch.toml"}
-publish_config=${PUBLISH_CONFIG:-"$repo_root/apps/cli/config/publish.toml"}
+suffix=
+if [ "$(uname -s)" = Darwin ]; then
+  suffix=_macos
+fi
+watch_config=${WATCH_CONFIG:-"$repo_root/apps/cli/config/watch${suffix}.toml"}
+publish_config=${PUBLISH_CONFIG:-"$repo_root/apps/cli/config/publish${suffix}.toml"}
 mode=${1:-watch-web}
 
 case "$mode" in
