@@ -5,6 +5,7 @@ use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, Se
 
 mod config;
 mod connection;
+mod peer;
 mod stats;
 
 use config::{load_or_generate_identity, Args};
@@ -53,11 +54,16 @@ async fn main() -> anyhow::Result<()> {
             "MOQCAST_RELAY_STATS_TOKEN is required when stats listens on a non-loopback address"
         );
     }
+    let peers = Arc::new(peer::PeerManager::new(
+        endpoint.local_addr()?,
+        media_token_secret.clone(),
+    ));
     let _stats_task = start_stats_server(
         args.stats_addr,
         args.web_origin.clone(),
         stats_token,
         Arc::clone(&state),
+        peers,
     )
     .await?;
 

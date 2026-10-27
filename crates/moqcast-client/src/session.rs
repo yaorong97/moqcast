@@ -133,7 +133,22 @@ impl NativeClient {
         self.ensure_supported_protocol(session)?;
         self.connect(session, true)
             .await?
-            .into_subscriber(session.namespace.clone(), track)
+            .into_subscriber(session.namespace.clone(), track, true)
+            .await
+    }
+
+    /// Subscribe only to new live objects. Use this for transparent forwarding:
+    /// a joining FETCH snapshot does not carry the original subgroup FIN/RESET
+    /// and cannot safely be republished as if it were a live subgroup stream.
+    pub async fn connect_live_subscriber(
+        &self,
+        session: &CreateSessionResponse,
+        track: &str,
+    ) -> Result<Subscriber> {
+        self.ensure_supported_protocol(session)?;
+        self.connect(session, true)
+            .await?
+            .into_subscriber(session.namespace.clone(), track, false)
             .await
     }
 

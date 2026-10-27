@@ -15,7 +15,10 @@ axum.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../moqcast-core" }
 moqcast-base = { path = "../moqcast-base", features = ["http-server"] }
+moqcast-client = { path = "../moqcast-client" }
 moqcast-transport = { path = "../moqcast-transport" }
+reqwest.workspace = true
+serde.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
@@ -31,3 +34,4 @@ tokio = { workspace = true, features = ["test-util"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true
+tower = { version = "0.5", features = ["util"] }

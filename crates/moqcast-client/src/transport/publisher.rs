@@ -357,7 +357,7 @@ impl Publisher {
             *alias
         } else {
             let alias = self.aliases.len() as u64;
-            self.publish_track(object.header.track.clone(), alias)
+            self.publish_track(object.header.track.clone(), alias, &[])
                 .await?;
             self.aliases.insert(object.header.track.clone(), alias);
             alias
@@ -444,7 +444,7 @@ impl Publisher {
             *alias
         } else {
             let alias = self.aliases.len() as u64;
-            self.publish_track(track.clone(), alias).await?;
+            self.publish_track(track.clone(), alias, &[]).await?;
             self.aliases.insert(track.clone(), alias);
             alias
         };
@@ -609,7 +609,54 @@ impl Publisher {
             self.promote_severe_after_writer_stall();
         }
     }
-    async fn publish_track(&mut self, track: TrackName, alias: u64) -> Result<()> {
+    /// Explicitly register a track before sending objects, retaining its opaque
+    /// track properties. An existing publication cannot change properties.
+    pub async fn publish(
+        &mut self,
+        track: &TrackName,
+        properties: &[standard::Property],
+    ) -> Result<()> {
+        anyhow::ensure!(!self.aliases.contains_key(track), "track already published");
+        let alias = self.aliases.len() as u64;
+        self.publish_track(track.clone(), alias, properties).await?;
+        self.aliases.insert(track.clone(), alias);
+        Ok(())
+    }
+
+    /// Abandon an open subgroup without converting RESET into a successful FIN.
+    pub fn reset_subgroup(
+        &mut self,
+        track: &TrackName,
+        group_id: u64,
+        subgroup_id: u64,
+        error_code: u64,
+    ) -> Result<()> {
+        let code = wtransport::VarInt::try_from_u64(error_code)?;
+        if let Some((_, mut stream)) =
+            self.opaque_streams
+                .remove(&(track.clone(), group_id, subgroup_id))
+        {
+            // A stopped peer stream is already retired locally.
+            let _ = stream.reset(code);
+            self.closed_subgroups
+                .entry(track.clone())
+                .or_insert_with(|| ClosedSubgroups::new(CLOSED_SUBGROUPS_CAP))
+                .insert((group_id, subgroup_id));
+        }
+        self.reap_fin_tasks();
+        Ok(())
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    async fn publish_track(
+        &mut self,
+        track: TrackName,
+        alias: u64,
+        properties: &[standard::Property],
+    ) -> Result<()> {
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
         request
             .write_all(&protocol::encode_publish(&protocol::Request {
@@ -618,7 +665,7 @@ impl Publisher {
                 track: track.0.as_bytes().to_vec(),
                 track_alias: Some(alias),
                 parameters: Vec::new(),
-                track_properties: Vec::new(),
+                track_properties: properties.to_vec(),
             })?)
             .await?;
         protocol::decode_request_ok(&read_control_message(&mut response).await?)?;

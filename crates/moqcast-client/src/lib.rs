@@ -22,4 +22,4 @@ pub use reconnect::*;
 pub use sender::*;
 pub use session::*;
 pub use signaling::*;
-pub use transport::{Publisher, Subscriber};
+pub use transport::{Publisher, Subscriber, SubscriberEvent};

@@ -80,6 +80,8 @@ Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不�
 | `MOQCAST_RELAY_HANDSHAKE_TIMEOUT_SECONDS` | 15 | QUIC/WebTransport 建立的总期限；随后 MOQT SETUP 另有 15 秒总期限 |
 | `MOQCAST_SIGNALING_MAX_CONNECTIONS` | 8192 | Signaling HTTP/WebSocket 连接总数 |
 
+Relay 转发规则通过 `PUT/GET/DELETE /v1/forwarding/{rule_id}` 动态管理，接口当前不做鉴权；每条规则只指定一个 track。
+
 其余边界由服务端固定执行：
 
 - Signaling 和 Relay stats HTTP 请求头读取期限为 10 秒；连接连续 30 秒没有读写时关闭并释放连接名额（包括 keep-alive 空闲、等待 body 或响应的阶段）；stats 最多 128 个连接。

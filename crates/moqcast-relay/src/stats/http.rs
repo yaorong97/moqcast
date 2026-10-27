@@ -24,12 +24,13 @@ pub(crate) async fn start_stats_server(
     web_origin: String,
     access_token: Option<String>,
     state: Arc<StandardRelayState>,
+    peers: Arc<crate::peer::PeerManager>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let cors = match web_origin.parse::<HeaderValue>() {
         Ok(origin) => Some(
             CorsLayer::new()
                 .allow_origin(origin)
-                .allow_methods([Method::GET])
+                .allow_methods([Method::GET, Method::PUT, Method::DELETE, Method::OPTIONS])
                 .allow_headers(tower_http::cors::Any),
         ),
         Err(error) => {
@@ -43,7 +44,8 @@ pub(crate) async fn start_stats_server(
         .with_state(StatsServerState {
             relay: state,
             access_token: access_token.map(Arc::from),
-        });
+        })
+        .merge(crate::peer::router(peers));
     let app = if let Some(cors) = cors {
         app.layer(cors)
     } else {

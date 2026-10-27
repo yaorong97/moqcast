@@ -222,9 +222,52 @@ FETCH request ID 数（默认 64）。Publisher 的 request ID 和 alias 集合�
 固定对象数与字节上限，超大单对象不会突破这些边界。Publisher 断开时会清理该 namespace
 的 track 状态。
 
+## Relay 间动态桥接（实验能力）
+
+Relay 通过 stats HTTP 端口提供运行时转发规则接口，供 Signaling 决定具体流和方向。每条规则只作用于一个 `(tenant, room, publisher, track)`，不会把节点上的所有流发送到对端。
+
+```http
+PUT /v1/forwarding/{rule_id}
+Content-Type: application/json
+
+{
+  "direction": "pull",
+  "endpoint": "https://relay-a:4443/moq",
+  "namespace": {"tenant_id":"demo","room_id":"live_1","publisher_id":"publisher_1"},
+  "track": "camera/main/video"
+}
+```
+
+`direction=pull` 表示本 Relay 从 `endpoint` 订阅并写入本地；`direction=push` 表示本 Relay 订阅本地 track 并发布到 `endpoint`。`GET /v1/forwarding` 列出规则，`GET /v1/forwarding/{rule_id}` 查询状态，`DELETE /v1/forwarding/{rule_id}` 停止并清理规则。重复提交相同规则幂等，规则 ID 配置冲突返回 `409`。任务断开后自动退避重连，状态会显示 `connecting`、`forwarding` 或 `retrying`。
+
+接口复用 `MOQCAST_RELAY_STATS_ADDR`（默认 `127.0.0.1:4444`）。例如在 B 上创建一条从 A 拉取视频的规则：
+
+```bash
+curl -X PUT http://127.0.0.1:4444/v1/forwarding/video-from-a \
+  -H 'Content-Type: application/json' \
+  -d '{"direction":"pull","endpoint":"https://relay-a:4443/moq","namespace":{"tenant_id":"demo","room_id":"live_1","publisher_id":"publisher_1"},"track":"camera/main/video"}'
+curl http://127.0.0.1:4444/v1/forwarding/video-from-a
+curl -X DELETE http://127.0.0.1:4444/v1/forwarding/video-from-a
+```
+
+- 新建返回 `201`，相同 ID/内容再次 PUT 返回 `200`；不同内容返回 `409`，修改须先 DELETE 再 PUT。
+- 重复创建同一目标 track 的不同规则返回 `409`；Pull 同一 track 不能配置多个上游，Push 同一 track 可以发往不同对端。
+- GET 不存在的规则返回 `404`；DELETE 总是返回 `204`，包括重复删除。响应前等待本地桥接任务退出并发起连接关闭，对端回收状态异步完成。
+- 状态响应包含 `id`、规则内容、`state`、`attempts`、`forwarded_objects`、`last_error`。`forwarding` 表示上游订阅和下游 track 发布均已建立，不代表持续有媒体流量；规则连接超时或发送失败后进入 `retrying`，250 ms 至 10 s 退避重试。
+- 单进程最多 256 条规则，达到上限返回 `503`；请求 JSON 最大 16 KiB。规则 ID 允许 1–128 个 ASCII 字母、数字、下划线和连字符。endpoint 必须是无 query/fragment/用户密码的 HTTPS URL，track 长度为 1–256 字节。
+- 规则只存在内存中，重启后由 Signaling 重新下发；Relay 启动时没有转发任务。静态 CLI 参数和环境变量已移除。
+
+桥接使用实时订阅，只转发每次建链后到达的对象，不自动 FETCH 历史缓存；普通客户端订阅仍保留 joining FETCH。缓存快照不携带原 subgroup 的 FIN/RESET，不能直接当作实时流重新发布。重连会恢复后续实时数据，不保证补齐中断期间的对象。
+
+数据面保留订阅响应中的 Track Properties，并在发送对象前向下游发布这些属性。实时 subgroup 的 FIN/RESET 通过 Native Subscriber 事件接口传递到 Publisher，结束后释放对应发送流；RESET 不转换成正常 FIN。Subscriber 持续读取订阅响应中的 `PUBLISH_DONE`，按 `stream_count` 等待媒体流结束（最长 10 s），再结束下游发布。规则继续保留并退避重试，以便同名 track 重新发布后恢复转发。下游连接关闭也会触发重连，即使上游暂时没有新对象。
+
+测试覆盖 pull/push 各 80 个 group、160 个正常结束的 subgroup、多对象、RESET、属性透传、发布结束时的大对象尾部，以及下游重启和上游重新发布后的恢复；SDK 另有控制消息先到、分片读取取消和截断 FIN 的测试。这些是功能回归验证，不等同于长时间压力测试。
+
+当前控制接口暂不做鉴权，`x-moqcast-stats-token` 仅保护 `/stats`，不保护 `/v1/forwarding`。peer 连接继续使用现有开发 token 或相同媒体 secret，暂跳过证书校验。此阶段未增加信令集成、拓扑发现和环路检测。桥接仍复用 Native Subscriber/Publisher，通过本机 WebTransport 连接进入本地 Relay。
+
 ## 当前限制
 
-- 单进程、单节点，没有 Relay 间转发、状态复制或故障切换；
+- 单进程、单节点，没有状态复制或故障切换；Relay 间动态 Pull/Push 仅用于实验和数据路径验证；
 - Relay 不负责 session 创建、房间鉴权策略或持久化；
 - 自动生成的 TLS identity 仅用于 localhost 开发，LAN/公网访问必须提供匹配域名或 IP SAN
   的证书；

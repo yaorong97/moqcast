@@ -7,7 +7,7 @@ mod publisher;
 mod subscriber;
 
 pub use publisher::Publisher;
-pub use subscriber::Subscriber;
+pub use subscriber::{Subscriber, SubscriberEvent};
 
 use anyhow::{Context, Result};
 use moqcast_core::CreateSessionResponse;
