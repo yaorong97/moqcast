@@ -1,6 +1,55 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { analyzeRecovery, summarizeSamples } from "./latency-metrics.mjs";
+import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "./latency-metrics.mjs";
+
+test("uplink validation cannot pass recovery alone, frozen audio, or missing metrics", () => {
+  const video = { paint_latency: { p95_ms: 200 } };
+  const playback = { paint_fps: 12, painted_frames: 180, max_paint_gap_ms: 500,
+    audio_progress_events: 100, max_audio_progress_gap_ms: 200,
+    audio_playout_latency: { p95_ms: 250 }, missing_audio_latency_samples: 0, audio_decode_errors: 0 };
+  assert.deepEqual(validateUplinkPlayback(video, playback), []);
+  assert.ok(validateUplinkPlayback(video, { ...playback, paint_fps: 0.7 }).some(x => x.includes("frame rate")));
+  assert.ok(validateUplinkPlayback(video, { ...playback, max_audio_progress_gap_ms: 8000 }).some(x => x.includes("audio stalled")));
+  assert.ok(validateUplinkPlayback(video, { ...playback, max_audio_progress_gap_ms: undefined }).some(x => x.includes("audio stalled")));
+  assert.ok(validateUplinkPlayback(undefined, undefined).length >= 4);
+});
+
+test("wall-clock playback metrics expose silence hidden by frame-only latency", () => {
+  const paints = [{ painted_at_epoch_ms: 100, paint_latency_ms: 20 }];
+  const beats = [100, 2000, 5900].map((at_epoch_ms) => ({ at_epoch_ms, audio_rendered_frames: 480,
+    audio_playout_latency_ms: 80, audio_decode_errors: 0 }));
+  const result = summarizePlayback(paints, beats, 0, 6000);
+  assert.equal(result.max_paint_gap_ms, 5900);
+  assert.equal(result.max_audio_progress_gap_ms, 6000);
+  assert.equal(result.audio_progress_events, 0);
+  assert.equal(result.audio_playout_latency.count, 0);
+  assert.equal(result.audio_playout_latency.p95_ms, null);
+  assert.ok(result.paint_fps < 1);
+  const phase = { ...summarizeSamples(paints), ...result };
+  assert.ok(validateHealthyViewer({ healthy: phase, weak: phase, recovery: phase }).some((x) => x.includes("audio stalled")));
+});
+
+test("healthy-viewer validation detects shared frame-rate degradation despite fresh frames", () => {
+  const paints = Array.from({ length: 100 }, (_, i) => ({ painted_at_epoch_ms: i * 100, paint_latency_ms: 20 }));
+  const beats = paints.map((p, i) => ({ at_epoch_ms: p.painted_at_epoch_ms, audio_rendered_frames: i * 4800,
+    audio_playout_latency_ms: 80, audio_decode_errors: 0 }));
+  const phase = { ...summarizeSamples(paints), ...summarizePlayback(paints, beats, 0, 10000) };
+  assert.deepEqual(validateHealthyViewer({ healthy: phase, weak: phase, recovery: phase }), []);
+  assert.ok(validateHealthyViewer({ healthy: phase, weak: { ...phase, paint_fps: 2 }, recovery: phase })
+    .some((x) => x.includes("frame rate")));
+});
+
+test("playback validation rejects delayed audio even when video recovers", () => {
+  const samples = Array.from({ length: 60 }, (_, index) => ({
+    painted_at_epoch_ms: 1000 + index * 100,
+    paint_latency_ms: 80,
+    audio_playout_latency_ms: 80,
+  }));
+  assert.deepEqual(validatePlaybackRecovery(samples, 1000, { requireAudio: true }), []);
+  for (const sample of samples) sample.audio_playout_latency_ms = 1200;
+  assert.match(validatePlaybackRecovery(samples, 1000, { requireAudio: true }).join(";"), /audio playout/);
+  assert.match(validatePlaybackRecovery([], 1000).join(";"), /did not recover/);
+});
 
 test("summarizes paint latency percentiles and threshold ratios", () => {
   const samples = Array.from({ length: 1000 }, (_, index) => ({

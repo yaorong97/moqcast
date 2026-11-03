@@ -4,7 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { analyzeRecovery, summarizeSamples } from "./latency-metrics.mjs";
+import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "./latency-metrics.mjs";
 
 const exec = promisify(execCallback);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -30,12 +30,14 @@ const weakSamples = integerEnv("MOQCAST_LATENCY_WEAK_SAMPLES", targetSamples);
 const weakDurationMs = integerEnv("MOQCAST_LATENCY_WEAK_DURATION_MS", 0);
 const weakScenario = process.env.MOQCAST_WEAK_SCENARIO_NAME?.trim() || null;
 const weakTimelinePath = process.env.MOQCAST_WEAK_TIMELINE_PATH?.trim() || null;
+const recoveryDurationMs = integerEnv("MOQCAST_LATENCY_RECOVERY_DURATION_MS", 0);
 const recoverySamples = integerEnv("MOQCAST_LATENCY_RECOVERY_SAMPLES", targetSamples);
 const timeoutMs = integerEnv("MOQCAST_LATENCY_TIMEOUT_MS", 180_000);
 const latencyThresholdMs = integerEnv("MOQCAST_LATENCY_RECOVERY_THRESHOLD_MS", 150);
 const stableSamples = integerEnv("MOQCAST_LATENCY_RECOVERY_STABLE_SAMPLES", 30);
 const weakApplyCommand = process.env.MOQCAST_WEAK_APPLY_COMMAND?.trim();
 const weakClearCommand = process.env.MOQCAST_WEAK_CLEAR_COMMAND?.trim();
+const healthyViewerEnabled = process.env.MOQCAST_E2E_HEALTHY_VIEWER === "1";
 const videoMode = process.env.MOQCAST_VIDEO_DELTA_MODE === "datagram_first"
   ? "datagram_first"
   : "stream_first";
@@ -51,20 +53,47 @@ const endpointConfig = {
 };
 
 await fs.mkdir(outputDir, { recursive: true });
-const browser = await chromium.launch({
+const realCamera = process.env.MOQCAST_E2E_REAL_CAMERA === "1";
+if (realCamera && process.env.MOQCAST_E2E_VIDEO_FILE) {
+  throw new Error("真实摄像头模式不能同时使用虚拟视频文件");
+}
+const browserOptions = {
   executablePath: process.env.MOQCAST_CHROMIUM_EXECUTABLE_PATH || undefined,
   headless: process.env.MOQCAST_E2E_HEADLESS !== "0",
   args: [
-    "--use-fake-device-for-media-stream",
+    ...(!realCamera ? ["--use-fake-device-for-media-stream"] : []),
     "--use-fake-ui-for-media-stream",
     "--autoplay-policy=no-user-gesture-required",
+    ...(process.env.MOQCAST_E2E_VIDEO_FILE ? [`--use-file-for-fake-video-capture=${process.env.MOQCAST_E2E_VIDEO_FILE}`] : []),
   ],
-});
+};
+const browser = await chromium.launch(browserOptions);
 const publisherContext = await browser.newContext({ permissions: ["camera", "microphone"] });
 const subscriberContext = await browser.newContext({ permissions: ["camera", "microphone"] });
+const healthyContext = healthyViewerEnabled ? await browser.newContext() : undefined;
 const publisher = await publisherContext.newPage();
+if (realCamera) {
+  await publisher.addInitScript(() => {
+    const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (constraints) => {
+      const stream = await original(constraints);
+      window.MOQCAST_CAPTURE_TEST = stream.getTracks().map((track) => ({
+        kind: track.kind, label: track.label, settings: track.getSettings(),
+      }));
+      return stream;
+    };
+  });
+}
 const subscriber = await subscriberContext.newPage();
+const healthyViewer = healthyContext ? await healthyContext.newPage() : undefined;
+const viewers = [subscriber, ...(healthyViewer ? [healthyViewer] : [])];
 const allSamples = [];
+const healthySamples = [];
+const playbackSamples = [];
+const publisherSamples = [];
+const healthyPlaybackSamples = [];
+const phaseBounds = {};
+let currentPhase = "warmup";
 let weakApplied = false;
 let initialAudioFrames = 0;
 const pageDiagnostics = {
@@ -79,6 +108,19 @@ subscriber.on("console", (message) => pageDiagnostics.subscriber_console.push(`$
 subscriber.on("pageerror", (error) => pageDiagnostics.subscriber_errors.push(String(error)));
 
 try {
+  if (process.env.MOQCAST_E2E_SLOW_RELAY_ADDRESS) {
+    // Only this viewer uses the alternate loopback destination. The relay's
+    // UDP reply source lets netem isolate both audio and video without relying
+    // on Chromium's sandboxed process/socket ownership or connection order.
+    await subscriber.route("**/v1/session", async (route) => {
+      const response = await route.fetch();
+      const session = await response.json();
+      const endpoint = new URL(session.endpoint);
+      endpoint.hostname = process.env.MOQCAST_E2E_SLOW_RELAY_ADDRESS;
+      session.endpoint = endpoint.href;
+      await route.fulfill({ response, json: session });
+    });
+  }
   await configurePage(publisher, {
     ...endpointConfig,
     tenantId: "e2e",
@@ -137,6 +179,15 @@ try {
     }, undefined, { timeout: timeoutMs });
     initialAudioFrames = await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot().audio_rendered_frames);
   }
+  if (healthyViewer) {
+    await configurePage(healthyViewer, { ...endpointConfig, tenantId: "e2e", roomId,
+      userId: "latency-healthy-viewer", targetPublisherId: publisherId, videoDeltaTransportMode: videoMode });
+    await healthyViewer.evaluate(() => window.MOQCAST_TEST.subscribe());
+    await healthyViewer.waitForFunction(() => {
+      const s = window.MOQCAST_TEST.snapshot();
+      return s.painted_frames > 0 && s.paired_audio_track && s.audio_rendered_frames > 0;
+    }, undefined, { timeout: timeoutMs });
+  }
   await collectPhase("warmup", warmupSamples, false);
   await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());
   const healthy = await collectPhase("healthy", targetSamples, true);
@@ -148,24 +199,28 @@ try {
     if (!weakApplyCommand || !weakClearCommand) {
       throw new Error("弱网测试必须同时设置 MOQCAST_WEAK_APPLY_COMMAND 和 MOQCAST_WEAK_CLEAR_COMMAND");
     }
-    await runHook("apply weak network", weakApplyCommand);
     weakApplied = true;
+    await runHook("apply weak network", weakApplyCommand);
     weak = weakDurationMs > 0
       ? await collectPhaseFor("weak", weakDurationMs)
       : await collectPhase("weak", weakSamples, true);
     await runHook("clear weak network", weakClearCommand);
     weakApplied = false;
     recoveredAtEpochMs = Date.now();
-    recovery = await collectPhase("recovery", recoverySamples, true);
+    initialAudioFrames = await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot().audio_rendered_frames);
+    recovery = recoveryDurationMs > 0
+      ? await collectPhaseFor("recovery", recoveryDurationMs)
+      : await collectPhase("recovery", recoverySamples, true);
   }
 
   const publisherSnapshot = await publisher.evaluate(() => window.MOQCAST_TEST.snapshot());
   const subscriberSnapshot = await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot());
+  const snapshotErrors = [];
   if (process.env.MOQCAST_E2E_REQUIRE_AUDIO === "1" &&
       (subscriberSnapshot.audio_rendered_frames <= initialAudioFrames || subscriberSnapshot.audio_decode_errors !== 0 || !subscriberSnapshot.paired_audio_track)) {
-    throw new Error("配对音频未持续播放或出现解码错误");
+    snapshotErrors.push("配对音频未持续播放或出现解码错误");
   }
-  if (subscriberSnapshot.client_state !== "subscribing") throw new Error(`观看状态异常：${subscriberSnapshot.client_state}`);
+  if (subscriberSnapshot.client_state !== "subscribing") snapshotErrors.push(`观看状态异常：${subscriberSnapshot.client_state}`);
   const report = {
     version: 3,
     protocol: "opaque",
@@ -185,9 +240,16 @@ try {
       weak_duration_ms: weakDurationMs > 0 ? weakDurationMs : null,
       weak_scenario: weakScenario,
       weak_timeline_path: weakTimelinePath,
-      recovery_samples: recoverySamples,
+      recovery_samples: recoveryDurationMs > 0 ? null : recoverySamples,
+      recovery_duration_ms: recoveryDurationMs || null,
       weak_network_enabled: Boolean(weakApplyCommand),
+      healthy_viewer_enabled: healthyViewerEnabled,
+      check_uplink: process.env.MOQCAST_E2E_CHECK_UPLINK === "1",
+      video_file: process.env.MOQCAST_E2E_VIDEO_FILE ?? null,
+      real_camera: realCamera,
+      capture_devices: realCamera ? await publisher.evaluate(() => window.MOQCAST_CAPTURE_TEST ?? null) : null,
     },
+    phase_bounds: phaseBounds,
     phases: {
       healthy: summarizeSamples(healthy),
       ...(weak.length ? { weak: summarizeSamples(weak) } : {}),
@@ -201,16 +263,50 @@ try {
         nominalProfile: healthy.at(-1)?.publisher_video_profile,
       }),
     final: { publisher: publisherSnapshot, subscriber: subscriberSnapshot },
+    playback: Object.fromEntries(Object.entries(phaseBounds).filter(([name]) => name !== "warmup").map(([name, bounds]) =>
+      [name, summarizePlayback(allSamples.filter((x) => x.phase === name),
+        playbackSamples.filter((x) => x.phase === name), bounds.start_ms, bounds.end_ms)])),
+    healthy_viewer: healthyViewer ? {
+      phases: Object.fromEntries(Object.entries(phaseBounds).map(([name, bounds]) =>
+        [name, { ...summarizeSamples(healthySamples.filter((x) => x.phase === name)),
+          ...summarizePlayback(healthySamples.filter((x) => x.phase === name),
+            healthyPlaybackSamples.filter((x) => x.phase === name), bounds.start_ms, bounds.end_ms) }])),
+      final: await healthyViewer.evaluate(() => window.MOQCAST_TEST.snapshot()),
+    } : undefined,
+    validation_errors: recoveredAtEpochMs === undefined ? [] : validatePlaybackRecovery(recovery, recoveredAtEpochMs, {
+      latencyThresholdMs,
+      stableSamples,
+      maxRecoveryMs: integerEnv("MOQCAST_LATENCY_MAX_RECOVERY_MS", 8000),
+      requireAudio: process.env.MOQCAST_E2E_REQUIRE_AUDIO === "1",
+    }),
   };
+  report.validation_errors.push(...snapshotErrors);
+  if (healthyViewer) report.validation_errors.push(...validateHealthyViewer(report.healthy_viewer.phases));
+  if (report.config.check_uplink) report.validation_errors.push(...validateUplinkPlayback(report.phases.weak, report.playback.weak));
   await writeJson("summary.json", report);
+  await fs.writeFile(path.join(outputDir, "publisher-samples.jsonl"), publisherSamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  await fs.writeFile(path.join(outputDir, "playback-samples.jsonl"), playbackSamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  if (healthyViewer) {
+    await fs.writeFile(path.join(outputDir, "healthy-paint-samples.jsonl"), healthySamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+    await fs.writeFile(path.join(outputDir, "healthy-playback-samples.jsonl"), healthyPlaybackSamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  }
   await fs.writeFile(path.join(outputDir, "summary.md"), markdownReport(report));
   await fs.writeFile(
     path.join(outputDir, "paint-samples.jsonl"),
     `${allSamples.map((sample) => JSON.stringify(sample)).join("\n")}\n`,
   );
   await subscriber.screenshot({ path: path.join(outputDir, "subscriber.png"), fullPage: true });
+  if (report.validation_errors.length) {
+    throw new Error(report.validation_errors.join("; "));
+  }
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 } catch (error) {
+  await fs.writeFile(path.join(outputDir, "publisher-samples.partial.jsonl"), publisherSamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  await fs.writeFile(path.join(outputDir, "playback-samples.partial.jsonl"), playbackSamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  if (healthyViewer) {
+    await fs.writeFile(path.join(outputDir, "healthy-paint-samples.partial.jsonl"), healthySamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+    await fs.writeFile(path.join(outputDir, "healthy-playback-samples.partial.jsonl"), healthyPlaybackSamples.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  }
   if (allSamples.length > 0) {
     await fs.writeFile(
       path.join(outputDir, "paint-samples.partial.jsonl"),
@@ -238,10 +334,11 @@ try {
   }
   await Promise.allSettled([
     publisher.evaluate(() => window.MOQCAST_TEST.stop(true)),
-    subscriber.evaluate(() => window.MOQCAST_TEST.stop(true)),
+    ...viewers.map((page) => page.evaluate(() => window.MOQCAST_TEST.stop(true))),
   ]);
   await publisherContext.close();
   await subscriberContext.close();
+  await healthyContext?.close();
   await browser.close();
 }
 
@@ -330,8 +427,7 @@ async function safeTestSnapshot(page) {
 }
 
 async function collectPhase(phase, count, keep) {
-  await subscriber.evaluate((value) => window.MOQCAST_TEST.setPhase(value), phase);
-  await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());
+  await beginPhase(phase);
   const samples = [];
   const deadline = Date.now() + timeoutMs;
   while (samples.length < count) {
@@ -356,6 +452,7 @@ async function collectPhase(phase, count, keep) {
   }
   const selected = samples.slice(0, count);
   if (keep) allSamples.push(...selected);
+  phaseBounds[phase].end_ms = Date.now();
   return selected;
 }
 
@@ -363,8 +460,7 @@ async function collectPhase(phase, count, keep) {
 // collectPhase, an outage that stops painting is part of the result rather
 // than a timeout.
 async function collectPhaseFor(phase, durationMs) {
-  await subscriber.evaluate((value) => window.MOQCAST_TEST.setPhase(value), phase);
-  await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());
+  await beginPhase(phase);
   const samples = [];
   const deadline = Date.now() + durationMs;
   while (Date.now() < deadline) {
@@ -373,16 +469,42 @@ async function collectPhaseFor(phase, durationMs) {
   }
   samples.push(...await drainSamples());
   allSamples.push(...samples);
+  phaseBounds[phase].end_ms = Date.now();
   return samples;
 }
 
+async function beginPhase(phase) {
+  currentPhase = phase;
+  await Promise.all(viewers.map((page) => page.evaluate((value) => {
+    window.MOQCAST_TEST.setPhase(value);
+    window.MOQCAST_TEST.clearPaintSamples();
+  }, phase)));
+  phaseBounds[phase] = { start_ms: Date.now() };
+}
+
 async function drainSamples() {
-  const [batch, publisherSnapshot] = await Promise.all([
-    subscriber.evaluate(() => window.MOQCAST_TEST.drainPaintSamples()),
+  const [{ batch, snapshot }, publisherSnapshot, healthy] = await Promise.all([
+    subscriber.evaluate(() => ({
+      batch: window.MOQCAST_TEST.drainPaintSamples(),
+      snapshot: window.MOQCAST_TEST.snapshot(),
+    })),
     publisher.evaluate(() => window.MOQCAST_TEST.snapshot()),
+    healthyViewer?.evaluate(() => ({ batch: window.MOQCAST_TEST.drainPaintSamples(), snapshot: window.MOQCAST_TEST.snapshot() })),
   ]);
+  const heartbeat = (s) => ({ phase: currentPhase, at_epoch_ms: Date.now(),
+    audio_rendered_frames: s.audio_rendered_frames, audio_playout_latency_ms: s.audio_playout_latency_ms,
+    painted_frames: s.painted_frames, paired_audio_track: s.paired_audio_track,
+    audio_decode_errors: s.audio_decode_errors, client_state: s.client_state });
+  playbackSamples.push(heartbeat(snapshot));
+  const { logs, ...publisherMetrics } = publisherSnapshot;
+  publisherSamples.push({ phase: currentPhase, at_epoch_ms: Date.now(), ...publisherMetrics });
+  if (healthy) {
+    healthyPlaybackSamples.push(heartbeat(healthy.snapshot));
+    healthySamples.push(...healthy.batch.map((sample) => ({ ...sample, audio_playout_latency_ms: healthy.snapshot.audio_playout_latency_ms })));
+  }
   return batch.map((sample) => ({
     ...sample,
+    audio_playout_latency_ms: snapshot.audio_playout_latency_ms,
     publisher_pending_objects: publisherSnapshot.pending_objects,
     publisher_congestion_state: publisherSnapshot.congestion_state,
     publisher_video_profile: publisherSnapshot.video_profile,

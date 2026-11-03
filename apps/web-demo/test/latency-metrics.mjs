@@ -46,6 +46,7 @@ export function summarizeSamples(samples) {
   const publisherCategory = (sample, field) => sample[`publisher_${field}`] ?? sample[field] ?? "unknown";
   return {
     paint_latency: distribution(samples.map((sample) => sample.paint_latency_ms)),
+    audio_playout_latency: optionalDistribution("audio_playout_latency_ms"),
     capture_to_encode: optionalDistribution("capture_to_encode_ms"),
     encode_to_send: optionalDistribution("encode_to_send_ms"),
     publisher_to_relay: optionalDistribution("publisher_to_relay_ms"),
@@ -144,6 +145,85 @@ export function analyzeRecovery(samples, recoveredAtEpochMs, options = {}) {
     }
   }
   return result;
+}
+
+export function validatePlaybackRecovery(samples, recoveredAtEpochMs, options = {}) {
+  const maxRecoveryMs = options.maxRecoveryMs ?? 8000;
+  const maxLatencyMs = options.maxLatencyMs ?? 250;
+  const graceMs = options.graceMs ?? 3000;
+  const errors = [];
+  const recovery = analyzeRecovery(samples, recoveredAtEpochMs, options);
+  if (recovery.latency_recovery_ms === null || recovery.latency_recovery_ms > maxRecoveryMs) {
+    errors.push(`paint latency did not recover within ${maxRecoveryMs} ms`);
+  }
+  const settled = samples.filter((sample) => sample.painted_at_epoch_ms >= recoveredAtEpochMs + graceMs);
+  const video = settled.map((sample) => sample.paint_latency_ms);
+  if (!video.length || video.some((value) => !Number.isFinite(value)) || percentile(video, .95) > maxLatencyMs) {
+    errors.push(`settled paint latency P95 exceeds ${maxLatencyMs} ms or has no complete samples`);
+  }
+  if (options.requireAudio) {
+    const audio = settled.map((sample) => sample.audio_playout_latency_ms);
+    if (!audio.length || audio.some((value) => !Number.isFinite(value)) || percentile(audio, .95) > maxLatencyMs) {
+      errors.push(`settled audio playout latency P95 exceeds ${maxLatencyMs} ms or has no complete samples`);
+    }
+  }
+  return errors;
+}
+
+function maximumGap(times, start, end) {
+  const sorted = [start, ...times.filter((time) => time >= start && time <= end).sort((a, b) => a - b), end];
+  return Math.max(...sorted.slice(1).map((time, index) => time - sorted[index]));
+}
+
+/** Wall-clock QoE includes intervals with no paint, unlike frame-only latency. */
+export function summarizePlayback(paints, heartbeats, start, end) {
+  const progress = heartbeats.filter((sample, index) => index > 0 &&
+    sample.audio_rendered_frames > heartbeats[index - 1].audio_rendered_frames);
+  // A stopped output retains its last latency estimate. Count latency only
+  // while playback advances; report silence separately through progress gaps.
+  const latencies = progress.map((sample) => sample.audio_playout_latency_ms);
+  return {
+    duration_ms: end - start,
+    painted_frames: paints.length,
+    paint_fps: paints.length * 1000 / Math.max(1, end - start),
+    max_paint_gap_ms: maximumGap(paints.map((sample) => sample.painted_at_epoch_ms), start, end),
+    audio_progress_events: progress.length,
+    max_audio_progress_gap_ms: maximumGap(progress.map((sample) => sample.at_epoch_ms), start, end),
+    audio_playout_latency: distribution(latencies.filter((value) => Number.isFinite(value) && value >= 0)),
+    missing_audio_latency_samples: latencies.filter((value) => !Number.isFinite(value) || value < 0).length,
+    audio_decode_errors: Math.max(0, ...heartbeats.map((sample) => sample.audio_decode_errors ?? 0)),
+  };
+}
+
+export function validateHealthyViewer(phases, options = {}) {
+  const errors = [];
+  const maxLatencyMs = options.maxLatencyMs ?? 250;
+  const maxGapMs = options.maxGapMs ?? 3000;
+  for (const name of ["healthy", "weak", "recovery"]) {
+    const phase = phases[name];
+    if (!phase) { errors.push(`healthy viewer missing ${name} phase`); continue; }
+    for (const field of ["paint_latency", "audio_playout_latency"]) {
+      const value = phase[field]?.p95_ms;
+      if (!Number.isFinite(value) || value > maxLatencyMs) errors.push(`healthy viewer ${name} ${field} P95 exceeds ${maxLatencyMs} ms or is missing`);
+    }
+    if (!phase.painted_frames || phase.max_paint_gap_ms > maxGapMs) errors.push(`healthy viewer ${name} video stalled`);
+    if (!phase.audio_progress_events || phase.max_audio_progress_gap_ms > maxGapMs) errors.push(`healthy viewer ${name} audio stalled`);
+    if (phase.audio_decode_errors || phase.missing_audio_latency_samples) errors.push(`healthy viewer ${name} audio metrics incomplete or decoding failed`);
+    if (name === "weak" && phase.paint_fps < (phases.healthy?.paint_fps ?? Infinity) * 0.7) errors.push("healthy viewer weak-phase frame rate fell below 70% of baseline");
+  }
+  return errors;
+}
+
+/** Limited-uplink usability is independent of the later recovery gate. */
+export function validateUplinkPlayback(video, playback, options = {}) {
+  const errors = [];
+  if (!Number.isFinite(playback?.paint_fps) || playback.paint_fps < (options.minFps ?? 10)) errors.push("uplink weak-phase video frame rate below target");
+  if (!Number.isFinite(video?.paint_latency?.p95_ms) || video.paint_latency.p95_ms > (options.maxVideoLatencyMs ?? 500)) errors.push("uplink weak-phase video latency missing or excessive");
+  if (!playback?.painted_frames || !Number.isFinite(playback.max_paint_gap_ms) || playback.max_paint_gap_ms > (options.maxVideoGapMs ?? 1500)) errors.push("uplink weak-phase video stalled");
+  if (!Number.isFinite(playback?.audio_playout_latency?.p95_ms) || playback.audio_playout_latency.p95_ms > (options.maxAudioLatencyMs ?? 300)) errors.push("uplink weak-phase audio latency missing or excessive");
+  if (!playback?.audio_progress_events || !Number.isFinite(playback.max_audio_progress_gap_ms) || playback.max_audio_progress_gap_ms > (options.maxAudioGapMs ?? 500)) errors.push("uplink weak-phase audio stalled");
+  if (playback?.audio_decode_errors || playback?.missing_audio_latency_samples) errors.push("uplink weak-phase audio decoding or metrics failed");
+  return errors;
 }
 
 function pendingObjects(sample) {

@@ -63,6 +63,12 @@ def run():
     weak_ms = number('MOQCAST_LATENCY_WEAK_DURATION_MS', 0, 1)
     interval = number('MOQCAST_NATIVE_STATS_INTERVAL_S', 1, 1)
     gap_ms = number('MOQCAST_NATIVE_MAX_RECOVERY_GAP_MS', 3000, 1)
+    latency_limits = dict(
+        max_audio_latency_ms=number('MOQCAST_NATIVE_MAX_AUDIO_LATENCY_MS', 1000, 1),
+        max_video_latency_ms=number('MOQCAST_NATIVE_MAX_VIDEO_LATENCY_MS', 2000, 1),
+        max_recovery_p95_ms=number('MOQCAST_NATIVE_MAX_RECOVERY_P95_MS', 250, 1),
+        recovery_grace_ms=number('MOQCAST_NATIVE_RECOVERY_GRACE_MS', 3000),
+    )
     require_audio = os.environ.get('MOQCAST_E2E_REQUIRE_AUDIO', '1') != '0'
     output = Path(os.environ.get('MOQCAST_LATENCY_OUTPUT_DIR', ROOT / '.test/native-latency')).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -95,6 +101,7 @@ def run():
     summary = dict(schema_version=2, client='native', run_epoch_ms=origin,
                    weak_scenario=os.environ.get('MOQCAST_WEAK_SCENARIO_NAME', 'static'),
                    warmup_s=warmup, recovery_s=recovery, weak_duration_ms=weak_ms,
+                   max_recovery_gap_ms=gap_ms, latency_limits=latency_limits,
                    weak_start_ms=0, weak_end_ms=0, run_end_ms=0,
                    metrics_path='metrics.jsonl', relay_stats_path='relay-stats.jsonl',
                    timeline_path=os.environ.get('MOQCAST_WEAK_TIMELINE_PATH', ''),
@@ -210,7 +217,7 @@ def run():
             log.close()
         (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     command = [sys.executable, str(ROOT / 'scripts/test/analyze-weak.py'), str(output), '--check',
-               '--max-recovery-gap-ms', str(gap_ms)]
+               '--max-recovery-gap-ms', str(gap_ms), '--json-output', str(output / 'analysis.json')]
     if not require_audio:
         command.append('--video-only')
     return subprocess.call(command)

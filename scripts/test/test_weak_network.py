@@ -1,5 +1,7 @@
 """Regression tests for measurement semantics and native runner failure paths (no tc/server)."""
 import importlib.util
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +26,56 @@ runner = module('runner', HERE / 'latency-e2e-native.py')
 
 
 class AnalysisTests(unittest.TestCase):
+    def recovery_records(self, overrides=None):
+        records = [dict(type='object', kind=kind, t_ms=t, payload_bytes=100,
+                        capture_latency_ms=20)
+                   for t in range(1000, 6000, 100) for kind in ('video', 'audio')]
+        if overrides:
+            records[0].update(overrides)
+        return records + [dict(type='metrics_status', dropped_records=0)]
+
+    def test_old_audio_cannot_hide_in_an_otherwise_healthy_recovery(self):
+        summary = dict(schema_version=2, weak_end_ms=1000, run_end_ms=6000)
+        records = self.recovery_records()
+        self.assertEqual(analyzer.validate_run(summary, records), [])
+        records[1]['capture_latency_ms'] = 11000
+        errors = analyzer.validate_run(summary, records)
+        self.assertTrue(any('audio recovery contains stale media' in error for error in errors), errors)
+
+    def test_continuous_but_delayed_video_fails_after_recovery_grace(self):
+        summary = dict(schema_version=2, weak_end_ms=1000, run_end_ms=6000)
+        records = self.recovery_records()
+        for record in records:
+            if record.get('kind') == 'video' and record['t_ms'] >= 4000:
+                record['capture_latency_ms'] = 700
+        errors = analyzer.validate_run(summary, records)
+        self.assertTrue(any('video settled recovery P95' in error for error in errors), errors)
+
+    def test_unknown_or_invalid_latency_cannot_pass_freshness_validation(self):
+        summary = dict(schema_version=2, weak_end_ms=1000, run_end_ms=6000)
+        for value in (None, -1, float('nan'), float('inf')):
+            errors = analyzer.validate_run(summary, self.recovery_records({'capture_latency_ms': value}))
+            self.assertTrue(any('invalid latency' in error for error in errors), (value, errors))
+
+    def test_healthy_peer_is_checked_during_the_slow_viewer_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = dict(schema_version=2, run_epoch_ms=0, weak_start_ms=0,
+                           weak_end_ms=1000, run_end_ms=6000, recovery_s=5,
+                           extra_watch_metrics=['healthy.jsonl'])
+            records = self.recovery_records()
+            (root / 'summary.json').write_text(json.dumps(summary))
+            (root / 'metrics.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in records))
+            peer = [dict(type='object', kind=kind, t_ms=t, payload_bytes=100, capture_latency_ms=700)
+                    for t in range(0, 1000, 100) for kind in ('video', 'audio')] + records
+            (root / 'healthy.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in peer))
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = analyzer.analyze(root, check=True, json_output=root / 'analysis.json')
+            self.assertEqual(result, 1)
+            report = json.loads((root / 'analysis.json').read_text())
+            self.assertFalse(report['passed'])
+            self.assertTrue(any('healthy video weak-phase P95' in error for error in report['validation_errors']))
+
     def test_queue_gauge_not_cumulative_counter(self):
         self.assertEqual(analyzer.queue_depth({'queued_fanout_objects': 9000,
             'subscriber_stats': [{'queued_objects': 2}, {'queued_objects': 3}]}), 5)
@@ -74,6 +126,16 @@ class AnalysisTests(unittest.TestCase):
                                      '200', str(status)], env=env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(status.read_text().strip(), '7')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'network namespaces require Linux')
+    def test_private_netem_helper_refuses_the_callers_network_namespace(self):
+        # Deliberately pass the current namespace: refusal happens before any
+        # privileged operation, so this is safe on a developer workstation.
+        namespace = os.readlink('/proc/self/ns/net')
+        result = subprocess.run([sys.executable, str(HERE / 'local-netem.py'), 'setup',
+                                 '--parent-netns', namespace], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('host network is never modified', result.stderr)
 
     def test_netem_rejects_invalid_percentages_without_execution(self):
         for loss in ['101', '-1', '.', 'ge::25', 'ge:1:101']:

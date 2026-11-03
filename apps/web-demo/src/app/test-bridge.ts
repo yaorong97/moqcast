@@ -73,6 +73,7 @@ export type MoqCastTestSnapshot = {
   paired_audio_track?: string;
   audio_jitter_state: string;
   audio_rendered_frames: number;
+  audio_playout_latency_ms?: number;
   audio_underflow_frames: number;
   audio_queue_frames: number;
   av_sync_skew_ms?: number;
@@ -97,6 +98,9 @@ export type MoqCastTestSnapshot = {
   decoder_queue_drops: number;
   keyframe_requests_sent: number;
   sent_objects: number;
+  sent_bytes: number;
+  encoded_video_bytes: number;
+  encoded_audio_bytes: number;
   received_objects: number;
   last_received_track?: string;
   available_tracks: string[];
@@ -118,6 +122,7 @@ export function makeMoqCastTestSnapshot(state: ClientAppState): MoqCastTestSnaps
     paired_audio_track: state.catalog.pairedAudio,
     audio_jitter_state: state.audio.jitterState,
     audio_rendered_frames: state.audio.jitterStats.renderedFrames,
+    audio_playout_latency_ms: state.audio.lastPlayoutLatencyMs,
     audio_underflow_frames: state.audio.jitterStats.underflowFrames,
     audio_queue_frames: state.audio.jitterStats.queuedFrames,
     av_sync_skew_ms: state.audio.avSyncSkewMs,
@@ -142,6 +147,9 @@ export function makeMoqCastTestSnapshot(state: ClientAppState): MoqCastTestSnaps
     decoder_queue_drops: state.publisherSend.drops.reasons.decoder_queue,
     keyframe_requests_sent: state.telemetry.keyframe.sent,
     sent_objects: state.publisherSend.sent.objects,
+    sent_bytes: state.publisherSend.sent.bytes,
+    encoded_video_bytes: state.counters.encodedVideoBytes,
+    encoded_audio_bytes: state.counters.encodedAudioBytes,
     received_objects: state.counters.receivedObjects,
     last_received_track: state.catalog.lastReceivedVideoTrack,
     available_tracks: state.catalog.videoTracks.map((track) => track.track),
