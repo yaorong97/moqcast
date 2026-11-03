@@ -1,0 +1,5 @@
+# S3: random loss at 80 ms RTT, 2% then 5%, no bandwidth cap.
+# Calibrates the loss thresholds and compares stream-first with datagram-first.
+# hold_s direction delay_ms jitter_ms loss rate
+30 both 40 2 2 none
+30 both 40 2 5 none

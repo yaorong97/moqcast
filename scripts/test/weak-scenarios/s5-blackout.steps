@@ -1,0 +1,6 @@
+# S5: 2 s full outage in both directions, then a clean link.
+# Measures first paint, reconnect and keyframe recovery after the outage.
+# hold_s direction delay_ms jitter_ms loss rate
+20 both 20 2 0   none
+2  both 20 2 100 none
+20 both 20 2 0   none

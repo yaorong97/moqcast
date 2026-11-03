@@ -1,0 +1,5 @@
+# S7: ~300 ms RTT with +/-50 ms jitter, no loss and no bandwidth cap.
+# Guards against RTT thresholds misreading a long path as congestion.
+# netem jitter reorders packets; QUIC tolerates it but loss detection may fire.
+# hold_s direction delay_ms jitter_ms loss rate
+60 both 150 25 0 none

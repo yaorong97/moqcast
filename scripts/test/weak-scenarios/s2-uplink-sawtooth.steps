@@ -1,0 +1,16 @@
+# S2: publisher uplink sawtooth, 2M <-> 600k every 10 s for 2 minutes.
+# Exercises the promote/recovery hold times against a flapping link.
+# hold_s direction delay_ms jitter_ms loss rate
+0  down 20 2 0 none
+10 up   20 2 0 2mbit
+10 up   20 2 0 600kbit
+10 up   20 2 0 2mbit
+10 up   20 2 0 600kbit
+10 up   20 2 0 2mbit
+10 up   20 2 0 600kbit
+10 up   20 2 0 2mbit
+10 up   20 2 0 600kbit
+10 up   20 2 0 2mbit
+10 up   20 2 0 600kbit
+10 up   20 2 0 2mbit
+10 up   20 2 0 600kbit

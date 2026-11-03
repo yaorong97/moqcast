@@ -25,6 +25,11 @@ const outputDir = path.resolve(
 const targetSamples = integerEnv("MOQCAST_LATENCY_SAMPLES", 1000);
 const warmupSamples = integerEnv("MOQCAST_LATENCY_WARMUP_SAMPLES", 150);
 const weakSamples = integerEnv("MOQCAST_LATENCY_WEAK_SAMPLES", targetSamples);
+// A timed netem scenario sets this so the weak phase covers the whole
+// schedule instead of stopping after a fixed number of painted frames.
+const weakDurationMs = integerEnv("MOQCAST_LATENCY_WEAK_DURATION_MS", 0);
+const weakScenario = process.env.MOQCAST_WEAK_SCENARIO_NAME?.trim() || null;
+const weakTimelinePath = process.env.MOQCAST_WEAK_TIMELINE_PATH?.trim() || null;
 const recoverySamples = integerEnv("MOQCAST_LATENCY_RECOVERY_SAMPLES", targetSamples);
 const timeoutMs = integerEnv("MOQCAST_LATENCY_TIMEOUT_MS", 180_000);
 const latencyThresholdMs = integerEnv("MOQCAST_LATENCY_RECOVERY_THRESHOLD_MS", 150);
@@ -145,7 +150,9 @@ try {
     }
     await runHook("apply weak network", weakApplyCommand);
     weakApplied = true;
-    weak = await collectPhase("weak", weakSamples, true);
+    weak = weakDurationMs > 0
+      ? await collectPhaseFor("weak", weakDurationMs)
+      : await collectPhase("weak", weakSamples, true);
     await runHook("clear weak network", weakClearCommand);
     weakApplied = false;
     recoveredAtEpochMs = Date.now();
@@ -174,7 +181,10 @@ try {
       rate_control_mode: rateControlMode,
       target_samples: targetSamples,
       warmup_samples: warmupSamples,
-      weak_samples: weakSamples,
+      weak_samples: weakDurationMs > 0 ? null : weakSamples,
+      weak_duration_ms: weakDurationMs > 0 ? weakDurationMs : null,
+      weak_scenario: weakScenario,
+      weak_timeline_path: weakTimelinePath,
       recovery_samples: recoverySamples,
       weak_network_enabled: Boolean(weakApplyCommand),
     },
@@ -341,33 +351,54 @@ async function collectPhase(phase, count, keep) {
         `详细信息见 ${diagnosticsName}`,
       );
     }
-    const [batch, publisherSnapshot] = await Promise.all([
-      subscriber.evaluate(() => window.MOQCAST_TEST.drainPaintSamples()),
-      publisher.evaluate(() => window.MOQCAST_TEST.snapshot()),
-    ]);
-    samples.push(...batch.map((sample) => ({
-      ...sample,
-      publisher_pending_objects: publisherSnapshot.pending_objects,
-      publisher_congestion_state: publisherSnapshot.congestion_state,
-      publisher_video_profile: publisherSnapshot.video_profile,
-      publisher_rate_control_mode: publisherSnapshot.rate_control_mode,
-      publisher_rate_control_target_bps: publisherSnapshot.rate_control_target_bps,
-      publisher_rate_control_capacity_bps: publisherSnapshot.rate_control_capacity_bps,
-      publisher_rate_control_state: publisherSnapshot.rate_control_state,
-      publisher_rate_control_confidence: publisherSnapshot.rate_control_confidence,
-      publisher_rate_control_source: publisherSnapshot.rate_control_source,
-      publisher_transport_stats_support: publisherSnapshot.transport_stats_support,
-      publisher_acknowledged_goodput_kbps: publisherSnapshot.acknowledged_goodput_kbps,
-      publisher_quic_queue_delay_ms: publisherSnapshot.quic_queue_delay_ms,
-      publisher_quic_loss_per_mille: publisherSnapshot.quic_loss_per_mille,
-      publisher_dropped_objects: publisherSnapshot.dropped_objects,
-      publisher_dropped_video_delta_objects: publisherSnapshot.dropped_video_delta_objects,
-    })));
+    samples.push(...await drainSamples());
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const selected = samples.slice(0, count);
   if (keep) allSamples.push(...selected);
   return selected;
+}
+
+// Collects every paint sample for a fixed wall-clock duration. Unlike
+// collectPhase, an outage that stops painting is part of the result rather
+// than a timeout.
+async function collectPhaseFor(phase, durationMs) {
+  await subscriber.evaluate((value) => window.MOQCAST_TEST.setPhase(value), phase);
+  await subscriber.evaluate(() => window.MOQCAST_TEST.clearPaintSamples());
+  const samples = [];
+  const deadline = Date.now() + durationMs;
+  while (Date.now() < deadline) {
+    samples.push(...await drainSamples());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  samples.push(...await drainSamples());
+  allSamples.push(...samples);
+  return samples;
+}
+
+async function drainSamples() {
+  const [batch, publisherSnapshot] = await Promise.all([
+    subscriber.evaluate(() => window.MOQCAST_TEST.drainPaintSamples()),
+    publisher.evaluate(() => window.MOQCAST_TEST.snapshot()),
+  ]);
+  return batch.map((sample) => ({
+    ...sample,
+    publisher_pending_objects: publisherSnapshot.pending_objects,
+    publisher_congestion_state: publisherSnapshot.congestion_state,
+    publisher_video_profile: publisherSnapshot.video_profile,
+    publisher_rate_control_mode: publisherSnapshot.rate_control_mode,
+    publisher_rate_control_target_bps: publisherSnapshot.rate_control_target_bps,
+    publisher_rate_control_capacity_bps: publisherSnapshot.rate_control_capacity_bps,
+    publisher_rate_control_state: publisherSnapshot.rate_control_state,
+    publisher_rate_control_confidence: publisherSnapshot.rate_control_confidence,
+    publisher_rate_control_source: publisherSnapshot.rate_control_source,
+    publisher_transport_stats_support: publisherSnapshot.transport_stats_support,
+    publisher_acknowledged_goodput_kbps: publisherSnapshot.acknowledged_goodput_kbps,
+    publisher_quic_queue_delay_ms: publisherSnapshot.quic_queue_delay_ms,
+    publisher_quic_loss_per_mille: publisherSnapshot.quic_loss_per_mille,
+    publisher_dropped_objects: publisherSnapshot.dropped_objects,
+    publisher_dropped_video_delta_objects: publisherSnapshot.dropped_video_delta_objects,
+  }));
 }
 
 async function runHook(label, command) {
@@ -391,6 +422,7 @@ function markdownReport(report) {
     `- 生成时间：${report.generated_at}`,
     `- 模式：${report.config.video_delta_mode}`,
     `- 速率控制：${report.config.rate_control_mode}`,
+    `- 弱网场景：${report.config.weak_scenario ?? "无"}`,
     `- Web：${report.config.web_url}`,
     "",
     "| 阶段 | 样本 | P50 | P95 | P99 | >300ms | >500ms | Gap P95 | Gap P99 |",

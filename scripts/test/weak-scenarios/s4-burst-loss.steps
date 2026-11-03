@@ -1,0 +1,4 @@
+# S4: Gilbert-Elliott burst loss (enter bad 1%, leave 25%: ~3.8% average
+# loss in bursts of ~4 packets) at 80 ms RTT. Breaks GOP dependency chains.
+# hold_s direction delay_ms jitter_ms loss rate
+60 both 40 2 ge:1:25 none

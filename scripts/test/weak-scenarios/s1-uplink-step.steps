@@ -1,0 +1,7 @@
+# S1: publisher uplink bandwidth step 4M -> 800k -> 4M.
+# Checks downshift reaction time and upshift without oscillation.
+# hold_s direction delay_ms jitter_ms loss rate
+0  down 20 2 0 none
+15 up   20 2 0 4mbit
+45 up   20 2 0 800kbit
+45 up   20 2 0 4mbit

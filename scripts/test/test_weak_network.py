@@ -59,6 +59,29 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn('[transport]\nvideo_delta_mode = "stream_first"',
                       runner.override_config(result, 'transport', 'video_delta_mode', 'stream_first'))
 
+    def test_schedule_records_tc_failure_without_changing_network(self):
+        with tempfile.TemporaryDirectory(prefix='moqcast-schedule-') as directory:
+            root = Path(directory)
+            tc = root / 'tc'
+            tc.write_text('#!/bin/sh\nexit 7\n')
+            tc.chmod(0o755)
+            steps = root / 'steps'
+            steps.write_text('0 up 20 2 0 4mbit\n')
+            status = root / 'status'
+            env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH']}
+            result = subprocess.run(['sh', str(HERE / 'linux-weak-network-e2e.sh'), '__schedule',
+                                     str(steps), str(root / 'timeline'), 'test-veth', 'test-peer',
+                                     '200', str(status)], env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(status.read_text().strip(), '7')
+
+    def test_netem_rejects_invalid_percentages_without_execution(self):
+        for loss in ['101', '-1', '.', 'ge::25', 'ge:1:101']:
+            result = subprocess.run(['sh', str(HERE / 'netem.sh'), 'apply', '--interface', 'test-veth',
+                                     '--loss', loss], capture_output=True)
+            self.assertNotEqual(result.returncode, 0, loss)
+
+
 MOCK_CLIENT = '''#!/usr/bin/env python3
 import json, os, signal, sys, time
 from pathlib import Path

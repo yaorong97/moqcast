@@ -1,0 +1,5 @@
+# S6: namespace ingress is constrained to 600k. Both subscriber media and
+# publisher ACKs share this path; this does not isolate a single subscriber.
+# hold_s direction delay_ms jitter_ms loss rate
+0  up   20 2 0 none
+60 down 20 5 0 600kbit
