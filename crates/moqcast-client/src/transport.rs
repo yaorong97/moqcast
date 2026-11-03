@@ -108,6 +108,11 @@ fn client_config(bind: IpBindConfig, allow_insecure_certificate: bool) -> Client
     } else {
         builder.with_native_certs().build()
     };
+    let mut transport = wtransport::config::QuicTransportConfig::default();
+    transport.datagram_send_buffer_size(moqcast_transport::media::LIVE_DATAGRAM_SEND_BUFFER_BYTES);
+    config
+        .quic_config_mut()
+        .transport_config(std::sync::Arc::new(transport));
     if matches!(bind, IpBindConfig::InAddrAnyV4) {
         config.set_dns_resolver(Ipv4DnsResolver);
     }
@@ -350,6 +355,38 @@ mod tests {
                         let streams = establish_moqt_session(&peer).await?;
                         Ok::<_, anyhow::Error>((peer, streams))
                     },)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn queued_audio_datagrams_evict_old_packets_before_delivery() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address("127.0.0.1:0".parse()?)
+                    .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
+                    .build(),
+            )?;
+            let session = session(format!("https://{}/moq", server.local_addr()?));
+            let (client, (peer, _control)) =
+                tokio::try_join!(NativeConnection::connect(&session, false, true), async {
+                    let peer = server.accept().await.await?.accept().await?;
+                    let control = establish_moqt_session(&peer).await?;
+                    Ok::<_, anyhow::Error>((peer, control))
+                })?;
+            // No yield on this current-thread runtime: QUIC cannot drain until
+            // the entire burst has been queued, just as during a blocked path.
+            for sequence in 0..100u8 {
+                client.connection.send_datagram([sequence; 200])?;
+            }
+            let first = peer.receive_datagram().await?;
+            assert!(first.as_ref()[0] >= 80, "old audio must be evicted");
+            let mut latest = first.as_ref()[0];
+            while latest < 99 {
+                latest = peer.receive_datagram().await?.as_ref()[0];
             }
             Ok::<_, anyhow::Error>(())
         })

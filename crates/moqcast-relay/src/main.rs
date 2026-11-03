@@ -34,6 +34,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut transport_config = QuicTransportConfig::default();
+    transport_config
+        .datagram_send_buffer_size(moqcast_transport::media::LIVE_DATAGRAM_SEND_BUFFER_BYTES);
     transport_config.max_concurrent_uni_streams(1024u32.into());
     transport_config.max_concurrent_bidi_streams(256u32.into());
     let config = ServerConfig::builder()

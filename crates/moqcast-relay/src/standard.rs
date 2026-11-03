@@ -748,14 +748,16 @@ impl LiveOutput {
             ttl.map(|ms| Duration::from_millis(ms).saturating_sub(stored.received.elapsed()));
         let subgroup = stored.object.subgroup_id;
         if let (Some(remaining), Some(subgroup)) = (remaining, subgroup) {
-            // Include ACK flight time without extending the application write deadline.
+            // Allow one ACK flight, capped independently of congestion. An
+            // inflated RTT must not keep expired video queued for seconds.
+            let ack_grace = self
+                .connection
+                .quic_connection()
+                .rtt()
+                .min(Duration::from_millis(500));
             self.deadlines
                 .entry((stored.object.group_id, subgroup))
-                .or_insert(
-                    tokio::time::Instant::now()
-                        + remaining
-                        + self.connection.quic_connection().rtt() * 3,
-                );
+                .or_insert(tokio::time::Instant::now() + remaining + ack_grace);
         }
         match tokio::time::timeout(remaining.unwrap_or(IO_TIMEOUT), self.send(stored)).await {
             Ok(result) => result,

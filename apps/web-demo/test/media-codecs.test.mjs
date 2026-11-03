@@ -188,3 +188,38 @@ test("stopping codecs cancels video capture and closes an encoder even when flus
   assert.equal(controller.configureVideoEncoder(options.currentVideoProfile(), true), false);
   assert.deepEqual(events, ["configure", "reset", "configure", "cancel", "release", "flush", "close"]);
 });
+
+test("audio loss restarts the Opus output clock instead of accumulating timestamp drift", async (t) => {
+  const decoders = [], played = [];
+  class Decoder {
+    decodeQueueSize = 0;
+    constructor(callbacks) { this.callbacks = callbacks; decoders.push(this); }
+    configure() {}
+    decode(chunk) {
+      // Chromium advances Opus output by samples, ignoring later input PTS.
+      this.timestamp ??= chunk.timestamp;
+      this.callbacks.output({ timestamp: this.timestamp });
+      this.timestamp += 20000;
+    }
+    close() { this.closed = true; }
+  }
+  setGlobal(t, "window", { AudioDecoder: Decoder });
+  setGlobal(t, "AudioDecoder", Decoder);
+  setGlobal(t, "EncodedAudioChunk", class { constructor(init) { Object.assign(this, init); } });
+  const state = createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" });
+  const controller = new MediaCodecsController(codecOptions(state, { playDecodedAudio: (data) => played.push(data.timestamp) }));
+  t.after(() => controller.stop());
+  const payload = encodeAudioPayload({ byteLength: 2, copyTo(buffer) { buffer.set([1, 2]); } },
+    { sampleRate: 48000, numberOfChannels: 1 });
+  const audio = (id, timestamp) => ({ ...object(id), priority: "audio", payloadKind: "encoded_audio_batch",
+    captureTimestampUs: timestamp, durationUs: 20000, payload, payloadLen: payload.length });
+  controller.decodeMediaObject(audio(0, 1000000), Date.now());
+  controller.decodeMediaObject(audio(1, 1020000), Date.now());
+  assert.equal(decoders.length, 1);
+  controller.decodeMediaObject(audio(3, 3060000), Date.now());
+  await delay(50);
+  controller.decodeMediaObject(audio(4, 3080000), Date.now());
+  assert.deepEqual(played, [1000000, 1020000, 3060000, 3080000]);
+  assert.equal(decoders.length, 2);
+  assert.equal(decoders[0].closed, true);
+});

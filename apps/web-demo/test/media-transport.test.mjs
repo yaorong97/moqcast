@@ -68,6 +68,29 @@ test("paired audio matches publisher namespace and can stop without stopping vid
   opened[0].options.onObject(media(1)); assert.equal(delivered.length, 1);
 });
 
+test("an active video subscriber does not take ownership of the audio heartbeat", async (t) => {
+  const { value, controller, opened, delivered } = transport(t);
+  let videoClosed = false;
+  controller.subscriber = {
+    subscribeTrack() { throw new Error("audio must own its subscription"); },
+    close() { videoClosed = true; },
+  };
+  value.catalog.audioTracks = [audioTrack];
+  await controller.updateAudioSubscription();
+  assert.equal(opened.length, 1);
+  opened[0].options.onObject(media(0));
+  const observedAt = controller.audio.audioReceivedAt;
+  controller.audio.checkHealth(observedAt + 3999);
+  await controller.updateAudioSubscription();
+  assert.equal(opened.length, 1);
+  assert.equal(value.catalog.pairedAudio, audioTrack.track);
+  assert.equal(delivered.length, 1);
+  value.catalog.audioTracks = [];
+  await controller.updateAudioSubscription();
+  assert.equal(opened[0].closed, true);
+  assert.equal(videoClosed, false);
+});
+
 test("stopping during audio connection setup discards the late connection", async (t) => {
   const { value, controller, browserSession } = transport(t);
   value.catalog.audioTracks = [audioTrack];
@@ -94,6 +117,26 @@ test("retiring a video connection cannot schedule a second reconnect", async (t)
   assert.equal(controller.connection, replacement);
   assert.equal(value.session.clientState, "connecting_media");
   assert.equal(controller.reconnectTimer, undefined);
+});
+
+test("a late audio connection cannot replace the owner of a newer subscription", async (t) => {
+  const { value, controller, browserSession, opened } = transport(t);
+  value.catalog.audioTracks = [audioTrack];
+  let resolveOld;
+  const open = browserSession.openIndependentSubscriber;
+  browserSession.openIndependentSubscriber = () => new Promise((resolve) => { resolveOld = resolve; });
+  const pending = controller.updateAudioSubscription();
+  controller.stopSubscriberTracks();
+  browserSession.openIndependentSubscriber = open;
+  await controller.updateAudioSubscription();
+  const replacement = opened[0];
+  const obsolete = { close() { this.closed = true; } };
+  resolveOld(obsolete);
+  await pending;
+  assert.equal(obsolete.closed, true);
+  assert.equal(replacement.closed, false);
+  controller.stopSubscriberTracks();
+  assert.equal(replacement.closed, true);
 });
 
 test("stats from a retired connection cannot replace the current observation", async (t) => {

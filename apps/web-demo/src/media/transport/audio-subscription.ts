@@ -10,9 +10,6 @@ type AudioSubscriptionOptions = Pick<
   | "decodeMediaObject"
   | "scheduleMetricsRender"
 >;
-type AudioSubscriptionOptionsWithSubscriber = AudioSubscriptionOptions & {
-  subscriber?: () => BrowserSubscriber | undefined;
-};
 
 /** Audio retries and generation cancellation are independent of video reconnects. */
 export class AudioSubscriptionController {
@@ -22,7 +19,7 @@ export class AudioSubscriptionController {
   private audioSubscriptionKey?: string;
   private audioRetryAt = 0;
   private audioReceivedAt = 0;
-  constructor(private readonly options: AudioSubscriptionOptionsWithSubscriber) {}
+  constructor(private readonly options: AudioSubscriptionOptions) {}
 
   stopAudioSubscription() {
     this.audioGeneration += 1;
@@ -43,9 +40,8 @@ export class AudioSubscriptionController {
     if (!track) { if (this.audioConnecting || state.catalog.pairedAudio) this.stopAudioSubscription(); return; }
     const key = JSON.stringify([track.namespace.tenant_id, track.namespace.room_id, track.namespace.publisher_id, track.track]);
     if ((this.audioConnecting || state.catalog.pairedAudio) && this.audioSubscriptionKey === key) return;
-    const subscriber = this.options.subscriber?.();
     const browserSession = this.options.browserSession();
-    if ((!subscriber && !browserSession) || performance.now() < this.audioRetryAt) return;
+    if (!browserSession || performance.now() < this.audioRetryAt) return;
     this.stopAudioSubscription();
     const generation = this.audioGeneration;
     this.audioConnecting = true;
@@ -57,7 +53,10 @@ export class AudioSubscriptionController {
       this.stopAudioSubscription();
     };
     try {
-      const activeSubscriber = subscriber ?? await browserSession!.openIndependentSubscriber({
+      // Audio owns its connection and receive callback. Sharing the video
+      // subscriber bypassed this heartbeat and cannot cancel only audio, so
+      // the watchdog repeatedly re-subscribed an already active track.
+      const activeSubscriber = await browserSession.openIndependentSubscriber({
         onObject: (object) => {
           if (generation !== this.audioGeneration) return;
           this.audioReceivedAt = performance.now();
@@ -68,11 +67,11 @@ export class AudioSubscriptionController {
         },
         onError: failed,
       });
-      if (!subscriber) this.audioSubscriber = activeSubscriber;
       if (generation !== this.audioGeneration) {
         activeSubscriber.close();
         return;
       }
+      this.audioSubscriber = activeSubscriber;
       await activeSubscriber.subscribeTrack(track.track);
       if (generation !== this.audioGeneration) {
         activeSubscriber.close();

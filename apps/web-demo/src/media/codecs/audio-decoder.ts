@@ -23,6 +23,7 @@ type AudioDecodingOptions = Pick<
 export class AudioDecodingController {
   private audioDecoder?: AudioDecoder;
   private audioDecoderConfig?: AudioCodecConfig;
+  private nextTimestampUs?: number;
   private receivedObjects = 0;
   private readonly audioReceiveBuffer = new AudioReceiveBuffer((object) => this.decodeAudioObject(object));
 
@@ -37,6 +38,7 @@ export class AudioDecodingController {
     try { this.audioDecoder?.close(); } catch { /* Already closed. */ }
     this.audioDecoder = undefined;
     this.audioDecoderConfig = undefined;
+    this.nextTimestampUs = undefined;
   }
 
   private ensureAudioDecoder(config: AudioCodecConfig) {
@@ -100,6 +102,13 @@ export class AudioDecodingController {
       if (this.options.shouldDebugMedia(this.receivedObjects++, this.options.audioDebugLogInterval)) {
         this.options.debugMedia(`音频 decode input：${state.codec.audio.lastDebug}`);
       }
+      const timestampUs = Number(object.captureTimestampUs);
+      // Chromium's Opus decoder advances its output clock by decoded samples,
+      // even when input timestamps jump over lost packets. Start a new clock
+      // at a discontinuity; otherwise audio stays behind live video forever.
+      if (this.nextTimestampUs !== undefined && Math.abs(timestampUs - this.nextTimestampUs) > 1000) {
+        this.close();
+      }
       let decoder = this.ensureAudioDecoder(config);
       if (decoder.decodeQueueSize >= 8) {
         this.options.recordDrop("audio", "decoder_queue");
@@ -113,11 +122,14 @@ export class AudioDecodingController {
       decoder.decode(
         new EncodedAudioChunk({
           type: "key",
-          timestamp: Number(object.captureTimestampUs),
+          timestamp: timestampUs,
           duration: object.durationUs,
           data: chunk,
         }),
       );
+      this.nextTimestampUs = object.durationUs !== undefined && Number(object.durationUs) > 0
+        ? timestampUs + Number(object.durationUs)
+        : undefined;
     } catch (error) {
       state.codec.audio.decodeErrors += 1;
       this.options.log(`音频 object 解码失败：${String(error)}；last=${state.codec.audio.lastDebug ?? mediaObjectDebugSummary(object)}`);
