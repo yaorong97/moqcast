@@ -1,0 +1,49 @@
+[session]
+signaling_url = "http://127.0.0.1:8080/"
+tenant_id = "demo"
+room_id = "live_123"
+user_id = "linux_camera"
+insecure = true
+
+[transport]
+video_delta_mode = "stream_first"
+
+[rate_control]
+mode = "shadow"
+
+[video]
+track = "camera/main/video"
+
+[video.source]
+factory = "videotestsrc"
+
+[video.source.properties]
+is-live = true
+pattern = "smpte"
+
+[video.encoding]
+codec = "h264"
+width = 640
+height = 360
+fps = 30
+bitrate_bps = 800000
+encoder_factory = "x264enc"
+
+[audio]
+enabled = true
+track = "microphone/main/audio"
+
+[audio.source]
+factory = "audiotestsrc"
+
+[audio.source.properties]
+is-live = true
+wave = "sine"
+
+[audio.encoding]
+codec = "opus"
+sample_rate = 48000
+channels = 1
+bitrate_bps = 48000
+frame_duration_ms = 20
+encoder_factory = "opusenc"

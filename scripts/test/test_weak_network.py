@@ -1,0 +1,140 @@
+"""Regression tests for measurement semantics and native runner failure paths (no tc/server)."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+analyzer = module('analyzer', HERE / 'analyze-weak.py')
+runner = module('runner', HERE / 'latency-e2e-native.py')
+
+
+class AnalysisTests(unittest.TestCase):
+    def test_queue_gauge_not_cumulative_counter(self):
+        self.assertEqual(analyzer.queue_depth({'queued_fanout_objects': 9000,
+            'subscriber_stats': [{'queued_objects': 2}, {'queued_objects': 3}]}), 5)
+        self.assertIsNone(analyzer.queue_depth({'queued_fanout_objects': 9000}))
+        self.assertIsNone(analyzer.queue_depth({'active_subscribers': 2, 'subscriber_stats': []}))
+
+    def test_counters_use_boundary_baseline_and_handle_reset(self):
+        samples = [dict(t_ms=t, stats={'ingested_objects': n})
+                   for t, n in [(0, 100), (10, 105), (20, 2), (30, 5)]]
+        self.assertEqual(analyzer.counter_delta(samples, 'ingested_objects', 10, 30), 7)
+        self.assertIsNone(analyzer.counter_delta(samples, 'missing', 10, 30))
+
+    def test_silence_including_phase_edges_counts_as_gap(self):
+        rows = analyzer.phase_rows([dict(t_ms=200, kind='video', payload_bytes=1000,
+                                         capture_latency_ms=10)], [], [('recovery', 0, 2000)])
+        self.assertEqual(rows[0]['max_gap_ms'], 1800)
+        self.assertEqual(rows[0]['kbps'], 4)
+        self.assertEqual(rows[1]['max_gap_ms'], 2000)
+        self.assertIsNone(rows[1]['p95'])
+
+    def test_legacy_or_lost_metrics_cannot_pass_validation(self):
+        self.assertTrue(analyzer.validate_run({'schema_version': 1}, []))
+        summary = dict(schema_version=2, weak_end_ms=1000, run_end_ms=2000)
+        records = [dict(type='metrics_status', dropped_records=1)]
+        self.assertIn('metrics writer dropped samples; run is incomplete', analyzer.validate_run(summary, records))
+
+    def test_overrides_preserve_other_sections(self):
+        text = '[session]\nmode = "keep"\n[rate_control] # comment\nmode = "shadow"\n[video]\nfps = 30\n'
+        result = runner.override_config(text, 'rate_control', 'mode', 'enforced')
+        self.assertIn('mode = "keep"', result)
+        self.assertIn('mode = "enforced"', result)
+        self.assertNotIn('shadow', result)
+        self.assertIn('[transport]\nvideo_delta_mode = "stream_first"',
+                      runner.override_config(result, 'transport', 'video_delta_mode', 'stream_first'))
+
+MOCK_CLIENT = '''#!/usr/bin/env python3
+import json, os, signal, sys, time
+from pathlib import Path
+is_watch = Path(sys.argv[-1]).name == 'watch.toml'
+started = time.monotonic()
+def finish(*args):
+    if is_watch:
+        with open(os.environ['MOQCAST_WATCH_METRICS_PATH'], 'a') as f:
+            f.write(json.dumps(dict(type='metrics_status', dropped_records=0)) + '\\n')
+    sys.exit(0)
+signal.signal(signal.SIGINT, finish)
+while True:
+    age = time.monotonic() - started
+    if os.environ.get('MOCK_CRASH') and not is_watch and age > 1.2:
+        sys.exit(9)
+    if is_watch and not (os.environ.get('MOCK_STALL') and age > 0.7):
+        epoch = time.time_ns() // 1000000
+        with open(os.environ['MOQCAST_WATCH_METRICS_PATH'], 'a') as f:
+            for kind in ['video', 'audio']:
+                f.write(json.dumps(dict(type='object', kind=kind, at_epoch_ms=epoch,
+                    t_ms=epoch-int(os.environ['MOQCAST_TEST_RUN_EPOCH_MS']),
+                    capture_latency_ms=5, payload_bytes=100)) + '\\n')
+    time.sleep(.03)
+'''
+
+
+class RunnerTests(unittest.TestCase):
+    def exercise(self, mode=None, failing_hook=False):
+        with tempfile.TemporaryDirectory(prefix='moqcast-weak-test-') as directory:
+            root = Path(directory)
+            client = root / 'client.py'
+            client.write_text(MOCK_CLIENT)
+            client.chmod(0o755)
+            output = root / 'run'
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('MOQCAST_', 'MOCK_'))
+                   and k not in ('PUBLISH_CONFIG', 'WATCH_CONFIG')}
+            env.update(MOQCAST_PUBLISH_BIN=str(client), MOQCAST_WATCH_BIN=str(client),
+                       MOQCAST_NATIVE_WARMUP_S='1', MOQCAST_NATIVE_RECOVERY_S='1',
+                       MOQCAST_LATENCY_WEAK_DURATION_MS='400', MOQCAST_NATIVE_MAX_RECOVERY_GAP_MS='300',
+                       MOQCAST_LATENCY_OUTPUT_DIR=str(output), MOQCAST_E2E_RELAY_STATS_URL='http://127.0.0.1:1/stats',
+                       MOQCAST_RATE_CONTROL_MODE='enforced', MOQCAST_E2E_ROOM_ID='isolated-test')
+            if mode:
+                env[mode] = '1'
+            events = root / 'hooks'
+            env['MOQCAST_WEAK_APPLY_COMMAND'] = 'echo apply >> ' + shlex.quote(str(events)) + ('; exit 1' if failing_hook else '')
+            env['MOQCAST_WEAK_CLEAR_COMMAND'] = 'echo clear >> ' + shlex.quote(str(events))
+            result = subprocess.run(['sh', str(HERE / 'latency-e2e-native.sh')], env=env,
+                                    capture_output=True, text=True, timeout=20)
+            summary = json.loads((output / 'summary.json').read_text())
+            self.assertIn('clear', events.read_text())
+            self.assertIn('mode = "enforced"', (output / 'publish.toml').read_text())
+            self.assertIn('room_id = "isolated-test"', (output / 'watch.toml').read_text())
+            return result, summary
+
+    def test_healthy_run_flushes_samples_and_passes(self):
+        result, summary = self.exercise()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIsNone(summary['run_error'])
+        self.assertGreater(summary['weak_start_ms'], 900)
+        self.assertGreater(summary['run_end_ms'], summary['weak_end_ms'])
+
+    def test_one_early_frame_does_not_hide_recovery_stall(self):
+        result, _ = self.exercise('MOCK_STALL')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no video received during recovery', result.stdout)
+
+    def test_child_exit_fails_run_and_clears_network(self):
+        result, summary = self.exercise('MOCK_CRASH')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('publish exited during test', summary['run_error'])
+
+    def test_partial_apply_failure_still_clears_network(self):
+        result, summary = self.exercise(failing_hook=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('network hook failed', summary['run_error'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -30,3 +30,6 @@
 .env.local
 .env.public
 .test/
+
+# Python test runner caches.
+__pycache__/
