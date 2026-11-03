@@ -130,6 +130,189 @@ sh scripts/test/latency-e2e.sh
 
 公网环境也可以把两个命令替换为流量控制平台、云主机或路由器的 API/CLI。两个命令必须同时配置；测试失败时工具也会尽力执行解除弱网命令。
 
+`netem.sh` 在设置 `--rate` 时会按“延迟 + 抖动 + `--queue-ms`（默认 200ms）”计算 netem 队列上限，
+避免默认 1000 包队列把限速变成数秒的缓冲膨胀。该值按 1200 字节/包估算，至少保留
+16 包；小音频包、包大小变化和极低带宽会改变实际排队时间，它不是严格的时延上限。`--loss` 接受随机丢包百分比，或 `ge:P:R`
+形式的 Gilbert-Elliott 突发丢包；`--rate none` 表示不限速。
+
+## Web → Web 弱网场景
+
+`scripts/test/linux-weak-network-e2e.sh` 创建独立 network namespace，两个 Chromium 都在
+namespace 内运行，自动配置并在退出时清理 veth、NAT 和 netem。上下行分别整形：
+
+- `up`：离开 namespace 的所有流量，包括 Publisher 媒体和 Subscriber 的 ACK；
+- `down`：进入 namespace 的所有流量，包括 Subscriber 媒体和 Publisher 的 ACK。
+
+两个端点共享 namespace，因此方向隔离不等于端点隔离；`s6-downlink-only` 也会影响
+Publisher 的 ACK。判断单个慢观看者是否影响其他观看者，需要使用独立 namespace 或两台测试机。
+
+测试本机 `docker compose` 时设置 `MOQCAST_WEAK_LOCAL_STACK=1`。namespace 内会把
+`127.0.0.1` 的 5173/8080/4444 TCP 和 4443 UDP 转发到宿主机（经过被整形的 veth），页面
+origin 仍是 `http://127.0.0.1:5173`，CORS 与证书指纹无需修改；端口可用
+`MOQCAST_WEAK_LOCAL_PORTS` 覆盖。宿主机防火墙需放行来自 `10.203.0.0/24` 的访问。
+
+用 `MOQCAST_WEAK_SCENARIO` 选择 `scripts/test/weak-scenarios/` 下的定时场景（也可给出
+文件路径）。场景模式下弱网阶段按时间采集，覆盖整个场景时长，断网期间没有绘制也不会
+判为超时：
+
+| 场景 | 内容 | 主要观察 |
+|---|---|---|
+| `s1-uplink-step` | 上行 4M → 800k → 4M | 降档反应时间、升档是否振荡 |
+| `s2-uplink-sawtooth` | 上行 2M/600k 每 10s 切换 | 滞回参数 |
+| `s3-random-loss` | RTT 80ms，随机丢包 2% → 5% | 丢包阈值、stream/datagram 对比 |
+| `s4-burst-loss` | Gilbert-Elliott 突发丢包 | 关键帧恢复、依赖链中断 |
+| `s5-blackout` | 双向断网 2s | 首帧、重连、恢复时间 |
+| `s6-downlink-only` | namespace 入方向 600k | 下行媒体与 Publisher ACK 共同受限 |
+| `s7-high-rtt` | RTT ≈300ms ±50ms | RTT 阈值误判 |
+
+```bash
+cd apps/web-demo && npm install --no-save playwright && npx playwright install chromium && cd ../..
+
+MOQCAST_WEAK_LOCAL_STACK=1 MOQCAST_WEAK_SCENARIO=s1-uplink-step \
+MOQCAST_RATE_CONTROL_MODE=shadow \
+  sh scripts/test/linux-weak-network-e2e.sh
+```
+
+步骤文件每行一个步骤：`<hold_s> <up|down|both> <delay_ms> <jitter_ms> <loss%|ge:P:R> <rate|none>`。
+步骤立即生效并保持 `hold_s` 秒，`0` 表示与下一行同时生效；最后一步保持到解除弱网。
+不设置场景时，`MOQCAST_WEAK_{UP,DOWN}_{DELAY_MS,JITTER_MS,LOSS,RATE}` 作为整个弱网阶段的
+静态参数，未设置的方向沿用 `MOQCAST_WEAK_*`。
+
+每次运行输出到 `.test/weak-<场景>-<delta 模式>-<速率控制>-<时间>/`，除下文的常规产物外，还有
+实际执行的 `netem-steps.txt`，以及记录每次切换绝对时间的 `netem-timeline.jsonl`，可与
+`paint-samples.jsonl` 的 epoch 时间戳对齐，计算网络变化到拥塞状态和档位变化的反应时间。
+
+## Native 弱网测试与结果校验
+
+需要 Python 3.10+、Linux 网络工具，以及已编译的 CLI：
+
+```bash
+cargo build --locked -p moqcast-cli --bins
+MOQCAST_WEAK_CLIENT=native MOQCAST_WEAK_LOCAL_STACK=1 \
+MOQCAST_WEAK_SCENARIO=s1-uplink-step MOQCAST_RATE_CONTROL_MODE=shadow \
+  sh scripts/test/linux-weak-network-e2e.sh
+```
+
+`latency-e2e-native.sh` 调用 Python 驱动，沿用原有环境变量；`PUBLISH_CONFIG`、
+`WATCH_CONFIG` 可覆盖 `scripts/test/native-config/` 下的默认配置。实际运行的配置会复制到
+结果目录；模式、房间和 Publisher ID 的环境变量覆盖会写入这些副本，不修改源配置。
+默认要求恢复阶段同时收到音视频；测试明确禁用音频时设置 `MOQCAST_E2E_REQUIRE_AUDIO=0`。
+
+新记录使用 `schema_version=2`：驱动在启动客户端之前建立统一 epoch；Watcher 使用单调时钟
+推导采样时间，重连后仍相对于同一次运行计时。阶段结束使用实际解除整形后的时间；分析器
+优先使用 netem 时间线确定整形起点。旧记录仍可分析，但会标明时间基准不精确，不能用于
+自动通过判定。
+
+指标写入由有界后台队列处理，每 250ms 刷新，正常退出时排空并写入 `metrics_status`。
+队列满时记录丢样数，避免文件写入阻塞媒体循环；丢样或缺少完整结束标记会使运行失败。
+驱动以 SIGINT 请求 CLI 退出，超时才升级终止信号，并持续检查两端进程是否提前退出。
+错误会保存在 `summary.json` 的 `run_error` 中；网络 hook 部分失败也会执行清理。
+
+```bash
+python3 scripts/test/analyze-weak.py .test/<运行目录>
+python3 scripts/test/analyze-weak.py .test/<运行目录> --check --max-recovery-gap-ms 3000
+python3 -m unittest discover -s scripts/test -p 'test_weak_network.py' -v
+```
+
+驱动自动执行 `--check`。`MOQCAST_NATIVE_MAX_RECOVERY_GAP_MS` 默认 3000ms，检查恢复阶段
+每种必需媒体的最大接收间隔，包含阶段开始和结束处的静默；弱网阶段允许场景设计中的断流。
+恢复阶段还会拒绝超过 1000ms 的旧音频、超过 2000ms 的旧视频，并要求解除整形 3000ms
+之后的音视频接收延迟 P95 均不超过 250ms。缺少有效时间戳不能通过。这些阈值分别通过
+`MOQCAST_NATIVE_MAX_AUDIO_LATENCY_MS`、`MOQCAST_NATIVE_MAX_VIDEO_LATENCY_MS`、
+`MOQCAST_NATIVE_RECOVERY_GRACE_MS`、`MOQCAST_NATIVE_MAX_RECOVERY_P95_MS` 配置，写入
+运行摘要；分析器对应支持同名的 `--max-audio-latency-ms` 等参数。
+`MOQCAST_NATIVE_WARMUP_S`、`MOQCAST_NATIVE_RECOVERY_S` 默认为 5 秒，均必须大于 0。
+恢复判定检查的是进程存活、样本完整性、持续收流和接收新鲜度，**不代表实际解码或屏幕呈现通过**；默认
+测试配置使用 `fakesink`。Native Publisher 当前的时间戳还可能省略编码前后的排队时间，
+不能把这些接收延迟直接解释为完整的采集到显示延迟。
+
+报告的 `queue_peak` 来自 `subscriber_stats[].queued_objects`，缺少该指标显示 `N/A`。
+`queued_fanout_objects` 是累计入队次数，不用于计算队列峰值；累计 ingest/drop 计数按相邻
+快照求差并处理重置。接收码率以完整阶段时长计算，静默期也计入分母。Relay 指标当前是
+全实例范围，比较时应使用独立测试实例，避免其他房间污染结果。
+
+### 本机一键矩阵
+
+准备 Rust 二进制；Native 合成音视频需要 GStreamer 运行时及相应插件。
+Web 需要 Node.js 20+、已安装的 npm 依赖、Playwright 和 Chromium：
+
+```bash
+cargo build --locked -p moqcast-cli -p moqcast-relay -p moqcast-signaling --bins
+python3 scripts/test/weak-network-matrix.py --backend netem \
+  --modes shadow enforced --repeats 3 --warmup 5 --weak 10 --recovery 15 \
+  --output .test/netem-matrix
+```
+
+`netem` 后端需要 Linux 的 `unshare`、`ip`、`tc`、`ethtool`，并允许非特权 user/network
+namespace。每次运行都在独立 namespace 中创建本机 Relay、Signaling 和客户端，仅对
+QUIC UDP 整形，无需 sudo，不修改宿主网络；退出即清理。工具在设置前验证 namespace。
+不支持 user namespace 的环境可改用 `--backend udp`；该代理适合回归，不能替代内核整形。
+
+默认场景为正常网、800/400kbps 上行、双向 3% 随机丢包、突发丢包、2 秒断网、双向
+150ms 延迟和单 Viewer 400kbps 下行。`downlink400` 会增加一个不整形的 Viewer，同时
+校验弱网期间该 Viewer 的音视频 P95 和接收连续性，避免恢复阶段掩盖对健康用户的影响。
+断网的恢复最大接收间隔允许 8000ms，其余默认 3000ms；新鲜度门槛不随之放宽。
+
+```bash
+python3 scripts/test/weak-network-matrix.py --client web \
+  --backend netem \
+  --scenarios clear rate800 rate400 loss3 burst blackout highrtt \
+  --modes enforced --repeats 3 --warmup 5 --weak 10 --recovery 20 \
+  --output .test/web-matrix
+```
+
+Web 支持私有 namespace 中的内核 netem，也可使用 `--backend udp` 代理；实际启动 Chromium 页面，检查绘制、配对音频播放和
+恢复后 250ms 延迟 P95。音频指标是基于 AudioWorklet 播放时钟的估计，未包含物理扬声器测量。
+`--video-mode datagram_first` 可对比另一传输模式。Web `downlink400` 需要 netem，会增加
+健康 Viewer，并仅将慢端的信令响应中的媒体地址改为同一 Relay 的 `127.0.0.2`；内核按
+Relay 回复源地址隔离慢端音视频，Publisher 和健康端仍用 `127.0.0.1`。调整仅在测试驱动和
+私有 namespace 中发生，不修改应用或证书校验逻辑。健康端检查各阶段的音视频 P95、最长
+静默间隔及弱网帧率（至少为正常阶段的 70%），避免仅看恢复结果漏掉共享影响。
+
+支持 `--video-file /absolute/path/clip.y4m` 使用可重复的动态测试画面替代 Chromium 默认
+假摄像头。可以先生成 3 秒、720p/30fps 的循环素材，再执行持续限速：
+
+```bash
+mkdir -p .test/media
+ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 3 -pix_fmt yuv420p \
+  -f yuv4mpegpipe .test/media/complex-720p.y4m
+python3 scripts/test/udp-weak-network-e2e.py --client web --backend netem \
+  --scenario downlink400 --video-file .test/media/complex-720p.y4m \
+  --warmup 5 --weak 180 --recovery 20 --output .test/web-downlink-180s
+```
+
+Web 还记录独立于绘制样本的 `playback-samples.jsonl`，每约 100ms 采集一次音频播放计数和
+延迟；这样没有视频帧时仍能观察音频。摘要的 `playback` 包含按实际阶段时长计算的帧率、
+画面及音频播放最长停顿。额外 Viewer 的样本和摘要分别为 `healthy-*-samples.jsonl` 及
+`healthy_viewer`。宿主网络中的 UDP/Web 测试共用端口，需串行运行；独立 netem namespace
+中的运行可以并行，但应监控 CPU 负载，避免把本机资源争用误判为网络问题。
+
+上行限速优化可以增加 `--check-uplink`，独立检查弱网阶段，不以恢复成功替代体验验收：
+
+```bash
+python3 scripts/test/weak-network-matrix.py --client web --backend netem \
+  --scenarios rate400 rate800 --modes enforced --repeats 3 \
+  --video-file .test/media/complex-720p.y4m --check-uplink \
+  --warmup 3 --weak 30 --recovery 8 --output .test/uplink-matrix
+```
+
+该开关仅适用于 Web 的 `rate400` / `rate800`；矩阵中其他场景继续执行原有检查。
+弱网完整阶段要求实际绘制至少 10fps、视频 P95 ≤500ms、最长画面停顿 ≤1500ms，
+音频播放 P95 ≤300ms、最长播放进度间隔 ≤500ms，且不能缺少音频延迟样本或出现解码错误。
+这些是上行阶段门槛，与高 RTT、断网或单慢端下行的门槛分开。失败仍保存报告和原始数据。
+`publisher-samples.jsonl` 每约 100ms 独立记录发布端档位、码率估计、发送/编码字节等，
+不再依赖观看端是否成功绘制；失败时保存 `.partial.jsonl`。
+
+每次矩阵输出 `matrix.json`、`matrix.md`、每例日志及 `run/` 中的原始样本和分析报告。
+任意一例失败会使最终退出码非零，失败产物仍保留；输出目录须不存在。不要仅依据整体 P95
+判断通过，还要查看恢复门槛、最大延迟、静默间隔和健康 Viewer 的结果。
+
+本机使用受信任 CA 签发的 Relay 证书时，可在 Signaling 的启动环境中设置
+`MOQCAST_MEDIA_CERTIFICATE_HASH_ENABLED=false`，选择客户端信任库校验。
+该选项仅停止下发证书指纹，不会关闭浏览器的证书校验；客户端必须信任签发 CA，
+证书也必须匹配访问地址。默认 Compose 继续从 `/certs/moqcast-relay.cert.pem` 读取指纹。
+本机证书备份目录 `dev-certs.bak.*` 不入库。
+
 ## macOS 弱网测试
 
 运行 `latency-e2e.sh` 和 Chromium 客户端的机器不要求 Linux。macOS 可以直接完成健康公网测试、stream-first/datagram-first 对比，以及通过外部命令接入弱网配置；但仓库的 `scripts/test/netem.sh` 使用 Linux `tc/netem`，不能在 macOS 原生执行。
@@ -212,3 +395,28 @@ MOQCAST_VIDEO_DELTA_MODE=datagram_first sh scripts/test/latency-e2e.sh
 - 1000帧在30fps且无丢帧时约需33秒；弱网下会更久，应保留足够超时。
 - `paint_gap_ms` 是画面连续性指标，不等于端到端延迟。
 - 恢复阈值默认是连续30个样本不超过150ms，可根据公网基线调整。
+
+
+## 真实 USB 摄像头回归
+
+本机独立 namespace 驱动支持两端真实摄像头：
+
+```bash
+python3 scripts/test/udp-weak-network-e2e.py --client web --backend netem \
+  --real-camera --scenario rate400 --check-uplink \
+  --warmup 3 --weak 20 --recovery 40 --output .test/web-camera-400
+python3 scripts/test/udp-weak-network-e2e.py --client native --backend netem \
+  --real-camera --scenario rate400 \
+  --warmup 5 --weak 20 --recovery 40 --output .test/cli-camera-400
+```
+
+Web 从浏览器实际获取摄像头和默认麦克风，并在报告记录设备名与采集参数。Native
+使用 `/dev/video0`、1280×720@30、x264enc、1Mbps，音频仍使用可重复的合成正弦源；
+生成的 `camera-publish.toml` 与 `run/publish.toml` 保存实际配置。两个真实摄像头测试
+应串行运行，避免争用同一设备。Native 指标是 capture timestamp 到接收的时间，
+不能与 Web 的 Canvas 绘制和音频播放指标等同。
+
+该驱动现在让 Web 的 `--recovery` 按实际秒数采样，通过
+`MOQCAST_LATENCY_RECOVERY_DURATION_MS` 传给浏览器测试器，报告同时保存阶段边界。
+单独运行浏览器测试器时，不设置这个变量仍按 `MOQCAST_LATENCY_RECOVERY_SAMPLES`
+采集帧数；帧数不能直接解释为固定秒数。
