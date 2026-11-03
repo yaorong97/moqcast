@@ -5,11 +5,6 @@ use crate::{
 };
 use moqcast_core::MediaCongestionState;
 
-pub(crate) const RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO: f64 = 0.10;
-pub(crate) const RELAY_DATAGRAM_FAILURE_SEVERE_RATIO: f64 = 0.25;
-pub(crate) const RELAY_STREAM_FALLBACK_CONGESTED_RATIO: f64 = 0.50;
-pub(crate) const RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST: u64 = 30;
-
 pub(crate) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
     let parts = namespace.split('/').collect::<Vec<_>>();
     if parts.len() != 6 {
@@ -42,57 +37,40 @@ pub(crate) fn relay_transport_state(
     sample: &RelayTrackPressureSample,
     subscribers: &[&RelaySubscriberStatsSnapshot],
 ) -> MediaCongestionState {
-    let queued_objects = subscribers
+    // Queue pressure is per subscriber. Summing healthy viewers' small queues
+    // or reacting to one isolated slow viewer downshifts everyone unnecessarily.
+    let severe = subscribers
         .iter()
-        .map(|subscriber| subscriber.queued_objects)
-        .sum::<u64>();
-    let queued_bytes = subscribers
+        .filter(|s| s.queued_objects >= 48 || s.queued_bytes >= 786_432 || s.slow_strikes >= 8)
+        .count();
+    let congested = subscribers
         .iter()
-        .map(|subscriber| subscriber.queued_bytes)
-        .sum::<u64>();
-    let slow_strikes = subscribers
-        .iter()
-        .map(|subscriber| subscriber.slow_strikes)
-        .sum::<u32>();
-    let datagram_attempts = sample.fanout_datagram_objects + sample.fanout_datagram_send_failures;
-    let datagram_failure_ratio = ratio(
-        sample.fanout_datagram_send_failures,
-        datagram_attempts.max(1),
-    );
-    let fanout_delivery = sample.fanout_datagram_objects + sample.fanout_stream_objects;
-    let stream_fallback_ratio = ratio(sample.fanout_stream_objects, fanout_delivery.max(1));
-    if sample.slow_subscribers >= 8
-        || queued_objects >= 48
-        || queued_bytes >= 786_432
-        || slow_strikes >= 8
-        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_SEVERE_RATIO)
-    {
+        .filter(|s| s.queued_objects >= 16 || s.queued_bytes >= 262_144 || s.slow_strikes > 0)
+        .count();
+    let majority = subscribers.len() / 2 + 1;
+    if severe >= majority {
         return MediaCongestionState::Severe;
     }
-    if sample.slow_subscribers > 0
-        || queued_objects >= 16
-        || queued_bytes >= 262_144
-        || slow_strikes > 0
-        || (datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && datagram_failure_ratio >= RELAY_DATAGRAM_FAILURE_CONGESTED_RATIO)
-        || (sample.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-            && stream_fallback_ratio >= RELAY_STREAM_FALLBACK_CONGESTED_RATIO)
-    {
+    if congested >= majority {
         return MediaCongestionState::Congested;
     }
-    if datagram_attempts >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-        || sample.ingested_datagram_objects >= RELAY_STREAM_FALLBACK_MIN_DATAGRAM_INGEST
-    {
-        return MediaCongestionState::Guarded;
+    // Track-wide delivery failures cannot identify the affected subscriber.
+    // Use them only when there is no multi-viewer isolation ambiguity.
+    if subscribers.len() <= 1 {
+        let attempts = sample
+            .fanout_datagram_objects
+            .saturating_add(sample.fanout_datagram_send_failures);
+        if attempts >= 30 {
+            let ratio = sample.fanout_datagram_send_failures as f64 / attempts as f64;
+            if ratio >= 0.25 {
+                return MediaCongestionState::Severe;
+            }
+            if ratio >= 0.10 {
+                return MediaCongestionState::Congested;
+            }
+        }
     }
+    // Stream-first delivery and cumulative slow/disconnect counts are not
+    // evidence of current shared congestion.
     MediaCongestionState::Normal
-}
-
-fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
 }

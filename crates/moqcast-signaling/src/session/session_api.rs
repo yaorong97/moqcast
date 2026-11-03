@@ -15,7 +15,7 @@ use axum::{
     Json,
 };
 use moqcast_core::{
-    is_valid_namespace_component, CreateSessionRequest, CreateSessionResponse,
+    is_valid_namespace_component, CreateSessionRequest, CreateSessionResponse, SessionRole,
     CURRENT_MEDIA_PROTOCOL, MOQ_DRAFT_VERSION, OPAQUE_OBJECT_FORMAT,
 };
 use std::time::{Duration, Instant};
@@ -105,14 +105,24 @@ pub(crate) fn validate_session_request(request: &CreateSessionRequest) -> Result
     }
     for profile in &capabilities.video_codecs {
         if profile.codec.trim().is_empty()
-            || profile.width == 0
-            || profile.height == 0
-            || profile.fps == 0
-            || profile.bitrate_bps == 0
             || profile.width > MAX_VIDEO_WIDTH
             || profile.height > MAX_VIDEO_HEIGHT
             || profile.fps > MAX_VIDEO_FPS
             || profile.bitrate_bps > MAX_VIDEO_BITRATE_BPS
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        // A publisher declares the encoder it is about to run, so every
+        // dimension has to be concrete. A subscriber only names the track and
+        // codec; the live resolution and frame rate come from each object
+        // payload, so it sends zeros to say "no decode ceiling" — see the CLI
+        // watch `video_profile`. Subscriber profiles never reach
+        // `allows_video_profile`, which only publishers call.
+        if request.role == SessionRole::Publisher
+            && (profile.width == 0
+                || profile.height == 0
+                || profile.fps == 0
+                || profile.bitrate_bps == 0)
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -215,6 +225,27 @@ mod tests {
 
         let mut request = valid_session_request();
         request.capabilities.transports = vec!["webrtc".to_string()];
+        assert_eq!(
+            validate_session_request(&request),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    #[test]
+    fn video_dimensions_may_be_zero_only_for_subscribers() {
+        // The CLI watch mirrors the Web viewer and sends a zero decode ceiling.
+        let mut request = valid_session_request();
+        request.role = SessionRole::Subscriber;
+        request.target_publisher_id = Some(moqcast_core::UserId("publisher-1".to_string()));
+        request.capabilities.video_codecs[0].width = 0;
+        request.capabilities.video_codecs[0].height = 0;
+        request.capabilities.video_codecs[0].fps = 0;
+        request.capabilities.video_codecs[0].bitrate_bps = 0;
+        assert_eq!(validate_session_request(&request), Ok(()));
+
+        // A publisher has to name the encoder it will run.
+        let mut request = valid_session_request();
+        request.capabilities.video_codecs[0].fps = 0;
         assert_eq!(
             validate_session_request(&request),
             Err(StatusCode::BAD_REQUEST)

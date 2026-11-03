@@ -945,7 +945,8 @@ pub(super) fn validate_properties(properties: &[wire::Property]) -> anyhow::Resu
     Ok(())
 }
 pub(super) fn expired(stored: &Stored, properties: &[wire::Property]) -> bool {
-    property_value(properties, 4)
+    property_value(&stored.object.properties, 4)
+        .or_else(|| property_value(properties, 4))
         .is_some_and(|ms| stored.received.elapsed() > std::time::Duration::from_millis(ms))
 }
 

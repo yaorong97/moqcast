@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(stream.queued_bytes, 500);
         assert_eq!(stream.slow_viewers, 1);
         assert_eq!(stream.fanout_objects, 200);
-        assert_eq!(stream.transport_state, "congested");
+        assert_eq!(stream.transport_state, "normal");
     }
 
     #[test]
@@ -449,8 +449,8 @@ mod tests {
 
         let pressure = relay_pressure_after_zero_baseline(&relay);
         let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
-        assert_eq!(overview.transport_normal, 1);
-        assert_eq!(overview.transport_guarded, 1);
+        assert_eq!(overview.transport_normal, 2);
+        assert_eq!(overview.transport_guarded, 0);
         assert_eq!(overview.transport_congested, 0);
         assert_eq!(overview.transport_severe, 0);
     }

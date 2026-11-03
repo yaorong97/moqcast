@@ -674,13 +674,15 @@ async fn subscribe(
         track_counters,
     );
     let mut messages = ControlReader::spawn(recv);
+    let mut maintenance = tokio::time::interval(Duration::from_millis(25));
     loop {
         tokio::select! {
+            _=maintenance.tick()=>output.reap_finished().await?,
             _=send.stopped()=>break,
             _=session.connection.closed()=>break,
             next=messages.next()=>{let bytes=match next {Ok(b)=>b,Err(_)=>break};if p::decode_control_type(&bytes)?!=p::REQUEST_UPDATE{session.close_protocol("unexpected subscription message");anyhow::bail!("unexpected subscription message")}let(id,params)=p::decode_request_update(&bytes)?;session.request_id(id)?;if validate_auth_parameters(&params).is_err(){reject(&mut send,1,"authorization update not supported").await?;break}let largest=session.state.inner.lock().unwrap().snapshot(&key).and_then(|s|s.largest);let updated=Filter::parse(&params,largest)?;let was_forward=filter.forward;for p in &params {match p.kind {16=>filter.forward=updated.forward,32=>filter.priority=updated.priority,33=>{filter.start=updated.start;filter.end_group=updated.end_group},_=>{}}}output.priority=filter.priority;let joining=if !was_forward&&filter.forward{largest}else{None};if let Some(j)=session.subscriptions.lock().unwrap().get_mut(&request.request_id){j.forward=filter.forward;if !was_forward&&filter.forward{j.location=largest}}let ack=joining.map(|l|vec![p::Parameter{kind:9,value:p::ParameterValue::Location(l)}]).unwrap_or_default();send.write_all(&p::encode_request_ok(&ack,&[])?).await?;},
             event=events.recv()=>match event {
-                Some(Event::Object(stored))=>if filter.accepts(&stored.object)&&!storage::expired(&stored,&snapshot.properties){tokio::time::timeout(IO_TIMEOUT,output.send(&stored)).await??;},
+                Some(Event::Object(stored))=>if filter.accepts(&stored.object)&&!storage::expired(&stored,&snapshot.properties){output.send_fresh(&stored, &snapshot.properties).await?;},
                 Some(Event::Fin{group,subgroup})=>output.finish(group,subgroup).await?,
             Some(Event::Reset{group,subgroup})=>output.reset(group,subgroup),
                 Some(Event::Done)=>{output.finish_all().await?;send.write_all(&p::encode_publish_done(&p::PublishDone{status_code:2,stream_count:output.stream_count,reason:"upstream publication ended".into()})?).await?;tokio::time::timeout(IO_TIMEOUT,send.finish()).await??;break},
@@ -699,6 +701,8 @@ struct LiveOutput {
     priority: u8,
     state: Arc<StandardRelayState>,
     streams: HashMap<(u64, u64), (SendStream, wire::SubgroupWriter)>,
+    pending_fin: HashMap<(u64, u64), OutgoingFin>,
+    deadlines: HashMap<(u64, u64), tokio::time::Instant>,
     stream_count: u64,
     /// Shared per-track `TrackCounters` stashed here at
     /// `LiveOutput::new` time. Lets `send` bump
@@ -728,10 +732,44 @@ impl LiveOutput {
             state,
             streams: HashMap::new(),
             stream_count: 0,
+            pending_fin: HashMap::new(),
+            deadlines: HashMap::new(),
             track_counters,
         }
     }
+    async fn send_fresh(
+        &mut self,
+        stored: &Stored,
+        properties: &[wire::Property],
+    ) -> anyhow::Result<()> {
+        let ttl = storage::property_value(&stored.object.properties, 4)
+            .or_else(|| storage::property_value(properties, 4));
+        let remaining =
+            ttl.map(|ms| Duration::from_millis(ms).saturating_sub(stored.received.elapsed()));
+        let subgroup = stored.object.subgroup_id;
+        if let (Some(remaining), Some(subgroup)) = (remaining, subgroup) {
+            // Include ACK flight time without extending the application write deadline.
+            self.deadlines
+                .entry((stored.object.group_id, subgroup))
+                .or_insert(
+                    tokio::time::Instant::now()
+                        + remaining
+                        + self.connection.quic_connection().rtt() * 3,
+                );
+        }
+        match tokio::time::timeout(remaining.unwrap_or(IO_TIMEOUT), self.send(stored)).await {
+            Ok(result) => result,
+            Err(_) if ttl.is_some() => {
+                if let Some(subgroup) = subgroup {
+                    self.reset(stored.object.group_id, subgroup);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
     async fn send(&mut self, stored: &Stored) -> anyhow::Result<()> {
+        self.reap_finished().await?;
         let payload_bytes = stored.object.payload.len() as u64;
         if let Some(datagram) = &stored.datagram {
             let mut d = datagram.clone();
@@ -781,7 +819,7 @@ impl LiveOutput {
             .ok_or_else(|| anyhow::anyhow!("missing subgroup"))?;
         let key = (stored.object.group_id, subgroup);
         if !self.streams.contains_key(&key) {
-            if self.streams.len() >= MAX_OBJECT_STREAMS {
+            if self.streams.len() + self.pending_fin.len() >= MAX_OBJECT_STREAMS {
                 anyhow::bail!("too many outgoing subgroups")
             }
             let mut header = stored
@@ -793,11 +831,17 @@ impl LiveOutput {
             header.subgroup_id = wire::SubgroupIdMode::Explicit(subgroup);
             header.first_object = stored.first;
             let writer = wire::SubgroupWriter::new(header, wire::Limits::default())?;
-            let mut send = self.connection.open_uni().await?.await?;
+            let send = self.connection.open_uni().await?.await?;
             send.set_priority(255 - i32::from(self.priority) - i32::from(stored.object.priority));
-            send.write_all(writer.header_bytes()).await?;
+            let header = writer.header_bytes().to_vec();
             self.stream_count += 1;
             self.streams.insert(key, (send, writer));
+            self.streams
+                .get_mut(&key)
+                .unwrap()
+                .0
+                .write_all(&header)
+                .await?;
         }
         let (send, writer) = self.streams.get_mut(&key).unwrap();
         let mut bytes = Vec::new();
@@ -826,19 +870,67 @@ impl LiveOutput {
         if let Some((mut send, _)) = self.streams.remove(&(group, subgroup)) {
             let _ = send.reset(VarInt::from_u32(1));
         }
+        self.pending_fin.remove(&(group, subgroup));
+        self.deadlines.remove(&(group, subgroup));
+    }
+    async fn reap_finished(&mut self) -> anyhow::Result<()> {
+        let ready: Vec<_> = self
+            .pending_fin
+            .iter()
+            .filter(|(_, pending)| pending.handle.is_finished())
+            .map(|(key, _)| *key)
+            .collect();
+        for key in ready {
+            let mut pending = self.pending_fin.remove(&key).unwrap();
+            (&mut pending.handle).await??;
+        }
+        Ok(())
     }
     async fn finish(&mut self, group: u64, subgroup: u64) -> anyhow::Result<()> {
+        self.reap_finished().await?;
         if let Some((mut send, _)) = self.streams.remove(&(group, subgroup)) {
-            tokio::time::timeout(IO_TIMEOUT, send.finish()).await??
+            // Quinn's FIN enqueue is synchronous. Waiting for all bytes to be
+            // ACKed here serializes unrelated subgroups at one object per RTT.
+            send.quic_stream_mut().finish()?;
+            let stopped = send.quic_stream().stopped();
+            let live_deadline = self.deadlines.remove(&(group, subgroup));
+            let deadline =
+                live_deadline.unwrap_or_else(|| tokio::time::Instant::now() + IO_TIMEOUT);
+            let handle = tokio::spawn(async move {
+                let stopped = match tokio::time::timeout_at(deadline, stopped).await {
+                    Ok(result) => result?,
+                    Err(_) if live_deadline.is_some() => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                };
+                anyhow::ensure!(stopped.is_none(), "subscriber stopped subgroup");
+                Ok(())
+            });
+            self.pending_fin
+                .insert((group, subgroup), OutgoingFin { send, handle });
         }
         Ok(())
     }
     async fn finish_all(&mut self) -> anyhow::Result<()> {
         let keys = self.streams.keys().copied().collect::<Vec<_>>();
         for (g, s) in keys {
-            self.finish(g, s).await?
+            self.finish(g, s).await?;
         }
+        // Keep handles in place so cancelling shutdown cannot detach work.
+        for pending in self.pending_fin.values_mut() {
+            (&mut pending.handle).await??;
+        }
+        self.pending_fin.clear();
         Ok(())
+    }
+}
+struct OutgoingFin {
+    send: SendStream,
+    handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+impl Drop for OutgoingFin {
+    fn drop(&mut self) {
+        let _ = self.send.reset(VarInt::from_u32(1));
+        self.handle.abort();
     }
 }
 impl Drop for LiveOutput {
@@ -1585,6 +1677,48 @@ mod tests {
         .expect("loopback connection did not complete within 5s");
         (server_conn, client_conn.unwrap(), server, client)
     }
+    #[tokio::test]
+    async fn fin_enqueue_never_waits_for_ack_and_reset_retains_ownership() {
+        let (server, _client, _server_endpoint, _client_endpoint) = loopback().await;
+        let mut output = LiveOutput::new(
+            server.clone(),
+            0,
+            0,
+            Arc::new(StandardRelayState::default()),
+            Arc::new(storage::TrackCounters::default()),
+        );
+        let mut send = server.open_uni().await.unwrap().await.unwrap();
+        send.write_all(&[1, 2, 3]).await.unwrap();
+        let writer = wire::SubgroupWriter::new(
+            wire::SubgroupHeader {
+                track_alias: 0,
+                group_id: 1,
+                subgroup_id: wire::SubgroupIdMode::Explicit(0),
+                priority: Some(128),
+                properties: false,
+                end_of_group: false,
+                first_object: false,
+            },
+            wire::Limits::default(),
+        )
+        .unwrap();
+        output.streams.insert((1, 0), (send, writer));
+        // Poll once without yielding to the peer's ACK processing. The old
+        // implementation necessarily returned Pending here.
+        {
+            use std::future::Future;
+            let mut finishing = std::pin::pin!(output.finish(1, 0));
+            let ready =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(finishing.as_mut().poll(cx)))
+                    .await;
+            assert!(matches!(ready, std::task::Poll::Ready(Ok(()))));
+        }
+        assert_eq!(output.pending_fin.len(), 1);
+        output.reset(1, 0);
+        assert!(output.pending_fin.is_empty());
+        assert!(server.quic_connection().close_reason().is_none());
+    }
+
     #[tokio::test]
     async fn incomplete_moqt_setup_times_out_and_closes_the_connection() {
         for partial in [false, true] {

@@ -39,6 +39,7 @@ pub(crate) struct QoeSample {
     pub(crate) score: u32,
     pub(crate) consecutive_bad_reports: u32,
     pub(crate) consecutive_severe_reports: u32,
+    counters: Option<[u64; 8]>,
 }
 
 pub(crate) struct QoeSuggestion {
@@ -81,9 +82,8 @@ impl QoeController {
     pub(crate) fn observe_report(
         &mut self,
         room: RoomKey,
-        report: SubscriberQoeReport,
+        mut report: SubscriberQoeReport,
     ) -> Option<QoeSuggestion> {
-        let signal = qoe_pressure_signal(&report);
         let track = report.context.track.clone();
         let publisher_id = report
             .context
@@ -98,10 +98,59 @@ impl QoeController {
         let subscriber = report
             .context
             .session_id
+            .clone()
             .unwrap_or_else(|| format!("anonymous:{}", report.context.track));
-        let observation = self.observe_signal(&track_key, subscriber, signal)?;
+        let counters = [
+            report.video.decode_errors,
+            report.video.video_decode_gap_count.unwrap_or(0),
+            report.audio.av_sync_corrections.unwrap_or(0),
+            report.audio.audio_jitter_underflow_frames.unwrap_or(0),
+            report.audio.audio_jitter_dropped_frames.unwrap_or(0),
+            report.relay.relay_track_dropped_delta.unwrap_or(0),
+            report.relay.relay_track_slow_subscribers.unwrap_or(0),
+            report.relay.relay_subscriber_slow_strikes.unwrap_or(0),
+        ];
+        if let Some(previous) = self
+            .tracks
+            .get(&track_key)
+            .and_then(|window| window.samples.get(&subscriber))
+            .filter(|sample| sample.reported_at.elapsed() <= QOE_SAMPLE_TTL)
+            .and_then(|sample| sample.counters)
+        {
+            let delta = |i: usize| {
+                if counters[i] >= previous[i] {
+                    counters[i] - previous[i]
+                } else {
+                    counters[i]
+                }
+            };
+            report.video.decode_errors = delta(0);
+            report.video.video_decode_gap_count =
+                report.video.video_decode_gap_count.map(|_| delta(1));
+            report.audio.av_sync_corrections = report.audio.av_sync_corrections.map(|_| delta(2));
+            report.audio.audio_jitter_underflow_frames =
+                report.audio.audio_jitter_underflow_frames.map(|_| delta(3));
+            report.audio.audio_jitter_dropped_frames =
+                report.audio.audio_jitter_dropped_frames.map(|_| delta(4));
+            report.relay.relay_track_dropped_delta =
+                report.relay.relay_track_dropped_delta.map(|_| delta(5));
+            report.relay.relay_track_slow_subscribers =
+                report.relay.relay_track_slow_subscribers.map(|_| delta(6));
+            report.relay.relay_subscriber_slow_strikes =
+                report.relay.relay_subscriber_slow_strikes.map(|_| delta(7));
+        }
+        let signal = qoe_pressure_signal(&report);
+        let observation = self.observe_signal(&track_key, subscriber.clone(), signal);
+        if let Some(sample) = self
+            .tracks
+            .get_mut(&track_key)
+            .and_then(|window| window.samples.get_mut(&subscriber))
+        {
+            sample.counters = Some(counters);
+        }
+        let observation = observation?;
         let is_single_subscriber = observation.subscriber_sample_count == 1;
-        let bad_threshold = observation.sample_count.div_ceil(2).max(2);
+        let bad_threshold = (observation.sample_count / 2 + 1).max(2);
         let dominant_signal = observation.dominant_signal.unwrap_or(PressureSignal {
             pressure: QoePressure::Congested,
             source: "subscriber_qoe",
@@ -109,9 +158,8 @@ impl QoeController {
             score: 45,
         });
         let (target_state, source, reason) = if (is_single_subscriber
-            && observation.consecutive_severe_reports >= 2)
-            || observation.has_hard_severe
-            || observation.severe_sample_count >= observation.sample_count.div_ceil(2).max(2)
+            && (observation.consecutive_severe_reports >= 2 || observation.has_hard_severe))
+            || observation.severe_sample_count >= (observation.sample_count / 2 + 1).max(2)
         {
             (
                 MediaCongestionState::Severe,
@@ -161,7 +209,7 @@ impl QoeController {
         let sample_key = format!("relay:{track}");
         let observation =
             self.observe_signal(&track_key, sample_key, relay_pressure_signal(pressure))?;
-        let bad_threshold = observation.sample_count.div_ceil(2).max(2);
+        let bad_threshold = (observation.sample_count / 2 + 1).max(2);
         let dominant_signal = observation.dominant_signal.unwrap_or(PressureSignal {
             pressure: QoePressure::Congested,
             source: "relay_pressure",
@@ -170,7 +218,7 @@ impl QoeController {
         });
         let (target_state, source, reason) = if observation.consecutive_severe_reports >= 2
             || observation.has_hard_severe
-            || observation.severe_sample_count >= observation.sample_count.div_ceil(2).max(2)
+            || observation.severe_sample_count >= (observation.sample_count / 2 + 1).max(2)
         {
             (
                 MediaCongestionState::Severe,
@@ -236,6 +284,7 @@ impl QoeController {
         window.samples.insert(
             sample_key,
             QoeSample {
+                counters: None,
                 reported_at: now,
                 pressure: signal.pressure,
                 source: signal.source,
@@ -360,6 +409,21 @@ mod tests {
         assert_eq!(suggestion.sample_count, 2);
         assert_eq!(suggestion.bad_sample_count, 2);
         assert_eq!(suggestion.severe_sample_count, 0);
+    }
+
+    #[test]
+    fn one_decoder_failure_does_not_downshift_other_viewers() {
+        let mut controller = QoeController::default();
+        for viewer in ["healthy-1", "healthy-2"] {
+            assert!(controller
+                .observe_report(room("live_123"), report(viewer, "camera/main/video"))
+                .is_none());
+        }
+        let mut broken = report("broken", "camera/main/video");
+        broken.video.decode_errors = 3;
+        assert!(controller
+            .observe_report(room("live_123"), broken)
+            .is_none());
     }
 
     #[test]

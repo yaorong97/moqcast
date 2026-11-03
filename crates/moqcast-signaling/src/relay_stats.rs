@@ -496,6 +496,39 @@ mod stats_tests {
     }
 
     #[test]
+    fn one_slow_viewer_does_not_downshift_healthy_viewers() {
+        let healthy = RelaySubscriberStatsSnapshot {
+            queued_objects: 4,
+            ..Default::default()
+        };
+        let slow = RelaySubscriberStatsSnapshot {
+            queued_objects: 80,
+            slow_strikes: 10,
+            ..Default::default()
+        };
+        let sample = RelayTrackPressureSample {
+            slow_subscribers: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            relay_track_pressure(&sample, &[&slow, &healthy]),
+            QoePressure::Normal
+        );
+        assert_eq!(
+            relay_track_pressure(&sample, &[&slow, &healthy, &healthy]),
+            QoePressure::Normal
+        );
+        assert_eq!(
+            relay_track_pressure(&sample, &[&slow, &slow, &healthy]),
+            QoePressure::Severe
+        );
+        assert_eq!(
+            relay_track_pressure(&sample, &[&healthy; 20]),
+            QoePressure::Normal
+        );
+    }
+
+    #[test]
     fn relay_datagram_failures_count_as_transport_pressure() {
         let sample = RelayTrackPressureSample {
             fanout_datagram_objects: 80,
@@ -521,7 +554,7 @@ mod stats_tests {
     }
 
     #[test]
-    fn relay_stream_fallback_counts_as_transport_pressure() {
+    fn relay_stream_delivery_is_not_evidence_of_congestion() {
         let sample = RelayTrackPressureSample {
             ingested_datagram_objects: 80,
             fanout_datagram_objects: 40,
@@ -529,7 +562,7 @@ mod stats_tests {
             ..Default::default()
         };
 
-        assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Congested);
+        assert_eq!(relay_track_pressure(&sample, &[]), QoePressure::Normal);
     }
 
     #[test]
