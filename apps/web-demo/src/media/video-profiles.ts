@@ -1,4 +1,4 @@
-export type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor";
+export type VideoProfileId = "p720_high" | "p720_mid" | "p720_low" | "p720_floor" | "p360_low" | "p180_floor";
 export type VideoDeltaTransportMode = "stream_first" | "datagram_first";
 
 export type VideoProfile = {
@@ -25,6 +25,8 @@ export const VIDEO_PROFILES: VideoProfile[] = [
   { id: "p720_mid", label: "720p30 1.0Mbps", width: VIDEO_WIDTH, height: VIDEO_HEIGHT, fps: 30, bitrateBps: 1_000_000 },
   { id: "p720_low", label: "720p24 700kbps", width: VIDEO_WIDTH, height: VIDEO_HEIGHT, fps: 24, bitrateBps: 700_000 },
   { id: "p720_floor", label: "720p15 400kbps", width: VIDEO_WIDTH, height: VIDEO_HEIGHT, fps: 15, bitrateBps: 400_000 },
+  { id: "p360_low", label: "360p15 350kbps", width: 640, height: 360, fps: 15, bitrateBps: 350_000 },
+  { id: "p180_floor", label: "180p15 300kbps", width: 320, height: 180, fps: 15, bitrateBps: 300_000 },
 ];
 
 export function isPublicDeployment() {

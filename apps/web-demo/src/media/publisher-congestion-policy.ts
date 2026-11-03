@@ -106,7 +106,7 @@ export function calculateCongestionState(
       : undefined
   );
   if (
-    (transport?.smoothedRttMs ?? 0) >= policy.severe_rtt_ms ||
+    (transport?.queueDelayMs ?? 0) >= 200 ||
     (packetLossPerMille ?? 0) >= policy.severe_loss_per_mille ||
     (transport?.ptoCountDelta ?? 0) >= policy.severe_pto_count ||
     measurements.writeP95Ms >= policy.severe_write_p95_ms ||
@@ -116,7 +116,7 @@ export function calculateCongestionState(
     return "severe";
   }
   if (
-    (transport?.smoothedRttMs ?? 0) >= policy.congested_rtt_ms ||
+    (transport?.queueDelayMs ?? 0) >= 100 ||
     (packetLossPerMille ?? 0) >= policy.congested_loss_per_mille ||
     measurements.writeP95Ms >= policy.congested_write_p95_ms ||
     measurements.pendingObjects >= policy.congested_pending_objects ||
@@ -125,7 +125,7 @@ export function calculateCongestionState(
     return "congested";
   }
   if (
-    (transport?.smoothedRttMs ?? 0) >= policy.guarded_rtt_ms ||
+    (transport?.queueDelayMs ?? 0) >= 50 ||
     (packetLossPerMille ?? 0) >= policy.guarded_loss_per_mille ||
     measurements.writeP95Ms >= policy.guarded_write_p95_ms ||
     measurements.pendingObjects >= policy.guarded_pending_objects ||

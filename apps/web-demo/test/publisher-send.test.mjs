@@ -48,7 +48,7 @@ test("application-limited send rate does not force the lowest video profile", (t
   const controller = new PublisherSendController({ state: () => state, congestionPolicy: () => DEFAULT_CONGESTION_POLICY });
   assert.equal(controller.desiredProfileForCongestion("normal"), "p720_mid");
   state.transport.media.stats.atSendCapacity = true;
-  assert.equal(controller.desiredProfileForCongestion("normal"), "p720_floor");
+  assert.equal(controller.desiredProfileForCongestion("normal"), "p180_floor");
 });
 
 test("enforced QUIC rate estimate constrains profiles while shadow mode does not", (t) => {
@@ -215,4 +215,46 @@ test("normal keyframes do not rotate GOP writers; recovery still cancels obsolet
   await controller.waitForIdle();
   assert.deepEqual(resets, ["video"]);
   assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, false);
+});
+
+test("stable high RTT does not classify an otherwise healthy path as congested", () => {
+  const measurements = { transport: { smoothedRttMs: 1500, queueDelayMs: 0 }, writeP95Ms: 0, pendingObjects: 0 };
+  assert.equal(calculateCongestionState(measurements, DEFAULT_CONGESTION_POLICY), "normal");
+  measurements.transport.queueDelayMs = 150;
+  assert.equal(calculateCongestionState(measurements, DEFAULT_CONGESTION_POLICY), "congested");
+});
+
+test("historical drops stop blocking recovery after a full healthy hold", (t) => {
+  setWindow(t);
+  let now = 0;
+  setGlobal(t, "performance", { now: () => now });
+  const value = state();
+  value.session.clientState = "publishing";
+  value.adaptation.profile.current = "p360_low";
+  value.adaptation.profile.useConfiguredSettings = false;
+  value.adaptation.profile.since = 0;
+  value.adaptation.congestion.current = "normal";
+  value.adaptation.congestion.since = 0;
+  const changes = [];
+  const controller = new PublisherSendController({
+    state: () => value,
+    congestionPolicy: () => ({ ...DEFAULT_CONGESTION_POLICY, profile_upgrade_hold_ms: 1000,
+      profile_min_switch_interval_ms: 0 }),
+    currentVideoProfile: () => ({ id: value.adaptation.profile.current, label: "test" }),
+    hasVideoEncoder: () => true,
+    configureVideoEncoder: profile => { changes.push(profile.id); return true; },
+    resetReliableTrackWriter: noop, log: noop, scheduleMetricsRender: noop,
+  });
+  controller.updateCongestionState();
+  now = 100;
+  value.publisherSend.drops.objects = 1;
+  controller.updateCongestionState();
+  now = 200;
+  controller.updateCongestionState();
+  now = 1199;
+  controller.updateCongestionState();
+  assert.deepEqual(changes, []);
+  now = 1200;
+  controller.updateCongestionState();
+  assert.deepEqual(changes, ["p720_floor"]);
 });

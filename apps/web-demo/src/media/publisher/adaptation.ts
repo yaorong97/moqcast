@@ -18,6 +18,8 @@ type PublisherAdaptationOptions = Pick<PublisherSendControllerOptions,
 
 /** Applies congestion holds and profile recovery without owning the send queue. */
 export class PublisherAdaptationController {
+  private lastHealthCounters?: readonly number[];
+
   constructor(private readonly options: PublisherAdaptationOptions) {}
 
   updateCongestionState() {
@@ -146,17 +148,19 @@ export class PublisherAdaptationController {
   private updateHealthyRecoveryScore(now = performance.now()) {
     const state = this.options.state();
     const policy = this.options.congestionPolicy();
-    const healthy =
+    const counters = [state.publisherSend.drops.objects, state.adaptation.video.decodeGapCount,
+      state.telemetry.qoe.adaptationRequestsReceived];
+    const noNewFailures = this.lastHealthCounters === undefined ||
+      counters.every((value, index) => value === this.lastHealthCounters![index]);
+    this.lastHealthCounters = counters;
+    const healthy = noNewFailures &&
       state.adaptation.congestion.current === "normal" &&
-      (state.transport.media.stats?.smoothedRttMs ?? 0) < policy.guarded_rtt_ms &&
+      (state.transport.media.stats?.queueDelayMs ?? 0) < 50 &&
       (state.transport.media.stats?.packetLossPerMille ?? 0) < policy.guarded_loss_per_mille &&
       (state.transport.media.stats?.ptoCountDelta ?? 0) === 0 &&
       state.publisherSend.write.p95Ms < policy.guarded_write_p95_ms * 0.6 &&
       state.publisherSend.pending.objects === 0 &&
-      (state.adaptation.congestion.lastObjectAgeMs ?? 0) < policy.guarded_object_age_ms * 0.5 &&
-      state.publisherSend.drops.objects === state.adaptation.profile.lastChangeDrops &&
-      state.adaptation.video.decodeGapCount === state.adaptation.profile.lastChangePlaybackGaps &&
-      state.telemetry.qoe.adaptationRequestsReceived === state.adaptation.profile.lastChangeRemoteAdaptations;
+      (state.adaptation.congestion.lastObjectAgeMs ?? 0) < policy.guarded_object_age_ms * 0.5;
 
     if (!healthy) {
       state.adaptation.recovery.healthySince = undefined;
@@ -164,7 +168,7 @@ export class PublisherAdaptationController {
       return;
     }
 
-    if (!state.adaptation.recovery.healthySince) {
+    if (state.adaptation.recovery.healthySince === undefined) {
       state.adaptation.recovery.healthySince = now;
     }
     state.adaptation.recovery.healthyScore = Math.min(100, Math.floor((now - state.adaptation.recovery.healthySince) / 1_000));
@@ -220,7 +224,8 @@ export class PublisherAdaptationController {
     if (stateAgeMs < holdMs) {
       return;
     }
-    if (!isDowngrade && state.adaptation.recovery.healthyScore < 45) {
+    if (!isDowngrade && (state.adaptation.recovery.healthySince === undefined ||
+      now - state.adaptation.recovery.healthySince < policy.profile_upgrade_hold_ms)) {
       return;
     }
 
