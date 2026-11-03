@@ -30,10 +30,9 @@ pub(crate) mod app {
     use moqcast_base::shutdown::CtrlCSignal;
     use moqcast_client::{
         encode_mca1_audio_payload, media_object, normalize_codec_name, AudioPayloadConfig,
-        NativeAudioProfile, NativeDropReason, NativePendingMedia, NativePublishOutcome,
-        NativePublisherControlEvent, NativePublisherMetrics, NativePublisherSession,
-        NativePublisherSessionConfig, NativeReconnectPolicy, NativeSenderControllerConfig,
-        NativeVideoProfile,
+        NativeAudioProfile, NativePendingMedia, NativePublishOutcome, NativePublisherControlEvent,
+        NativePublisherMetrics, NativePublisherSession, NativePublisherSessionConfig,
+        NativeReconnectPolicy, NativeSenderControllerConfig, NativeVideoProfile,
     };
     use moqcast_core::{
         MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
@@ -226,7 +225,11 @@ pub(crate) mod app {
                         oldest_age_ms: 0,
                     });
                     match frame.ok_or_else(|| anyhow!("GStreamer video capture pipeline stopped"))? {
-                        CapturedFrame::Video { payload, is_keyframe, duration_us } => {
+                        CapturedFrame::Video { payload, is_keyframe, duration_us, capture_timestamp_us, dependency_lost } => {
+                            if dependency_lost && !is_keyframe {
+                                publisher_session.request_local_keyframe(video_track);
+                                video_capture.request_keyframe();
+                            }
                             let _ = queued_capture_bytes.fetch_update(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
@@ -240,7 +243,7 @@ pub(crate) mod app {
                                 video_track,
                                 group_id,
                                 video_object_id,
-                                wall_clock_timestamp_us(),
+                                capture_timestamp_us,
                                 duration_us.or(Some(default_video_duration_us)),
                                 if is_keyframe {
                                     ObjectPriority::VideoKeyframe
@@ -275,19 +278,7 @@ pub(crate) mod app {
                                 write_started_at.elapsed().as_millis() as u64,
                             );
                             if outcome.requires_keyframe() {
-                                // The SDK already shed the in-flight subgroup
-                                // when it dropped this delta. Ask GStreamer
-                                // for a fresh keyframe so the next delta is
-                                // sent inside a new group.
-                                if matches!(
-                                    outcome,
-                                    NativePublishOutcome::DroppedVideoDelta {
-                                        reason: NativeDropReason::Dependency | NativeDropReason::ObjectAge,
-                                        ..
-                                    }
-                                ) {
-                                    video_capture.request_keyframe();
-                                }
+                                video_capture.request_keyframe();
                             }
                             let applied_bitrate_bps = video_capture.apply_rate_control(
                                 outcome_congestion_decision(outcome),
@@ -309,7 +300,7 @@ pub(crate) mod app {
                         oldest_age_ms: 0,
                     });
                     match frame.ok_or_else(|| anyhow!("GStreamer audio capture pipeline stopped"))? {
-                        CapturedFrame::Audio { packet, duration_us } => {
+                        CapturedFrame::Audio { packet, duration_us, capture_timestamp_us } => {
                             let _ = queued_capture_bytes.fetch_update(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
@@ -326,7 +317,7 @@ pub(crate) mod app {
                                 audio_track,
                                 0,
                                 audio_object_id,
-                                wall_clock_timestamp_us(),
+                                capture_timestamp_us,
                                 duration_us.or(Some(default_audio_duration_us)),
                                 ObjectPriority::Audio,
                                 PayloadKind::EncodedAudioBatch,
@@ -464,7 +455,8 @@ pub(crate) mod app {
     fn outcome_congestion_decision(outcome: NativePublishOutcome) -> MediaCongestionDecision {
         match outcome {
             NativePublishOutcome::Sent { congestion, .. }
-            | NativePublishOutcome::DroppedVideoDelta { congestion, .. } => congestion,
+            | NativePublishOutcome::DroppedVideoDelta { congestion, .. }
+            | NativePublishOutcome::DroppedMedia { congestion, .. } => congestion,
         }
     }
 
@@ -481,7 +473,13 @@ pub(crate) mod app {
                 congestion = congestion.state.as_str(),
                 "media object sent"
             ),
-            NativePublishOutcome::DroppedVideoDelta {
+            NativePublishOutcome::DroppedMedia {
+                age_ms,
+                reason,
+                congestion,
+                ..
+            }
+            | NativePublishOutcome::DroppedVideoDelta {
                 age_ms,
                 reason,
                 congestion,
@@ -490,7 +488,7 @@ pub(crate) mod app {
                 reason = reason.as_str(),
                 age_ms,
                 congestion = congestion.state.as_str(),
-                "video delta dropped by shared policy"
+                "media object dropped by shared policy"
             ),
         }
     }

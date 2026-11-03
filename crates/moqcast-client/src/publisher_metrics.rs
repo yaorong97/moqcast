@@ -61,12 +61,24 @@ impl NativePublisherMetrics {
                     }
                 }
             }
-            NativePublishOutcome::DroppedVideoDelta {
+            NativePublishOutcome::DroppedMedia {
+                reason, congestion, ..
+            }
+            | NativePublishOutcome::DroppedVideoDelta {
                 reason, congestion, ..
             } => {
                 self.dropped_objects = self.dropped_objects.saturating_add(1);
-                self.dropped_video_delta_objects =
-                    self.dropped_video_delta_objects.saturating_add(1);
+                if matches!(
+                    outcome,
+                    NativePublishOutcome::DroppedVideoDelta { .. }
+                        | NativePublishOutcome::DroppedMedia {
+                            priority: moqcast_core::ObjectPriority::VideoDelta,
+                            ..
+                        }
+                ) {
+                    self.dropped_video_delta_objects =
+                        self.dropped_video_delta_objects.saturating_add(1);
+                }
                 match reason {
                     NativeDropReason::ObjectAge => {}
                     NativeDropReason::PendingLimit => {

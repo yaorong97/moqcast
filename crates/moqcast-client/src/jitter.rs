@@ -1,7 +1,11 @@
 //! Bounded Location reordering for native media receivers.
 
+use moqcast_core::ObjectPriority;
 use moqcast_transport::media::MediaObject;
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 /// MOQT Location `(group_id, object_id)`. Object IDs are scoped to their Group
 /// (draft-18 §2.1), so this is the only track-wide order on the wire.
@@ -22,6 +26,9 @@ pub struct NativeMediaJitterBuffer {
     reorder_window: usize,
     dropped_late_objects: u64,
     skipped_gaps: u64,
+    gap_since: Option<Instant>,
+    video: bool,
+    waiting_for_keyframe: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,19 +49,69 @@ impl NativeMediaJitterBuffer {
             reorder_window: reorder_window.max(1),
             dropped_late_objects: 0,
             skipped_gaps: 0,
+            gap_since: None,
+            video: false,
+            waiting_for_keyframe: false,
         }
     }
 
+    /// Video gaps invalidate all following deltas until an independent frame.
+    pub fn new_video(reorder_window: usize) -> Self {
+        Self {
+            video: true,
+            waiting_for_keyframe: true,
+            ..Self::new(reorder_window)
+        }
+    }
+    pub fn waiting_for_keyframe(&self) -> bool {
+        self.waiting_for_keyframe
+    }
     pub fn push(&mut self, object: MediaObject) -> Vec<MediaObject> {
+        self.push_at(object, Instant::now())
+    }
+    pub fn push_at(&mut self, object: MediaObject, now: Instant) -> Vec<MediaObject> {
         let location = object.header.location();
         if self.last_released.is_some_and(|last| location <= last) {
             self.dropped_late_objects = self.dropped_late_objects.saturating_add(1);
             return Vec::new();
         }
+        if self.video {
+            if object.header.priority == ObjectPriority::VideoKeyframe {
+                self.pending.clear();
+                self.gap_since = None;
+                self.waiting_for_keyframe = false;
+                self.last_released = Some(location);
+                return vec![object];
+            }
+            if self.waiting_for_keyframe {
+                return Vec::new();
+            }
+        }
         if self.pending.insert(location, object).is_some() {
             self.dropped_late_objects = self.dropped_late_objects.saturating_add(1);
         }
-        self.drain_ready(false)
+        let expired = self
+            .gap_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(40));
+        let ready = self.drain_ready(expired);
+        if self.pending.is_empty() {
+            self.gap_since = None;
+        } else {
+            self.gap_since.get_or_insert(now);
+        }
+        ready
+    }
+
+    /// Call periodically, including when no more packets arrive.
+    pub fn poll(&mut self, now: Instant) -> Vec<MediaObject> {
+        let expired = self
+            .gap_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(40));
+        let ready = self.drain_ready(expired);
+        if self.pending.is_empty() {
+            self.gap_since = None;
+        }
+        ready
     }
 
     pub fn flush(&mut self) -> Vec<MediaObject> {
@@ -77,6 +134,12 @@ impl NativeMediaJitterBuffer {
                     break;
                 }
                 self.skipped_gaps = self.skipped_gaps.saturating_add(1);
+                if self.video {
+                    self.pending.clear();
+                    self.waiting_for_keyframe = true;
+                    self.gap_since = None;
+                    break;
+                }
             }
             if let Some(object) = self.pending.remove(&next) {
                 self.last_released = Some(next);
@@ -123,6 +186,38 @@ mod tests {
             .iter()
             .map(|object| object.header.location())
             .collect()
+    }
+
+    #[test]
+    fn audio_gap_expires_without_another_packet() {
+        let now = Instant::now();
+        let mut buffer = NativeMediaJitterBuffer::new(4);
+        buffer.push_at(object(0, 0), now);
+        assert!(buffer.push_at(object(0, 2), now).is_empty());
+        assert!(buffer.poll(now + Duration::from_millis(39)).is_empty());
+        assert_eq!(
+            locations(&buffer.poll(now + Duration::from_millis(40))),
+            vec![(0, 2)]
+        );
+    }
+
+    #[test]
+    fn video_gap_discards_dependent_frames_until_new_keyframe() {
+        let now = Instant::now();
+        let mut buffer = NativeMediaJitterBuffer::new_video(4);
+        let mut key = object(1, 0);
+        key.header.priority = ObjectPriority::VideoKeyframe;
+        assert_eq!(buffer.push_at(key, now).len(), 1);
+        assert!(buffer.push_at(object(1, 2), now).is_empty());
+        assert!(buffer.poll(now + Duration::from_millis(40)).is_empty());
+        assert!(buffer.waiting_for_keyframe());
+        assert!(buffer.push_at(object(1, 3), now).is_empty());
+        let mut key = object(2, 0);
+        key.header.priority = ObjectPriority::VideoKeyframe;
+        assert_eq!(buffer.push_at(key, now).len(), 1);
+        assert!(!buffer.waiting_for_keyframe());
+        assert_eq!(buffer.push_at(object(2, 1), now).len(), 1);
+        assert_eq!(buffer.stats().skipped_gaps, 1);
     }
 
     #[test]

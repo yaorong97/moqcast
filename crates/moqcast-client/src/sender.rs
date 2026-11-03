@@ -235,9 +235,16 @@ impl NativeDropReason {
 /// Outcome of publishing one media object, including transport and congestion decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativePublishOutcome {
+    /// Accepted for delivery; a stream may subsequently expire before ACK.
     Sent {
         transport: NativeObjectTransport,
         wire_bytes: usize,
+        congestion: MediaCongestionDecision,
+    },
+    DroppedMedia {
+        priority: ObjectPriority,
+        age_ms: u64,
+        reason: NativeDropReason,
         congestion: MediaCongestionDecision,
     },
     /// The delta was not sent and later deltas of the track are dropped until
@@ -253,15 +260,22 @@ pub enum NativePublishOutcome {
 impl NativePublishOutcome {
     pub const fn congestion(&self) -> MediaCongestionDecision {
         match self {
-            Self::Sent { congestion, .. } | Self::DroppedVideoDelta { congestion, .. } => {
-                *congestion
-            }
+            Self::Sent { congestion, .. }
+            | Self::DroppedVideoDelta { congestion, .. }
+            | Self::DroppedMedia { congestion, .. } => *congestion,
         }
     }
 
     /// `true` when the shell must request a keyframe to resume the track.
     pub const fn requires_keyframe(&self) -> bool {
-        matches!(self, Self::DroppedVideoDelta { .. })
+        matches!(
+            self,
+            Self::DroppedVideoDelta { .. }
+                | Self::DroppedMedia {
+                    priority: ObjectPriority::VideoDelta | ObjectPriority::VideoKeyframe,
+                    ..
+                }
+        )
     }
 }
 
@@ -313,11 +327,7 @@ impl NativeTransportMetrics {
             pto_count: self.pto_count,
             acknowledged_goodput_kbps: self.acknowledged_goodput_kbps,
             at_send_capacity: self.at_send_capacity,
-            estimated_send_rate_kbps: self
-                .at_send_capacity
-                .is_some_and(|at_capacity| at_capacity)
-                .then_some(self.send_rate_kbps)
-                .flatten(),
+            estimated_send_rate_kbps: None,
             congestion_window_bytes: self.congestion_window_bytes,
             congestion_events: self.congestion_events,
             ..MediaRateTransportSignals::default()

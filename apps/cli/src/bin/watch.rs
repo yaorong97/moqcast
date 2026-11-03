@@ -23,7 +23,7 @@ mod watch_metrics;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod app {
-    use super::watch_metrics::WatchMetrics;
+    use super::watch_metrics::{MetricsSink, WatchMetrics};
     use super::Args;
     use anyhow::{anyhow, bail, Context, Result};
     use gstreamer as gst;
@@ -144,11 +144,14 @@ mod app {
             waiting_for_keyframe: true,
             ..Default::default()
         };
-        let mut video_jitter = NativeMediaJitterBuffer::new(MEDIA_REORDER_WINDOW);
+        let mut metrics_sink = MetricsSink::from_env()?;
+        let mut video_jitter = NativeMediaJitterBuffer::new_video(MEDIA_REORDER_WINDOW);
         let mut audio_jitter = NativeMediaJitterBuffer::new(MEDIA_REORDER_WINDOW);
         let mut last_keyframe_request = None;
         let mut qoe_tick = tokio::time::interval(QOE_REPORT_INTERVAL);
         qoe_tick.tick().await;
+        let mut signaling_tick = tokio::time::interval(SIGNALING_CHECK_INTERVAL);
+        let mut jitter_tick = tokio::time::interval(Duration::from_millis(10));
         loop {
             let object = tokio::select! {
                 signal = ctrl_c.wait() => {
@@ -156,6 +159,22 @@ mod app {
                     return Ok(true);
                 },
                 object = subscriber_session.next() => object?,
+                _ = jitter_tick.tick() => {
+                    video_jitter.poll(Instant::now());
+                    if video_jitter.waiting_for_keyframe() {
+                        metrics.waiting_for_keyframe = true;
+                        maybe_request_keyframe(subscriber_session, &config.video.track,
+                            "video_dependency_gap", &mut last_keyframe_request).await?;
+                    }
+                    for object in audio_jitter.poll(Instant::now()) {
+                        metrics.record_receive(&object.header, object.payload.len());
+                        if let Err(error) = player.push_audio(&object.header, &object.payload) {
+                            metrics.decode_errors = metrics.decode_errors.saturating_add(1);
+                            eprintln!("audio playout rejected object: {error:#}");
+                        } else { metrics.audio_frames = metrics.audio_frames.saturating_add(1); }
+                    }
+                    continue;
+                }
                 _ = qoe_tick.tick() => {
                     let video_jitter_stats = video_jitter.stats();
                     let audio_jitter_stats = audio_jitter.stats();
@@ -169,6 +188,7 @@ mod app {
                         video_jitter_stats.skipped_gaps,
                         audio_jitter_stats.dropped_late_objects,
                     );
+                    metrics_sink.record_window(started_at, &report);
                     tokio::select! {
                         signal = ctrl_c.wait() => {
                             signal?;
@@ -178,7 +198,7 @@ mod app {
                     }
                     continue;
                 }
-                _ = tokio::time::sleep(SIGNALING_CHECK_INTERVAL) => {
+                _ = signaling_tick.tick() => {
                     if subscriber_session.is_signaling_closed() {
                         return Err(anyhow!("signaling socket closed; reconnecting"));
                     }
@@ -192,6 +212,16 @@ mod app {
                 ReceivedMediaObject::Video(object)
                     if object.header.payload_kind == PayloadKind::EncodedVideoChunk =>
                 {
+                    // Record on arrival, before the reorder buffer: samples
+                    // taken after it cannot tell a missing object from one
+                    // still held back waiting for its predecessor.
+                    metrics_sink.record_object(
+                        started_at,
+                        "video",
+                        &config.video.track,
+                        &object.header,
+                        object.payload.len(),
+                    );
                     for object in video_jitter.push(object) {
                         metrics.record_receive(&object.header, object.payload.len());
                         if object.header.priority == moqcast_core::ObjectPriority::VideoKeyframe {
@@ -238,6 +268,17 @@ mod app {
                 ReceivedMediaObject::Audio(object)
                     if object.header.payload_kind == PayloadKind::EncodedAudioBatch =>
                 {
+                    metrics_sink.record_object(
+                        started_at,
+                        "audio",
+                        config
+                            .audio
+                            .as_ref()
+                            .map(|a| a.track.as_str())
+                            .unwrap_or("audio"),
+                        &object.header,
+                        object.payload.len(),
+                    );
                     for object in audio_jitter.push(object) {
                         metrics.record_receive(&object.header, object.payload.len());
                         if let Err(error) = player.push_audio(&object.header, &object.payload) {
@@ -248,7 +289,31 @@ mod app {
                         }
                     }
                 }
-                _ => {}
+                other => {
+                    // An object that matched neither arm is dropped without
+                    // reaching a decoder. Sample it as `*-unmatched` instead of
+                    // discarding it silently, so a kind/priority mismatch shows
+                    // up in the metrics stream.
+                    let (kind, track, header, len) = match &other {
+                        ReceivedMediaObject::Video(object) => (
+                            "video-unmatched",
+                            config.video.track.as_str(),
+                            &object.header,
+                            object.payload.len(),
+                        ),
+                        ReceivedMediaObject::Audio(object) => (
+                            "audio-unmatched",
+                            config
+                                .audio
+                                .as_ref()
+                                .map(|audio| audio.track.as_str())
+                                .unwrap_or("audio"),
+                            &object.header,
+                            object.payload.len(),
+                        ),
+                    };
+                    metrics_sink.record_object(started_at, kind, track, header, len);
+                }
             }
         }
         Err(anyhow!("media connection closed"))

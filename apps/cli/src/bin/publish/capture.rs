@@ -23,17 +23,24 @@ pub(crate) enum CapturedFrame {
     Video {
         payload: Vec<u8>,
         is_keyframe: bool,
+        dependency_lost: bool,
         duration_us: Option<u64>,
+        capture_timestamp_us: u64,
     },
     Audio {
         packet: Vec<u8>,
         duration_us: Option<u64>,
+        capture_timestamp_us: u64,
     },
 }
 
 pub(crate) struct VideoCapture {
     pipeline: gst::Pipeline,
     video_rate: gst::Element,
+    output_caps: gst::Element,
+    nominal_size: (u32, u32),
+    applied_size: (u32, u32),
+    last_resize: Option<Instant>,
     encoder: gst::Element,
     codec: String,
     encoder_factory: String,
@@ -68,6 +75,10 @@ impl VideoCapture {
         let convert = element("videoconvert", "moqcast_video_convert")?;
         let video_rate = element("videorate", "moqcast_video_rate")?;
         video_rate.set_property("max-rate", config.video.encoding.fps as i32);
+        let scale = element("videoscale", "moqcast_video_scale")?;
+        let output_caps = element("capsfilter", "moqcast_video_output_caps")?;
+        let nominal_size = (config.video.encoding.width, config.video.encoding.height);
+        output_caps.set_property("caps", raw_video_size(nominal_size));
         let encoder = build_video_encoder(&config.video.encoding)?;
         let parser = build_video_parser(&config.video.encoding)?;
         let sink = element("appsink", "moqcast_video_sink")?
@@ -75,7 +86,7 @@ impl VideoCapture {
             .map_err(|_| anyhow!("GStreamer appsink element has an unexpected type"))?;
         sink.set_property("sync", false);
         sink.set_property("max-buffers", VIDEO_CAPTURE_QUEUE_CAPACITY as u32);
-        sink.set_property("drop", true);
+        sink.set_property("drop", false);
         if normalized_video_codec(&config.video.encoding) == "h264" {
             // VideoToolbox emits AVC. Require h264parse to convert to the
             // Annex-B access units consumed by both native and Web viewers.
@@ -94,12 +105,22 @@ impl VideoCapture {
                 &decoder,
                 &convert,
                 &video_rate,
+                &scale,
+                &output_caps,
                 &encoder,
                 parser,
                 sink.upcast_ref(),
             ])?;
             gst::Element::link_many([&source, &caps, &decoder])?;
-            gst::Element::link_many([&convert, &video_rate, &encoder, parser, sink.upcast_ref()])?;
+            gst::Element::link_many([
+                &convert,
+                &video_rate,
+                &scale,
+                &output_caps,
+                &encoder,
+                parser,
+                sink.upcast_ref(),
+            ])?;
         } else {
             pipeline.add_many([
                 &source,
@@ -107,17 +128,27 @@ impl VideoCapture {
                 &decoder,
                 &convert,
                 &video_rate,
+                &scale,
+                &output_caps,
                 &encoder,
                 sink.upcast_ref(),
             ])?;
             gst::Element::link_many([&source, &caps, &decoder])?;
-            gst::Element::link_many([&convert, &video_rate, &encoder, sink.upcast_ref()])?;
+            gst::Element::link_many([
+                &convert,
+                &video_rate,
+                &scale,
+                &output_caps,
+                &encoder,
+                sink.upcast_ref(),
+            ])?;
         }
         link_decodebin_to(&decoder, &convert, "video");
         let _bus_logger = spawn_bus_logger(&pipeline, "video")?;
         let saw_first_sample = Arc::new(AtomicBool::new(false));
         let saw_first_sample_for_callback = Arc::clone(&saw_first_sample);
 
+        let dependency_lost = AtomicBool::new(false);
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -129,6 +160,8 @@ impl VideoCapture {
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let frame_bytes = map.as_slice().len();
                     let frame = CapturedFrame::Video {
+                        capture_timestamp_us: capture_timestamp_us(sink, &sample),
+                        dependency_lost: dependency_lost.swap(false, Ordering::Relaxed),
                         payload: map.as_slice().to_vec(),
                         is_keyframe: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
                         duration_us: buffer
@@ -136,8 +169,11 @@ impl VideoCapture {
                             .map(|duration| duration.useconds())
                             .filter(|duration| *duration > 0),
                     };
-                    if sender.try_send(frame).is_ok() {
-                        queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
+                    // Reserve before publishing: the receiver may run immediately.
+                    queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
+                    if sender.try_send(frame).is_err() {
+                        queued_capture_bytes.fetch_sub(frame_bytes, Ordering::Relaxed);
+                        dependency_lost.store(true, Ordering::Relaxed);
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -150,10 +186,11 @@ impl VideoCapture {
             .factory()
             .map(|factory| factory.name().to_string())
             .unwrap_or_default();
-        let capabilities = video_encoder_capabilities(
+        let mut capabilities = video_encoder_capabilities(
             &encoder_factory,
             &normalized_video_codec(&config.video.encoding),
         );
+        capabilities.bitrate |= live_bitrate_property(&encoder, &encoder_factory).is_some();
         debug!(
             "video encoder capabilities factory={} bitrate={} fps={} profile={}",
             encoder_factory, capabilities.bitrate, capabilities.fps, capabilities.profile,
@@ -161,6 +198,10 @@ impl VideoCapture {
         Ok(Self {
             pipeline,
             video_rate,
+            output_caps,
+            nominal_size,
+            applied_size: nominal_size,
+            last_resize: None,
             encoder,
             codec: normalized_video_codec(&config.video.encoding),
             encoder_factory,
@@ -256,6 +297,7 @@ impl VideoCapture {
         let target_bitrate_bps = rate_limit_bps
             .map(|limit| target_bitrate_bps.min(limit))
             .unwrap_or(target_bitrate_bps);
+        self.apply_resolution_limit(target_bitrate_bps);
         if target_bitrate_bps == self.applied_bitrate_bps {
             return self.applied_bitrate_bps;
         }
@@ -270,7 +312,29 @@ impl VideoCapture {
                     .set_property("bitrate", target_bitrate_bps / 1_000);
                 true
             }
-            _ => false,
+            _ => live_bitrate_property(&self.encoder, &self.encoder_factory).is_some_and(
+                |(property, divisor)| {
+                    let value = (target_bitrate_bps / divisor).max(1);
+                    let spec = self
+                        .encoder
+                        .find_property(property)
+                        .expect("validated property");
+                    if let Some(spec) = spec.downcast_ref::<gst::glib::ParamSpecUInt>() {
+                        self.encoder
+                            .set_property(property, value.clamp(spec.minimum(), spec.maximum()));
+                        true
+                    } else if let Some(spec) = spec.downcast_ref::<gst::glib::ParamSpecInt>() {
+                        self.encoder.set_property(
+                            property,
+                            (value.min(i32::MAX as u32) as i32)
+                                .clamp(spec.minimum(), spec.maximum()),
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                },
+            ),
         };
         if updated {
             self.applied_bitrate_bps = target_bitrate_bps;
@@ -283,6 +347,42 @@ impl VideoCapture {
             );
         }
         self.applied_bitrate_bps
+    }
+
+    fn apply_resolution_limit(&mut self, bitrate: u32) {
+        if !self.capabilities.profile {
+            return;
+        }
+        let max_height = if bitrate <= 300_000 {
+            180
+        } else if bitrate <= 450_000 {
+            360
+        } else {
+            self.nominal_size.1
+        };
+        let height = self.nominal_size.1.min(max_height).max(2) / 2 * 2;
+        let width = ((u64::from(self.nominal_size.0) * u64::from(height)
+            / u64::from(self.nominal_size.1)) as u32)
+            .max(2)
+            / 2
+            * 2;
+        let target = (width, height);
+        if target == self.applied_size {
+            return;
+        }
+        let hold = if height > self.applied_size.1 { 10 } else { 1 };
+        if self
+            .last_resize
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(hold))
+        {
+            return;
+        }
+        self.output_caps
+            .set_property("caps", raw_video_size(target));
+        self.applied_size = target;
+        self.last_resize = Some(Instant::now());
+        self.request_keyframe();
+        debug!(width, height, bitrate, "adapted native encoder resolution");
     }
 
     pub(crate) fn request_keyframe(&mut self) {
@@ -323,13 +423,12 @@ fn video_encoder_capabilities(factory: &str, codec: &str) -> VideoEncoderCapabil
             // `videorate` sits in front of the encoder, so this is a live
             // output-rate limit rather than an encoder-specific property.
             fps: true,
-            // Profile changes require caps renegotiation. The live pipeline
-            // intentionally advertises this as unsupported.
-            profile: false,
+            // Software encoders support the videoscale/capsfilter renegotiation.
+            profile: true,
         },
         _ => VideoEncoderCapabilities {
             bitrate: false,
-            fps: false,
+            fps: true,
             profile: false,
         },
     }
@@ -376,7 +475,7 @@ impl AudioCapture {
             .map_err(|_| anyhow!("GStreamer appsink element has an unexpected type"))?;
         sink.set_property("sync", false);
         sink.set_property("max-buffers", AUDIO_CAPTURE_QUEUE_CAPACITY as u32);
-        sink.set_property("drop", true);
+        sink.set_property("drop", false);
 
         pipeline.add_many([
             &source,
@@ -403,14 +502,16 @@ impl AudioCapture {
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let frame_bytes = map.as_slice().len();
                     let frame = CapturedFrame::Audio {
+                        capture_timestamp_us: capture_timestamp_us(sink, &sample),
                         packet: map.as_slice().to_vec(),
                         duration_us: buffer
                             .duration()
                             .map(|duration| duration.useconds())
                             .filter(|duration| *duration > 0),
                     };
-                    if sender.try_send(frame).is_ok() {
-                        queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
+                    queued_capture_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
+                    if sender.try_send(frame).is_err() {
+                        queued_capture_bytes.fetch_sub(frame_bytes, Ordering::Relaxed);
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -430,5 +531,153 @@ impl AudioCapture {
 impl Drop for AudioCapture {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Map the sample's running-time PTS to wall time. The segment mapping handles
+/// encoder PTS offsets (e.g. x264); subtracting elapsed time includes encoding.
+fn capture_timestamp_us(sink: &gst_app::AppSink, sample: &gst::Sample) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let elapsed = sample
+        .buffer()
+        .and_then(|buffer| buffer.pts())
+        .and_then(|pts| {
+            sample
+                .segment()?
+                .downcast_ref::<gst::ClockTime>()?
+                .to_running_time(pts)
+        })
+        .and_then(|pts| {
+            sink.current_running_time()
+                .map(|current| current.saturating_sub(pts))
+        })
+        .map(|age| age.useconds())
+        .unwrap_or(0);
+    now.saturating_sub(elapsed)
+}
+
+fn raw_video_size((width, height): (u32, u32)) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .build()
+}
+
+/// Only known units and properties explicitly mutable in PLAYING are eligible.
+/// Unknown hardware still gets the independent pre-encoder FPS limiter.
+fn live_bitrate_property(encoder: &gst::Element, factory: &str) -> Option<(&'static str, u32)> {
+    let (property, divisor) = match factory {
+        "mpph264enc" => ("bps", 1),
+        "vtenc_h264" | "vtenc_h264_hw" => ("bitrate", 1_000),
+        _ => return None,
+    };
+    let spec = encoder.find_property(property)?;
+    (spec.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING)
+        && (spec.is::<gst::glib::ParamSpecInt>() || spec.is::<gst::glib::ParamSpecUInt>()))
+    .then_some((property, divisor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GStreamer videotestsrc, x264enc, h264parse, videoscale"]
+    fn live_capture_reports_queue_gaps_and_renegotiates_resolution() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/publish_macos.toml");
+        let mut config = moqcast_cli::config::load_publish_config(&path).unwrap();
+        config.video.source.factory = "videotestsrc".into();
+        config
+            .video
+            .source
+            .properties
+            .insert("is-live".into(), true.into());
+        config.video.encoding.encoder_factory = Some("x264enc".into());
+        config.video.encoding.width = 640;
+        config.video.encoding.height = 360;
+        let (sender, mut receiver) = mpsc::channel(1);
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let mut capture = VideoCapture::start(&config, sender, bytes.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let first = receiver.try_recv().expect("first captured frame");
+        if let CapturedFrame::Video {
+            payload,
+            capture_timestamp_us,
+            ..
+        } = first
+        {
+            bytes.fetch_sub(payload.len(), Ordering::Relaxed);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64;
+            assert!(
+                now.saturating_sub(capture_timestamp_us) >= 200_000,
+                "timestamp must include queue age"
+            );
+        } else {
+            panic!("expected video");
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(CapturedFrame::Video {
+                payload,
+                dependency_lost,
+                ..
+            }) = receiver.try_recv()
+            {
+                bytes.fetch_sub(payload.len(), Ordering::Relaxed);
+                assert!(
+                    dependency_lost,
+                    "full encoded queue must invalidate the dependency chain"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (bitrate, expected) in [(300_000, (320, 180)), (800_000, (640, 360))] {
+            capture.last_resize = None;
+            capture.apply_resolution_limit(bitrate);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(CapturedFrame::Video {
+                    payload,
+                    is_keyframe,
+                    ..
+                }) = receiver.try_recv()
+                {
+                    bytes.fetch_sub(payload.len(), Ordering::Relaxed);
+                    let caps = capture
+                        .encoder
+                        .static_pad("sink")
+                        .unwrap()
+                        .current_caps()
+                        .unwrap();
+                    let caps = caps.structure(0).unwrap();
+                    let size = (
+                        caps.get::<i32>("width").unwrap(),
+                        caps.get::<i32>("height").unwrap(),
+                    );
+                    if is_keyframe && size == expected {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "resolution/keyframe renegotiation stalled"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        capture.shutdown();
+        while let Ok(CapturedFrame::Video { payload, .. }) = receiver.try_recv() {
+            bytes.fetch_sub(payload.len(), Ordering::Relaxed);
+        }
+        assert_eq!(bytes.load(Ordering::Relaxed), 0);
     }
 }

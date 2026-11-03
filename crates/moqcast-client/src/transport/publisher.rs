@@ -17,6 +17,8 @@ use crate::{
     NativeTransportMetrics, MAX_PENDING_MEDIA_BYTES,
 };
 
+mod media_tasks;
+
 use super::{read_control_message, MoqtControlStreams, NativeConnection};
 
 impl NativeConnection {
@@ -35,6 +37,11 @@ impl NativeConnection {
             opaque_streams: std::collections::HashMap::new(),
             closed_subgroups: std::collections::HashMap::new(),
             pending_fin_tasks: Vec::new(),
+            media_tasks: Vec::new(),
+            media_groups: std::collections::HashMap::new(),
+            media_acked_bytes: 0,
+            media_ack_sample_at: Instant::now(),
+            media_goodput_kbps: None,
             first_fin_error: None,
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
@@ -43,6 +50,7 @@ impl NativeConnection {
             congestion_tracker: MediaCongestionTracker::new(0),
             transport_baseline: None,
             transport_min_rtt_ms: None,
+            transport_rtt_samples: std::collections::VecDeque::new(),
             transport_rate_baseline: None,
             transport_metrics_sample_at: None,
             latest_transport_metrics: NativeTransportMetrics::default(),
@@ -85,6 +93,11 @@ pub struct Publisher {
     /// so the publisher can read the result both during reaping and at
     /// shutdown without consuming the `JoinHandle`.
     pending_fin_tasks: Vec<FinTask>,
+    media_tasks: Vec<media_tasks::MediaTask>,
+    media_groups: std::collections::HashMap<TrackName, u64>,
+    media_acked_bytes: u64,
+    media_ack_sample_at: Instant,
+    media_goodput_kbps: Option<u32>,
     /// First FIN-ack error observed since the publisher was constructed.
     /// Set by `reap_fin_tasks` (during streaming) or by the in-place
     /// await loop in `finish()` (during shutdown), and only taken at the
@@ -101,6 +114,7 @@ pub struct Publisher {
     congestion_tracker: MediaCongestionTracker,
     transport_baseline: Option<(u64, u64)>,
     transport_min_rtt_ms: Option<u64>,
+    transport_rtt_samples: std::collections::VecDeque<(Instant, u64)>,
     transport_rate_baseline: Option<(Instant, u64)>,
     transport_metrics_sample_at: Option<Instant>,
     latest_transport_metrics: NativeTransportMetrics,
@@ -160,10 +174,15 @@ impl Publisher {
         let packet_loss_per_mille = packet_loss_per_mille(self.transport_baseline, sent, lost);
         self.transport_baseline = Some((sent, lost));
         let rtt_ms = stats.path.rtt.as_millis() as u64;
-        self.transport_min_rtt_ms = Some(
-            self.transport_min_rtt_ms
-                .map_or(rtt_ms, |min| min.min(rtt_ms)),
-        );
+        self.transport_rtt_samples.push_back((now, rtt_ms));
+        while self
+            .transport_rtt_samples
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(10))
+        {
+            self.transport_rtt_samples.pop_front();
+        }
+        self.transport_min_rtt_ms = self.transport_rtt_samples.iter().map(|(_, rtt)| *rtt).min();
         let send_rate_kbps =
             self.transport_rate_baseline
                 .and_then(|(previous_at, previous_bytes)| {
@@ -183,7 +202,10 @@ impl Publisher {
             congestion_window_bytes: Some(stats.path.cwnd),
             congestion_events: Some(stats.path.congestion_events),
             send_rate_kbps,
-            acknowledged_goodput_kbps: self.transport_feedback.acknowledged_goodput_kbps,
+            acknowledged_goodput_kbps: self
+                .transport_feedback
+                .acknowledged_goodput_kbps
+                .or(self.media_goodput_kbps),
             at_send_capacity: self.transport_feedback.at_send_capacity,
             pto_count: self.transport_feedback.pto_count,
         };
@@ -202,7 +224,7 @@ impl Publisher {
         self.pending_media = pending;
     }
     pub fn pending_media(&self) -> NativePendingMedia {
-        self.pending_media
+        self.media_pending()
     }
     pub fn set_transport_feedback(&mut self, feedback: NativeTransportFeedback) {
         self.transport_feedback = feedback;
@@ -252,13 +274,14 @@ impl Publisher {
         // object. Without these two calls the policy would always read as
         // `Normal` and the rate estimate would stay `None`; audio would
         // also miss the datagram fast path below.
+        self.reap_media();
+        let pending_media = self.media_pending();
         let transport_metrics = self.transport_metrics();
         let now_ms = self.congestion_clock.elapsed().as_millis() as u64;
         let congestion_signals = MediaCongestionSignals {
             write_p95_ms: percentile_ms(&self.write_samples_ms, 0.95),
-            pending_objects: self.pending_media.objects,
-            oldest_object_age_ms: self
-                .pending_media
+            pending_objects: pending_media.objects,
+            oldest_object_age_ms: pending_media
                 .oldest_age_ms
                 .max(object_age_ms(object.header.timing.capture_timestamp_us)),
         };
@@ -287,6 +310,14 @@ impl Publisher {
         // from the tracker just observed above, so this reflects the
         // current `video_delta_max_age_ms` policy.
         let age_ms = object_age_ms(object.header.timing.capture_timestamp_us);
+        if object.header.priority == ObjectPriority::Audio && age_ms >= 200 {
+            return Ok(NativePublishOutcome::DroppedMedia {
+                priority: ObjectPriority::Audio,
+                age_ms,
+                reason: NativeDropReason::ObjectAge,
+                congestion: update.decision,
+            });
+        }
         // Per-track dependency gate: after a severe or dependency drop the
         // shell is asked for a new keyframe. Until it produces one, any
         // additional video delta for the same track is dropped so the wire
@@ -318,7 +349,7 @@ impl Publisher {
         // addition to age. This closes the previous gap where the Web sender
         // dropped on a 2 MB byte ceiling and the native sender did not.
         if object.header.priority == ObjectPriority::VideoDelta
-            && (self.pending_media.objects + 1
+            && (pending_media.objects + 1
                 > update.decision.pending_limit.min(
                     self.controller
                         .policy()
@@ -326,10 +357,7 @@ impl Publisher {
                         .max_pending_objects
                         .saturating_sub(1),
                 )
-                || self
-                    .pending_media
-                    .bytes
-                    .saturating_add(object.payload.len())
+                || pending_media.bytes.saturating_add(object.payload.len())
                     > MAX_PENDING_MEDIA_BYTES)
         {
             self.shed_pending_video_after_drop(&object.header.track);
@@ -345,6 +373,7 @@ impl Publisher {
         // same way instead of waiting on a remote keyframe request.
         if object.header.priority == ObjectPriority::VideoDelta
             && update.decision.state == MediaCongestionState::Severe
+            && update.desired_state == MediaCongestionState::Severe
         {
             self.shed_pending_video_after_drop(&object.header.track);
             return Ok(NativePublishOutcome::DroppedVideoDelta {
@@ -362,12 +391,6 @@ impl Publisher {
             self.aliases.insert(object.header.track.clone(), alias);
             alias
         };
-        // A successfully queued keyframe clears the dependency gate for
-        // the track. Audio never arms the gate, so the removal is a no-op
-        // for non-video tracks.
-        if object.header.priority == ObjectPriority::VideoKeyframe {
-            self.awaiting_keyframe.clear(&object.header.track);
-        }
         let max_datagram_size = self.connection.max_datagram_size().unwrap_or(0);
         let decision = self.controller.decide_with_congestion(
             object.header.priority,
@@ -389,19 +412,16 @@ impl Publisher {
                 });
             }
         }
-        // Audio: when the byte ceiling is already saturated, refuse new audio
-        // packets so a brief stalled write cannot grow the pending budget
-        // without bound. The Web sender keeps audio in a separate lane and
-        // caps it at three packets; here we use the same 2 MB byte budget so
-        // backpressure is consistent across platforms.
-        if object.header.priority == ObjectPriority::Audio
-            && self
-                .pending_media
-                .bytes
-                .saturating_add(object.payload.len())
-                > MAX_PENDING_MEDIA_BYTES
+        // Hard bounds include unacknowledged bytes, but healthy ACK flight
+        // time does not count as a stalled application write.
+        if self.media_tasks.len() >= 128
+            || pending_media.bytes.saturating_add(object.payload.len()) > MAX_PENDING_MEDIA_BYTES
         {
-            return Ok(NativePublishOutcome::DroppedVideoDelta {
+            if object.header.priority == ObjectPriority::VideoKeyframe {
+                self.shed_pending_video_after_drop(&object.header.track);
+            }
+            return Ok(NativePublishOutcome::DroppedMedia {
+                priority: object.header.priority,
                 age_ms,
                 reason: NativeDropReason::PendingLimit,
                 congestion: update.decision,
@@ -411,21 +431,17 @@ impl Publisher {
         // and report whether the controller had wanted a datagram. A true
         // `prefer_datagram` that did not fit becomes a `datagram_fallback`
         // for telemetry; a `StreamFirst` decision reports `false`.
-        let started = Instant::now();
         let bytes = object.encode_subgroup(alias)?;
-        self.send(&object.header.track, &object.to_object()).await?;
-        self.finish_subgroup(
-            &object.header.track,
-            object.header.group_id,
-            object.header.object_id,
-        )
-        .await?;
-        self.record_write_sample(started.elapsed());
+        let wire_bytes = bytes.len();
+        self.queue_media(object, bytes)?;
+        if object.header.priority == ObjectPriority::VideoKeyframe {
+            self.awaiting_keyframe.clear(&object.header.track);
+        }
         Ok(NativePublishOutcome::Sent {
             transport: NativeObjectTransport::Stream {
                 datagram_fallback: decision.prefer_datagram,
             },
-            wire_bytes: bytes.len(),
+            wire_bytes,
             congestion: update.decision,
         })
     }
@@ -498,6 +514,7 @@ impl Publisher {
                     limits,
                 )?;
                 let stream = self.connection.open_uni().await?.await?;
+                stream.set_priority(255 - i32::from(object.priority));
                 *self
                     .subgroup_stream_counts
                     .entry(track.clone())
@@ -568,21 +585,30 @@ impl Publisher {
     ) -> Result<()> {
         self.reap_fin_tasks();
         let stream_key = (track.clone(), group_id, subgroup_id);
+        anyhow::ensure!(
+            self.pending_fin_tasks.len() < 128,
+            "too many unacknowledged subgroups"
+        );
         if let Some((_, mut stream)) = self.opaque_streams.remove(&stream_key) {
+            stream.quic_stream_mut().finish()?;
+            let stopped = stream.quic_stream().stopped();
             let result = std::sync::Arc::new(std::sync::Mutex::new(None));
             let result_for_task = result.clone();
             let handle = tokio::spawn(async move {
-                let outcome = match stream.finish().await {
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
-                        tracing::debug!(%error, "subgroup stream finish failed");
-                        Err(error.into())
-                    }
-                };
+                let outcome = async {
+                    let code = tokio::time::timeout(Duration::from_secs(15), stopped).await??;
+                    anyhow::ensure!(code.is_none(), "subgroup stopped by peer");
+                    Ok(())
+                }
+                .await;
                 *result_for_task.lock().unwrap() = Some(outcome);
             });
-            self.pending_fin_tasks.push(FinTask { handle, result });
+            self.pending_fin_tasks.push(FinTask {
+                handle,
+                result,
+                stream,
+                key: stream_key,
+            });
             self.closed_subgroups
                 .entry(track.clone())
                 .or_insert_with(|| ClosedSubgroups::new(CLOSED_SUBGROUPS_CAP))
@@ -632,6 +658,7 @@ impl Publisher {
         error_code: u64,
     ) -> Result<()> {
         let code = wtransport::VarInt::try_from_u64(error_code)?;
+        self.reset_media_subgroup(track, group_id, subgroup_id);
         if let Some((_, mut stream)) =
             self.opaque_streams
                 .remove(&(track.clone(), group_id, subgroup_id))
@@ -643,6 +670,8 @@ impl Publisher {
                 .or_insert_with(|| ClosedSubgroups::new(CLOSED_SUBGROUPS_CAP))
                 .insert((group_id, subgroup_id));
         }
+        self.pending_fin_tasks
+            .retain(|task| task.key != (track.clone(), group_id, subgroup_id));
         self.reap_fin_tasks();
         Ok(())
     }
@@ -674,6 +703,7 @@ impl Publisher {
         Ok(())
     }
     pub async fn finish(&mut self) -> Result<()> {
+        self.finish_media().await;
         let subgroups: Vec<_> = self.opaque_streams.keys().cloned().collect();
         for (track, group, subgroup) in subgroups {
             self.finish_subgroup(&track, group, subgroup).await?;
@@ -773,6 +803,8 @@ impl Publisher {
     /// `state.adaptation.video.dropDeltasUntilKeyframe` flag: the wire
     /// stream is reset *and* the queue is paused until the shell re-keys.
     fn shed_pending_video_after_drop(&mut self, track: &TrackName) {
+        self.cancel_media(track, None);
+        self.pending_fin_tasks.retain(|task| &task.key.0 != track);
         let keys: Vec<_> = self
             .opaque_streams
             .keys()
@@ -854,8 +886,17 @@ impl Publisher {
 /// required: `Publisher::finish()` must be able to re-await the same
 /// tasks if a previous `finish()` call was cancelled.
 struct FinTask {
+    stream: wtransport::stream::SendStream,
+    key: (TrackName, u64, u64),
     handle: tokio::task::JoinHandle<()>,
     result: std::sync::Arc<std::sync::Mutex<Option<anyhow::Result<()>>>>,
+}
+
+impl Drop for FinTask {
+    fn drop(&mut self) {
+        let _ = self.stream.reset(wtransport::VarInt::from_u32(0x4d43));
+        self.handle.abort();
+    }
 }
 
 /// Per-track upper bound on closed-subgroup records. Matches the relay's
@@ -934,6 +975,7 @@ impl AwaitingKeyframe {
 mod tests {
     use super::super::read_control_message;
     use super::ClosedSubgroups;
+    use super::*;
 
     #[test]
     fn closed_subgroups_rejects_a_recently_closed_duplicate() {
@@ -1021,6 +1063,164 @@ mod tests {
         gate.clear(&video);
         gate.clear(&video);
         assert!(gate.is_empty());
+    }
+
+    async fn publisher_with_idle_peer(
+    ) -> anyhow::Result<(Publisher, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+        use crate::{NativeSenderController, NativeSenderControllerConfig};
+        use moqcast_core::{
+            MediaProtocolVersion, RoomId, SelectedCapabilities, UserId, PROTOCOL_SCHEMA_VERSION,
+        };
+        use wtransport::{ClientConfig, Identity, ServerConfig};
+        // 1. Server endpoint with self-signed cert on a random port.
+        let server = Endpoint::server(
+            ServerConfig::builder()
+                .with_bind_address("127.0.0.1:0".parse()?)
+                .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
+                .build(),
+        )?;
+        let server_addr = server.local_addr()?;
+        // The `client` endpoint is built but `NativeConnection::connect`
+        // constructs its own internal endpoint; this handle is just a
+        // placeholder so the test scope holds a single connection.
+        let _client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_default()
+                .with_no_cert_validation()
+                .build(),
+        )?;
+
+        // 2. Server task: accept, do the MOQT SETUP handshake, then
+        //    wait for the client to close. The dependency check
+        //    fires on the client before any wire write, so the server
+        //    does not need to handle PUBLISH.
+        let server_task = tokio::spawn(async move {
+            let request = server.accept().await.await?;
+            let peer = request
+                .accept_with_headers([("wt-protocol", "\"moqt-18\"")])
+                .await?;
+            let mut peer_setup = peer.accept_uni().await?;
+            let setup_msg = read_control_message(&mut peer_setup).await?;
+            protocol::decode_setup(&setup_msg)?;
+            let mut our_setup = peer.open_uni().await?.await?;
+            our_setup
+                .write_all(&protocol::encode_setup("moqcast-test/0.1")?)
+                .await?;
+            let _ = peer.closed().await;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        // 3. Build the session response and connect through the
+        //    normal `NativeConnection::connect` path so the SETUP
+        //    handshake matches production.
+        let session = moqcast_core::CreateSessionResponse {
+            schema_version: PROTOCOL_SCHEMA_VERSION,
+            session_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+            endpoint: format!("https://{server_addr}/moq"),
+            namespace: Namespace {
+                tenant_id: "test".into(),
+                room_id: RoomId("opaque".into()),
+                publisher_id: UserId("publisher".into()),
+            },
+            token: "test-token".into(),
+            signaling_ticket: "ticket".into(),
+            media_certificate_hash: None,
+            congestion_policy: MediaCongestionPolicy::default(),
+            selected: SelectedCapabilities {
+                transport: "webtransport".into(),
+                moq_draft: "draft-18".into(),
+                object_format: "opaque-test".into(),
+                media_protocol: MediaProtocolVersion::Moqt,
+                video_codec: None,
+                audio_codec: None,
+                allowed_video_profiles: Vec::new(),
+            },
+        };
+        let conn = super::super::NativeConnection::connect(&session, false, true).await?;
+        let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
+        let publisher = conn
+            .into_publisher(session.namespace.clone(), controller)
+            .await?;
+
+        Ok((publisher, server_task))
+    }
+
+    #[tokio::test]
+    async fn stalled_media_is_cancellable_without_blocking_audio_or_closing_connection(
+    ) -> anyhow::Result<()> {
+        use crate::media_object;
+        use moqcast_core::PayloadKind;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut publisher, peer) = publisher_with_idle_peer().await?;
+            let track = TrackName("video".into());
+            publisher.add_test_alias(track.clone(), 0);
+            publisher.add_test_alias(TrackName("audio".into()), 1);
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_micros() as u64;
+            let keyframe = media_object(
+                "video",
+                1,
+                0,
+                timestamp,
+                Some(33_333),
+                ObjectPriority::VideoKeyframe,
+                PayloadKind::EncodedVideoChunk,
+                vec![0; 1_500_000],
+            );
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                publisher.send_with_outcome(&keyframe),
+            )
+            .await??;
+            assert_eq!(publisher.media_tasks.len(), 1);
+            let audio = media_object(
+                "audio",
+                0,
+                0,
+                timestamp,
+                Some(20_000),
+                ObjectPriority::Audio,
+                PayloadKind::EncodedAudioBatch,
+                vec![0; 100],
+            );
+            let outcome = tokio::time::timeout(
+                Duration::from_millis(100),
+                publisher.send_with_outcome(&audio),
+            )
+            .await??;
+            assert!(matches!(
+                outcome,
+                NativePublishOutcome::Sent {
+                    transport: NativeObjectTransport::Datagram,
+                    ..
+                }
+            ));
+            assert!(publisher.request_local_keyframe(&track));
+            publisher.finish_media().await;
+            assert!(publisher.media_tasks.is_empty());
+            assert!(publisher
+                .connection
+                .quic_connection()
+                .close_reason()
+                .is_none());
+            assert!(publisher
+                .queue_media(&keyframe, keyframe.encode_subgroup(0)?)
+                .is_err());
+            let mut newer = keyframe.clone();
+            newer.header.group_id = 2;
+            newer.payload = vec![0; 100];
+            assert!(matches!(
+                publisher.send_with_outcome(&newer).await?,
+                NativePublishOutcome::Sent { .. }
+            ));
+            assert!(!publisher.awaiting_keyframe.is_awaiting(&track));
+            publisher.cancel_media(&track, None);
+            publisher.finish_media().await;
+            peer.abort();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     /// End-to-end severe-p95 promotion: a stalled write that crosses
