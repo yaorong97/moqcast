@@ -48,8 +48,11 @@ async fn main() -> anyhow::Result<()> {
         "moqcast_signaling=info,moqcast_signaling_server=info,tower_http=info",
     )?;
     let args = Args::parse();
-    let media_certificate_hash =
-        load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)?;
+    let media_certificate_hash = if args.media_certificate_hash_enabled {
+        load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)?
+    } else {
+        None
+    };
     let room_revision_persistence = args.room_revision_path.map(|path| {
         let registry = RoomRevisionStore::load(&path);
         let store = Arc::new(RoomRevisionStore {

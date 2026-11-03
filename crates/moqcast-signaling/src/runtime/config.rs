@@ -21,6 +21,11 @@ pub(crate) struct Args {
     #[arg(long, env = "MOQCAST_MEDIA_CERTIFICATE_HASH")]
     pub(crate) media_certificate_hash: Option<String>,
 
+    /// Advertise a certificate hash to WebTransport clients. Disable only
+    /// when clients validate the Relay certificate using their trust store.
+    #[arg(long, env = "MOQCAST_MEDIA_CERTIFICATE_HASH_ENABLED", default_value_t = true, action = clap::ArgAction::Set)]
+    pub(crate) media_certificate_hash_enabled: bool,
+
     #[arg(
         long,
         env = "MOQCAST_MEDIA_CERT_PEM",
@@ -99,5 +104,33 @@ pub(crate) struct Args {
 impl Args {
     pub(crate) fn parse() -> Self {
         <Self as Parser>::parse()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_store_mode_requires_an_explicit_boolean() {
+        let args = <Args as Parser>::try_parse_from([
+            "signaling",
+            "--media-certificate-hash-enabled",
+            "false",
+        ])
+        .unwrap();
+        assert!(!args.media_certificate_hash_enabled);
+        let args = <Args as Parser>::try_parse_from([
+            "signaling",
+            "--media-certificate-hash-enabled",
+            "true",
+        ])
+        .unwrap();
+        assert!(args.media_certificate_hash_enabled);
+        assert!(<Args as Parser>::try_parse_from([
+            "signaling",
+            "--media-certificate-hash-enabled"
+        ])
+        .is_err());
     }
 }
