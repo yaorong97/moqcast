@@ -295,6 +295,7 @@ impl NativeTransportMetrics {
     pub(crate) fn congestion_signals(self) -> MediaTransportSignals {
         MediaTransportSignals {
             smoothed_rtt_ms: self.smoothed_rtt_ms,
+            queue_delay_ms: self.queue_delay_ms,
             packet_loss_per_mille: self.packet_loss_per_mille,
             estimated_send_rate_kbps: None,
             pto_count: self.pto_count.unwrap_or_default(),

@@ -261,6 +261,7 @@ export class WebMediaRateController {
         : this.policy.guardedDecreaseFactor;
 
     if (state !== "normal") {
+      this.recoveringFromCapacity = true;
       this.healthySamples = 0;
       target = Math.min(target, observation.currentBitrateBps * decreaseFactor);
       if (capacityBudget !== undefined) target = Math.min(target, capacityBudget);

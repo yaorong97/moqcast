@@ -57,6 +57,7 @@ export function encodeStandardMedia(
 /** Key-Value-Pair delta encoding needs ascending types; zero timestamps mean unknown. */
 function mediaProperties(header: EncodedObjectHeader): Property[] {
   const entries: [bigint, bigint | undefined][] = [
+    [4n, header.priority === "audio" ? 200n : header.priority === "video_delta" ? 350n : 1_000n],
     [LOC_TIMESTAMP_PROPERTY, nonzero(header.captureTimestampUs)],
     [MOQCAST_DURATION_PROPERTY, header.durationUs],
     [MOQCAST_ENCODE_TIMESTAMP_PROPERTY, nonzero(header.encodeTimestampUs)],

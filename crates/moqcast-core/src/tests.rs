@@ -332,6 +332,7 @@ fn congestion_policy_uses_transport_pressure_before_queue_growth() {
         },
         MediaTransportSignals {
             smoothed_rtt_ms: Some(600),
+            queue_delay_ms: Some(150),
             packet_loss_per_mille: Some(0),
             estimated_send_rate_kbps: Some(300),
             pto_count: 0,
@@ -548,4 +549,21 @@ fn media_rate_controller_uses_goodput_during_visible_pressure_and_expires_capaci
         .reasons
         .iter()
         .any(|reason| reason == "capacity_estimate_expired"));
+}
+
+#[test]
+fn stable_high_rtt_does_not_reduce_media_quality() {
+    let decision = MediaCongestionPolicy::default().decide_with_transport(
+        MediaCongestionSignals {
+            write_p95_ms: 0,
+            pending_objects: 0,
+            oldest_object_age_ms: 0,
+        },
+        MediaTransportSignals {
+            smoothed_rtt_ms: Some(1_500),
+            queue_delay_ms: Some(0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(decision.state, MediaCongestionState::Normal);
 }

@@ -89,5 +89,168 @@
         "confidence": "high"
       }
     ]
+  },
+  {
+    "name": "loss_only_decrease_recovers_without_capacity_estimate",
+    "observations": [
+      {
+        "now_ms": 1000,
+        "current_bitrate_bps": 1000000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {
+          "packet_loss_per_mille": 40
+        }
+      },
+      {
+        "now_ms": 2000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 3000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 4000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 5000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 6000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 7000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 8000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 9000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 10000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      },
+      {
+        "now_ms": 11000,
+        "current_bitrate_bps": 780000,
+        "pending_objects": 0,
+        "write_p95_ms": 0,
+        "oldest_object_age_ms": 0,
+        "transport": {}
+      }
+    ],
+    "expected": [
+      {
+        "state": "congested",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 780000,
+        "source": "current_bitrate",
+        "confidence": "low"
+      },
+      {
+        "state": "normal",
+        "target_bitrate_bps": 842400,
+        "source": "current_bitrate",
+        "confidence": "low"
+      }
+    ]
   }
 ]

@@ -408,7 +408,7 @@ test("standard delivery forwards payload bytes without an application envelope",
   assert.equal(wire[0].payload.length, 3);
   assert.deepEqual(
     wire[0].properties.map((property) => property.type),
-    [0x10n, 0x3800n, 0x3802n, 0x3804n],
+    [4n, 0x10n, 0x3800n, 0x3802n, 0x3804n],
   );
   assert.equal(media[0].groupId, 9n);
   assert.equal(media[0].objectId, 3n);

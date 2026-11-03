@@ -62,13 +62,10 @@ fn media_timing_round_trips_as_object_properties() {
 
     let mut reader = moqt::SubgroupReader::new(moqt::Limits::default());
     let objects = reader.push(&media.encode_subgroup(1).unwrap()).unwrap();
-    assert_eq!(
-        objects[0].properties[0],
-        moqt::Property {
-            kind: moqcast_transport::media::LOC_TIMESTAMP_PROPERTY,
-            value: moqt::PropertyValue::VarInt(1_760_000_000_000_000),
-        }
-    );
+    assert!(objects[0].properties.contains(&moqt::Property {
+        kind: moqcast_transport::media::LOC_TIMESTAMP_PROPERTY,
+        value: moqt::PropertyValue::VarInt(1_760_000_000_000_000),
+    }));
     let decoded = MediaObject::from_object(TrackName("video".into()), objects[0].clone());
     assert_eq!(decoded.header.location(), (4, 2));
     assert_eq!(decoded.header.timing, expected);

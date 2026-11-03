@@ -178,6 +178,8 @@ pub struct MediaCongestionSignals {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MediaTransportSignals {
     pub smoothed_rtt_ms: Option<u64>,
+    /// RTT above the path baseline; a high propagation RTT alone is not congestion.
+    pub queue_delay_ms: Option<u64>,
     pub packet_loss_per_mille: Option<u16>,
     pub estimated_send_rate_kbps: Option<u32>,
     pub pto_count: u32,
@@ -330,25 +332,19 @@ impl MediaCongestionPolicy {
             MediaCongestionState::Normal
         };
         let transport_state = if transport.pto_count >= self.thresholds.severe_pto_count
-            || transport
-                .smoothed_rtt_ms
-                .is_some_and(|value| value >= self.thresholds.severe_rtt_ms)
+            || transport.queue_delay_ms.is_some_and(|value| value >= 200)
             || transport
                 .packet_loss_per_mille
                 .is_some_and(|value| value >= self.thresholds.severe_loss_per_mille)
         {
             MediaCongestionState::Severe
-        } else if transport
-            .smoothed_rtt_ms
-            .is_some_and(|value| value >= self.thresholds.congested_rtt_ms)
+        } else if transport.queue_delay_ms.is_some_and(|value| value >= 100)
             || transport
                 .packet_loss_per_mille
                 .is_some_and(|value| value >= self.thresholds.congested_loss_per_mille)
         {
             MediaCongestionState::Congested
-        } else if transport
-            .smoothed_rtt_ms
-            .is_some_and(|value| value >= self.thresholds.guarded_rtt_ms)
+        } else if transport.queue_delay_ms.is_some_and(|value| value >= 50)
             || transport
                 .packet_loss_per_mille
                 .is_some_and(|value| value >= self.thresholds.guarded_loss_per_mille)

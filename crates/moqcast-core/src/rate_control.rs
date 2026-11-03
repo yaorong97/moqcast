@@ -282,6 +282,7 @@ impl MediaRateController {
             .unwrap_or(observation.current_bitrate_bps) as f64;
 
         if state != MediaCongestionState::Normal {
+            self.recovering_from_capacity = true;
             self.healthy_samples = 0;
             let decrease_factor = match state {
                 MediaCongestionState::Guarded => self.policy.guarded_decrease_factor,
