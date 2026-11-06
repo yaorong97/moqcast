@@ -12,10 +12,9 @@ insecure = false
 video_delta_mode = "stream_first"
 
 [rate_control]
-# `shadow` computes and logs a shared SDK recommendation without changing the
-# encoder. Use `enforced` only for controlled weak-network tests; `off` skips
-# rate estimation. QUIC's own congestion control remains enabled in all modes.
-mode = "shadow"
+# `enforced` applies the shared Web/Native recommendation to the encoder;
+# `shadow` only logs it and `off` skips rate estimation.
+mode = "enforced"
 
 [video]
 track = "camera/main/video"

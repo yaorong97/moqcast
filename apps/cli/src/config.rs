@@ -81,7 +81,7 @@ pub struct RateControlConfig {
 impl Default for RateControlConfig {
     fn default() -> Self {
         Self {
-            mode: MediaRateControlMode::Shadow,
+            mode: MediaRateControlMode::Enforced,
         }
     }
 }

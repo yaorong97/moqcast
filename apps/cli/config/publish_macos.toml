@@ -9,7 +9,7 @@ insecure = false
 video_delta_mode = "stream_first"
 
 [rate_control]
-mode = "shadow"
+mode = "enforced"
 
 [video]
 track = "camera/main/video"

@@ -104,6 +104,6 @@ export function loadConnectionConfig(): ConnectionConfig {
     videoHeight: saneNumber(stored.videoHeight, VIDEO_HEIGHT),
     videoFps: saneNumber(stored.videoFps, 30),
     videoBitrateKbps: saneNumber(stored.videoBitrateKbps, isPublicDeployment() ? 700 : 1000),
-    rateControlMode: isWebMediaRateControlMode(stored.rateControlMode) ? stored.rateControlMode : "shadow",
+    rateControlMode: isWebMediaRateControlMode(stored.rateControlMode) ? stored.rateControlMode : "enforced",
   };
 }
