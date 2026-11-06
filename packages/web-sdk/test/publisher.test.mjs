@@ -7,6 +7,32 @@ const header = (priority, objectId = 0n) => ({ priority, track: priority === "au
   payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk", groupId: 1n, objectId,
   captureTimestampUs: 1000n, encodeTimestampUs: 1000n, sendTimestampUs: 1000n });
 
+test("live datagrams opt into browser expiry with both queue API versions", () => {
+  for (const field of ["outgoingMaxBufferedDatagrams", "outgoingHighWaterMark"]) {
+    const datagrams = { outgoingMaxAge: null, [field]: 10 };
+    new BrowserPublisher({ transport: { datagrams } }, { datagramMaxAgeMs: 120 });
+    assert.equal(datagrams.outgoingMaxAge, 120);
+    assert.equal(datagrams[field], 2);
+  }
+  const unsupported = {};
+  new BrowserPublisher({ transport: { datagrams: unsupported } }, { datagramMaxAgeMs: 120 });
+  assert.deepEqual(unsupported, {});
+  const untouched = { outgoingMaxAge: null, outgoingHighWaterMark: 10 };
+  new BrowserPublisher({ transport: { datagrams: untouched } });
+  assert.equal(untouched.outgoingMaxAge, null);
+  assert.equal(untouched.outgoingHighWaterMark, 10);
+  for (const age of [0, -1, NaN, Infinity]) {
+    assert.throws(() => new BrowserPublisher({ transport: { datagrams: {} } }, { datagramMaxAgeMs: age }), RangeError);
+  }
+});
+
+test("closing an independent publisher releases its connection once", async () => {
+  let closed = 0;
+  const publisher = new BrowserPublisher({ transport: { datagrams: {} }, close() { closed++; } });
+  await Promise.all([publisher.close(), publisher.close()]);
+  assert.equal(closed, 1);
+});
+
 test("concurrent audio/video datagrams share one writer without lock errors", async () => {
   let resolveWrite;
   const frames = [];
@@ -153,6 +179,67 @@ test("reliable object sends FIN only after its write completes", async () => {
   releaseWrite();
   await pending;
   assert.equal(stream.state.closed, 1);
+  await publisher.close();
+});
+
+test("live sends advance after FIN is queued without treating slow acknowledgement as write pressure", async () => {
+  const releases = [];
+  const streams = [];
+  const publisher = reliablePublisher(async () => {
+    const stream = fakeStream({ close: () => new Promise(resolve => releases.push(resolve)) });
+    streams.push(stream);
+    return stream;
+  }, 50);
+  publisher.options.reliableCompletion = "written";
+  for (let i = 0; i < 8; i++) await reliableSend(publisher, BigInt(i));
+  assert.equal(streams.length, 8);
+  let advanced = false;
+  const next = reliableSend(publisher, 8n).then(() => { advanced = true; });
+  await delay(1);
+  assert.equal(advanced, false);
+  assert.equal(streams.length, 8);
+  releases[0]();
+  assert.equal(await Promise.race([next.then(() => true), delay(30).then(() => false)]), true);
+  assert.equal(streams.length, 9);
+  for (const release of releases) release();
+  await publisher.close();
+});
+
+test("saturated live FIN slots time out queued sends and reset frees stalled slots", async () => {
+  let opened = 0;
+  const publisher = reliablePublisher(async () => {
+    opened++;
+    return fakeStream({ close: () => new Promise(() => {}) });
+  }, 20);
+  publisher.options.reliableCompletion = "written";
+  for (let i = 0; i < 8; i++) await reliableSend(publisher, BigInt(i));
+  const queued = [reliableSend(publisher, 8n), reliableSend(publisher, 9n)];
+  await Promise.all(queued.map(send => assert.rejects(send, /exceeded/)));
+  assert.equal(opened, 8);
+  publisher.resetReliableTrackWriter("video", "cancel stalled FINs");
+  await delay(1);
+  await reliableSend(publisher, 10n);
+  assert.equal(opened, 9);
+  await publisher.close();
+});
+
+test("late live delivery failures are reported, while intentional track resets are quiet", async () => {
+  let rejectClose;
+  const failures = [];
+  const publisher = reliablePublisher(async () => fakeStream({
+    close: () => new Promise((_, reject) => { rejectClose = reject; }),
+  }));
+  publisher.options.reliableCompletion = "written";
+  publisher.options.onReliableError = (track, error) => failures.push([track, String(error)]);
+  await reliableSend(publisher);
+  rejectClose(new Error("late FIN failure"));
+  await delay(1);
+  assert.deepEqual(failures, [["video", "Error: late FIN failure"]]);
+  await reliableSend(publisher, 1n);
+  publisher.resetReliableTrackWriter("video", "replace old GOP");
+  rejectClose(new Error("intentional abort"));
+  await delay(1);
+  assert.equal(failures.length, 1);
   await publisher.close();
 });
 

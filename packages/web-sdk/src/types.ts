@@ -41,8 +41,13 @@ export type BrowserMediaObject = {
 };
 
 export type BrowserPublisherOptions = {
+  /** Maximum time live datagrams may wait inside the browser, in milliseconds. */
+  datagramMaxAgeMs?: number;
   videoDeltaTransportMode?: "stream_first" | "datagram_first";
   writeTimeoutMs?: number;
+  /** Live senders may advance after writing FIN, while delivery is tracked in the background. */
+  reliableCompletion?: "acknowledged" | "written";
+  onReliableError?: (track: string, error: unknown) => void;
   onSend?: (result: BrowserSendResult) => void;
 };
 

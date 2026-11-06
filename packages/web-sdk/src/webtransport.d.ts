@@ -12,6 +12,9 @@ declare class WebTransport {
 }
 
 interface WebTransportDatagramDuplexStream {
+  outgoingMaxAge?: number | null;
+  outgoingMaxBufferedDatagrams?: number;
+  outgoingHighWaterMark?: number;
   readonly readable: ReadableStream<Uint8Array>;
   readonly writable: WritableStream<Uint8Array>;
   readonly maxDatagramSize: number;

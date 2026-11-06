@@ -42,6 +42,12 @@ export class BrowserPublisher {
     cancel: (reason: string) => void;
   }>();
   private readonly reliableLifecycles = new Set<Promise<void>>();
+  // Written-completion sends return after write(), but their FINs still occupy
+  // the transport. Keep a small, cancellable cap on those FIN lifecycles.
+  private reliableWrittenSlots = 0;
+  private readonly reliableSlotWaiters = new Set<{
+    resolve: (release: () => void) => void;
+  }>();
   private readonly streamCounts = new Map<string, number>();
   private closePromise?: Promise<void>;
   private readonly publishing = new Map<string, Promise<number>>();
@@ -55,7 +61,18 @@ export class BrowserPublisher {
   constructor(
     readonly connection: BrowserMediaConnection,
     readonly options: BrowserPublisherOptions = {},
-  ) {}
+  ) {
+    // Application write completion can precede delivery. Bound the browser's
+    // internal queue too; feature-detect both generations of the API.
+    const datagrams = connection.transport.datagrams;
+    if (options.datagramMaxAgeMs !== undefined) {
+      if (!Number.isFinite(options.datagramMaxAgeMs) || options.datagramMaxAgeMs <= 0)
+        throw new RangeError("datagramMaxAgeMs must be positive and finite");
+      if ("outgoingMaxAge" in datagrams) datagrams.outgoingMaxAge = options.datagramMaxAgeMs;
+      if ("outgoingMaxBufferedDatagrams" in datagrams) datagrams.outgoingMaxBufferedDatagrams = 2;
+      else if ("outgoingHighWaterMark" in datagrams) datagrams.outgoingHighWaterMark = 2;
+    }
+  }
 
   get publishedTracks() {
     return [...this.aliases.keys()];
@@ -335,6 +352,10 @@ export class BrowserPublisher {
     frame: Uint8Array,
     startedAt: number,
   ) {
+    const writtenCompletion = this.options.reliableCompletion === "written";
+    const generation = this.trackGenerations.get(track) ?? 0;
+    let resolveWritten!: () => void;
+    const written = new Promise<void>((resolve) => { resolveWritten = resolve; });
     let rejectCancellation!: (error: Error) => void;
     const cancellation = new Promise<never>((_, reject) => {
       rejectCancellation = reject;
@@ -352,6 +373,7 @@ export class BrowserPublisher {
     this.inflight.add(operation);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = this.options.writeTimeoutMs;
+    let releaseWrittenSlot: (() => void) | undefined;
     if (timeout !== undefined) {
       timer = setTimeout(
         () => operation.cancel(`reliable media write exceeded ${timeout}ms`),
@@ -359,6 +381,23 @@ export class BrowserPublisher {
       );
     }
     const lifecycle = (async () => {
+      // Keep a bounded number of FIN acknowledgements in flight. The caller
+      // returns after write(), but an unbounded FIN backlog still consumes the
+      // QUIC congestion window and must feed back into the media sender.
+      if (writtenCompletion) {
+        const slot = this.acquireReliableWrittenSlot();
+        try {
+          releaseWrittenSlot = await Promise.race([slot.promise, cancellation]);
+        } catch (error) {
+          slot.cancel();
+          throw error;
+        }
+        if (operation.cancelled || this.closed) {
+          releaseWrittenSlot();
+          releaseWrittenSlot = undefined;
+          throw new MoqCastClientError("closed", "media send cancelled");
+        }
+      }
       const stream =
         await this.connection.transport.createUnidirectionalStream();
       this.streamCounts.set(track, (this.streamCounts.get(track) ?? 0) + 1);
@@ -372,12 +411,21 @@ export class BrowserPublisher {
         await writer.write(frame);
         if (operation.cancelled || this.closed)
           throw new Error("media send cancelled");
-        await writer.close();
+        const closing = writer.close();
+        if (writtenCompletion) {
+          if (timer !== undefined) clearTimeout(timer);
+          timer = setTimeout(() => operation.cancel("reliable media FIN acknowledgement stalled"),
+            Math.max(1_000, (timeout ?? 250) * 4));
+          resolveWritten();
+        }
+        await closing;
       } catch (error) {
         if (!operation.cancelled)
           this.abortWriter(writer, "media object failed");
         throw error;
       } finally {
+        releaseWrittenSlot?.();
+        releaseWrittenSlot = undefined;
         if (!operation.cancelled) {
           try {
             writer.releaseLock();
@@ -387,17 +435,58 @@ export class BrowserPublisher {
         }
       }
     })();
-    this.reliableLifecycles.add(lifecycle);
-    void lifecycle.then(
-      () => this.reliableLifecycles.delete(lifecycle),
-      () => this.reliableLifecycles.delete(lifecycle),
-    );
-    try {
-      await Promise.race([lifecycle, cancellation]);
-    } finally {
+    const completion = Promise.race([lifecycle, cancellation]).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
+      releaseWrittenSlot?.();
+      releaseWrittenSlot = undefined;
       this.inflight.delete(operation);
+      this.reliableLifecycles.delete(completion);
+    });
+    this.reliableLifecycles.add(completion);
+    if (!writtenCompletion) return await completion;
+    let returned = false;
+    void completion.catch((error) => {
+      if (returned && !this.closed && generation === (this.trackGenerations.get(track) ?? 0)) {
+        this.options.onReliableError?.(track, error);
+      }
+    });
+    await Promise.race([written, completion]);
+    returned = true;
+  }
+
+  private acquireReliableWrittenSlot() {
+    if (this.reliableWrittenSlots < 8) {
+      this.reliableWrittenSlots += 1;
+      const release = this.makeReliableWrittenSlotRelease();
+      return { promise: Promise.resolve(release), cancel: release };
     }
+    let release: (() => void) | undefined;
+    let waiter!: { resolve: (release: () => void) => void };
+    const promise = new Promise<() => void>((resolve) => {
+      waiter = { resolve: (granted) => { release = granted; resolve(granted); } };
+      this.reliableSlotWaiters.add(waiter);
+    });
+    return { promise, cancel: () => {
+      this.reliableSlotWaiters.delete(waiter);
+      release?.();
+    } };
+  }
+
+  private makeReliableWrittenSlotRelease() {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.reliableSlotWaiters.values().next().value as
+        | { resolve: (release: () => void) => void }
+        | undefined;
+      if (next) {
+        this.reliableSlotWaiters.delete(next);
+        next.resolve(this.makeReliableWrittenSlotRelease());
+      } else {
+        this.reliableWrittenSlots -= 1;
+      }
+    };
   }
 
   private abortWriter(
