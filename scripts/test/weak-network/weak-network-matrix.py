@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 SCENARIOS = ['clear', 'rate800', 'rate400', 'loss3', 'burst', 'blackout', 'highrtt', 'downlink400']
 
 
@@ -58,7 +58,7 @@ def main():
                 for repeat in range(1, args.repeats + 1):
                     name = f'{args.client}-{mode}-{scenario}-{repeat}'
                     case_output = output / name
-                    command = [sys.executable, str(ROOT / 'scripts/test/udp-weak-network-e2e.py'),
+                    command = [sys.executable, str(ROOT / 'scripts/test/weak-network/udp-weak-network-e2e.py'),
                                '--backend', args.backend,
                                '--client', args.client, '--mode', mode, '--scenario', scenario,
                                '--video-mode', args.video_mode,

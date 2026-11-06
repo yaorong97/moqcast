@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "../support/latency-metrics.mjs";
 
 const exec = promisify(execCallback);
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 let chromium;
 try {
   ({ chromium } = await import("playwright"));

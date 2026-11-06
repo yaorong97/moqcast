@@ -110,6 +110,6 @@ RV1126B 相机测试使用独立的 [publish_rv1126b.toml](../../apps/cli/config
 
 ## 弱网验证
 
-CLI 与 Web 的基本互操作使用 [cli-web-smoke.sh](../../scripts/test/cli-web-smoke.sh)，运行方法见 [CLI Web 双向互测](../../apps/cli/README.md#web-双向互测)。
+CLI 与 Web 的基本互操作使用 [cli-web-smoke.sh](../../scripts/test/smoke/cli-web-smoke.sh)，运行方法见 [CLI Web 双向互测](../../apps/cli/README.md#web-双向互测)。
 
-Linux 上可用 [netem.sh](../../scripts/test/netem.sh) 建立受控网络条件，并记录 QoE / telemetry、关键帧请求和重连次数。[linux-weak-network-e2e.sh](../../scripts/test/linux-weak-network-e2e.sh) 是依赖 Linux network namespace、`tc` 和 iptables 的 Web 弱网测试编排，不能替代 CLI 媒体链路验收。具体方法见 [延迟自动化](../testing/latency-automation.md)。
+Linux 上可用 [netem.sh](../../scripts/test/weak-network/netem.sh) 建立受控网络条件，并记录 QoE / telemetry、关键帧请求和重连次数。[linux-weak-network-e2e.sh](../../scripts/test/weak-network/linux-weak-network-e2e.sh) 是依赖 Linux network namespace、`tc` 和 iptables 的 Web 弱网测试编排，不能替代 CLI 媒体链路验收。具体方法见 [延迟自动化](../testing/latency-automation.md)。

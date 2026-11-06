@@ -7,7 +7,7 @@ set -eu
 # media). Override any value by exporting the same variable first.
 #
 # MOQCAST_WEAK_SCENARIO selects a timed step file (a name under
-# scripts/test/weak-scenarios/ or a path). Without it, the static
+# scripts/test/weak-network/scenarios/ or a path). Without it, the static
 # MOQCAST_WEAK_{UP,DOWN}_* values apply for the whole weak phase.
 #
 # MOQCAST_WEAK_LOCAL_STACK=1 tests the local docker compose stack: the
@@ -57,10 +57,10 @@ subnet="10.203.0.0/24"
 host_address="10.203.0.1"
 namespace_address="10.203.0.2"
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-script_path="$repo_root/scripts/test/linux-weak-network-e2e.sh"
-netem_path="$repo_root/scripts/test/netem.sh"
-scenario_dir="$repo_root/scripts/test/weak-scenarios"
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+script_path="$repo_root/scripts/test/weak-network/linux-weak-network-e2e.sh"
+netem_path="$repo_root/scripts/test/weak-network/netem.sh"
+scenario_dir="$repo_root/scripts/test/weak-network/scenarios"
 
 fail() {
   echo "error: $*" >&2
@@ -489,8 +489,8 @@ for name in MOQCAST_LATENCY_WEAK_DURATION_MS MOQCAST_E2E_SIGNALING_BASE_URL \
 done
 
 case "$MOQCAST_WEAK_CLIENT" in
-  web) driver="$repo_root/scripts/test/latency-e2e.sh" ;;
-  native) driver="$repo_root/scripts/test/latency-e2e-native.sh" ;;
+  web) driver="$repo_root/scripts/test/runners/latency-e2e.sh" ;;
+  native) driver="$repo_root/scripts/test/runners/latency-e2e-native.sh" ;;
 esac
 
 sudo -n ip netns exec "$namespace" sudo -H -u "$run_user" env "$@" \

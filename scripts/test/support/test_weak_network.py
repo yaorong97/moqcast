@@ -12,6 +12,7 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
+TEST_ROOT = HERE.parent
 
 
 def module(name, path):
@@ -22,7 +23,7 @@ def module(name, path):
 
 
 analyzer = module('analyzer', HERE / 'analyze-weak.py')
-runner = module('runner', HERE / 'latency-e2e-native.py')
+runner = module('runner', TEST_ROOT / 'runners/latency-e2e-native.py')
 
 
 class AnalysisTests(unittest.TestCase):
@@ -121,7 +122,7 @@ class AnalysisTests(unittest.TestCase):
             steps.write_text('0 up 20 2 0 4mbit\n')
             status = root / 'status'
             env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH']}
-            result = subprocess.run(['sh', str(HERE / 'linux-weak-network-e2e.sh'), '__schedule',
+            result = subprocess.run(['sh', str(TEST_ROOT / 'weak-network/linux-weak-network-e2e.sh'), '__schedule',
                                      str(steps), str(root / 'timeline'), 'test-veth', 'test-peer',
                                      '200', str(status)], env=env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
@@ -132,14 +133,14 @@ class AnalysisTests(unittest.TestCase):
         # Deliberately pass the current namespace: refusal happens before any
         # privileged operation, so this is safe on a developer workstation.
         namespace = os.readlink('/proc/self/ns/net')
-        result = subprocess.run([sys.executable, str(HERE / 'local-netem.py'), 'setup',
+        result = subprocess.run([sys.executable, str(TEST_ROOT / 'weak-network/local-netem.py'), 'setup',
                                  '--parent-netns', namespace], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('host network is never modified', result.stderr)
 
     def test_netem_rejects_invalid_percentages_without_execution(self):
         for loss in ['101', '-1', '.', 'ge::25', 'ge:1:101']:
-            result = subprocess.run(['sh', str(HERE / 'netem.sh'), 'apply', '--interface', 'test-veth',
+            result = subprocess.run(['sh', str(TEST_ROOT / 'weak-network/netem.sh'), 'apply', '--interface', 'test-veth',
                                      '--loss', loss], capture_output=True)
             self.assertNotEqual(result.returncode, 0, loss)
 
@@ -190,7 +191,7 @@ class RunnerTests(unittest.TestCase):
             events = root / 'hooks'
             env['MOQCAST_WEAK_APPLY_COMMAND'] = 'echo apply >> ' + shlex.quote(str(events)) + ('; exit 1' if failing_hook else '')
             env['MOQCAST_WEAK_CLEAR_COMMAND'] = 'echo clear >> ' + shlex.quote(str(events))
-            result = subprocess.run(['sh', str(HERE / 'latency-e2e-native.sh')], env=env,
+            result = subprocess.run(['sh', str(TEST_ROOT / 'runners/latency-e2e-native.sh')], env=env,
                                     capture_output=True, text=True, timeout=20)
             summary = json.loads((output / 'summary.json').read_text())
             self.assertIn('clear', events.read_text())

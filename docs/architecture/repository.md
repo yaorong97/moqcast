@@ -100,8 +100,11 @@ E2E 位于 `apps/web-demo/test/e2e/`，延迟统计和样本分析等测试支�
 - `npm test` 自动发现全部测试；`test:media` 显式选择 Demo 媒体与生命周期用例，
   延迟统计仍可通过 `test:latency-metrics` 单独运行。
 
-共享启动器 `scripts/test/run-web-tests.mjs` 递归发现包内 `*.test.mjs`，在临时目录编译、
+共享启动器 `scripts/test/runners/run-web-tests.mjs` 递归发现包内 `*.test.mjs`，在临时目录编译、
 执行后清理，并根据脚本位置确定仓库根目录，不依赖调用时的工作目录。
+
+`scripts/test/` 按职责分为 `runners/`、`weak-network/`、`support/` 和 `smoke/`；入口、弱网
+实现、分析回归与人工冒烟脚本分别归档，详细命令见该目录的 README。
 
 Rust 传输层的媒体边界测试位于 `crates/moqcast-transport/tests/media_wire.rs`，覆盖
 标准 object 的 stream/datagram/FETCH 转换、优先级映射，以及 MOQT 原样传递 opaque

@@ -78,10 +78,10 @@ RUST_LOG=moqcast_cli=debug,moqcast_publish=debug cargo run -p moqcast-cli --bin 
 
 ```bash
 # 把 watch.toml 的 session.publisher_id 改成 Web Demo 显示的发布者 ID。
-sh scripts/test/cli-web-smoke.sh watch-web
+sh scripts/test/smoke/cli-web-smoke.sh watch-web
 
 # 终端打印 CLI publisher_id 后，在 Web Demo 中选择它并订阅。
-RUST_LOG=moqcast_cli=debug,moqcast_publish=debug sh scripts/test/cli-web-smoke.sh publish-web
+RUST_LOG=moqcast_cli=debug,moqcast_publish=debug sh scripts/test/smoke/cli-web-smoke.sh publish-web
 ```
 
 可用 `WATCH_CONFIG=/path/watch.toml` 或 `PUBLISH_CONFIG=/path/publish.toml` 替换配置。Linux 弱网验证见 [Linux 平台文档](../../docs/platforms/linux.md#弱网验证)。

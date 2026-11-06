@@ -76,8 +76,8 @@ cargo test --locked -p moqcast-cli --bin moqcast-publish videotoolbox_encoder_in
 手动互通复用以下脚本，Mac 会自动选择 Mac 配置：
 
 ```bash
-sh scripts/test/cli-web-smoke.sh publish-web
-sh scripts/test/cli-web-smoke.sh watch-web
+sh scripts/test/smoke/cli-web-smoke.sh publish-web
+sh scripts/test/smoke/cli-web-smoke.sh watch-web
 ```
 
 实机验收至少包括：Mac 发布 → Web/Linux 观看、Web/Linux 发布 → Mac 观看、音视频同时播放、晚加入与关键帧请求、断线重连、Ctrl+C 退出，以及首次授权/拒绝授权的反馈。VideoToolbox 需另做同样验证，并观察实际延迟和码率。
