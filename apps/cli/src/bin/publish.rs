@@ -35,7 +35,7 @@ pub(crate) mod app {
         NativeReconnectPolicy, NativeSenderControllerConfig, NativeVideoProfile,
     };
     use moqcast_core::{
-        MediaCongestionDecision, MediaCongestionState, ObjectPriority, PayloadKind,
+        MediaCongestionDecision, MediaCongestionState, MediaRatePolicy, ObjectPriority, PayloadKind,
     };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -56,7 +56,10 @@ pub(crate) mod app {
     use moqcast_cli::gst_elements::{apply_element_properties, element};
 
     pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
-    pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 128;
+    // Keep the capture backlog bounded near the audio freshness budget. A
+    // multi-second queue turns a brief video stall into seconds of late audio
+    // even though the transport itself is using the datagram fast path.
+    pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 16;
     const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
     #[tokio::main]
@@ -114,6 +117,15 @@ pub(crate) mod app {
             match session {
                 Ok(mut publisher_session) => {
                     attempt = 0;
+                    let mut rate_policy =
+                        MediaRatePolicy::for_nominal_bitrate(config.video.encoding.bitrate_bps);
+                    // Match Web's enforced weak-uplink budget while keeping
+                    // the configured encoder bitrate as the Native ceiling.
+                    rate_policy.min_bitrate_bps = 100_000.min(rate_policy.max_bitrate_bps);
+                    rate_policy.transport_reserve_bps = 96_000;
+                    rate_policy.healthy_samples_before_increase = 3;
+                    rate_policy.increase_factor = 1.5;
+                    publisher_session.set_media_rate_policy(rate_policy);
                     publisher_session.set_media_rate_control_mode(config.rate_control.mode);
                     debug!(
                         "publisher session connected publisher_id={}; endpoint={}; viewers can subscribe to {}",
@@ -347,6 +359,16 @@ pub(crate) mod app {
                                 object_age_ms(object.header.timing.capture_timestamp_us),
                                 write_started_at.elapsed().as_millis() as u64,
                             );
+                            // Audio is the latency-sensitive lane. Let its
+                            // send outcome update the video encoder budget too,
+                            // so a stalled video write is acted on promptly.
+                            let applied_bitrate_bps = video_capture.apply_rate_control(
+                                outcome_congestion_decision(outcome),
+                                publisher_session.media_rate_estimate(),
+                                config.rate_control.mode,
+                                config.video.encoding.bitrate_bps,
+                            );
+                            publisher_session.set_current_video_bitrate_bps(applied_bitrate_bps);
                             audio_object_id = audio_object_id.saturating_add(1);
                             audio_sequence = audio_sequence.saturating_add(1);
                         }
@@ -503,10 +525,13 @@ pub(crate) mod app {
             return;
         }
         let policy = publisher_session.congestion_policy();
-        video_capture.set_remote_congestion_decision(
-            publisher_session.congestion_decision_for_state(target_state),
-            policy.timing.recovery_hold_ms,
-        );
+        let decision = publisher_session.congestion_decision_for_state(target_state);
+        // A low-bitrate receiver report can describe an intentional downshift.
+        // Do not renew a congestion hold if this suggestion is already met.
+        if video_capture.congestion_suggestion_satisfied(decision, nominal_bitrate_bps) {
+            return;
+        }
+        video_capture.set_remote_congestion_decision(decision, policy.timing.recovery_hold_ms);
         video_capture.apply_congestion_decision(
             publisher_session.congestion_decision(),
             nominal_bitrate_bps,
