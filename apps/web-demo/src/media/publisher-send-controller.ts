@@ -31,16 +31,19 @@ export type {
 } from "./publisher-congestion-policy";
 
 export class PublisherSendController {
-  private readonly activeLanes = new Set<"audio" | "video">();
+  private readonly activeLanes = new Set<string>();
+  private readonly videoWrites = new Map<number, number>();
   private queue: PendingMediaSend[] = [];
-  private writeSamples: number[] = [];
+  private writeSamples: { at: number; ms: number; lane: "audio" | "video" }[] = [];
+  private videoGeneration = 0;
+  private activeVideoKeyframe = false;
   private readonly adaptation: PublisherAdaptationController;
   private readonly rateControl: PublisherRateControl;
   constructor(private readonly options: PublisherSendControllerOptions) {
     this.adaptation = new PublisherAdaptationController({
       ...options,
       shedSevereCongestion: (reason) => this.shedSevereCongestion(reason),
-      requireFreshVideoKeyframe: (track, reason) => this.requireFreshVideoKeyframe(track, reason),
+      requireFreshVideoKeyframe: (track, reason, restart) => this.requireFreshVideoKeyframe(track, reason, restart),
       discardQueuedVideoDeltas: (reason, requireKeyframe) => this.discardQueuedVideoDeltas(reason, requireKeyframe),
     });
     this.rateControl = new PublisherRateControl({
@@ -95,11 +98,12 @@ export class PublisherSendController {
     this.options.scheduleMetricsRender();
   }
 
-  requireFreshVideoKeyframe(track: string, reason: string) {
+  requireFreshVideoKeyframe(track: string, reason: string, restart = false) {
     const state = this.options.state();
+    const alreadyRecovering = state.adaptation.video.dropDeltasUntilKeyframe;
     state.adaptation.video.dropDeltasUntilKeyframe = true;
     state.adaptation.video.forceNextKeyframe = true;
-    this.resetReliableTrackWriter(track, reason);
+    if (!alreadyRecovering || restart) this.resetReliableTrackWriter(track, reason);
   }
 
   shedSevereCongestion(reason: string) {
@@ -157,6 +161,11 @@ export class PublisherSendController {
       this.removeQueuedMediaAt(index, "pending_limit");
     }
     if (priority === "video_keyframe") {
+      // Do not cancel the recovery keyframe every time another one is encoded.
+      if (this.activeVideoKeyframe) {
+        this.recordDrop(priority, "dependency");
+        return;
+      }
       // Each reliable object owns its stream. Recovery can still cancel
       // obsolete in-flight objects before sending a fresh keyframe.
       const discardPreviousStream =
@@ -206,14 +215,18 @@ export class PublisherSendController {
     }
   }
 
-  private recordWriteSample(writeMs: number) {
+  private recordWriteSample(writeMs: number, lane: "audio" | "video") {
     const state = this.options.state();
-    this.writeSamples.push(writeMs);
-    if (this.writeSamples.length > this.options.congestionPolicy().write_sample_window) {
-      this.writeSamples.shift();
-    }
-    state.publisherSend.write.p50Ms = percentile(this.writeSamples, 0.5);
-    state.publisherSend.write.p95Ms = percentile(this.writeSamples, 0.95);
+    const now = performance.now();
+    this.writeSamples.push({ at: now, ms: writeMs, lane });
+    this.writeSamples = this.writeSamples.filter(sample => now - sample.at <= 2000);
+    const lanes = (["audio", "video"] as const).map(name => this.writeSamples
+      .filter(sample => sample.lane === name).slice(-this.options.congestionPolicy().write_sample_window)
+      .map(sample => sample.ms));
+    // Frequent fast audio writes must not hide a blocked video writer. The
+    // two-second window also lets old pressure age out during recovery.
+    state.publisherSend.write.p50Ms = Math.max(...lanes.map(samples => percentile(samples, 0.5)));
+    state.publisherSend.write.p95Ms = Math.max(...lanes.map(samples => percentile(samples, 0.95)));
     state.publisherSend.write.maxMs = Math.max(state.publisherSend.write.maxMs, writeMs);
     this.updateCongestionState();
     if (writeMs >= this.options.congestionPolicy().severe_write_p95_ms) {
@@ -234,6 +247,7 @@ export class PublisherSendController {
   }
 
   private resetReliableTrackWriter(track: string, reason: string) {
+    this.videoGeneration += 1;
     this.options.resetReliableTrackWriter(track, reason);
   }
 
@@ -301,20 +315,28 @@ export class PublisherSendController {
 
   private drainMediaSendQueue() {
     void this.drainLane("audio");
-    void this.drainLane("video");
+    void this.drainLane("video", 0);
+    void this.drainLane("video", 1);
   }
 
-  private async drainLane(lane: "audio" | "video") {
+  private async drainLane(lane: "audio" | "video", slot = 0) {
     const state = this.options.state();
-    if (this.activeLanes.has(lane)) return;
-    this.activeLanes.add(lane);
+    const worker = `${lane}:${slot}`;
+    if (this.activeLanes.has(worker)) return;
+    this.activeLanes.add(worker);
+    let progressed = false;
     try {
       while (this.queue.length > 0) {
         this.pruneMediaSendQueue(performance.now());
         const index = this.nextMediaSendIndex(lane);
         if (index < 0) break;
+        // Pipeline at most two reliable video objects so FIN/ACK latency
+        // doesn't serialize every frame. A keyframe remains a strict barrier.
+        if (lane === "video" && (this.activeVideoKeyframe ||
+          (this.queue[index].priority === "video_keyframe" && this.videoWrites.size > 0))) break;
         const [item] = this.queue.splice(index, 1);
         if (!item) continue;
+        progressed = true;
         const { header, payload, priority, createdAt } = item;
         if (priority === "video_delta" && state.adaptation.video.dropDeltasUntilKeyframe) {
           this.recordDrop(priority, "dependency");
@@ -341,27 +363,39 @@ export class PublisherSendController {
           this.options.scheduleMetricsRender();
           continue;
         }
+        const generation = this.videoGeneration;
+        if (priority === "video_keyframe") this.activeVideoKeyframe = true;
         try {
           const writeStartedAt = performance.now();
+          if (lane === "video") {
+            this.videoWrites.set(slot, writeStartedAt);
+            state.publisherSend.write.videoStartedAt = Math.min(...this.videoWrites.values());
+          }
           const result = await this.options.sendMediaObject({ header, payload });
           const writeMs = performance.now() - writeStartedAt;
           const completedObjectAgeMs = performance.now() - createdAt;
           state.publisherSend.write.lastMs = writeMs;
           state.adaptation.congestion.lastObjectAgeMs = completedObjectAgeMs;
           state.adaptation.congestion.maxObjectAgeMs = Math.max(state.adaptation.congestion.maxObjectAgeMs, completedObjectAgeMs);
-          this.recordWriteSample(writeMs);
+          this.recordWriteSample(writeMs, lane);
           state.publisherSend.sent.objects += 1;
           state.publisherSend.sent.bytes += result.wireBytes;
-          if (priority === "video_keyframe") {
+          if (priority === "video_keyframe" && generation === this.videoGeneration) {
             state.adaptation.video.dropDeltasUntilKeyframe = false;
           }
         } catch (error) {
           this.options.log(`媒体 object 发送失败：${String(error)}`);
           this.recordDrop(priority, "writer_slow");
-          if (priority === "video_delta" || priority === "video_keyframe") {
+          if (generation === this.videoGeneration && (priority === "video_delta" || priority === "video_keyframe")) {
             this.requireFreshVideoKeyframe(header.track, "reliable media write failed");
           }
         } finally {
+          if (lane === "video") {
+            this.videoWrites.delete(slot);
+            state.publisherSend.write.videoStartedAt = this.videoWrites.size > 0
+              ? Math.min(...this.videoWrites.values()) : undefined;
+          }
+          if (priority === "video_keyframe") this.activeVideoKeyframe = false;
           state.publisherSend.pending.objects = Math.max(0, state.publisherSend.pending.objects - 1);
           state.publisherSend.pending.bytes = Math.max(0, state.publisherSend.pending.bytes - payload.byteLength);
           this.updateCongestionState();
@@ -369,7 +403,8 @@ export class PublisherSendController {
         }
       }
     } finally {
-      this.activeLanes.delete(lane);
+      this.activeLanes.delete(worker);
+      if (progressed && this.queue.length > 0) this.drainMediaSendQueue();
     }
   }
 }

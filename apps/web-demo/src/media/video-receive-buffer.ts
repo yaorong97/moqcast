@@ -20,7 +20,7 @@ export class VideoReceiveBuffer {
   constructor(
     private readonly deliver: (object: DecodedMoqtObject, receivedAtMs: number) => void,
     private readonly onGap: () => void,
-    private readonly maxWaitMs = 40,
+    private readonly maxWaitMs: number | (() => number) = 40,
     private readonly maxObjects = 8,
     private readonly maxBytes = 2 * 1024 * 1024,
   ) {}
@@ -64,7 +64,8 @@ export class VideoReceiveBuffer {
     if (!this.pending.size) return;
     const entries = [...this.pending.values()];
     const bytes = entries.reduce((sum, entry) => sum + entry.object.payload.byteLength, 0);
-    const remainingMs = this.maxWaitMs - (performance.now() - Math.min(...entries.map((entry) => entry.queuedAt)));
+    const maxWaitMs = typeof this.maxWaitMs === "function" ? this.maxWaitMs() : this.maxWaitMs;
+    const remainingMs = maxWaitMs - (performance.now() - Math.min(...entries.map((entry) => entry.queuedAt)));
     if (this.pending.size >= this.maxObjects || bytes >= this.maxBytes || remainingMs <= 0) {
       this.expire();
       return;

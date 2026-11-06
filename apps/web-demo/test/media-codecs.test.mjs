@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createClientAppState } from "../src/app/client-state.ts";
 import { MediaCodecsController } from "../src/media/media-codecs.ts";
+import { VideoEncodingController } from "../src/media/codecs/video-encoder.ts";
 import { encodeAudioPayload } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -21,6 +22,35 @@ function setGlobal(t, name, value) {
     else delete globalThis[name];
   });
 }
+
+test("recovery feedback cannot produce a keyframe on every captured frame", async (t) => {
+  let now = 0, frame = 0;
+  const encoded = [];
+  const state = createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" });
+  state.session.clientState = "publishing";
+  const reader = { async read() {
+    if (frame === 40) return { done: true };
+    now = frame++ * 34;
+    state.adaptation.video.forceNextKeyframe = true;
+    state.adaptation.video.dropDeltasUntilKeyframe = true;
+    return { value: { timestamp: now * 1000, close() {} }, done: false };
+  }, releaseLock() {} };
+  class Processor { readable = { getReader: () => reader }; }
+  class Encoder { encodeQueueSize = 0; configure() {} close() {}
+    encode(value, options) { encoded.push({ at: now, key: options.keyFrame }); }
+  }
+  setGlobal(t, "window", { VideoEncoder: Encoder, MediaStreamTrackProcessor: Processor });
+  setGlobal(t, "VideoEncoder", Encoder);
+  setGlobal(t, "MediaStreamTrackProcessor", Processor);
+  setGlobal(t, "performance", { now: () => now, timeOrigin: 0 });
+  const controller = new VideoEncodingController(codecOptions(state, { videoTrack: () => ({ kind: "video" }) }));
+  await controller.startVideoEncoder();
+  await delay(1);
+  assert.equal(encoded.length, 3);
+  assert.ok(encoded.every(x => x.key));
+  for (let i = 1; i < encoded.length; i++) assert.ok(encoded[i].at - encoded[i - 1].at >= 500);
+  await controller.flushAndClose();
+});
 
 test("decoder integration waits on missing references, requests recovery and resumes only at a keyframe", async (t) => {
   const decoded = [], decoders = [], requests = [];
@@ -50,10 +80,12 @@ test("decoder integration waits on missing references, requests recovery and res
   t.after(() => controller.resetVideoReception());
   controller.decodeMediaObject(object(0, true), Date.now());
   controller.decodeMediaObject(object(2), Date.now());
+  await delay(60);
+  assert.deepEqual(requests, []);
   controller.decodeMediaObject(object(1), Date.now());
   assert.deepEqual(decoded, [0, 1, 2]);
   controller.decodeMediaObject(object(4), Date.now());
-  await delay(60);
+  await delay(280);
   assert.equal(state.codec.video.waitingForKeyframe, true);
   assert.equal(decoders[0].closed, true);
   assert.deepEqual(requests, ["sequence_gap"]);

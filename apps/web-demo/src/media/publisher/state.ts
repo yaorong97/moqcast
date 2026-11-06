@@ -31,6 +31,7 @@ export type ClientPublisherSendState = {
     maxObjects: number;
   };
   write: {
+    videoStartedAt?: number;
     lastMs?: number;
     p50Ms: number;
     p95Ms: number;

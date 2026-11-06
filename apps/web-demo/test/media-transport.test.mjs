@@ -39,6 +39,69 @@ function transport(t) {
   return { value, controller, browserSession, opened, delivered, requests };
 }
 
+function publishingTransport(t) {
+  const fixture = transport(t);
+  const { value, controller, browserSession } = fixture;
+  value.session.role = "publisher";
+  value.session.clientState = "publishing";
+  value.session.response.endpoint = "https://relay.test/moq";
+  const sent = [], closed = [], tracks = [];
+  const connection = { closed: new Promise(() => {}), close() { closed.push("transport"); } };
+  const publisher = name => ({ connection: { transport: connection },
+    async send(object) { sent.push([name, object.header.priority]); },
+    async publishTrack(track) { tracks.push([name, track]); },
+    async close() { closed.push(name); } });
+  const video = publisher("video"), audio = publisher("audio");
+  browserSession.connectMedia = async () => ({ transport: connection });
+  browserSession.openPublisher = async () => video;
+  browserSession.openIndependentPublisher = async () => audio;
+  let ready = 0;
+  controller.options.markPublisherTracksReady = () => ready++;
+  t.after(() => controller.close());
+  return { ...fixture, video, audio, sent, closed, tracks, ready: () => ready };
+}
+
+test("publisher audio uses its own connection and both owners close on stop", async (t) => {
+  const f = publishingTransport(t);
+  await f.controller.connectPublisherTransport();
+  assert.deepEqual(f.tracks, [["video", "camera/main/video"], ["audio", "microphone/main/audio"]]);
+  assert.equal(f.ready(), 1);
+  await f.controller.send({ header: { priority: "audio" } });
+  await f.controller.send({ header: { priority: "video_keyframe" } });
+  assert.deepEqual(f.sent, [["audio", "audio"], ["video", "video_keyframe"]]);
+  await f.controller.close();
+  assert.ok(f.closed.includes("audio"));
+  assert.ok(f.closed.includes("video"));
+  assert.ok(f.closed.includes("transport"));
+});
+
+test("stop during publisher audio setup closes the late owner without advertising tracks", async (t) => {
+  const f = publishingTransport(t);
+  let resolve;
+  f.browserSession.openIndependentPublisher = () => new Promise(accept => { resolve = accept; });
+  const pending = f.controller.connectPublisherTransport();
+  await new Promise(accept => setImmediate(accept));
+  await f.controller.close();
+  resolve(f.audio);
+  await pending;
+  assert.equal(f.ready(), 0);
+  assert.equal(f.controller.audioPublisher, undefined);
+  assert.ok(f.closed.includes("audio"));
+  assert.ok(f.closed.includes("video"));
+});
+
+test("audio publication failure cleans up the partly established publisher", async (t) => {
+  const f = publishingTransport(t);
+  f.audio.publishTrack = async () => { throw new Error("audio rejected"); };
+  await assert.rejects(f.controller.connectPublisherTransport(), /audio rejected/);
+  assert.equal(f.ready(), 0);
+  assert.equal(f.controller.audioPublisher, undefined);
+  assert.equal(f.controller.publisher, undefined);
+  assert.equal(f.controller.connection, undefined);
+  assert.ok(f.closed.includes("audio"));
+  assert.ok(f.closed.includes("video"));
+});
+
 test("media transport reports unavailable stats and still emits an observation", () => {
   const state = { transport: { media: { statsSupport: "unknown" } } };
   const observations = [];

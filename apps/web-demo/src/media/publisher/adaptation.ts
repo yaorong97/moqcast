@@ -12,7 +12,7 @@ import type { PublisherSendControllerOptions } from "./types";
 type PublisherAdaptationOptions = Pick<PublisherSendControllerOptions,
   "state" | "congestionPolicy" | "currentVideoProfile" | "hasVideoEncoder" | "configureVideoEncoder" | "log"> & {
   shedSevereCongestion: (reason: string) => void;
-  requireFreshVideoKeyframe: (track: string, reason: string) => void;
+  requireFreshVideoKeyframe: (track: string, reason: string, restart?: boolean) => void;
   discardQueuedVideoDeltas: (reason: DropReason, requireKeyframe: boolean) => void;
 };
 
@@ -27,7 +27,8 @@ export class PublisherAdaptationController {
     const previous = state.adaptation.congestion.current;
     const next = calculateCongestionState({
       transport: state.transport.media.stats,
-      writeP95Ms: state.publisherSend.write.p95Ms,
+      writeP95Ms: Math.max(state.publisherSend.write.p95Ms,
+        state.publisherSend.write.videoStartedAt === undefined ? 0 : performance.now() - state.publisherSend.write.videoStartedAt),
       pendingObjects: state.publisherSend.pending.objects,
       lastObjectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
     }, this.options.congestionPolicy());
@@ -43,7 +44,7 @@ export class PublisherAdaptationController {
       const dwellMs = now - state.adaptation.congestion.since;
       const policy = this.options.congestionPolicy();
       const requiredHoldMs = nextRank < previousRank
-        ? policy.recovery_hold_ms
+        ? this.recoveryHoldMs(policy.recovery_hold_ms)
         : policy.promote_hold_ms;
       if (candidateAgeMs >= requiredHoldMs) {
         state.adaptation.congestion.current = next;
@@ -121,7 +122,7 @@ export class PublisherAdaptationController {
       state.adaptation.profile.since = now;
       state.adaptation.video.forceNextKeyframe = true;
       if (reason !== "initial") {
-        this.options.requireFreshVideoKeyframe("camera/main/video", "video profile changed");
+        this.options.requireFreshVideoKeyframe("camera/main/video", "video profile changed", true);
         this.options.discardQueuedVideoDeltas("dependency", false);
       }
       state.adaptation.recovery.healthySince = undefined;
@@ -159,7 +160,11 @@ export class PublisherAdaptationController {
       (state.transport.media.stats?.packetLossPerMille ?? 0) < policy.guarded_loss_per_mille &&
       (state.transport.media.stats?.ptoCountDelta ?? 0) === 0 &&
       state.publisherSend.write.p95Ms < policy.guarded_write_p95_ms * 0.6 &&
-      state.publisherSend.pending.objects === 0 &&
+      // A just-enqueued live frame is normal work, not a growing backlog.
+      // Requiring an empty queue resets the healthy clock on every frame.
+      state.publisherSend.pending.objects <= 2 &&
+      (state.publisherSend.write.videoStartedAt === undefined ||
+        now - state.publisherSend.write.videoStartedAt < policy.guarded_write_p95_ms * 0.6) &&
       (state.adaptation.congestion.lastObjectAgeMs ?? 0) < policy.guarded_object_age_ms * 0.5;
 
     if (!healthy) {
@@ -183,6 +188,13 @@ export class PublisherAdaptationController {
       deltaTransportMode: state.adaptation.video.deltaTransportMode,
       profileTarget,
     }, this.options.congestionPolicy());
+  }
+
+  private recoveryHoldMs(configured: number) {
+    // Enforced mode additionally checks a rate budget before each upgrade.
+    return this.options.state().adaptation.rateControl.mode === "enforced"
+      ? Math.min(configured, 5_000)
+      : configured;
   }
 
   maybeAdaptVideoProfile() {
@@ -220,16 +232,18 @@ export class PublisherAdaptationController {
 
     const stateAgeMs = now - state.adaptation.congestion.since;
     const isDowngrade = desiredIndex > currentIndex;
-    const holdMs = isDowngrade ? policy.profile_downgrade_hold_ms : policy.profile_upgrade_hold_ms;
+    const upgradeHoldMs = this.recoveryHoldMs(policy.profile_upgrade_hold_ms);
+    const holdMs = isDowngrade ? policy.profile_downgrade_hold_ms : upgradeHoldMs;
     if (stateAgeMs < holdMs) {
       return;
     }
     if (!isDowngrade && (state.adaptation.recovery.healthySince === undefined ||
-      now - state.adaptation.recovery.healthySince < policy.profile_upgrade_hold_ms)) {
+      now - state.adaptation.recovery.healthySince < upgradeHoldMs)) {
       return;
     }
 
-    const nextIndex = currentIndex + (isDowngrade ? 1 : -1);
+    // A constrained uplink cannot afford several intermediate oversized GOPs.
+    const nextIndex = isDowngrade ? desiredIndex : currentIndex - 1;
     const nextProfile = VIDEO_PROFILES[nextIndex];
     if (!nextProfile) {
       return;

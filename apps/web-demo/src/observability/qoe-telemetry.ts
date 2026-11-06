@@ -277,6 +277,10 @@ export class QoeTelemetryController {
     if (event.track !== "camera/main/video") {
       return;
     }
+    // A suggestion already satisfied by the active profile is not a new
+    // failure. Repeated reports must not restart the local recovery hold.
+    const desiredIndex = videoProfileIndex(this.options.desiredProfileForCongestion(event.target_state));
+    if (desiredIndex <= videoProfileIndex(state.adaptation.profile.current)) return;
     const now = performance.now();
     if (state.telemetry.remote.lastAdaptationAt && now - state.telemetry.remote.lastAdaptationAt < this.options.adaptationMinIntervalMs) {
       this.options.scheduleMetricsRender();

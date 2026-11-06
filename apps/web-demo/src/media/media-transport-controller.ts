@@ -10,6 +10,8 @@ export type { ClientTransportState, NetworkProbeSnapshot } from "./transport/sta
 
 export class MediaTransportController {
   private publisher?: BrowserPublisher;
+  private audioPublisher?: BrowserPublisher;
+  private publisherGeneration = 0;
   private subscriber?: BrowserSubscriber;
   private connection?: WebTransport;
   private reconnectTimer?: number;
@@ -40,8 +42,9 @@ export class MediaTransportController {
   }
 
   send(object: Parameters<BrowserPublisher["send"]>[0]) {
-    if (!this.publisher) throw new Error("missing SDK publisher");
-    return this.publisher.send(object);
+    const publisher = object.header.priority === "audio" ? this.audioPublisher : this.publisher;
+    if (!publisher) throw new Error("missing SDK publisher");
+    return publisher.send(object);
   }
 
   resetReliableTrackWriter(track: string, reason: string) {
@@ -49,6 +52,7 @@ export class MediaTransportController {
   }
 
   async connectPublisherTransport() {
+    const generation = ++this.publisherGeneration;
     const state = this.options.state();
     const session = state.session.response;
     if (!session) {
@@ -57,18 +61,35 @@ export class MediaTransportController {
     if (!session.endpoint) {
       throw new Error("missing media endpoint");
     }
-    await this.publisher?.close();
+    const previousPublisher = this.publisher;
+    const previousAudio = this.audioPublisher;
+    const previousTransport = this.connection;
     this.publisher = undefined;
-    this.connection?.close();
+    this.audioPublisher = undefined;
+    this.connection = undefined;
+    await Promise.all([previousPublisher?.close(), previousAudio?.close()]);
+    previousTransport?.close();
+    if (generation !== this.publisherGeneration) return;
     const browserSession = this.options.browserSession();
     if (!browserSession) throw new Error("missing browser session");
     const media = await browserSession.connectMedia("publisher");
     const transport = media.transport;
+    if (generation !== this.publisherGeneration) { transport.close(); return; }
     this.connection = transport;
-    this.publisher = await browserSession.openPublisher({
+    const publisherOptions = {
+      datagramMaxAgeMs: 120,
       videoDeltaTransportMode: state.adaptation.video.deltaTransportMode,
       writeTimeoutMs: this.options.writeTimeoutMs(),
-      onSend: (result) => {
+      reliableCompletion: "written" as const,
+      onReliableError: (track: string, error: unknown) => {
+        if (generation !== this.publisherGeneration || this.connection !== transport) return;
+        this.options.log(`媒体流关闭失败：${String(error)}`);
+        if (track === "camera/main/video") {
+          state.adaptation.video.dropDeltasUntilKeyframe = true;
+          state.adaptation.video.forceNextKeyframe = true;
+        }
+      },
+      onSend: (result: { transport: "datagram" | "stream"; fallbackToStream: boolean }) => {
         if (result.transport === "datagram") {
           state.transport.sendPath.datagramPreferredObjects += 1;
         } else if (result.fallbackToStream) {
@@ -77,11 +98,30 @@ export class MediaTransportController {
           state.transport.sendPath.streamSentObjects += 1;
         }
       },
-    });
-    // Do not advertise a track until Relay has accepted its MOQT PUBLISH.
-    // Otherwise subscribers can discover a stream that has no media path.
-    await this.publisher.publishTrack("camera/main/video");
-    await this.publisher.publishTrack("microphone/main/audio");
+    };
+    let video: BrowserPublisher | undefined;
+    let audio: BrowserPublisher | undefined;
+    try {
+      video = await browserSession.openPublisher(publisherOptions);
+      audio = await browserSession.openIndependentPublisher(publisherOptions);
+      if (generation !== this.publisherGeneration) {
+        await Promise.all([video.close(), audio.close()]);
+        transport.close();
+        return;
+      }
+      this.publisher = video;
+      this.audioPublisher = audio;
+      // Advertise only after both independent publications are accepted.
+      await Promise.all([video.publishTrack("camera/main/video"), audio.publishTrack("microphone/main/audio")]);
+      if (generation !== this.publisherGeneration) return;
+    } catch (error) {
+      await Promise.allSettled([video?.close(), audio?.close()]);
+      if (this.connection === transport) this.connection = undefined;
+      if (this.publisher === video) this.publisher = undefined;
+      if (this.audioPublisher === audio) this.audioPublisher = undefined;
+      transport.close();
+      throw error;
+    }
     this.options.markPublisherTracksReady();
     this.updateStats();
     this.options.log("WebTransport 已连接，Relay 已确认每条 track 的 MOQT PUBLISH。");
@@ -89,6 +129,14 @@ export class MediaTransportController {
     transport.closed
       .then(() => this.handleTransportClosed(transport, "WebTransport 已关闭。"))
       .catch((error) => this.handleTransportClosed(transport, `WebTransport 异常关闭：${String(error)}`));
+    const audioOwner = audio;
+    const onAudioClosed = () => {
+      if (this.audioPublisher === audioOwner && this.connection === transport) {
+        transport.close();
+        this.handleTransportClosed(transport, "音频发布连接已关闭。");
+      }
+    };
+    void audio.connection.transport.closed.then(onAudioClosed, onAudioClosed);
   }
 
   async connectSubscriberTransport() {
@@ -179,10 +227,13 @@ export class MediaTransportController {
   }
 
   async close(reason = "client stop") {
+    this.publisherGeneration += 1;
     this.stopSubscriberTracks();
     const publisher = this.publisher;
+    const audio = this.audioPublisher;
     this.publisher = undefined;
-    await publisher?.close();
+    this.audioPublisher = undefined;
+    await Promise.all([publisher?.close(), audio?.close()]);
     this.connection?.close({ closeCode: 0, reason });
     this.connection = undefined;
     this.options.state().transport.media.stats = undefined;
@@ -190,9 +241,12 @@ export class MediaTransportController {
   }
 
   closeOnPageExit() {
+    this.publisherGeneration += 1;
     this.stopSubscriberTracks();
     this.publisher?.close().catch(() => undefined);
     this.publisher = undefined;
+    this.audioPublisher?.close().catch(() => undefined);
+    this.audioPublisher = undefined;
     this.connection?.close({ closeCode: 0, reason: "page exit" });
     this.connection = undefined;
     this.options.state().transport.media.stats = undefined;
@@ -267,6 +321,9 @@ export class MediaTransportController {
       return;
     }
     if (state.session.clientState === "publishing") {
+      const audio = this.audioPublisher;
+      this.audioPublisher = undefined;
+      void audio?.close().catch(() => undefined);
       setClientState(state, "closed");
       this.options.render();
     }

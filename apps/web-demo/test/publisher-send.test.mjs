@@ -48,7 +48,7 @@ test("application-limited send rate does not force the lowest video profile", (t
   const controller = new PublisherSendController({ state: () => state, congestionPolicy: () => DEFAULT_CONGESTION_POLICY });
   assert.equal(controller.desiredProfileForCongestion("normal"), "p720_mid");
   state.transport.media.stats.atSendCapacity = true;
-  assert.equal(controller.desiredProfileForCongestion("normal"), "p180_floor");
+  assert.equal(controller.desiredProfileForCongestion("normal"), "p180_emergency");
 });
 
 test("enforced QUIC rate estimate constrains profiles while shadow mode does not", (t) => {
@@ -155,6 +155,8 @@ test("audio queues discard old packets and severe video recovery preserves queue
 });
 
 test("clearing the publisher resets rate history and Relay ingress baselines", (t) => {
+  let now = 1000;
+  setGlobal(t, "performance", { now: () => now });
   const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));
   value.session.role = "publisher";
   value.session.response = { namespace: { tenant_id: "test", room_id: "room", publisher_id: "camera" } };
@@ -162,17 +164,44 @@ test("clearing the publisher resets rate history and Relay ingress baselines", (
   value.publisherSend.sent.bytes = 100_000;
   controller.observeRelayStats(stats(0), 1000);
   value.publisherSend.sent.bytes = 200_000;
+  now = 3000;
   controller.observeRelayStats(stats(50_000), 3000);
   assert.equal(value.adaptation.rateControl.estimate.observedAt, 3000);
   controller.clearQueue();
   assert.equal(value.adaptation.rateControl.estimate, undefined);
   value.publisherSend.sent.bytes = 300_000;
+  now = 5000;
   controller.observeRelayStats(stats(100_000), 5000);
   assert.equal(value.adaptation.rateControl.estimate, undefined);
+  now = 5100;
   controller.observeTransportStats({ timestamp: 5100, estimatedSendRateKbps: 800, atSendCapacity: true });
   assert.equal(value.adaptation.rateControl.estimate.observedAt, 5100);
+  now = 5200;
   controller.observeTransportStats({ timestamp: 5200, estimatedSendRateKbps: 500, atSendCapacity: true });
   assert.equal(value.adaptation.rateControl.estimate.observedAt, 5100);
+});
+
+test("a single Relay capacity interval cannot cap an uplink profile", (t) => {
+  let now = 1000;
+  setGlobal(t, "performance", { now: () => now });
+  const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));
+  value.session.role = "publisher";
+  value.session.response = { namespace: { tenant_id: "test", room_id: "room", publisher_id: "camera" } };
+  const stats = (bytes) => ({ track_stats: [{ namespace: "tenant/test/room/room/publisher/camera", ingested_bytes: bytes }] });
+
+  value.publisherSend.sent.bytes = 100_000;
+  controller.observeRelayStats(stats(0), now);
+  value.publisherSend.sent.bytes = 200_000;
+  now = 2000;
+  controller.observeRelayStats(stats(50_000), now);
+  assert.equal(value.adaptation.rateControl.estimate.source, "current_bitrate");
+  assert.equal(value.adaptation.rateControl.estimate.capacityBps, undefined);
+
+  value.publisherSend.sent.bytes = 300_000;
+  now = 3000;
+  controller.observeRelayStats(stats(100_000), now);
+  assert.equal(value.adaptation.rateControl.estimate.source, "relay_ingress_goodput");
+  assert.equal(value.adaptation.rateControl.estimate.capacityBps, 400_000);
 });
 
 test("profile adaptation coordinates encoder reconfiguration with writer and keyframe recovery", (t) => {
@@ -217,6 +246,112 @@ test("normal keyframes do not rotate GOP writers; recovery still cancels obsolet
   assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, false);
 });
 
+test("repeated recovery requests preserve an in-flight recovery keyframe", async (t) => {
+  let release;
+  const { value, controller } = sender(t, async () => {
+    await new Promise(resolve => { release = resolve; });
+    return { wireBytes: 1 };
+  });
+  const resets = [];
+  controller.options.resetReliableTrackWriter = (track) => resets.push(track);
+  controller.requireFreshVideoKeyframe("video", "lost delta");
+  await controller.sendObject(header("video_keyframe"), new Uint8Array([1]), "video_keyframe");
+  const before = resets.length;
+  controller.requireFreshVideoKeyframe("video", "another lost delta");
+  controller.requireFreshVideoKeyframe("video", "duplicate recovery");
+  await controller.sendObject(header("video_keyframe", 1n), new Uint8Array([2]), "video_keyframe");
+  assert.equal(resets.length, before);
+  assert.equal(controller.queue.length, 0);
+  assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, true);
+  release();
+  await controller.waitForIdle();
+  assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, false);
+  assert.equal(value.publisherSend.pending.objects, 0);
+});
+
+test("a cancelled old send cannot invalidate the replacement recovery generation", async (t) => {
+  let rejectOld;
+  const { value, controller } = sender(t, async ({ header }) => {
+    if (header.priority === "video_delta") await new Promise((_, reject) => { rejectOld = reject; });
+    return { wireBytes: 1 };
+  });
+  const resets = [];
+  controller.options.resetReliableTrackWriter = (track) => resets.push(track);
+  await controller.sendObject(header("video_delta"), new Uint8Array([1]), "video_delta");
+  controller.requireFreshVideoKeyframe("video", "new generation");
+  rejectOld(new Error("cancelled old write"));
+  await controller.waitForIdle();
+  assert.equal(resets.length, 1);
+  await controller.sendObject(header("video_keyframe"), new Uint8Array([1]), "video_keyframe");
+  await controller.waitForIdle();
+  assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, false);
+});
+
+test("trusted uplink capacity skips oversized profiles and reserves room for audio", (t) => {
+  setWindow(t);
+  setGlobal(t, "performance", { now: () => 2000 });
+  const value = state();
+  value.session.clientState = "publishing";
+  value.adaptation.rateControl.mode = "enforced";
+  value.adaptation.profile.since = 0;
+  value.adaptation.congestion.since = 0;
+  const changes = [];
+  const controller = new PublisherSendController({
+    state: () => value, congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
+    currentVideoProfile: () => ({ id: "p720_mid", bitrateBps: 1_000_000 }),
+    hasVideoEncoder: () => true,
+    configureVideoEncoder: profile => { changes.push(profile.id); return true; },
+    resetReliableTrackWriter: noop, log: noop, scheduleMetricsRender: noop,
+  });
+  controller.observeTransportStats({ timestamp: 2000, atSendCapacity: true, estimatedSendRateKbps: 400 });
+  assert.equal(value.adaptation.rateControl.estimate.targetBitrateBps, 224_000);
+  assert.deepEqual(changes, ["p180_low"]);
+});
+
+test("fast audio writes cannot hide video backpressure and old pressure expires", (t) => {
+  let now = 0;
+  setGlobal(t, "performance", { now: () => now });
+  const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));
+  controller.recordWriteSample(150, "video");
+  for (let i = 0; i < 100; i++) {
+    now += 10;
+    controller.recordWriteSample(1, "audio");
+  }
+  assert.equal(value.publisherSend.write.p95Ms, 150);
+  now = 2001;
+  controller.recordWriteSample(1, "audio");
+  assert.equal(value.publisherSend.write.p95Ms, 1);
+});
+
+test("an unfinished video write is pressure even before a timing sample completes", (t) => {
+  setGlobal(t, "performance", { now: () => 2000 });
+  const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));
+  value.adaptation.rateControl.mode = "enforced";
+  value.publisherSend.write.videoStartedAt = 1000;
+  controller.observeTransportStats({ timestamp: 2000, acknowledgedGoodputKbps: 500, atSendCapacity: false });
+  assert.equal(value.adaptation.rateControl.estimate.state, "severe");
+  assert.equal(value.adaptation.rateControl.estimate.targetBitrateBps, 304_000);
+});
+
+test("video pipelines two objects while keyframes wait for previous writes", async (t) => {
+  const releases = [], calls = [];
+  const { controller } = sender(t, async ({ header }) => {
+    calls.push(header.priority);
+    if (header.priority === "video_delta") await new Promise(resolve => releases.push(resolve));
+    return { wireBytes: 1 };
+  });
+  await controller.sendObject(header("video_delta", 0n), new Uint8Array([1]), "video_delta");
+  await controller.sendObject(header("video_delta", 1n), new Uint8Array([1]), "video_delta");
+  await controller.sendObject(header("video_keyframe", 2n), new Uint8Array([1]), "video_keyframe");
+  assert.deepEqual(calls, ["video_delta", "video_delta"]);
+  releases[0]();
+  await delay(1);
+  assert.deepEqual(calls, ["video_delta", "video_delta"]);
+  releases[1]();
+  await controller.waitForIdle();
+  assert.deepEqual(calls, ["video_delta", "video_delta", "video_keyframe"]);
+});
+
 test("stable high RTT does not classify an otherwise healthy path as congested", () => {
   const measurements = { transport: { smoothedRttMs: 1500, queueDelayMs: 0 }, writeP95Ms: 0, pendingObjects: 0 };
   assert.equal(calculateCongestionState(measurements, DEFAULT_CONGESTION_POLICY), "normal");
@@ -257,4 +392,35 @@ test("historical drops stop blocking recovery after a full healthy hold", (t) =>
   now = 1200;
   controller.updateCongestionState();
   assert.deepEqual(changes, ["p720_floor"]);
+});
+
+test("enforced recovery keeps its healthy clock across ordinary in-flight frames and upgrades one tier", (t) => {
+  setWindow(t);
+  let now = 0;
+  setGlobal(t, "performance", { now: () => now });
+  const value = state();
+  value.session.clientState = "publishing";
+  value.adaptation.profile.current = "p180_emergency";
+  value.adaptation.profile.since = 0;
+  value.adaptation.congestion.since = 0;
+  value.adaptation.rateControl.mode = "enforced";
+  value.adaptation.rateControl.estimate = { targetBitrateBps: 700_000, state: "normal" };
+  const changes = [];
+  const controller = new PublisherSendController({ state: () => value,
+    congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
+    currentVideoProfile: () => ({ id: value.adaptation.profile.current, label: "test" }),
+    hasVideoEncoder: () => true,
+    configureVideoEncoder: profile => { changes.push(profile.id); return true; },
+    resetReliableTrackWriter: noop, log: noop, scheduleMetricsRender: noop });
+  controller.updateCongestionState();
+  now = 2500;
+  value.publisherSend.pending.objects = 2;
+  controller.updateCongestionState();
+  now = 4999;
+  value.publisherSend.pending.objects = 0;
+  controller.updateCongestionState();
+  assert.deepEqual(changes, []);
+  now = 5000;
+  controller.updateCongestionState();
+  assert.deepEqual(changes, ["p180_low"]);
 });

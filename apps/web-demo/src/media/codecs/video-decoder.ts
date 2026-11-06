@@ -36,6 +36,9 @@ export class VideoDecodingController {
         this.options.recordDrop("video_delta", "dependency");
         this.resetVideoDecoderForKeyframe("sequence_gap");
       },
+      // Independent reliable streams can overtake a retransmitted reference.
+      // Wait briefly for that reference before abandoning an entire GOP.
+      () => this.options.state().adaptation.video.deltaTransportMode === "stream_first" ? 250 : 40,
     );
   }
 

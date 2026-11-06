@@ -21,6 +21,7 @@ export class VideoEncodingController {
   private videoTrackProcessor?: MediaStreamTrackProcessor<VideoFrame>;
   private videoFrameReader?: ReadableStreamDefaultReader<VideoFrame>;
   private videoEncoder?: VideoEncoder;
+  private needsKeyframe = true;
 
   constructor(private readonly options: VideoEncodingOptions) {}
 
@@ -32,6 +33,7 @@ export class VideoEncodingController {
     if (!this.videoEncoder) return false;
     if (reset) this.videoEncoder.reset();
     this.videoEncoder.configure(videoEncoderConfig(profile));
+    this.needsKeyframe = true;
     return true;
   }
 
@@ -56,7 +58,8 @@ export class VideoEncodingController {
 
     let groupId = 0n;
     let objectId = 0n;
-    let lastKeyframeAt = 0;
+    let lastKeyframeAt = Number.NEGATIVE_INFINITY;
+    this.needsKeyframe = true;
     const framePacer = new VideoFramePacer();
     const captureTimestampsUs = new Map<number, bigint>();
 
@@ -110,7 +113,15 @@ export class VideoEncodingController {
         if (done) break;
         const currentState = this.options.state();
         const now = performance.now();
-        const shouldKeyframe = currentState.adaptation.video.forceNextKeyframe || now - lastKeyframeAt >= this.options.keyframeIntervalMs;
+        const shouldKeyframe = this.needsKeyframe ||
+          (currentState.adaptation.video.forceNextKeyframe && now - lastKeyframeAt >= 500) ||
+          now - lastKeyframeAt >= this.options.keyframeIntervalMs;
+        // Avoid encoding dependants while a recovery keyframe is still being
+        // sent. Repeated requests are coalesced into one bounded retry.
+        if (currentState.adaptation.video.dropDeltasUntilKeyframe && !shouldKeyframe) {
+          value.close();
+          continue;
+        }
         if (!framePacer.shouldEncode(value.timestamp, this.options.currentVideoProfile().fps, shouldKeyframe)) {
           value.close();
           continue;
@@ -130,6 +141,7 @@ export class VideoEncodingController {
         captureTimestampsUs.set(value.timestamp, BigInt(wallClockTimestampUs()));
         encoder.encode(value, { keyFrame: shouldKeyframe });
         if (shouldKeyframe) {
+          this.needsKeyframe = false;
           lastKeyframeAt = now;
           currentState.adaptation.video.forceNextKeyframe = false;
         }
