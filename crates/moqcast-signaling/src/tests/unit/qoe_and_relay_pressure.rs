@@ -1,3 +1,6 @@
+use crate::adaptation::qoe_controller::{QoeController, QoePressure};
+use crate::tests::room;
+
 #[test]
 fn relay_pressure_requires_two_consecutive_bad_windows() {
     for pressure in [QoePressure::Congested, QoePressure::Severe] {
@@ -47,4 +50,3 @@ fn healthy_relay_window_resets_consecutive_pressure() {
             .is_none());
     }
 }
-use super::*;

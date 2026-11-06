@@ -1,5 +1,5 @@
 use crate::{
-    adaptation::qoe_controller::{QoeController, QoePressure},
+    adaptation::qoe_controller::QoeController,
     admin::admin_api::AdminConfig,
     build_router,
     catalog::catalog_service::CatalogService,
@@ -39,8 +39,8 @@ use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-mod qoe_and_relay_pressure;
-mod routes;
+mod integration;
+mod unit;
 
 pub(crate) fn publisher_telemetry_event() -> SignalingClientEvent {
     let event = serde_json::json!({
