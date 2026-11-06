@@ -12,17 +12,27 @@ if (!packageDirectory)
     "Usage: run-web-tests.mjs <package-directory> [test files...]",
   );
 const testRoot = path.join(repoRoot, packageDirectory, "test");
+async function discoverTests(directory, relative = "") {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const nested = await Promise.all(entries.map(async (entry) => {
+    const entryRelative = path.join(relative, entry.name);
+    if (entry.isDirectory())
+      return discoverTests(path.join(directory, entry.name), entryRelative);
+    return entry.name.endsWith(".test.mjs") ? [entryRelative] : [];
+  }));
+  return nested.flat();
+}
+
 const tests = selectedTests.length
   ? selectedTests
-  : (await readdir(testRoot))
-      .filter((name) => name.endsWith(".test.mjs"))
-      .sort();
+  : (await discoverTests(testRoot)).sort();
 if (!tests.length) throw new Error(`No tests found in ${testRoot}`);
 const directory = await mkdtemp(path.join(tmpdir(), "moqcast-web-tests-"));
 try {
   await build({
     entryPoints: tests.map((name) => path.join(testRoot, name)),
     outdir: directory,
+    outbase: testRoot,
     bundle: true,
     outExtension: { ".js": ".mjs" },
     platform: "node",

@@ -5,7 +5,7 @@ import { summarizeSamples } from "./latency-metrics.mjs";
 
 const input = process.argv[2];
 if (!input) {
-  process.stderr.write("usage: node test/analyze-latency-samples.mjs <paint-samples.jsonl>\n");
+  process.stderr.write("usage: node test/support/analyze-latency-samples.mjs <paint-samples.jsonl>\n");
   process.exit(2);
 }
 

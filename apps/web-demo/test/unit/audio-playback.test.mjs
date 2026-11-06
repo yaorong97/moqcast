@@ -1,12 +1,12 @@
 import test from "node:test";
-import { AudioReceiveBuffer } from "../src/media/audio-receive-buffer.ts";
+import { AudioReceiveBuffer } from "../../src/media/audio-receive-buffer.ts";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { createClientAppState } from "../src/app/client-state.ts";
-import { AudioPlayback } from "../src/media/audio-playback.ts";
+import { createClientAppState } from "../../src/app/client-state.ts";
+import { AudioPlayback } from "../../src/media/audio-playback.ts";
 
 function state() { return createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" }); }
 

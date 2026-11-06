@@ -1,5 +1,5 @@
 import test from "node:test";
-import { VideoReceiveBuffer } from "../src/media/video-receive-buffer.ts";
+import { VideoReceiveBuffer } from "../../src/media/video-receive-buffer.ts";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 

@@ -1,7 +1,7 @@
 import test from "node:test";
-import { MediaTransportController } from "../src/media/media-transport-controller.ts";
+import { MediaTransportController } from "../../src/media/media-transport-controller.ts";
 import assert from "node:assert/strict";
-import { createClientAppState } from "../src/app/client-state.ts";
+import { createClientAppState } from "../../src/app/client-state.ts";
 
 function state() { return createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" }); }
 

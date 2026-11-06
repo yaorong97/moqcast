@@ -1,6 +1,6 @@
 import test from "node:test";
-import { createClientAppState } from "../src/app/client-state.ts";
-import { SessionSignalingController } from "../src/session/session-signaling-controller.ts";
+import { createClientAppState } from "../../src/app/client-state.ts";
+import { SessionSignalingController } from "../../src/session/session-signaling-controller.ts";
 import assert from "node:assert/strict";
 
 function state() { return createClientAppState({ videoProfile: "p720_mid", videoDeltaTransportMode: "stream_first" }); }

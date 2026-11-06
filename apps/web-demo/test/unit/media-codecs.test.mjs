@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createClientAppState } from "../src/app/client-state.ts";
-import { MediaCodecsController } from "../src/media/media-codecs.ts";
-import { VideoEncodingController } from "../src/media/codecs/video-encoder.ts";
+import { createClientAppState } from "../../src/app/client-state.ts";
+import { MediaCodecsController } from "../../src/media/media-codecs.ts";
+import { VideoEncodingController } from "../../src/media/codecs/video-encoder.ts";
 import { encodeAudioPayload } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 

@@ -1,5 +1,5 @@
 import test from "node:test";
-import { VideoFramePacer } from "../src/media/video-frame-pacer.ts";
+import { VideoFramePacer } from "../../src/media/video-frame-pacer.ts";
 import assert from "node:assert/strict";
 
 for (const targetFps of [15, 24, 30]) {

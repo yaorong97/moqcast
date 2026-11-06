@@ -1,5 +1,5 @@
 import test from "node:test";
-import { AudioTimestampClock } from "../src/media/audio-timestamp-clock.ts";
+import { AudioTimestampClock } from "../../src/media/audio-timestamp-clock.ts";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import { readFileSync } from "node:fs";

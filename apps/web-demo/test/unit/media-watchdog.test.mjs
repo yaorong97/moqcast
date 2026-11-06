@@ -1,5 +1,5 @@
 import test from "node:test";
-import { MediaWatchdog } from "../src/media/media-watchdog.ts";
+import { MediaWatchdog } from "../../src/media/media-watchdog.ts";
 import assert from "node:assert/strict";
 
 test("watchdog requests one keyframe, escalates without packets, and resets on progress", () => {

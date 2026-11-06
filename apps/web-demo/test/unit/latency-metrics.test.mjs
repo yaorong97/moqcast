@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "./latency-metrics.mjs";
+import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "../support/latency-metrics.mjs";
 
 test("uplink validation cannot pass recovery alone, frozen audio, or missing metrics", () => {
   const video = { paint_latency: { p95_ms: 200 } };

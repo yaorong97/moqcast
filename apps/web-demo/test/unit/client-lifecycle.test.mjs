@@ -1,5 +1,5 @@
 import test from "node:test";
-import { setClientState } from "../src/app/client-lifecycle.ts";
+import { setClientState } from "../../src/app/client-lifecycle.ts";
 import assert from "node:assert/strict";
 
 test("client lifecycle applies expected transitions and reports unexpected transitions", (t) => {

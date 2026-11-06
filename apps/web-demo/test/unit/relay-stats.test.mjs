@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { createClientAppState } from "../src/app/client-state.ts";
-import { RelayStatsController } from "../src/observability/relay-stats.ts";
+import { createClientAppState } from "../../src/app/client-state.ts";
+import { RelayStatsController } from "../../src/observability/relay-stats.ts";
 
 function harness(t) {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");

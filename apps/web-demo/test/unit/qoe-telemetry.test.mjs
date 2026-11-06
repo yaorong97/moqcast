@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { QoeTelemetryController } from "../src/observability/qoe-telemetry.ts";
-import { createClientAppState } from "../src/app/client-state.ts";
+import { QoeTelemetryController } from "../../src/observability/qoe-telemetry.ts";
+import { createClientAppState } from "../../src/app/client-state.ts";
 
 test("an already satisfied remote suggestion cannot reset uplink recovery", () => {
   const state = createClientAppState({ videoProfile: "p180_emergency", videoDeltaTransportMode: "stream_first" });

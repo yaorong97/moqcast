@@ -87,18 +87,20 @@ Docker 的 Web 构建从已提交的 Schema 生成 SDK，不要求在 Node 构�
 ## 测试归属
 
 SDK 的协议、发布订阅与速率控制测试位于 `packages/web-sdk/test/`；Demo 的状态、
-采集编解码、播放和 controller 测试位于 `apps/web-demo/test/`。
-测试文件按被测能力命名，保持单层目录：
+采集编解码、播放和 controller 测试位于 `apps/web-demo/test/unit/`；浏览器延迟
+E2E 位于 `apps/web-demo/test/e2e/`，延迟统计和样本分析等测试支持代码位于
+`apps/web-demo/test/support/`。
+测试文件按被测能力命名：
 
 - SDK：`publisher.test.mjs`、`subscriber.test.mjs`、`rate-control.test.mjs`、
   `transport-stats.test.mjs`、`relay-stats.test.mjs`、`protocol.test.mjs`。
   `protocol-types.ts` 随 SDK 构建检查生成类型派生、类型谓词与调用方兼容约定。
-- Demo：按音频采集与播放、视频缓冲与帧率控制、编解码、发送、媒体传输、信令和生命周期拆分；
-  `relay-stats.test.mjs` 覆盖独立观测状态，`latency-metrics.test.mjs` 单独覆盖延迟统计。
+- Demo：`unit/` 按音频采集与播放、视频缓冲与帧率控制、编解码、发送、媒体传输、信令和生命周期拆分；
+  `unit/relay-stats.test.mjs` 覆盖独立观测状态，`unit/latency-metrics.test.mjs` 覆盖延迟统计。
 - `npm test` 自动发现全部测试；`test:media` 显式选择 Demo 媒体与生命周期用例，
   延迟统计仍可通过 `test:latency-metrics` 单独运行。
 
-共享启动器 `scripts/test/run-web-tests.mjs` 自动发现包内 `*.test.mjs`，在临时目录编译、
+共享启动器 `scripts/test/run-web-tests.mjs` 递归发现包内 `*.test.mjs`，在临时目录编译、
 执行后清理，并根据脚本位置确定仓库根目录，不依赖调用时的工作目录。
 
 Rust 传输层的媒体边界测试位于 `crates/moqcast-transport/tests/media_wire.rs`，覆盖

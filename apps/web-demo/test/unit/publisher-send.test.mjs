@@ -1,9 +1,9 @@
 import test from "node:test";
-import { createClientAppState } from "../src/app/client-state.ts";
-import { PublisherSendController } from "../src/media/publisher-send-controller.ts";
+import { createClientAppState } from "../../src/app/client-state.ts";
+import { PublisherSendController } from "../../src/media/publisher-send-controller.ts";
 import { DEFAULT_CONGESTION_POLICY } from "@moqcast/web-sdk";
 import assert from "node:assert/strict";
-import { calculateCongestionState, desiredVideoProfile, senderControllerDecision } from "../src/media/publisher-congestion-policy.ts";
+import { calculateCongestionState, desiredVideoProfile, senderControllerDecision } from "../../src/media/publisher-congestion-policy.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
 function setGlobal(t, name, value) {

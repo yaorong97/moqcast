@@ -4,7 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "./latency-metrics.mjs";
+import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "../support/latency-metrics.mjs";
 
 const exec = promisify(execCallback);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");

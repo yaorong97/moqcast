@@ -176,7 +176,7 @@ def main():
                 env['MOQCAST_CHROMIUM_EXECUTABLE_PATH'] = args.chromium
             if args.video_file:
                 env['MOQCAST_E2E_VIDEO_FILE'] = str(args.video_file.resolve())
-            command = ['node', str(ROOT / 'apps/web-demo/test/latency-e2e.mjs')]
+            command = ['node', str(ROOT / 'apps/web-demo/test/e2e/latency-e2e.mjs')]
         else:
             command = [sys.executable, str(ROOT / 'scripts/test/latency-e2e-native.py')]
         result = subprocess.call(command, cwd=ROOT, env=env)
