@@ -32,6 +32,7 @@ def main():
     parser.add_argument('--backend', choices=['udp', 'netem'], default='udp')
     parser.add_argument('--video-mode', choices=['stream_first', 'datagram_first'], default='stream_first')
     parser.add_argument('--video-file', type=Path)
+    parser.add_argument('--chromium', help='explicit Chromium executable for Web cases')
     parser.add_argument('--check-uplink', action='store_true')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--warmup', type=int, default=5)
@@ -41,6 +42,8 @@ def main():
     args = parser.parse_args()
     if args.check_uplink and args.client != 'web':
         parser.error('--check-uplink requires web')
+    if args.chromium and args.client != 'web':
+        parser.error('--chromium requires web')
     if min(args.repeats, args.warmup, args.weak, args.blackout_seconds, args.recovery) <= 0:
         parser.error('repeats and phase lengths must be positive')
     if args.client == 'web' and 'downlink400' in args.scenarios and args.backend != 'netem':
@@ -66,6 +69,8 @@ def main():
                                '--recovery', str(args.recovery), '--output', str(case_output)]
                     if args.video_file:
                         command += ['--video-file', str(args.video_file.resolve())]
+                    if args.chromium:
+                        command += ['--chromium', args.chromium]
                     if args.check_uplink and scenario in ('rate400', 'rate800'):
                         command += ['--check-uplink']
                     print(f'START {name}', flush=True)

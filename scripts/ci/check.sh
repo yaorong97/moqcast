@@ -5,6 +5,8 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 cd "$repo_root"
 
+sh scripts/test/runners/test-infra.sh
+
 cargo fmt --check
 cargo clippy --locked --workspace --exclude moqcast-cli --all-targets -- -D warnings
 cargo test --locked --workspace --exclude moqcast-cli

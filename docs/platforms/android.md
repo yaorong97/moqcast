@@ -60,10 +60,11 @@ Subscriber 关闭采用取消与释放分离：UI 发起 cancel/close，工作�
 统一释放。host Rust 取消测试和 Kotlin fake-native 生命周期测试分别覆盖取消与句柄
 门控；它们不替代 JNI 构建、设备上的无 ANR 和平台资源回收验收。
 
-Kotlin 生命周期单测可在完整工具链环境运行：
+Kotlin 生命周期单测使用 fake-native，不需要先构建 Rust FFI。准备 JDK、Android SDK
+及项目配置要求的工具链后手动执行，当前未纳入 CI：
 
 ```bash
-gradle -p apps/android :sdk:testDebugUnitTest
+gradle -p apps/android :moqcast-sdk:testDebugUnitTest -x buildAndroidNative
 ```
 
 Kotlin API 说明见 [`apps/android/sdk/README.md`](../../apps/android/sdk/README.md)，示例

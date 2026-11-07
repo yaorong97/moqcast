@@ -180,9 +180,9 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/admin/admin_api.rs`](../../crates/moqcast-signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
 | [`src/runtime/observability.rs`](../../crates/moqcast-signaling/src/runtime/observability.rs) | `/healthz`、`/readyz` 与 Prometheus 文本 `/metrics`；就绪检查会验证关闭状态和关键互斥锁。 |
 | [`src/runtime/telemetry.rs`](../../crates/moqcast-signaling/src/runtime/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |
-| [`src/tests.rs`](../../crates/moqcast-signaling/src/tests.rs) | 集成测试公共夹具：构造 AppState、测试 Router、token、session、track、QoE 及 Relay stats 样本。 |
-| [`src/tests/routes.rs`](../../crates/moqcast-signaling/src/tests/routes.rs) | 端到端 route 测试，覆盖创建/删除 session、WebSocket 鉴权、带 revision 的 track 发布、断开清理，以及原生客户端与服务端的统一协议契约。 |
-| [`src/tests/qoe_and_relay_pressure.rs`](../../crates/moqcast-signaling/src/tests/qoe_and_relay_pressure.rs) | 回归测试 Relay 压力的连续坏窗口门槛，以及健康窗口如何重置压力计数。 |
+| [`src/tests.rs`](../../crates/moqcast-signaling/src/tests.rs) | 跨模块测试公共夹具：构造 AppState、测试 Router、token、session、track、QoE 及 Relay stats 样本。 |
+| [`src/tests/integration/routes.rs`](../../crates/moqcast-signaling/src/tests/integration/routes.rs) | HTTP/WebSocket 路由集成测试，覆盖创建/删除 session、WebSocket 鉴权、带 revision 的 track 发布、断开清理，以及原生客户端与服务端的统一协议契约。 |
+| [`src/tests/unit/qoe_and_relay_pressure.rs`](../../crates/moqcast-signaling/src/tests/unit/qoe_and_relay_pressure.rs) | 回归测试 Relay 压力的连续坏窗口门槛，以及健康窗口如何重置压力计数。 |
 
 ## 与 Relay 的契约
 

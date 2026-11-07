@@ -12,7 +12,7 @@ let chromium;
 try {
   ({ chromium } = await import("playwright"));
 } catch {
-  throw new Error("Playwright 未安装：在 apps/web-demo 执行 npm install --no-save playwright");
+  throw new Error("Playwright 未安装：在仓库根目录执行 npm ci");
 }
 
 const baseUrl = process.env.MOQCAST_WEB_URL ?? "http://127.0.0.1:5173";
@@ -20,7 +20,7 @@ const signalingBaseUrl = process.env.MOQCAST_E2E_SIGNALING_BASE_URL?.trim();
 const signalingWsUrl = process.env.MOQCAST_E2E_SIGNALING_WS_URL?.trim();
 const relayStatsUrl = process.env.MOQCAST_E2E_RELAY_STATS_URL?.trim();
 const outputDir = path.resolve(
-  process.env.MOQCAST_LATENCY_OUTPUT_DIR ?? "artifacts/test/latency-e2e",
+  process.env.MOQCAST_LATENCY_OUTPUT_DIR ?? path.join(repoRoot, ".test/latency-e2e"),
 );
 const targetSamples = integerEnv("MOQCAST_LATENCY_SAMPLES", 1000);
 const warmupSamples = integerEnv("MOQCAST_LATENCY_WARMUP_SAMPLES", 150);

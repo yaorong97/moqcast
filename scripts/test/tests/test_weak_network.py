@@ -22,7 +22,7 @@ def module(name, path):
     return result
 
 
-analyzer = module('analyzer', HERE / 'analyze-weak.py')
+analyzer = module('analyzer', TEST_ROOT / 'support/analyze-weak.py')
 runner = module('runner', TEST_ROOT / 'runners/latency-e2e-native.py')
 
 
@@ -112,6 +112,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn('[transport]\nvideo_delta_mode = "stream_first"',
                       runner.override_config(result, 'transport', 'video_delta_mode', 'stream_first'))
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'netem execution requires Linux')
     def test_schedule_records_tc_failure_without_changing_network(self):
         with tempfile.TemporaryDirectory(prefix='moqcast-schedule-') as directory:
             root = Path(directory)
@@ -171,6 +172,7 @@ while True:
 '''
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'native driver requires Linux')
 class RunnerTests(unittest.TestCase):
     def exercise(self, mode=None, failing_hook=False):
         with tempfile.TemporaryDirectory(prefix='moqcast-weak-test-') as directory:
@@ -193,6 +195,7 @@ class RunnerTests(unittest.TestCase):
             env['MOQCAST_WEAK_CLEAR_COMMAND'] = 'echo clear >> ' + shlex.quote(str(events))
             result = subprocess.run(['sh', str(TEST_ROOT / 'runners/latency-e2e-native.sh')], env=env,
                                     capture_output=True, text=True, timeout=20)
+            self.assertTrue((output / 'summary.json').exists(), result.stdout + result.stderr)
             summary = json.loads((output / 'summary.json').read_text())
             self.assertIn('clear', events.read_text())
             self.assertIn('mode = "enforced"', (output / 'publish.toml').read_text())

@@ -252,7 +252,7 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 
 仓库已提供 GitHub Actions 工作流：
 
-- [CI](../../.github/workflows/ci.yml)：Pull Request 和常用分支执行 Rust、版本脚本与两个前端的校验，并构建 Relay 和 Signaling 镜像验证 Dockerfile，不推送镜像。
+- [CI](../../.github/workflows/ci.yml)：Pull Request 和常用分支执行 Rust 检查与测试、Python 测试工具回归、Web SDK 类型检查、两个前端构建及 SDK/Demo 测试，并构建 Relay 和 Signaling 镜像验证 Dockerfile，不推送镜像。
 - [Create release tag](../../.github/workflows/create-release-tag.yml)：手动触发后按 `patch`、`minor` 或 `major` 递增 `workspace.package.version`，由 Cargo 自动同步所有 workspace 成员的锁文件条目，校验锁文件后提交版本变更并推送 `v<version>` tag。
 - [Publish server images](../../.github/workflows/publish-images.yml)：推送与根 `Cargo.toml` 版本匹配的 `v*` tag 时，构建并推送 `web`、`admin`、`signaling`、`relay` 四个镜像到 GHCR；镜像会带版本号和提交 SHA 标签，正式版 tag 还会更新 `latest`。
 - 普通 `main` push 只做 CI 校验，不发布镜像、不生成 `.deb` 包，也不自动部署。

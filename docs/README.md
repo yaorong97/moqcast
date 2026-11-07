@@ -35,6 +35,7 @@
 | 平台 | [Android](platforms/android.md) | Android 构建和设备验收边界 |
 | 部署 | [服务端部署](deployment/server.md) | Docker Compose、镜像发布、运维和观测 |
 | 部署 | [Linux CLI 部署](deployment/linux-cli.md) | Ubuntu `.deb` 构建、发布和安装 |
+| 测试 | [测试分层与运行入口](../scripts/test/README.md) | 单元、集成、E2E、弱网、压测及 CI 边界 |
 | 测试 | [MOQT 标准互操作验证](testing/moqt-interoperability.md) | 本地闭环、opaque 探针和独立实现验收边界 |
 | 测试 | [Relay 队列压测](testing/relay-queue-bench.md) | 当前 registry、缓存与订阅事件队列的进程内压测 |
 | 测试 | [Relay QUIC 压测](testing/relay-e2e-bench.md) | 当前 Relay 的真实 WebTransport/MOQT 负载与资源观测 |

@@ -79,8 +79,10 @@ npm run dev --workspace @moqcast/admin-console
 ```
 
 `npm run check`（或 `sh scripts/ci/check.sh`）与 CI 使用同一入口，包含 Rust 格式、测试、
-检查、服务端 release 构建，以及 npm 安装、协议漂移检查、Web 构建和测试。
-GStreamer CLI 当前仅支持 Linux，按 [Linux 平台文档](../platforms/linux.md) 独立构建，不在该通用检查中执行；通用用法见 [MoqCast CLI](../../apps/cli/README.md)。
+检查、服务端 release 构建，以及 Python 测试基础设施回归、npm 安装、协议漂移检查、Web 构建和测试。
+GStreamer CLI 和 Android JVM 单测需按平台文档手动运行，不纳入当前 CI。
+平台构建方法见 [Linux](../platforms/linux.md)、[macOS](../platforms/macos.md) 和
+[Android](../platforms/android.md)，通用用法见 [MoqCast CLI](../../apps/cli/README.md)。
 
 Docker 的 Web 构建从已提交的 Schema 生成 SDK，不要求在 Node 构建镜像中安装 Rust。
 
@@ -92,19 +94,20 @@ E2E 位于 `apps/web-demo/test/e2e/`，延迟统计和样本分析等测试支�
 `apps/web-demo/test/support/`。
 测试文件按被测能力命名：
 
-- SDK：`publisher.test.mjs`、`subscriber.test.mjs`、`rate-control.test.mjs`、
+- SDK：`publisher.test.mjs`、`standard-endpoints.test.mjs`、`moqt-standard.test.mjs`、`rate-control.test.mjs`、
   `transport-stats.test.mjs`、`relay-stats.test.mjs`、`protocol.test.mjs`。
   `protocol-types.ts` 随 SDK 构建检查生成类型派生、类型谓词与调用方兼容约定。
 - Demo：`unit/` 按音频采集与播放、视频缓冲与帧率控制、编解码、发送、媒体传输、信令和生命周期拆分；
   `unit/relay-stats.test.mjs` 覆盖独立观测状态，`unit/latency-metrics.test.mjs` 覆盖延迟统计。
-- `npm test` 自动发现全部测试；`test:media` 显式选择 Demo 媒体与生命周期用例，
+- `npm test` 自动发现包内全部 `*.test.mjs`，不包含浏览器 E2E；`test:media` 显式选择 Demo 媒体与生命周期用例，
   延迟统计仍可通过 `test:latency-metrics` 单独运行。
 
 共享启动器 `scripts/test/runners/run-web-tests.mjs` 递归发现包内 `*.test.mjs`，在临时目录编译、
 执行后清理，并根据脚本位置确定仓库根目录，不依赖调用时的工作目录。
 
-`scripts/test/` 按职责分为 `runners/`、`weak-network/`、`support/` 和 `smoke/`；入口、弱网
-实现、分析回归与人工冒烟脚本分别归档，详细命令见该目录的 README。
+`scripts/test/` 按职责分为 `runners/`、`weak-network/`、`support/`、`tests/` 和 `smoke/`；
+`support/` 保存分析工具，`tests/` 保存这些工具与运行器自身的回归测试。
+详细分层、平台条件及命令见 [测试入口说明](../../scripts/test/README.md)。
 
 Rust 传输层的媒体边界测试位于 `crates/moqcast-transport/tests/media_wire.rs`，覆盖
 标准 object 的 stream/datagram/FETCH 转换、优先级映射，以及 MOQT 原样传递 opaque

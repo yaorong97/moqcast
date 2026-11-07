@@ -66,12 +66,11 @@ export MOQCAST_E2E_RELAY_STATS_URL=http://127.0.0.1:14444/stats
 这些值只通过测试桥更新当前浏览器页面，不改变 Web Demo 的构建配置。未设置时继续使用
 页面自身的运行时配置。
 
-Playwright 是可选的测试依赖，不进入生产前端包：
+Playwright 是锁定版本的开发依赖，不进入生产前端包。首次运行需要安装对应 Chromium：
 
 ```bash
-cd apps/web-demo
-npm install --no-save playwright
-npx playwright install chromium
+npm ci
+npm exec --workspace @moqcast/web-demo -- playwright install chromium
 ```
 
 公网 Web 页面必须能访问对应的 Signaling 和 Relay，浏览器会使用 fake camera/microphone，不需要人工授权或真实摄像头。
@@ -166,7 +165,8 @@ origin 仍是 `http://127.0.0.1:5173`，CORS 与证书指纹无需修改；端�
 | `s7-high-rtt` | RTT ≈300ms ±50ms | RTT 阈值误判 |
 
 ```bash
-cd apps/web-demo && npm install --no-save playwright && npx playwright install chromium && cd ../..
+npm ci
+npm exec --workspace @moqcast/web-demo -- playwright install chromium
 
 MOQCAST_WEAK_LOCAL_STACK=1 MOQCAST_WEAK_SCENARIO=s1-uplink-step \
 MOQCAST_RATE_CONTROL_MODE=shadow \
@@ -211,8 +211,11 @@ MOQCAST_WEAK_SCENARIO=s1-uplink-step MOQCAST_RATE_CONTROL_MODE=shadow \
 ```bash
 python3 scripts/test/support/analyze-weak.py .test/<运行目录>
 python3 scripts/test/support/analyze-weak.py .test/<运行目录> --check --max-recovery-gap-ms 3000
-python3 -m unittest discover -s scripts/test -p 'test_weak_network.py' -v
+sh scripts/test/runners/test-infra.sh
 ```
+
+这些回归测试位于 `scripts/test/tests/`，验证分析口径和驱动失败清理，不施加真实弱网。
+Linux CI 运行完整集合，其他平台会跳过 Linux 专属调度、namespace 和 Native 驱动用例。
 
 驱动自动执行 `--check`。`MOQCAST_NATIVE_MAX_RECOVERY_GAP_MS` 默认 3000ms，检查恢复阶段
 每种必需媒体的最大接收间隔，包含阶段开始和结束处的静默；弱网阶段允许场景设计中的断流。
@@ -307,6 +310,12 @@ python3 scripts/test/weak-network/weak-network-matrix.py --client web --backend 
 任意一例失败会使最终退出码非零，失败产物仍保留；输出目录须不存在。不要仅依据整体 P95
 判断通过，还要查看恢复门槛、最大延迟、静默间隔和健康 Viewer 的结果。
 
+矩阵支持 `--chromium /absolute/path/to/chromium`，将指定可执行文件传给每个 Web 用例。
+UDP 与 netem 的同名场景不保证相同网络分布，尤其 `burst` 分别使用周期断流与
+Gilbert-Elliott 模型；选择入口和比较口径见[测试入口说明](../../scripts/test/README.md)。
+Native/Web 矩阵、Relay 探针和压测目前均通过文档中的命令手动运行，未纳入 GitHub Actions。
+报告和失败产物保存在执行测试的机器上，需要长期留存的结果整理到 `docs/testing/results/`。
+
 本机使用受信任 CA 签发的 Relay 证书时，可在 Signaling 的启动环境中设置
 `MOQCAST_MEDIA_CERTIFICATE_HASH_ENABLED=false`，选择客户端信任库校验。
 该选项仅停止下发证书指纹，不会关闭浏览器的证书校验；客户端必须信任签发 CA，
@@ -338,7 +347,7 @@ Toxiproxy 等主要面向 TCP 的工具不能完整模拟 WebTransport/QUIC 的 
 默认输出到：
 
 ```text
-apps/web-demo/artifacts/test/latency-e2e/
+.test/latency-e2e/
 ```
 
 可以通过 `MOQCAST_LATENCY_OUTPUT_DIR` 修改。输出包括：
@@ -354,8 +363,7 @@ apps/web-demo/artifacts/test/latency-e2e/
 已有的逐帧 JSONL 也可以脱离浏览器重新分析：
 
 ```bash
-cd apps/web-demo
-npm run analyze:latency -- artifacts/test/latency-e2e/paint-samples.jsonl
+npm run analyze:latency --workspace @moqcast/web-demo -- ../../.test/latency-e2e/paint-samples.jsonl
 ```
 
 如果测试中途失败，会保存 `failure.json`；已完成阶段的样本会尽量写入 `paint-samples.partial.jsonl`。

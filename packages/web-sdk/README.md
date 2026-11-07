@@ -406,8 +406,9 @@ npm run build --workspace @moqcast/web-sdk
 npm test --workspace @moqcast/web-sdk
 ```
 
-SDK 测试位于 `test/`，按 `protocol`、`publisher`、`subscriber`、`rate-control`、`transport-stats` 和
-`relay-stats` 拆分，通过公开包入口导入；跨端速率控制向量位于仓库根目录
+SDK 测试位于 `test/`，按 `protocol`、`moqt-standard`、`standard-endpoints`、`publisher`、
+`rate-control`、`transport-stats` 和 `relay-stats` 拆分；其中 `standard-endpoints` 覆盖标准协议的发布、订阅与 FETCH 行为。
+测试通过公开包入口导入；跨端速率控制向量位于仓库根目录
 `tests/fixtures/`。SDK 测试不依赖 Demo 的源码或设备 UI。
 
 `test/protocol-types.ts` 随 `npm run build` 执行编译期协议兼容检查。
