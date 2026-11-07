@@ -11,8 +11,8 @@ import sys
 import time
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location('native_driver', ROOT / 'scripts/test/runners/latency-e2e-native.py')
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location('native_driver', ROOT / 'tests/runners/latency-e2e-native.py')
 native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native)
 
@@ -65,8 +65,8 @@ def main():
                MOQCAST_MEDIA_CERT_PEM=str(output / 'relay.cert.pem'),
                MOQCAST_RELAY_CERT_PEM=str(output / 'relay.cert.pem'),
                MOQCAST_RELAY_KEY_PEM=str(output / 'relay.key.pem'))
-    proxy = ROOT / 'scripts/test/weak-network/udp-impairment-proxy.py'
-    netem = ROOT / 'scripts/test/weak-network/local-netem.py'
+    proxy = ROOT / 'tests/weak-network/udp-impairment-proxy.py'
+    netem = ROOT / 'tests/weak-network/local-netem.py'
     try:
         if args.backend == 'netem':
             subprocess.run([sys.executable, str(netem), 'setup', '--parent-netns', args.parent_netns], check=True)
@@ -144,7 +144,7 @@ def main():
                    MOQCAST_WEAK_APPLY_COMMAND=apply,
                    MOQCAST_WEAK_CLEAR_COMMAND=clear)
         if args.client == 'native' and args.real_camera:
-            config = (ROOT / 'scripts/test/runners/native-config/publish.toml').read_text()
+            config = (ROOT / 'tests/runners/native-config/publish.toml').read_text()
             config = native.override_config(config, 'video.source', 'factory', 'v4l2src')
             # Testsrc-only properties are invalid for v4l2src.
             start = config.index('[video.source.properties]')
@@ -178,7 +178,7 @@ def main():
                 env['MOQCAST_E2E_VIDEO_FILE'] = str(args.video_file.resolve())
             command = ['node', str(ROOT / 'apps/web-demo/test/e2e/latency-e2e.mjs')]
         else:
-            command = [sys.executable, str(ROOT / 'scripts/test/runners/latency-e2e-native.py')]
+            command = [sys.executable, str(ROOT / 'tests/runners/latency-e2e-native.py')]
         result = subprocess.call(command, cwd=ROOT, env=env)
         with (output / ('proxy-stats.json' if args.backend == 'udp' else 'netem-stats.txt')).open('w') as stream:
             command = [sys.executable, str(proxy), '--profile', 'stats'] if args.backend == 'udp' else ['tc', '-s', 'qdisc', 'show', 'dev', 'lo']

@@ -5,7 +5,7 @@ set -eu
 # settings; publish-web starts the capture devices from PUBLISH_CONFIG.
 # For watch-web, start Signaling/Relay and a Web Demo publisher first, then
 # copy the publisher_id into WATCH_CONFIG.
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 suffix=
 if [ "$(uname -s)" = Darwin ]; then
   suffix=_macos

@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = ['clear', 'rate800', 'rate400', 'loss3', 'burst', 'blackout', 'highrtt', 'downlink400']
 
 
@@ -32,6 +32,7 @@ def main():
     parser.add_argument('--backend', choices=['udp', 'netem'], default='udp')
     parser.add_argument('--video-mode', choices=['stream_first', 'datagram_first'], default='stream_first')
     parser.add_argument('--video-file', type=Path)
+    parser.add_argument('--bin-dir', type=Path, help='directory containing the built native binaries')
     parser.add_argument('--chromium', help='explicit Chromium executable for Web cases')
     parser.add_argument('--check-uplink', action='store_true')
     parser.add_argument('--repeats', type=int, default=3)
@@ -61,7 +62,7 @@ def main():
                 for repeat in range(1, args.repeats + 1):
                     name = f'{args.client}-{mode}-{scenario}-{repeat}'
                     case_output = output / name
-                    command = [sys.executable, str(ROOT / 'scripts/test/weak-network/udp-weak-network-e2e.py'),
+                    command = [sys.executable, str(ROOT / 'tests/weak-network/udp-weak-network-e2e.py'),
                                '--backend', args.backend,
                                '--client', args.client, '--mode', mode, '--scenario', scenario,
                                '--video-mode', args.video_mode,
@@ -69,6 +70,8 @@ def main():
                                '--recovery', str(args.recovery), '--output', str(case_output)]
                     if args.video_file:
                         command += ['--video-file', str(args.video_file.resolve())]
+                    if args.bin_dir:
+                        command += ['--bin-dir', str(args.bin_dir.resolve())]
                     if args.chromium:
                         command += ['--chromium', args.chromium]
                     if args.check_uplink and scenario in ('rate400', 'rate800'):

@@ -81,14 +81,14 @@ npm exec --workspace @moqcast/web-demo -- playwright install chromium
 
 ```bash
 MOQCAST_WEB_URL=https://your-web-demo.example.com \
-  sh scripts/test/runners/latency-e2e.sh
+  sh tests/runners/latency-e2e.sh
 ```
 
 速率控制默认使用 `shadow`。A/B 时分别运行：
 
 ```bash
-MOQCAST_RATE_CONTROL_MODE=shadow MOQCAST_WEB_URL=https://your-web-demo.example.com sh scripts/test/runners/latency-e2e.sh
-MOQCAST_RATE_CONTROL_MODE=enforced MOQCAST_WEB_URL=https://your-web-demo.example.com sh scripts/test/runners/latency-e2e.sh
+MOQCAST_RATE_CONTROL_MODE=shadow MOQCAST_WEB_URL=https://your-web-demo.example.com sh tests/runners/latency-e2e.sh
+MOQCAST_RATE_CONTROL_MODE=enforced MOQCAST_WEB_URL=https://your-web-demo.example.com sh tests/runners/latency-e2e.sh
 ```
 
 可调整样本数和超时：
@@ -98,7 +98,7 @@ MOQCAST_LATENCY_SAMPLES=1000 \
 MOQCAST_LATENCY_WARMUP_SAMPLES=150 \
 MOQCAST_LATENCY_TIMEOUT_MS=180000 \
 MOQCAST_WEB_URL=https://your-web-demo.example.com \
-  sh scripts/test/runners/latency-e2e.sh
+  sh tests/runners/latency-e2e.sh
 ```
 
 ## 健康、弱网、恢复完整测试
@@ -116,15 +116,15 @@ QUIC 指标描述 Publisher 到 Relay 的 WebTransport 路径，不代表 Relay 
 在 Linux 专用 veth/network namespace 中可以使用仓库的安全 netem 工具：
 
 ```bash
-export MOQCAST_WEAK_APPLY_COMMAND='sh scripts/test/weak-network/netem.sh apply --interface veth-moqcast --delay 40 --jitter 10 --loss 0.5 --rate 600kbit --execute'
-export MOQCAST_WEAK_CLEAR_COMMAND='sh scripts/test/weak-network/netem.sh clear --interface veth-moqcast --execute'
+export MOQCAST_WEAK_APPLY_COMMAND='sh tests/weak-network/netem.sh apply --interface veth-moqcast --delay 40 --jitter 10 --loss 0.5 --rate 600kbit --execute'
+export MOQCAST_WEAK_CLEAR_COMMAND='sh tests/weak-network/netem.sh clear --interface veth-moqcast --execute'
 export MOQCAST_LATENCY_WEAK_SAMPLES=1000
 export MOQCAST_LATENCY_RECOVERY_SAMPLES=1000
 export MOQCAST_LATENCY_RECOVERY_THRESHOLD_MS=150
 export MOQCAST_LATENCY_RECOVERY_STABLE_SAMPLES=30
 export MOQCAST_WEB_URL=https://your-web-demo.example.com
 
-sh scripts/test/runners/latency-e2e.sh
+sh tests/runners/latency-e2e.sh
 ```
 
 公网环境也可以把两个命令替换为流量控制平台、云主机或路由器的 API/CLI。两个命令必须同时配置；测试失败时工具也会尽力执行解除弱网命令。
@@ -136,7 +136,7 @@ sh scripts/test/runners/latency-e2e.sh
 
 ## Web → Web 弱网场景
 
-`scripts/test/weak-network/linux-weak-network-e2e.sh` 创建独立 network namespace，两个 Chromium 都在
+`tests/weak-network/linux-weak-network-e2e.sh` 创建独立 network namespace，两个 Chromium 都在
 namespace 内运行，自动配置并在退出时清理 veth、NAT 和 netem。上下行分别整形：
 
 - `up`：离开 namespace 的所有流量，包括 Publisher 媒体和 Subscriber 的 ACK；
@@ -150,7 +150,7 @@ Publisher 的 ACK。判断单个慢观看者是否影响其他观看者，需要
 origin 仍是 `http://127.0.0.1:5173`，CORS 与证书指纹无需修改；端口可用
 `MOQCAST_WEAK_LOCAL_PORTS` 覆盖。宿主机防火墙需放行来自 `10.203.0.0/24` 的访问。
 
-用 `MOQCAST_WEAK_SCENARIO` 选择 `scripts/test/weak-network/scenarios/` 下的定时场景（也可给出
+用 `MOQCAST_WEAK_SCENARIO` 选择 `tests/weak-network/scenarios/` 下的定时场景（也可给出
 文件路径）。场景模式下弱网阶段按时间采集，覆盖整个场景时长，断网期间没有绘制也不会
 判为超时：
 
@@ -170,7 +170,7 @@ npm exec --workspace @moqcast/web-demo -- playwright install chromium
 
 MOQCAST_WEAK_LOCAL_STACK=1 MOQCAST_WEAK_SCENARIO=s1-uplink-step \
 MOQCAST_RATE_CONTROL_MODE=shadow \
-  sh scripts/test/weak-network/linux-weak-network-e2e.sh
+  sh tests/weak-network/linux-weak-network-e2e.sh
 ```
 
 步骤文件每行一个步骤：`<hold_s> <up|down|both> <delay_ms> <jitter_ms> <loss%|ge:P:R> <rate|none>`。
@@ -190,11 +190,11 @@ MOQCAST_RATE_CONTROL_MODE=shadow \
 cargo build --locked -p moqcast-cli --bins
 MOQCAST_WEAK_CLIENT=native MOQCAST_WEAK_LOCAL_STACK=1 \
 MOQCAST_WEAK_SCENARIO=s1-uplink-step MOQCAST_RATE_CONTROL_MODE=shadow \
-  sh scripts/test/weak-network/linux-weak-network-e2e.sh
+  sh tests/weak-network/linux-weak-network-e2e.sh
 ```
 
 `latency-e2e-native.sh` 调用 Python 驱动，沿用原有环境变量；`PUBLISH_CONFIG`、
-`WATCH_CONFIG` 可覆盖 `scripts/test/runners/native-config/` 下的默认配置。实际运行的配置会复制到
+`WATCH_CONFIG` 可覆盖 `tests/runners/native-config/` 下的默认配置。实际运行的配置会复制到
 结果目录；模式、房间和 Publisher ID 的环境变量覆盖会写入这些副本，不修改源配置。
 默认要求恢复阶段同时收到音视频；测试明确禁用音频时设置 `MOQCAST_E2E_REQUIRE_AUDIO=0`。
 
@@ -209,12 +209,12 @@ MOQCAST_WEAK_SCENARIO=s1-uplink-step MOQCAST_RATE_CONTROL_MODE=shadow \
 错误会保存在 `summary.json` 的 `run_error` 中；网络 hook 部分失败也会执行清理。
 
 ```bash
-python3 scripts/test/support/analyze-weak.py .test/<运行目录>
-python3 scripts/test/support/analyze-weak.py .test/<运行目录> --check --max-recovery-gap-ms 3000
-sh scripts/test/runners/test-infra.sh
+python3 tests/support/analyze-weak.py .test/<运行目录>
+python3 tests/support/analyze-weak.py .test/<运行目录> --check --max-recovery-gap-ms 3000
+sh tests/runners/test-infra.sh
 ```
 
-这些回归测试位于 `scripts/test/tests/`，验证分析口径和驱动失败清理，不施加真实弱网。
+这些回归测试位于 `tests/infra/`，验证分析口径和驱动失败清理，不施加真实弱网。
 Linux CI 运行完整集合，其他平台会跳过 Linux 专属调度、namespace 和 Native 驱动用例。
 
 驱动自动执行 `--check`。`MOQCAST_NATIVE_MAX_RECOVERY_GAP_MS` 默认 3000ms，检查恢复阶段
@@ -241,7 +241,7 @@ Web 需要 Node.js 20+、已安装的 npm 依赖、Playwright 和 Chromium：
 
 ```bash
 cargo build --locked -p moqcast-cli -p moqcast-relay -p moqcast-signaling --bins
-python3 scripts/test/weak-network/weak-network-matrix.py --backend netem \
+python3 tests/weak-network/weak-network-matrix.py --backend netem \
   --modes shadow enforced --repeats 3 --warmup 5 --weak 10 --recovery 15 \
   --output .test/netem-matrix
 ```
@@ -257,7 +257,7 @@ QUIC UDP 整形，无需 sudo，不修改宿主网络；退出即清理。工具
 断网的恢复最大接收间隔允许 8000ms，其余默认 3000ms；新鲜度门槛不随之放宽。
 
 ```bash
-python3 scripts/test/weak-network/weak-network-matrix.py --client web \
+python3 tests/weak-network/weak-network-matrix.py --client web \
   --backend netem \
   --scenarios clear rate800 rate400 loss3 burst blackout highrtt \
   --modes enforced --repeats 3 --warmup 5 --weak 10 --recovery 20 \
@@ -279,7 +279,7 @@ Relay 回复源地址隔离慢端音视频，Publisher 和健康端仍用 `127.0
 mkdir -p .test/media
 ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 3 -pix_fmt yuv420p \
   -f yuv4mpegpipe .test/media/complex-720p.y4m
-python3 scripts/test/weak-network/udp-weak-network-e2e.py --client web --backend netem \
+python3 tests/weak-network/udp-weak-network-e2e.py --client web --backend netem \
   --scenario downlink400 --video-file .test/media/complex-720p.y4m \
   --warmup 5 --weak 180 --recovery 20 --output .test/web-downlink-180s
 ```
@@ -293,7 +293,7 @@ Web 还记录独立于绘制样本的 `playback-samples.jsonl`，每约 100ms �
 上行限速优化可以增加 `--check-uplink`，独立检查弱网阶段，不以恢复成功替代体验验收：
 
 ```bash
-python3 scripts/test/weak-network/weak-network-matrix.py --client web --backend netem \
+python3 tests/weak-network/weak-network-matrix.py --client web --backend netem \
   --scenarios rate400 rate800 --modes enforced --repeats 3 \
   --video-file .test/media/complex-720p.y4m --check-uplink \
   --warmup 3 --weak 30 --recovery 8 --output .test/uplink-matrix
@@ -312,7 +312,7 @@ python3 scripts/test/weak-network/weak-network-matrix.py --client web --backend 
 
 矩阵支持 `--chromium /absolute/path/to/chromium`，将指定可执行文件传给每个 Web 用例。
 UDP 与 netem 的同名场景不保证相同网络分布，尤其 `burst` 分别使用周期断流与
-Gilbert-Elliott 模型；选择入口和比较口径见[测试入口说明](../../scripts/test/README.md)。
+Gilbert-Elliott 模型；选择入口和比较口径见[测试入口说明](../../tests/README.md)。
 Native/Web 矩阵、Relay 探针和压测目前均通过文档中的命令手动运行，未纳入 GitHub Actions。
 报告和失败产物保存在执行测试的机器上，需要长期留存的结果整理到 `docs/testing/results/`。
 
@@ -324,12 +324,12 @@ Native/Web 矩阵、Relay 探针和压测目前均通过文档中的命令手动
 
 ## macOS 弱网测试
 
-运行 `latency-e2e.sh` 和 Chromium 客户端的机器不要求 Linux。macOS 可以直接完成健康公网测试、stream-first/datagram-first 对比，以及通过外部命令接入弱网配置；但仓库的 `scripts/test/weak-network/netem.sh` 使用 Linux `tc/netem`，不能在 macOS 原生执行。
+运行 `latency-e2e.sh` 和 Chromium 客户端的机器不要求 Linux。macOS 可以直接完成健康公网测试、stream-first/datagram-first 对比，以及通过外部命令接入弱网配置；但仓库的 `tests/weak-network/netem.sh` 使用 Linux `tc/netem`，不能在 macOS 原生执行。
 
 按自动化程度选择：
 
 1. **Network Link Conditioner（适合人工/半自动）**：在 macOS 安装 Apple Additional Tools 后设置延迟、抖动、丢包和带宽。它作用于整台 Mac，因此同机 Publisher 和 Subscriber 会一起受限，不能严格区分上行/下行。可以把 GUI/配置切换封装到 `MOQCAST_WEAK_APPLY_COMMAND` 和 `MOQCAST_WEAK_CLEAR_COMMAND`，让主脚本负责采样和恢复分析。
-2. **macOS + Linux 网关/虚拟机（推荐自动化）**：Mac 只运行两个 Chromium 和测试脚本，Linux 网关对经过的接口执行 `tc netem`。这样可以复用 `scripts/test/weak-network/netem.sh`，参数可重复，且不会依赖 macOS GUI。
+2. **macOS + Linux 网关/虚拟机（推荐自动化）**：Mac 只运行两个 Chromium 和测试脚本，Linux 网关对经过的接口执行 `tc netem`。这样可以复用 `tests/weak-network/netem.sh`，参数可重复，且不会依赖 macOS GUI。
 3. **两台 Linux 测试机**：Publisher 和 Subscriber 分开部署，分别对上行和下行施加限速/丢包，适合最终容量和弱网结论。
 
 Toxiproxy 等主要面向 TCP 的工具不能完整模拟 WebTransport/QUIC 的 UDP 行为，不能替代 Linux `tc/netem` 作为最终弱网基线。
@@ -390,8 +390,8 @@ npm run analyze:latency --workspace @moqcast/web-demo -- ../../.test/latency-e2e
 分别执行相同网络模型和样本数：
 
 ```bash
-MOQCAST_VIDEO_DELTA_MODE=stream_first sh scripts/test/runners/latency-e2e.sh
-MOQCAST_VIDEO_DELTA_MODE=datagram_first sh scripts/test/runners/latency-e2e.sh
+MOQCAST_VIDEO_DELTA_MODE=stream_first sh tests/runners/latency-e2e.sh
+MOQCAST_VIDEO_DELTA_MODE=datagram_first sh tests/runners/latency-e2e.sh
 ```
 
 每个模式建议至少重复3次。比较时同时关注 paint latency、gap、恢复时间、关键帧等待和丢弃数，不能只比较 P50。
@@ -410,10 +410,10 @@ MOQCAST_VIDEO_DELTA_MODE=datagram_first sh scripts/test/runners/latency-e2e.sh
 本机独立 namespace 驱动支持两端真实摄像头：
 
 ```bash
-python3 scripts/test/weak-network/udp-weak-network-e2e.py --client web --backend netem \
+python3 tests/weak-network/udp-weak-network-e2e.py --client web --backend netem \
   --real-camera --scenario rate400 --check-uplink \
   --warmup 3 --weak 20 --recovery 40 --output .test/web-camera-400
-python3 scripts/test/weak-network/udp-weak-network-e2e.py --client native --backend netem \
+python3 tests/weak-network/udp-weak-network-e2e.py --client native --backend netem \
   --real-camera --scenario rate400 \
   --warmup 5 --weak 20 --recovery 40 --output .test/cli-camera-400
 ```

@@ -9,7 +9,7 @@
   "scripts": {
     "generate:protocol": "node scripts/generate-protocol.mjs",
     "build": "tsc --noEmit",
-    "test": "node ../../scripts/test/runners/run-web-tests.mjs packages/web-sdk"
+    "test": "node ../../tests/runners/run-web-tests.mjs packages/web-sdk"
   },
   "exports": {
     ".": {

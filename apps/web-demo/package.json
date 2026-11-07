@@ -10,8 +10,8 @@
     "test:latency-metrics": "node --test test/unit/latency-metrics.test.mjs",
     "test:latency-e2e": "node test/e2e/latency-e2e.mjs",
     "analyze:latency": "node test/support/analyze-latency-samples.mjs",
-    "test:media": "node ../../scripts/test/runners/run-web-tests.mjs apps/web-demo unit/audio-capture.test.mjs unit/audio-playback.test.mjs unit/client-lifecycle.test.mjs unit/media-codecs.test.mjs unit/media-transport.test.mjs unit/media-watchdog.test.mjs unit/publisher-send.test.mjs unit/relay-stats.test.mjs unit/session-signaling.test.mjs unit/video-frame-pacer.test.mjs unit/video-receive-buffer.test.mjs",
-    "test": "node ../../scripts/test/runners/run-web-tests.mjs apps/web-demo"
+    "test:media": "node ../../tests/runners/run-web-tests.mjs apps/web-demo unit/audio-capture.test.mjs unit/audio-playback.test.mjs unit/client-lifecycle.test.mjs unit/media-codecs.test.mjs unit/media-transport.test.mjs unit/media-watchdog.test.mjs unit/publisher-send.test.mjs unit/relay-stats.test.mjs unit/session-signaling.test.mjs unit/video-frame-pacer.test.mjs unit/video-receive-buffer.test.mjs",
+    "test": "node ../../tests/runners/run-web-tests.mjs apps/web-demo"
   },
   "dependencies": {
     "@moqcast/web-sdk": "*"

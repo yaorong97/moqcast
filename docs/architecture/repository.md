@@ -12,7 +12,7 @@
 | `schemas/` | 版本化机器可读协议；生成与手写资产的规则见其 README |
 | `tools/` | 有独立构建清单的开发工具，例如 Rust Schema 导出器 |
 | `scripts/ci/` | 全仓检查入口 |
-| `scripts/test/` | 共享 Web 测试启动器、跨端及弱网测试编排 |
+| `tests/` | 仓库级测试入口、共享运行器、跨端及弱网编排、测试向量和工具回归 |
 | `scripts/release/` | 版本、打包与发布脚本 |
 | `scripts/android/` | Android 原生库构建适配 |
 | `deploy/` | 公网部署配置；根目录 Compose 保留最短本地启动入口 |
@@ -102,16 +102,18 @@ E2E 位于 `apps/web-demo/test/e2e/`，延迟统计和样本分析等测试支�
 - `npm test` 自动发现包内全部 `*.test.mjs`，不包含浏览器 E2E；`test:media` 显式选择 Demo 媒体与生命周期用例，
   延迟统计仍可通过 `test:latency-metrics` 单独运行。
 
-共享启动器 `scripts/test/runners/run-web-tests.mjs` 递归发现包内 `*.test.mjs`，在临时目录编译、
+共享启动器 `tests/runners/run-web-tests.mjs` 递归发现包内 `*.test.mjs`，在临时目录编译、
 执行后清理，并根据脚本位置确定仓库根目录，不依赖调用时的工作目录。
 
-`scripts/test/` 按职责分为 `runners/`、`weak-network/`、`support/`、`tests/` 和 `smoke/`；
-`support/` 保存分析工具，`tests/` 保存这些工具与运行器自身的回归测试。
-详细分层、平台条件及命令见 [测试入口说明](../../scripts/test/README.md)。
+`tests/` 按职责分为 `fixtures/`、`runners/`、`weak-network/`、`support/`、`infra/` 和 `smoke/`；
+`support/` 保存分析工具，`infra/` 保存这些工具与运行器自身的回归测试。
+`python3 tests/runtest.py` 是统一的本地测试入口，默认运行工具回归、核心 Rust 与 Web 测试；
+`all` 覆盖全部已自动化的测试入口，需要完整 Linux 工具链。`check` 委托原有 CI 检查脚本。
+详细分层、平台条件及命令见 [测试入口说明](../../tests/README.md)。
 
 Rust 传输层的媒体边界测试位于 `crates/moqcast-transport/tests/media_wire.rs`，覆盖
 标准 object 的 stream/datagram/FETCH 转换、优先级映射，以及 MOQT 原样传递 opaque
 载荷的职责划分；各模块原有单元测试随实现归属放置。
 
 浏览器延迟 E2E、Linux/Web 互操作与 netem 测试需要运行中的服务及对应平台条件，
-通过 `scripts/test/` 显式启动，不混入单元测试入口。
+通过 `tests/` 显式启动，不混入单元测试入口。

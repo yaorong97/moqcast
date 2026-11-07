@@ -11,7 +11,7 @@ import threading
 import time
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def number(name, default, minimum=0):
@@ -76,7 +76,7 @@ def run():
         raise ValueError(f'refusing to overwrite an existing run: {output}')
     configs = {}
     for kind, env in [('publish', 'PUBLISH_CONFIG'), ('watch', 'WATCH_CONFIG')]:
-        text = Path(os.environ.get(env, ROOT / f'scripts/test/runners/native-config/{kind}.toml')).read_text()
+        text = Path(os.environ.get(env, ROOT / f'tests/runners/native-config/{kind}.toml')).read_text()
         # Mode/room env settings must change the actual config, not just the run label.
         edits = [('session', 'room_id', os.environ.get('MOQCAST_E2E_ROOM_ID'))]
         if kind == 'publish':
@@ -216,7 +216,7 @@ def run():
         for log in logs:
             log.close()
         (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    command = [sys.executable, str(ROOT / 'scripts/test/support/analyze-weak.py'), str(output), '--check',
+    command = [sys.executable, str(ROOT / 'tests/support/analyze-weak.py'), str(output), '--check',
                '--max-recovery-gap-ms', str(gap_ms), '--json-output', str(output / 'analysis.json')]
     if not require_audio:
         command.append('--video-only')
