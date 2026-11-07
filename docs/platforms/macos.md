@@ -1,6 +1,6 @@
 # macOS ARM64 CLI
 
-最后更新：2026-10-24。
+最后更新：2026-11-06。
 
 首版仅面向 Apple Silicon，复用现有 Rust SDK 和 GStreamer 媒体管线。代码、配置和本地构建入口已接入，暂不接入 macOS CI；真实摄像头、麦克风、播放窗口与 Web 双向互通仍需实机验收。不包含 Intel Mac、Windows、屏幕采集、系统音频采集、媒体运行库打包及签名公证。
 
@@ -17,15 +17,15 @@ sh scripts/release/build-macos-cli.sh debug
 
 脚本参数为 `[release|debug] [bin ...]`，默认构建两个命令的 Release 版本；也可以仅构建 `moqcast-publish` 或 `moqcast-watch`。产物位于 `target/aarch64-apple-darwin/<profile>/`。此版本动态依赖外部安装的 GStreamer，不能只复制两个二进制到干净机器使用。
 
-macOS 14 已不在当前 Homebrew 的预编译包支持范围内，建议从 [GStreamer 官网](https://gstreamer.freedesktop.org/download/)安装同版本的 macOS Universal 运行库和开发库，然后设置：
+macOS 14 已不在当前 Homebrew 的预编译包支持范围内，建议从 [GStreamer 官网](https://gstreamer.freedesktop.org/download/)安装同版本的 macOS Universal 运行库和开发库。使用官方 SDK 时，直接使用 Cargo 编译、运行或测试前，从仓库根目录加载环境脚本（每个新终端执行一次）：
 
 ```bash
-export GSTREAMER_ROOT="/Library/Frameworks/GStreamer.framework/Versions/1.0"
-export PATH="$GSTREAMER_ROOT/bin:$PATH"
-export PKG_CONFIG_PATH="$GSTREAMER_ROOT/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+source ./macos-env.sh
 pkg-config --modversion gstreamer-1.0 gstreamer-app-1.0
-sh scripts/release/build-macos-cli.sh debug
+cargo build --locked -p moqcast-cli
 ```
+
+`macos-env.sh` 只负责官方 SDK：检查平台和开发库目录，将 SDK 的工具和库元数据路径加入当前环境，重复加载不会重复添加路径。默认目录为 `/Library/Frameworks/GStreamer.framework/Versions/1.0`；自定义位置时先执行 `export GSTREAMER_ROOT="/path/to/GStreamer"`。使用 Homebrew 无需加载它，依赖版本由 Cargo 检查。macOS 构建脚本会优先使用已能找到的 GStreamer，必要时加载官方 SDK 环境；Linux 构建不使用此脚本。
 
 构建时会写入 GStreamer 动态库目录作为运行时搜索路径，包括测试程序，无需设置 `DYLD_LIBRARY_PATH`。选择一种 GStreamer 发行方式使用，不要混用 Homebrew 与官方 SDK 的库，也不要混用 Intel 与 ARM64 库。
 

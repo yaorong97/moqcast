@@ -17,13 +17,12 @@ case "$profile" in
   *) echo "unsupported PROFILE: $profile" >&2; exit 1 ;;
 esac
 
-if ! command -v pkg-config >/dev/null 2>&1 ||
-   ! pkg-config --atleast-version=1.22 gstreamer-1.0 ||
-   ! pkg-config --exists gstreamer-app-1.0; then
-  echo "GStreamer >= 1.22 development libraries are required." >&2
-  echo "Install with: brew install pkg-config gstreamer" >&2
-  echo "For the official SDK, set PKG_CONFIG_PATH to its pkgconfig directory." >&2
-  exit 1
+# Homebrew needs no SDK setup. Load the official SDK only when explicitly
+# selected or when pkg-config cannot find an existing installation.
+if [ -n "${GSTREAMER_ROOT:-}" ] ||
+   ! "${PKG_CONFIG:-pkg-config}" --exists 'gstreamer-1.0 >= 1.22' gstreamer-app-1.0; then
+  # shellcheck disable=SC1091
+  . "$repo_root/macos-env.sh"
 fi
 
 for bin in "$@"; do
