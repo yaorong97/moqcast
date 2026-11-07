@@ -734,21 +734,19 @@ mod tests {
         let server = Endpoint::server(
             ServerConfig::builder()
                 .with_bind_address("127.0.0.1:0".parse().unwrap())
-                .with_identity(Identity::self_signed(["localhost"]).unwrap())
+                .with_identity(Identity::self_signed(["localhost", "127.0.0.1"]).unwrap())
                 .build(),
         )
         .unwrap();
         let endpoint = Endpoint::client(
             ClientConfig::builder()
-                .with_bind_default()
+                .with_bind_address("127.0.0.1:0".parse().unwrap())
                 .with_no_cert_validation()
                 .build(),
         )
         .unwrap();
-        let url = format!(
-            "https://localhost:{}/moq",
-            server.local_addr().unwrap().port()
-        );
+        // Match the IPv4 listener directly: localhost may resolve to ::1 first.
+        let url = format!("https://{}/moq", server.local_addr().unwrap());
         let (client, connection) = tokio::join!(endpoint.connect(url), async {
             server.accept().await.await.unwrap().accept().await.unwrap()
         });
