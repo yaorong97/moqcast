@@ -41,7 +41,6 @@ MoqCast 媒体对象把时间信息写在 Object Properties 中（类型为偶�
 - **与 draft-18 的偏差**：draft-18 临时登记表把 LOC TIMESTAMP 列为 `0x06`，但 `0x06` 同时是 SUBGROUP_DELIVERY_TIMEOUT，存在冲突；MoqCast 采用 LOC-04 定义的 `0x10`。纯 draft-18 的第三方接收端不会把 `0x10` 识别为时间戳（会作为未知属性忽略），登记表修订后需要重新评估。
 - 时间戳为 0 表示未知，不写入属性；接收端缺少属性时时间戳为 0、duration 为空，并忽略未知类型。
 - Relay ingest / fanout 时间不在线上传输，需要时从 Relay stats 获取。
-- Android 发布端的音频和视频都传入 `CLOCK_MONOTONIC` 微秒（SDK 的 `MediaClock`：音频取 `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)`，相机时间戳若为 BOOTTIME 则换算到 MONOTONIC）。native 层用发布端共享的单一锚点（任一轨道的首个对象）换算为墙钟时间，保证音视频位于同一时间线。
 
 ## 实现位置
 

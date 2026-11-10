@@ -107,16 +107,10 @@ impl NativeSubscriberSession {
         self.signaling.is_closed()
     }
 
-    /// Returns a future that resolves the first time the
-    /// signaling I/O task observes a terminal state (wire
-    /// error, overflow disconnect, peer close, or foreground
-    /// drop). Used by the Android subscriber FFI to race
-    /// `next()` against signaling death: if media is idle and
-    /// signaling closes mid-call, the future resolves and the
-    /// FFI returns `-1` instead of parking forever. The future
-    /// is single-use; each call returns a fresh future. If
-    /// the I/O task has already exited at the time of the
-    /// call, the future resolves immediately.
+    /// Returns a future that resolves when the signaling I/O task exits.
+    /// Race this with `next()` to detect signaling failures even when no
+    /// media arrives. Each call returns a fresh future, which resolves
+    /// immediately if the I/O task has already exited.
     pub fn signaling_closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.signaling.signaling_closed()
     }

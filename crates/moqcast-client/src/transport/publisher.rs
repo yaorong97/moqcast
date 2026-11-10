@@ -823,9 +823,8 @@ impl Publisher {
     /// shed the in-flight subgroup for the track so the next delta waits
     /// for a keyframe, but do **not** touch the congestion state machine.
     /// Returns `true` so the shell knows to send a force-key-unit event to
-    /// its encoder. Use this when the application (Android FFI, debug
-    /// tooling) explicitly wants a re-key without raising the congestion
-    /// state.
+    /// its encoder. Use this when the application explicitly wants a re-key
+    /// without raising the congestion state.
     pub fn request_local_keyframe(&mut self, track: &TrackName) -> bool {
         if !self.aliases.contains_key(track) {
             return false;

@@ -1,6 +1,6 @@
 # MoqCast 目标架构
 
-最后更新：2026-09-18。
+最后更新：2026-11-10。
 
 本文只描述长期架构方向和边界，不记录任务完成状态。当前实现分别见
 [Signaling 架构](signaling.md)、[Relay 架构](relay.md)、[Web 架构](web-demo.md)和各平台文档；
@@ -10,7 +10,7 @@
 
 - 信令控制面和媒体传输面分离。
 - Rust 是协议 DTO、MOQT 子集和原生客户端公共能力的主要实现语言。
-- Web、Android、Linux 等平台外壳只负责平台采集、编解码、渲染和生命周期适配。
+- Web、Linux、macOS 等平台外壳只负责平台采集、编解码、渲染和生命周期适配。
 - wire contract 先版本化，再生成客户端类型和 validator。
 - 单节点行为稳定、可观测并经过互操作验证后，再引入多节点拓扑。
 - 不自研 QUIC、TLS、编解码器或媒体容器。
@@ -22,7 +22,7 @@
 | 控制面 | 单个 Signaling 服务维护 session、room 和 track catalog | 可拆分鉴权、目录、策略和边缘调度服务 |
 | 媒体面 | 单个 Relay 完成 ingest、fanout 和 latest-group replay | Edge、Origin 和跨 Relay 转发 |
 | 状态 | 内存 session，room/track catalog 可选 JSON 快照 | 持久目录、节点心跳和 namespace 归属 |
-| 客户端 | Web、Linux、Android 首版 | 稳定 Web/Android/iOS/Desktop SDK |
+| 客户端 | Web、Linux、macOS 首版 | 稳定 Web/iOS/Desktop SDK |
 | 观测 | 日志、Relay stats、Signaling metrics 和 QoE 上报 | 集中指标、日志、追踪和告警 |
 | 媒体产物 | 实时 encoded frame object | 可选录制、CMAF/MP4 与 HLS/DASH 旁路 |
 
@@ -34,7 +34,6 @@
 flowchart LR
   subgraph Clients[客户端]
     Web[Web]
-    Android[Android]
     IOS[iOS]
     Desktop[Linux / Desktop]
   end
@@ -151,8 +150,7 @@ packages/
 apps/
   web-demo/           Web platform shell and diagnostics
   admin-console/      read-only operations UI
-  android/            Android app, SDK and Rust FFI
-  linux/              Linux publisher and subscriber
+  cli/                Linux and macOS publisher and subscriber
 schemas/
   protocol/v1/        generated, versioned JSON contracts
 ```
@@ -167,7 +165,6 @@ schemas/
 | QUIC/WebTransport | `wtransport`/Quinn 或兼容实现 | 不自研拥塞控制和 TLS |
 | HTTP/WebSocket | Axum/Tokio/Tower | 业务 handler 保持模块化 |
 | Web 媒体 | WebCodecs/WebAudio/MediaDevices | 由 Web Demo 或上层应用管理 |
-| Android 媒体 | CameraX/MediaCodec/AudioTrack | Kotlin 管理平台生命周期 |
 | Linux 媒体 | GStreamer | 配置 source、codec 和 sink |
 | 持久状态 | 未来 PostgreSQL/Redis | 当前 JSON snapshot 不是分布式状态层 |
 | 录制转码 | FFmpeg/GStreamer/GPAC 等 | 不自行实现 codec 或 container |

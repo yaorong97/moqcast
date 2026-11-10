@@ -114,13 +114,9 @@ impl NativePublisherSession {
         &self.session.endpoint
     }
 
-    /// Returns `true` if the signaling WebSocket has been
-    /// observed to be closed. Polling this from the FFI's media
-    /// send path lets the Android publisher detect an inbound
-    /// overflow (round-8 disconnect) or a peer RST while media
-    /// keep flowing over the (independent) MOQT connection. The
-    /// Kotlin side can then stop the encoder and trigger a
-    /// reconnect.
+    /// Returns `true` once the signaling WebSocket has closed.
+    /// Publishers can use this to detect signaling failures while media
+    /// continues to flow and let the platform shell reconnect.
     pub fn is_signaling_closed(&self) -> bool {
         self.signaling.is_closed()
     }
@@ -130,11 +126,8 @@ impl NativePublisherSession {
     }
 
     /// Non-blocking counterpart to `drain_signaling_once`.
-    /// Returns the head of the inbound buffer, or `None` if
-    /// the buffer is empty. Never parks. Used by the Android
-    /// publisher FFI, which is called from a synchronized
-    /// Kotlin call site and must not block waiting for a Text
-    /// frame that may never arrive.
+    /// Returns the head of the inbound buffer, or `None` if empty,
+    /// without waiting for a new signaling frame.
     pub async fn try_drain_signaling_once(&mut self) -> Result<Option<String>> {
         self.signaling.try_next_text().await
     }

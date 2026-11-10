@@ -1,6 +1,6 @@
 # MoqCast Roadmap
 
-最后更新：2026-10-24。
+最后更新：2026-11-10。
 
 ## 当前进度
 
@@ -16,7 +16,6 @@
 - Web Demo 已增加摄像头 / 共享屏幕发布源切换，方便做会议、屏幕推流和端到端互测。
 - 客户端产品化已启动：Web SDK 提供可嵌入的 session、信令与 WebTransport/MOQT 连接生命周期和统一错误分类，Demo 仍保持兼容。
 - Web SDK 已补齐 `BrowserPublisher` / `BrowserSubscriber`、joining FETCH 和对象收发 API，并提供独立使用说明。
-- Android 发布/观看首版已将应用、Kotlin SDK 和 Rust FFI 统一放在 `apps/android`，底层复用 `crates/moqcast-client` 的 session、MOQT 和传输策略；App 已接入 CameraX/MediaCodec 发布及 MediaCodec/AudioTrack 观看，待真机与 Web 互操作验收。
 - macOS ARM64 CLI 首版已接入 GStreamer、Cocoa 主线程入口、采集/播放配置、媒体权限用途说明及本地构建脚本，暂不接入 macOS CI。默认使用软件 H.264 编解码；VideoToolbox 静态参数及 Annex-B 输出已接入，动态码率/FPS 未启用。已在 macOS 14 ARM64 + 官方 GStreamer 1.28.8 SDK 上通过原生构建、两个命令的 `--help`、9 项常规测试及 2 项媒体测试（测试画面 Annex-B/SPS/PPS、VideoToolbox 参数初始化）；真实设备与媒体互通仍待验收，见 [macOS 平台文档](../platforms/macos.md)。
 - MOQT draft-18 子集已经收敛到明确协议契约，覆盖 `PUBLISH` / `SUBSCRIBE` / `FETCH` / `OBJECT` / `ERROR` 边界。
 - 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
@@ -73,7 +72,6 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
   - 在软件和目标硬件 encoder 上验证 force-key-unit，并扩展 fps/profile 重配。
   - 用实机长稳与弱网样本校准重排 buffer、A/V 时钟、退避重连和 QoE 指标。
   - 完善 H.264 SPS/PPS、AVCC/Annex-B 约定；确定嵌入式 SoC/BSP 后，接入对应硬件管线。
-- Android：已完成发布/观看首版，下一步做真机互操作、关键帧恢复、QoE/重连和后台网络状态；iOS 继续复用 `moqcast-client` 的 signaling、WebTransport、MOQT 和对象优先级逻辑。
 - 跨端分层与验收矩阵见 [客户端架构与跨端验收](../architecture/client.md)。
 
 ### 第五阶段：控制面和部署收口

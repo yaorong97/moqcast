@@ -4,7 +4,6 @@ members = [
   "crates/moqcast-base",
   "crates/moqcast-transport",
   "crates/moqcast-client",
-  "apps/android/native",
   "crates/moqcast-signaling",
   "crates/moqcast-relay",
   "apps/cli",

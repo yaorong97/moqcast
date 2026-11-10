@@ -1,12 +1,12 @@
 # 仓库结构与开发命令
 
-最后更新：2026-10-03。
+最后更新：2026-11-10。
 
 ## 顶层职责
 
 | 目录 | 放置内容 |
 |---|---|
-| `apps/` | Web Demo、管理后台、CLI 与 Android 平台应用；Android 的 app、SDK 与 FFI 保持在同一个平台工程内 |
+| `apps/` | Web Demo、管理后台与 CLI 平台应用 |
 | `crates/` | Rust 公共库与服务端程序；通用基础组件、共享领域、传输编解码、原生客户端、Signaling、Relay |
 | `packages/` | 浏览器 SDK 等可复用前端包 |
 | `schemas/` | 版本化机器可读协议；生成与手写资产的规则见其 README |
@@ -14,7 +14,6 @@
 | `scripts/ci/` | 全仓检查入口 |
 | `tests/` | 仓库级测试入口、共享运行器、跨端及弱网编排、测试向量和工具回归 |
 | `scripts/release/` | 版本、打包与发布脚本 |
-| `scripts/android/` | Android 原生库构建适配 |
 | `deploy/` | 公网部署配置；根目录 Compose 保留最短本地启动入口 |
 | `tests/fixtures/` | Rust 与 Web 共用的测试向量 |
 | `docs/` | 架构、协议解释、部署、平台、测试方法与规划 |
@@ -80,9 +79,9 @@ npm run dev --workspace @moqcast/admin-console
 
 `npm run check`（或 `sh scripts/ci/check.sh`）与 CI 使用同一入口，包含 Rust 格式、测试、
 检查、服务端 release 构建，以及 Python 测试基础设施回归、npm 安装、协议漂移检查、Web 构建和测试。
-GStreamer CLI 和 Android JVM 单测需按平台文档手动运行，不纳入当前 CI。
-平台构建方法见 [Linux](../platforms/linux.md)、[macOS](../platforms/macos.md) 和
-[Android](../platforms/android.md)，通用用法见 [MoqCast CLI](../../apps/cli/README.md)。
+GStreamer CLI 单测需按平台文档手动运行，不纳入当前 CI。
+平台构建方法见 [Linux](../platforms/linux.md)和 [macOS](../platforms/macos.md)，
+通用用法见 [MoqCast CLI](../../apps/cli/README.md)。
 
 Docker 的 Web 构建从已提交的 Schema 生成 SDK，不要求在 Node 构建镜像中安装 Rust。
 

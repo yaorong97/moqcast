@@ -20,7 +20,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = ROOT / 'tests'
 QUICK = ['infra', 'rust', 'web']
-ALL = QUICK + ['cli', 'android', 'relay', 'e2e-native', 'e2e-web', 'weak-native', 'weak-web']
+ALL = QUICK + ['cli', 'relay', 'e2e-native', 'e2e-web', 'weak-native', 'weak-web']
 CHOICES = ['quick', 'all', 'check', 'e2e', 'weak', *ALL]
 
 
@@ -56,12 +56,10 @@ def preflight(suites, args):
                                     or (media and args.backend == 'netem')):
         raise ValueError('Native media and netem suites require Linux; use quick or select supported suites explicitly')
     needed = {'sh'}
-    if any(name != 'infra' and name != 'android' for name in suites):
+    if any(name != 'infra' for name in suites):
         needed.add('cargo')
     if any(name in ('web', 'check') or name.endswith('-web') for name in suites):
         needed.update(['node', 'npm'])
-    if 'android' in suites:
-        needed.add(os.environ.get('GRADLE', 'gradle'))
     if media and args.backend == 'netem':
         needed.update(['unshare', 'ip', 'tc', 'ethtool'])
     missing = sorted(name for name in needed if not shutil.which(name))
@@ -204,9 +202,6 @@ class Runner:
         elif suite == 'cli':
             self.prepare('cli-env')
             self.command(['cargo', 'test', '--locked', '-p', 'moqcast-cli'])
-        elif suite == 'android':
-            self.command([os.environ.get('GRADLE', 'gradle'), '-p', 'apps/android',
-                          ':moqcast-sdk:testDebugUnitTest', '-x', 'buildAndroidNative', '--no-daemon'])
         elif suite == 'check':
             self.command(['sh', ROOT / 'scripts/ci/check.sh'])
         elif suite.startswith(('e2e-', 'weak-')):

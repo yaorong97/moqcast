@@ -4,8 +4,8 @@
 跨端编排、弱网实现、共享测试向量及测试基础设施自身的回归测试。
 
 仓库级测试资产统一放在 `tests/`：`fixtures/` 保存跨语言共享样例，运行器负责启动进程、
-构建程序、施加弱网和收集报告。组件内部用例继续跟随 Rust crate、Web package 或 Android
-工程；CI 总检查、构建和发布脚本保留在 `scripts/`，通过本目录的入口执行测试。
+构建程序、施加弱网和收集报告。组件内部用例继续跟随 Rust crate 或 Web package；
+CI 总检查、构建和发布脚本保留在 `scripts/`，通过本目录的入口执行测试。
 
 ## 一键与统一入口
 
@@ -22,7 +22,7 @@ python3 tests/runtest.py all
 python3 tests/runtest.py all --dry-run
 
 # 也可选择多个测试集合，重复选择会自动去重。
-python3 tests/runtest.py cli android
+python3 tests/runtest.py rust cli
 python3 tests/runtest.py e2e --client web
 python3 tests/runtest.py weak --client native --backend netem --repeats 3
 python3 tests/runtest.py relay --duration 30
@@ -31,13 +31,12 @@ python3 tests/runtest.py check
 
 | 集合 | 实际执行 | 运行条件 |
 |---|---|---|
-| `quick`（默认） | `infra`、`rust`、`web` | Rust、Node.js 20+、npm；无需 GStreamer 或 Android 工具链 |
-| `all` | `quick` + CLI + Android JVM + Relay 探针/小规模压测 + Native/Web 正常网络 E2E 与弱网矩阵 | Linux 及下列全部工具链 |
+| `quick`（默认） | `infra`、`rust`、`web` | Rust、Node.js 20+、npm；无需 GStreamer |
+| `all` | `quick` + CLI + Relay 探针/小规模压测 + Native/Web 正常网络 E2E 与弱网矩阵 | Linux 及下列全部工具链 |
 | `infra` | 测试工具自身的回归 | Python；Linux 专属用例在其他平台跳过 |
 | `rust` | workspace 中除 CLI 外的 Rust 测试，包括 HTTP/WS/QUIC 回环集成 | Rust；允许本机监听端口 |
 | `web` | 协议生成、SDK 类型检查、两个 Web 应用构建及 SDK/Demo 测试 | Rust、Node.js 20+、npm |
 | `cli` | CLI 单元和配置测试 | GStreamer 开发库；macOS 必要时自动加载 `macos-env.sh` |
-| `android` | SDK JVM fake-native 生命周期测试 | JDK 17、Gradle 8.7、Android SDK 及工程配置要求的工具链；可通过 `GRADLE` 指定 Gradle 可执行文件路径 |
 | `e2e` / `e2e-web` / `e2e-native` | 自动构建并启动本机服务，运行 `clear` 健康网络场景 | 默认 Web；Native 需要 Linux 和 GStreamer 媒体插件 |
 | `weak` / `weak-web` / `weak-native` | 自动构建并启动本机服务，运行现有弱网矩阵 | 默认 Web、UDP 后端、每场景一次；可选 netem 和重复次数 |
 | `relay` | 自动启动独立回环 Relay，执行 MOQT 内部探针和两种小规模压测 | Rust；使用 release 构建，默认每种压测 10 秒 |
@@ -45,12 +44,12 @@ python3 tests/runtest.py check
 
 运行器调用原有脚本和组件测试，不复制测试实现。Web 集合自动执行 `npm ci` 和协议生成，
 浏览器测试会安装锁定版本 Playwright 对应的 Chromium；使用 `--chromium /absolute/path`
-可指定已有浏览器。Linux 的浏览器系统依赖、GStreamer 插件和 Android 工具链需提前安装。
+可指定已有浏览器。Linux 的浏览器系统依赖和 GStreamer 插件需提前安装。
 netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/network namespace。
 
 `all` 包含 Linux 专属测试，在 macOS 上会明确报错；可按平台显式选择多个集合。
 默认 UDP 下的 Web 矩阵不含需要端点隔离的 `downlink400`，该场景需使用 `--backend netem`。
-`#[ignore]` 的可选媒体插件测试、人工 CLI/Web 冒烟、真实摄像头及 Android 真机验收
+`#[ignore]` 的可选媒体插件测试、人工 CLI/Web 冒烟、真实摄像头验收
 仍按平台文档单独执行；小规模压测结果不代表容量基线。
 
 每次执行创建 `.test/suite-<UTC 时间>-<随机后缀>/`，含总览 `summary.json`、各集合日志及
@@ -67,7 +66,6 @@ netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/n
 | CLI 单元与配置集成 | `apps/cli/src/`、`apps/cli/tests/` | `cargo test --locked -p moqcast-cli`，需要 GStreamer 开发库 | 否，手动运行 |
 | Web SDK 与 Demo 单元/组件 | `packages/web-sdk/test/`、`apps/web-demo/test/unit/` | `npm ci && npm test`，需要 Rust 协议生成工具与 Node.js 20+ | 是 |
 | 契约与跨语言一致性 | `tests/fixtures/`、SDK `test/protocol-types.ts` | Rust/Web 测试读取共享向量；`npm run build` 检查类型兼容 | 是 |
-| Android JVM 单元 | `apps/android/sdk/src/test/` | `gradle -p apps/android :moqcast-sdk:testDebugUnitTest -x buildAndroidNative`，需要 Android 工具链 | 否，手动运行 |
 | 测试基础设施回归 | `tests/infra/` | `sh tests/runners/test-infra.sh`，Python 3.10+；部分用例仅 Linux | 是 |
 | 浏览器延迟 E2E | `apps/web-demo/test/e2e/` | `sh tests/runners/latency-e2e.sh`，需要 Playwright/Chromium 和运行中的服务 | 否，手动运行 |
 | Native 延迟与弱网 | 本目录 `runners/`、`weak-network/` | 见下文；真实 Native 媒体需要 Linux、CLI 和 GStreamer 插件 | 否，手动运行 |
@@ -77,7 +75,6 @@ netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/n
 
 `npm test` 运行普通 `*.test.mjs`，不包含浏览器 E2E。`cargo test` 不执行压测二进制；
 CLI 中标记 `#[ignore]` 的媒体插件测试也需要按平台文档显式执行。
-JVM fake-native 测试不验证 JNI、摄像头、硬件编解码或真机行为。
 
 ## 本目录职责
 
@@ -99,7 +96,7 @@ tests/
 ## 常用入口
 
 ```sh
-# 与默认 CI 的通用任务一致；CLI 和 Android 测试需手动运行。
+# 与默认 CI 的通用任务一致；CLI 测试需手动运行。
 python3 tests/runtest.py check
 
 # 只验证测试基础设施；不启动真实服务、不修改网络。
@@ -119,7 +116,7 @@ macOS 会跳过 Linux 调度、网络命名空间及 Native 驱动用例；Linux
 
 GitHub Actions 的 [CI](../.github/workflows/ci.yml) 在 PR 和推送到 `main`、`feature/**`、
 `fix/**`、`chore/**` 时执行通用检查及服务端镜像构建检查。
-CLI、Android JVM、浏览器 E2E、弱网、MOQT 探针和压测均通过本地命令手动运行，
+CLI、浏览器 E2E、弱网、MOQT 探针和压测均通过本地命令手动运行，
 目前没有对应的专项工作流或定时测试任务。报告和日志保存在执行测试的机器上。
 
 ## 如何选择弱网入口

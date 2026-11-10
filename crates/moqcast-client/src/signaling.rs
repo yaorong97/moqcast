@@ -131,13 +131,8 @@ impl IncomingBuffer {
         }
     }
 
-    /// Non-blocking counterpart to `recv`. Returns the head
-    /// frame if any, otherwise `None`. Does NOT wait on the
-    /// `Notify` and does NOT observe `closed` — the I/O task
-    /// is the only writer of `closed`, and the FFI path uses
-    /// `is_closed()` separately. Used by callers that want
-    /// "drain at most one frame per call, never block", e.g.
-    /// the Android publisher FFI's per-send drain.
+    /// Returns the head frame, or `None` if empty, without waiting for
+    /// new frames. Callers check the socket's closed state separately.
     async fn try_recv(&self) -> Option<String> {
         let mut inner = self.inner.lock().await;
         inner.frames.pop_front()
@@ -195,11 +190,8 @@ pub struct SignalingSocket {
     /// signaling dies, so `next_text` returning `None` is
     /// not enough).
     closed: Arc<AtomicBool>,
-    /// `Notify` companion to `closed`. The I/O task calls
-    /// `notify_waiters()` on exit so any pending or future
-    /// `signaling_closed().await` resolves. Used by the
-    /// Android subscriber FFI to race the media receive
-    /// against signaling death.
+    /// Wakes `signaling_closed()` waiters when the I/O task exits,
+    /// allowing callers to race media reception against signaling failure.
     closed_notify: Arc<Notify>,
 }
 
@@ -479,13 +471,8 @@ impl SignalingSocket {
         Ok(self.inbound.recv().await)
     }
 
-    /// Non-blocking counterpart to `next_text`. Returns the
-    /// head of the inbound buffer, or `None` if empty. Does
-    /// not wait for a frame and does not return an error when
-    /// the I/O task has closed the buffer (the FFI checks
-    /// `is_closed()` separately). Used by the Android
-    /// publisher FFI's per-send drain to keep the buffer from
-    /// accumulating without parking the encoder thread.
+    /// Returns the head Text frame, or `None` if empty, without waiting
+    /// for new frames. Use `is_closed()` to check the connection state.
     pub async fn try_next_text(&mut self) -> Result<Option<String>> {
         Ok(self.inbound.try_recv().await)
     }
@@ -500,17 +487,11 @@ impl SignalingSocket {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Returns a future that resolves the first time the I/O
-    /// task observes a wire failure, an overflow disconnect, a
-    /// peer Close, or any other terminal state. Used by the
-    /// Android FFI's `moqcast_android_subscriber_next` to race
-    /// the media receive against signaling death: if no media
-    /// arrives and signaling dies mid-call, the future
-    /// resolves and the FFI returns `-1` instead of parking
-    /// forever. The future is single-use; each call returns a
-    /// fresh future. If the I/O task has already set
-    /// `closed = true` at the time of the call, the future
-    /// resolves immediately.
+    /// Returns a future that resolves when the I/O task observes a wire
+    /// failure, overflow disconnect, peer Close, or any other terminal state.
+    /// Callers can race this with media reception to detect signaling failure
+    /// while media is idle. Each call returns a fresh future, which resolves
+    /// immediately if the socket is already closed.
     pub fn signaling_closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let notify = Arc::clone(&self.closed_notify);
         let flag = Arc::clone(&self.closed);

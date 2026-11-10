@@ -1,13 +1,13 @@
 # 客户端架构与跨端验收
 
-最后更新：2026-10-03。
+最后更新：2026-11-10。
 
-本文只定义跨端职责、复用边界和验收矩阵。Web、Linux、Android 的当前完成状态和
+本文只定义跨端职责、复用边界和验收矩阵。Web、Linux、macOS 的当前完成状态和
 实施优先级以 [Roadmap](../planning/roadmap.md) 为准，具体构建操作见各平台文档。
 
 ## 目标
 
-- Web、Linux、Android 和未来 iOS 使用同一套 session、MOQT 和媒体对象语义；
+- Web、Linux、macOS 和未来 iOS 使用同一套 session、MOQT 和媒体对象语义；
 - 平台只实现采集、编解码、播放、权限和生命周期；
 - 控制事件、发送策略、token、namespace 和 wire parser 不在平台层重复实现；
 - 每个客户端都能与 Web 基准端双向互操作。
@@ -18,7 +18,7 @@
 |---|---|---|
 | `moqcast-core` | 领域对象、拥塞策略、版本化 wire DTO | 网络 I/O、平台媒体 API |
 | `moqcast-transport` | MOQT profile wire 编解码、应用媒体 payload 与 MOQT 对象映射 | 网络 I/O、UI、采集和 codec 生命周期 |
-| `moqcast-client` | 原生 session、信令、WebTransport 连接、publish/subscribe/FETCH、发送策略、typed 控制事件 | GStreamer、CameraX、MediaCodec、VideoToolbox |
+| `moqcast-client` | 原生 session、信令、WebTransport 连接、publish/subscribe/FETCH、发送策略、typed 控制事件 | GStreamer、VideoToolbox |
 | Web SDK | 浏览器 session、信令、WebTransport/MOQT、协议校验 | 设备、WebCodecs、渲染、完整拥塞队列 |
 | 平台外壳 | 权限、设备、codec、播放、平台网络状态 | 自定义 wire contract 或 token 解析 |
 
@@ -84,12 +84,6 @@ sink。协议与发送策略由 `moqcast-client` 提供。通用用法见
 GStreamer 的 Cocoa 主线程入口启动 Tokio 应用，使用独立默认配置。构建与设备适配见
 [Linux 平台文档](../platforms/linux.md)与 [macOS 平台文档](../platforms/macos.md)，打包安装见 [Linux CLI 部署](../deployment/linux-cli.md)。
 
-## Android
-
-Android Kotlin SDK 管理 app 生命周期和平台媒体 API，Rust FFI 复用
-`moqcast-client`。当前只发布 arm64 首版；构建与待验收项见
-[Android 客户端](../platforms/android.md)。
-
 ## iOS
 
 iOS 尚未实现。开始前应先验证 Swift FFI 与 Rust async 生命周期，再依次接入：
@@ -104,15 +98,15 @@ iOS 不应复制 `moqcast-client` 已有的 session、token、MOQT 或拥塞决�
 
 ## 跨端验收矩阵
 
-| 场景 | Web 基准端 | Linux | Android | iOS 目标 |
-|---|---|---|---|---|
-| 视频发布 | 摄像头采集与回归 | 设备或可配置视频源 | CameraX | AVFoundation |
-| 音频发布 | 麦克风采集与回归 | 设备或可配置音频源 | Android 音频采集 | AVAudioEngine / AudioUnit |
-| 屏幕发布 | 浏览器共享屏幕 | 等价可配置源 | MediaProjection | ReplayKit |
-| 视频与音频观看 | WebCodecs / WebAudio | GStreamer | MediaCodec / AudioTrack | VideoToolbox / 平台音频输出 |
-| 关键帧恢复 | 请求与解码恢复 | 请求与解码恢复 | 请求与解码恢复 | 请求与解码恢复 |
-| QoE / adaptation | 上报与执行建议 | 上报与执行建议 | 上报与执行建议 | 上报与执行建议 |
-| 自动重连 | 发布与观看 | 发布与观看 | 发布与观看 | 发布与观看 |
+| 场景 | Web 基准端 | Linux | iOS 目标 |
+|---|---|---|---|
+| 视频发布 | 摄像头采集与回归 | 设备或可配置视频源 | AVFoundation |
+| 音频发布 | 麦克风采集与回归 | 设备或可配置音频源 | AVAudioEngine / AudioUnit |
+| 屏幕发布 | 浏览器共享屏幕 | 等价可配置源 | ReplayKit |
+| 视频与音频观看 | WebCodecs / WebAudio | GStreamer | VideoToolbox / 平台音频输出 |
+| 关键帧恢复 | 请求与解码恢复 | 请求与解码恢复 | 请求与解码恢复 |
+| QoE / adaptation | 上报与执行建议 | 上报与执行建议 | 上报与执行建议 |
+| 自动重连 | 发布与观看 | 发布与观看 | 发布与观看 |
 
 此表定义验收场景，不表示各端已经通过。当前实现进度见 [Roadmap](../planning/roadmap.md)。
 

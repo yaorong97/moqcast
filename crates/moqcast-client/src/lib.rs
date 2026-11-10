@@ -2,7 +2,7 @@
 //!
 //! Platform shells own capture, encoding, decoding, rendering, and lifecycle.
 //! This crate owns signaling session creation and the MOQT media protocol over
-//! WebTransport, so Android and Linux do not duplicate it.
+//! WebTransport for native clients.
 
 mod audio_payload;
 mod jitter;
