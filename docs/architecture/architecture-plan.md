@@ -143,8 +143,9 @@ crates/
   moqcast-core/       shared domain and wire DTO
   moqcast-transport/  WebTransport/QUIC and MOQT profile
   moqcast-client/     native client lifecycle and send policy
-  moqcast-signaling/  current control plane
-  moqcast-relay/      current media plane
+services/
+  signaling/         current control plane
+  relay/             current media plane
 packages/
   web-sdk/            browser SDK
 apps/

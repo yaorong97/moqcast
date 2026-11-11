@@ -3,6 +3,7 @@ FROM rust:1.88-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY services ./services
 COPY apps/cli ./apps/cli
 COPY tools ./tools
 RUN cargo build --locked --release -p moqcast-relay --bin moqcast-relay-node

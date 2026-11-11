@@ -47,6 +47,6 @@ MoqCast 媒体对象把时间信息写在 Object Properties 中（类型为偶�
 - Rust codec：[`crates/moqcast-transport/src/moqt`](../../crates/moqcast-transport/src/moqt)
 - Web codec：[`packages/web-sdk/src/moqt-standard.ts`](../../packages/web-sdk/src/moqt-standard.ts)
 - Native client：[`crates/moqcast-client/src/transport`](../../crates/moqcast-client/src/transport)
-- Relay：[`crates/moqcast-relay/src/standard.rs`](../../crates/moqcast-relay/src/standard.rs)
+- Relay：[`services/relay/src/standard.rs`](../../services/relay/src/standard.rs)
 
 仓库不再维护旧的 MoqCast 编码格式，也不在 MOQT 接收路径中识别或转换私有 payload 头。

@@ -128,10 +128,10 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 | Web 速率统计适配 | [`quic-media-rate-controller.ts`](../../packages/web-sdk/src/quic-media-rate-controller.ts) |
 | Web 发送与档位执行 | [`publisher-send-controller.ts`](../../apps/web-demo/src/media/publisher-send-controller.ts) |
 | Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../apps/web-demo/src/observability/qoe-telemetry.ts) |
-| Relay 队列 | [`standard/storage.rs`](../../crates/moqcast-relay/src/standard/storage.rs) |
-| Relay 统计投影 | [`stats.rs`](../../crates/moqcast-relay/src/stats.rs) |
-| Signaling QoE 聚合 | [`qoe_controller.rs`](../../crates/moqcast-signaling/src/adaptation/qoe_controller.rs) |
-| Relay 统计轮询 | [`relay_stats.rs`](../../crates/moqcast-signaling/src/relay_stats.rs) |
+| Relay 队列 | [`standard/storage.rs`](../../services/relay/src/standard/storage.rs) |
+| Relay 统计投影 | [`stats.rs`](../../services/relay/src/stats.rs) |
+| Signaling QoE 聚合 | [`qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) |
+| Relay 统计轮询 | [`relay_stats.rs`](../../services/signaling/src/relay_stats.rs) |
 
 ## Native 发送 SDK 表面与 Web 对位
 

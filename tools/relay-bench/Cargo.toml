@@ -12,7 +12,7 @@ clap.workspace = true
 moqcast-core = { path = "../../crates/moqcast-core" }
 moqcast-client = { path = "../../crates/moqcast-client" }
 moqcast-transport = { path = "../../crates/moqcast-transport" }
-moqcast-relay = { path = "../../crates/moqcast-relay", features = ["bench"] }
+moqcast-relay = { path = "../../services/relay", features = ["bench"] }
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true

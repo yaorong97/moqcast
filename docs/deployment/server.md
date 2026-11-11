@@ -52,8 +52,8 @@ Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不�
 |---|---|---|---|
 | `moqcast-web` | [apps/web-demo/Dockerfile](../../apps/web-demo/Dockerfile) | Nginx 托管 Web Demo 静态文件 | `80/tcp` |
 | `moqcast-admin` | [apps/admin-console/Dockerfile](../../apps/admin-console/Dockerfile) | 只读服务端流量管理后台 | `80/tcp` |
-| `moqcast-signaling` | [crates/moqcast-signaling/Dockerfile](../../crates/moqcast-signaling/Dockerfile) | Axum 信令 REST + WebSocket | `8080/tcp` |
-| `moqcast-relay` | [crates/moqcast-relay/Dockerfile](../../crates/moqcast-relay/Dockerfile) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
+| `moqcast-signaling` | [services/signaling/Dockerfile](../../services/signaling/Dockerfile) | Axum 信令 REST + WebSocket | `8080/tcp` |
+| `moqcast-relay` | [services/relay/Dockerfile](../../services/relay/Dockerfile) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
 
 公网部署使用 [docker-compose.public.yml](../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../deploy/nginx.public.conf) 做 HTTPS 入口。项目名固定为 `moqcast`，证书放在 `deploy/certs/`，日志写入根目录的 `logs/`。
 
@@ -63,8 +63,8 @@ Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不�
 ### 运行时配置
 
 下表对照本地默认值与公网配置。Signaling/Relay 的环境变量及默认值以
-[Signaling 配置](../../crates/moqcast-signaling/src/runtime/config.rs)和
-[Relay 配置](../../crates/moqcast-relay/src/config.rs)为准；本地与公网示例分别见
+[Signaling 配置](../../services/signaling/src/runtime/config.rs)和
+[Relay 配置](../../services/relay/src/config.rs)为准；本地与公网示例分别见
 [根目录 Compose](../../docker-compose.yml)和
 [公网 Compose](../../deploy/docker-compose.public.yml)。测试参数见
 [延迟自动化](../testing/latency-automation.md)。
@@ -241,8 +241,8 @@ export MOQCAST_IMAGE_TAG="$(sh -c '. scripts/release/version.sh; workspace_versi
 
 docker build -f apps/web-demo/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG .
 docker build -f apps/admin-console/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG .
-docker build -f crates/moqcast-signaling/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG .
-docker build -f crates/moqcast-relay/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG .
+docker build -f services/signaling/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-signaling:$MOQCAST_IMAGE_TAG .
+docker build -f services/relay/Dockerfile -t $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG .
 
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-web:$MOQCAST_IMAGE_TAG
 docker push $MOQCAST_IMAGE_REGISTRY/moqcast-admin:$MOQCAST_IMAGE_TAG

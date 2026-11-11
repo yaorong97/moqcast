@@ -62,7 +62,7 @@ netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/n
 
 | 类别 | 位置 | 入口与条件 | 默认 CI |
 |---|---|---|---|
-| Rust 单元与组件集成 | `crates/**/src/`、`crates/**/tests/` | `cargo test --locked --workspace --exclude moqcast-cli`，包含 HTTP/WS/QUIC 回环测试 | 是 |
+| Rust 单元与组件集成 | `crates/**/src/`、`crates/**/tests/`、`services/**/src/` | `cargo test --locked --workspace --exclude moqcast-cli`，包含 HTTP/WS/QUIC 回环测试 | 是 |
 | CLI 单元与配置集成 | `apps/cli/src/`、`apps/cli/tests/` | `cargo test --locked -p moqcast-cli`，需要 GStreamer 开发库 | 否，手动运行 |
 | Web SDK 与 Demo 单元/组件 | `packages/web-sdk/test/`、`apps/web-demo/test/unit/` | `npm ci && npm test`，需要 Rust 协议生成工具与 Node.js 20+ | 是 |
 | 契约与跨语言一致性 | `tests/fixtures/`、SDK `test/protocol-types.ts` | Rust/Web 测试读取共享向量；`npm run build` 检查类型兼容 | 是 |

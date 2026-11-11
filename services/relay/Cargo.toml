@@ -13,10 +13,10 @@ bench = []
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
-moqcast-core = { path = "../moqcast-core" }
-moqcast-base = { path = "../moqcast-base", features = ["http-server"] }
-moqcast-client = { path = "../moqcast-client" }
-moqcast-transport = { path = "../moqcast-transport" }
+moqcast-core = { path = "../../crates/moqcast-core" }
+moqcast-base = { path = "../../crates/moqcast-base", features = ["http-server"] }
+moqcast-client = { path = "../../crates/moqcast-client" }
+moqcast-transport = { path = "../../crates/moqcast-transport" }
 reqwest.workspace = true
 serde.workspace = true
 tokio.workspace = true

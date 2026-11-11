@@ -20,9 +20,9 @@ jobs:
       matrix:
         include:
           - image: signaling
-            dockerfile: crates/moqcast-signaling/Dockerfile
+            dockerfile: services/signaling/Dockerfile
           - image: relay
-            dockerfile: crates/moqcast-relay/Dockerfile
+            dockerfile: services/relay/Dockerfile
           - image: web
             dockerfile: apps/web-demo/Dockerfile
           - image: admin

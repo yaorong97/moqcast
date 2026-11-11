@@ -224,7 +224,7 @@ Native publisher 会先结束媒体发布，再撤销目录并关闭 WebSocket�
   [会话生命周期](../../packages/web-sdk/src/session/session.ts)。
 - Native：[发布会话](../../crates/moqcast-client/src/session/publisher.rs)、
   [订阅会话](../../crates/moqcast-client/src/session/subscriber.rs)。
-- 服务端：[目录接口](../../crates/moqcast-signaling/src/catalog/catalog_api.rs)、
-  [目录提交](../../crates/moqcast-signaling/src/catalog/catalog_service.rs)、
-  [WebSocket](../../crates/moqcast-signaling/src/signaling/ws_connection.rs)、
-  [session 清理](../../crates/moqcast-signaling/src/session/session_cleanup.rs)。
+- 服务端：[目录接口](../../services/signaling/src/catalog/catalog_api.rs)、
+  [目录提交](../../services/signaling/src/catalog/catalog_service.rs)、
+  [WebSocket](../../services/signaling/src/signaling/ws_connection.rs)、
+  [session 清理](../../services/signaling/src/session/session_cleanup.rs)。
