@@ -59,6 +59,7 @@ impl StandardRelayState {
         // adaptation signal resolves to zero.
         result.track_stats = registry.track_stats();
         result.subscriber_stats = registry.subscriber_stats();
+        result.replay_groups = registry.replay_groups();
 
         // Top-level aggregates (`queued_fanout_objects`,
         // `subscriber_queue_dropped_*`, `slow_subscribers`,
@@ -1349,6 +1350,7 @@ async fn fetch_request(
                 fetch.request_id(),
                 snapshot,
                 order == 2,
+                &session.state,
             )
             .await?;
             send.finish().await?;
@@ -1408,6 +1410,7 @@ async fn send_fetch(
     id: u64,
     snapshot: TrackSnapshot,
     descending: bool,
+    state: &StandardRelayState,
 ) -> anyhow::Result<()> {
     let order = if descending {
         wire::GroupOrder::Descending
@@ -1425,10 +1428,19 @@ async fn send_fetch(
                 wire::FetchRecord::EndOfRange { kind, location }
             }
         };
+        let payload_bytes = match &record {
+            wire::FetchRecord::Object(object) => Some(object.payload.len() as u64),
+            _ => None,
+        };
         let mut bytes = Vec::new();
         writer.write_record(&record, &mut bytes)?;
         drop(record);
         tokio::time::timeout(IO_TIMEOUT, output.write_all(&bytes)).await??;
+        if let Some(bytes) = payload_bytes {
+            let mut stats = state.stats.lock().unwrap();
+            stats.replay_objects += 1;
+            stats.replay_bytes += bytes;
+        }
     }
     tokio::time::timeout(IO_TIMEOUT, output.finish()).await??;
     Ok(())

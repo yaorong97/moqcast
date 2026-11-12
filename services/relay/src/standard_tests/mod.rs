@@ -451,6 +451,17 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
         }
         reader.finish().unwrap();
         assert_eq!(received, (0..3).map(|id| object(3, id)).collect::<Vec<_>>());
+        let stats = state.snapshot();
+        assert_eq!(stats.replay_objects, 3);
+        assert_eq!(
+            stats.replay_bytes,
+            received
+                .iter()
+                .map(|object| object.payload.len() as u64)
+                .sum::<u64>()
+        );
+        assert_eq!(stats.replay_groups.len(), 1);
+        assert_eq!(stats.replay_groups[0].objects, 3);
         client.close(VarInt::from_u32(0), b"test complete");
         let _ = handler.await.unwrap();
     })
@@ -1689,6 +1700,7 @@ async fn republish_resets_cache_location_and_properties_as_one_generation() {
         state.inner.lock().unwrap().snapshot(&key).unwrap().largest,
         None
     );
+    assert!(state.snapshot().replay_groups.is_empty());
     let mut replacement_object = (*stored(1, 0)).clone();
     replacement_object.object.payload = b"new-camera-frame".to_vec();
     assert!(state

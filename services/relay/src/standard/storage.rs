@@ -1,5 +1,5 @@
 use super::Session;
-use moqcast_core::protocol::{RelaySubscriberStats, RelayTrackStats};
+use moqcast_core::protocol::{RelayReplayGroupStats, RelaySubscriberStats, RelayTrackStats};
 use moqcast_transport::moqt::{self as wire, protocol as p};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -1193,6 +1193,32 @@ impl Registry {
     /// Per-track counters as exposed to the signaling/admin consumers.
     /// Includes any track that has been registered (currently publishing or
     /// being subscribed to), even if it has not yet produced traffic.
+    pub(super) fn replay_groups(&self) -> Vec<RelayReplayGroupStats> {
+        let mut result = Vec::new();
+        for (key, track) in &self.tracks {
+            let mut groups = BTreeMap::<u64, (u64, u64)>::new();
+            for stored in track
+                .objects
+                .values()
+                .filter(|s| !expired(s, &track.properties))
+            {
+                let group = groups.entry(stored.object.group_id).or_default();
+                group.0 += 1;
+                group.1 += stored.object.payload.len() as u64;
+            }
+            for (group_id, (objects, payload_bytes)) in groups {
+                result.push(RelayReplayGroupStats {
+                    namespace: namespace_string(&key.namespace),
+                    track: track_string(&key.track),
+                    group_id,
+                    objects,
+                    payload_bytes,
+                });
+            }
+        }
+        result
+    }
+
     pub(super) fn track_stats(&self) -> Vec<RelayTrackStats> {
         self.tracks
             .iter()
