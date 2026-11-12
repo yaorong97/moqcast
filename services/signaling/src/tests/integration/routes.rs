@@ -7,7 +7,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn http_routes_create_and_delete_a_session() {
-    let state = integration_state();
+    let state = test_state();
     let app = integration_router(state.clone());
     let create_response = app
         .clone()
@@ -73,7 +73,7 @@ async fn http_routes_create_and_delete_a_session() {
 
 #[tokio::test]
 async fn create_session_reports_an_unavailable_registry() {
-    let state = integration_state();
+    let state = test_state();
     let sessions = Arc::clone(&state.sessions);
     let _ = std::thread::spawn(move || {
         let _guard = sessions.write().expect("lock session registry");
@@ -100,7 +100,7 @@ async fn create_session_reports_an_unavailable_registry() {
 
 #[tokio::test]
 async fn websocket_route_publishes_and_cleans_up_a_track() {
-    let state = integration_state();
+    let state = test_state();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test signaling server");
@@ -210,7 +210,7 @@ async fn websocket_route_publishes_and_cleans_up_a_track() {
 
 #[tokio::test]
 async fn native_client_uses_the_server_signaling_contract() {
-    let state = integration_state();
+    let state = test_state();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test signaling server");
@@ -292,7 +292,13 @@ async fn native_client_uses_the_server_signaling_contract() {
     .await
     .expect("native announcement enters catalog");
 
+    assert!(!signaling.is_closed());
+    let closed = signaling.signaling_closed();
     signaling.close().await.expect("close native signaling");
+    tokio::time::timeout(Duration::from_secs(2), closed)
+        .await
+        .expect("I/O task publishes the completed close handshake");
+    assert!(signaling.is_closed());
     server.abort();
     let _ = server.await;
 }
@@ -304,7 +310,7 @@ async fn native_client_uses_the_server_signaling_contract() {
 /// record is read regardless of TTL and the cleanup runs.
 #[tokio::test]
 async fn delete_session_clears_a_live_but_expired_session() {
-    let state = integration_state();
+    let state = test_state();
     let app = integration_router(state.clone());
     let create_response = app
         .clone()
@@ -433,7 +439,7 @@ async fn delete_session_admin_secret_clears_an_expired_live_session() {
 
 #[tokio::test]
 async fn concurrent_session_creations_cannot_overrun_user_quota() {
-    let state = integration_state();
+    let state = test_state();
     let app = integration_router(state.clone());
     let responses = futures_util::future::join_all((0..32).map(|_| {
         app.clone().oneshot(
@@ -467,7 +473,7 @@ async fn concurrent_session_creations_cannot_overrun_user_quota() {
 
 #[tokio::test(start_paused = true)]
 async fn stalled_http_body_times_out_without_creating_a_session() {
-    let state = integration_state();
+    let state = test_state();
     let body = Body::from_stream(futures_util::stream::pending::<
         Result<axum::body::Bytes, std::io::Error>,
     >());
@@ -495,7 +501,7 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
         ("x".repeat(64 * 1024), 8, true),
         ("x".repeat(64 * 1024 + 1), 1, false),
     ] {
-        let state = integration_state();
+        let state = test_state();
         let session_id = Uuid::new_v4();
         state.sessions.write().unwrap().sessions.insert(
             session_id,
@@ -570,7 +576,7 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
 
 #[tokio::test]
 async fn oversized_session_request_is_rejected_before_session_creation() {
-    let state = integration_state();
+    let state = test_state();
     let mut request = serde_json::to_value(valid_session_request()).unwrap();
     request["padding"] = serde_json::json!("x".repeat(64 * 1024));
     let response = integration_router(state.clone())

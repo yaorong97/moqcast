@@ -127,143 +127,114 @@ fn now_unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moqcast_core::{dev_media_token, verify_media_token, RoomId, SessionRole, UserId};
+    use crate::tests::valid_session_request;
+    use moqcast_core::{verify_media_token, SessionRole, UserId};
 
-    fn claims() -> MediaTokenClaims {
-        MediaTokenClaims {
-            session_id: Uuid::new_v4(),
-            role: SessionRole::Publisher,
-            tenant_id: "demo".to_string(),
-            room_id: "live_123".to_string(),
-            publisher_id: "web_pub".to_string(),
-            exp: now_unix_seconds() + 60,
+    fn service() -> SessionService {
+        SessionService {
+            media_endpoint: "https://relay.example.test/moq".into(),
+            media_certificate_hash: None,
+            token_secret: None,
+            token_ttl_seconds: 3600,
+            max_video_profile: VideoProfilePolicy::default(),
         }
     }
 
     #[test]
-    fn signed_media_token_round_trips() {
-        let claims = claims();
-        let token = sign_media_token(&claims, "secret").expect("sign token");
-        let verified = verify_media_token(&token, Some("secret")).expect("verify token");
-
-        assert_eq!(verified, claims);
-    }
-
-    #[test]
-    fn signed_media_token_rejects_wrong_secret() {
-        let token = sign_media_token(&claims(), "secret").expect("sign token");
-        let error = verify_media_token(&token, Some("other")).expect_err("reject token");
-
-        assert_eq!(error, MediaTokenError::InvalidSignature);
-    }
-
-    #[test]
-    fn unsigned_dev_token_round_trips_without_secret() {
-        let namespace = Namespace {
-            tenant_id: "demo".to_string(),
-            room_id: RoomId("live_123".to_string()),
-            publisher_id: UserId("web_pub".to_string()),
-        };
-        let session_id = Uuid::new_v4();
-        let token = dev_media_token(session_id, SessionRole::Subscriber, &namespace);
-        let verified = verify_media_token(&token, None).expect("verify dev token");
-
-        assert_eq!(verified.session_id, session_id);
-        assert_eq!(verified.role, SessionRole::Subscriber);
-        assert_eq!(verified.room_id, "live_123");
-    }
-
-    #[test]
-    fn video_profile_policy_filters_session_capabilities() {
-        let policy = VideoProfilePolicy {
-            max_fps: Some(24),
-            max_bitrate_bps: Some(800_000),
-            ..VideoProfilePolicy::default()
-        };
-        let profiles = [
-            VideoCodecCapability {
-                codec: "vp8".to_string(),
-                width: 1280,
-                height: 720,
-                fps: 30,
-                bitrate_bps: 1_000_000,
-            },
-            VideoCodecCapability {
-                codec: "vp8".to_string(),
-                width: 1280,
-                height: 720,
-                fps: 24,
-                bitrate_bps: 700_000,
-            },
-        ];
-        assert_eq!(
-            profiles
-                .iter()
-                .filter(|profile| policy.allows(profile))
-                .cloned()
-                .collect::<Vec<_>>(),
-            vec![profiles[1].clone()]
-        );
+    fn session_tokens_preserve_identity_signing_configuration_and_ttl() {
+        for secret in [None, Some("configured-media-secret")] {
+            for role in [SessionRole::Publisher, SessionRole::Subscriber] {
+                for (ttl, expected_ttl) in [(1, 60), (120, 120)] {
+                    let mut service = service();
+                    service.token_secret = secret.map(str::to_owned);
+                    service.token_ttl_seconds = ttl;
+                    let mut request = valid_session_request();
+                    request.role = role;
+                    if role == SessionRole::Subscriber {
+                        request.target_publisher_id = Some(UserId("target-publisher".into()));
+                    }
+                    let expected_publisher = request
+                        .target_publisher_id
+                        .as_ref()
+                        .unwrap_or(&request.user_id)
+                        .0
+                        .clone();
+                    let before = now_unix_seconds();
+                    let response = service
+                        .create_session(request.clone())
+                        .expect("create session");
+                    let after = now_unix_seconds();
+                    let claims =
+                        verify_media_token(&response.token, secret).expect("verify issued token");
+                    assert_eq!(claims.session_id, response.session_id);
+                    assert_eq!(claims.role, role);
+                    assert_eq!(claims.tenant_id, request.tenant_id);
+                    assert_eq!(claims.room_id, request.room_id.0);
+                    assert_eq!(claims.publisher_id, expected_publisher);
+                    assert_eq!(claims.namespace(), response.namespace);
+                    if secret.is_some() {
+                        assert!(
+                            (before + expected_ttl..=after + expected_ttl).contains(&claims.exp)
+                        );
+                    } else {
+                        assert_eq!(claims.exp, u64::MAX);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn session_response_contains_only_allowed_video_profiles() {
-        let service = SessionService {
-            media_endpoint: "https://relay.example.test/moq".to_string(),
-            media_certificate_hash: None,
-            token_secret: None,
-            token_ttl_seconds: 3600,
-            max_video_profile: VideoProfilePolicy {
-                max_fps: Some(24),
-                max_bitrate_bps: Some(800_000),
-                ..VideoProfilePolicy::default()
-            },
+        let mut service = service();
+        service.max_video_profile = VideoProfilePolicy {
+            max_width: Some(1280),
+            max_height: Some(720),
+            max_fps: Some(24),
+            max_bitrate_bps: Some(800_000),
         };
+        let mut request = valid_session_request();
+        let allowed = VideoCodecCapability {
+            codec: "vp8".into(),
+            width: 1280,
+            height: 720,
+            fps: 24,
+            bitrate_bps: 700_000,
+        };
+        // Each rejected profile exceeds only one limit, so one working
+        // dimension cannot hide a missing check in another dimension.
+        let rejected = [
+            VideoCodecCapability {
+                width: 1920,
+                ..allowed.clone()
+            },
+            VideoCodecCapability {
+                height: 1080,
+                ..allowed.clone()
+            },
+            VideoCodecCapability {
+                fps: 30,
+                ..allowed.clone()
+            },
+            VideoCodecCapability {
+                bitrate_bps: 1_000_000,
+                ..allowed.clone()
+            },
+        ];
+        request.capabilities.video_codecs =
+            rejected.iter().cloned().chain([allowed.clone()]).collect();
         let response = service
-            .create_session(CreateSessionRequest {
-                schema_version: PROTOCOL_SCHEMA_VERSION,
-                role: SessionRole::Publisher,
-                tenant_id: "demo".to_string(),
-                room_id: RoomId("live_123".to_string()),
-                user_id: UserId("web_pub".to_string()),
-                target_publisher_id: None,
-                capabilities: moqcast_core::ClientCapabilities {
-                    transports: vec!["webtransport".to_string()],
-                    moq_draft: MOQ_DRAFT_VERSION.to_string(),
-                    object_formats: vec![OPAQUE_OBJECT_FORMAT.to_string()],
-                    media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
-                    video_codecs: vec![
-                        VideoCodecCapability {
-                            codec: "vp8".to_string(),
-                            width: 1280,
-                            height: 720,
-                            fps: 30,
-                            bitrate_bps: 1_000_000,
-                        },
-                        VideoCodecCapability {
-                            codec: "vp8".to_string(),
-                            width: 1280,
-                            height: 720,
-                            fps: 24,
-                            bitrate_bps: 700_000,
-                        },
-                    ],
-                    audio_codecs: Vec::new(),
-                    tracks: Vec::new(),
-                },
-            })
+            .create_session(request)
             .expect("create session response");
 
-        assert_eq!(response.selected.allowed_video_profiles.len(), 1);
+        assert_eq!(
+            response.selected.allowed_video_profiles,
+            vec![allowed.clone()]
+        );
         assert_eq!(response.selected.video_codec.as_deref(), Some("vp8"));
-        assert!(response
-            .selected
-            .allows_video_profile(&VideoCodecCapability {
-                codec: "vp8".to_string(),
-                width: 1280,
-                height: 720,
-                fps: 24,
-                bitrate_bps: 700_000,
-            }));
+        assert!(response.selected.allows_video_profile(&allowed));
+        for profile in rejected {
+            assert!(!response.selected.allows_video_profile(&profile));
+        }
     }
 }

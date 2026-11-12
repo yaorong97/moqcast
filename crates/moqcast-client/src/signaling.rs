@@ -611,144 +611,106 @@ mod tests {
         );
     }
 
-    /// P2 fix: `is_closed()` returns false before the I/O task
-    /// exits, and true after a normal Drop. We can't easily
-    /// construct a SignalingSocket without a real ws server in
-    /// the test, so this test verifies the underlying atomic
-    /// pattern that `is_closed` is built on: a fresh AtomicBool
-    /// is false; setting it is observable; etc. (The
-    /// `is_closed` method itself is exercised by the
-    /// integration test in the signaling crate.)
-    #[tokio::test]
-    async fn closed_atomic_observable() {
-        let flag = Arc::new(AtomicBool::new(false));
-        assert!(!flag.load(Ordering::Acquire));
-        flag.store(true, Ordering::Release);
-        assert!(flag.load(Ordering::Acquire));
+    // Construct the real handle without network I/O so each terminal path can
+    // be triggered independently. Keep the receiver alive for close_and_drain.
+    fn socket_handle() -> (SignalingSocket, mpsc::Receiver<WebSocketMessage>) {
+        let (outbound, receiver) = mpsc::channel(1);
+        (
+            SignalingSocket {
+                outbound,
+                inbound: IncomingBuffer::new(),
+                task: None,
+                closed: Arc::new(AtomicBool::new(false)),
+                closed_notify: Arc::new(Notify::new()),
+            },
+            receiver,
+        )
     }
 
-    /// P2 #2 fix: a future returned by `signaling_closed`
-    /// resolves within a short timeout after the I/O task sets
-    /// the closed flag. Mirrors the production shape (Notify +
-    /// AtomicBool) inside a test-local helper.
-    #[tokio::test]
-    async fn closed_signal_resolves_after_set() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct ClosedSignal {
-            flag: Arc<AtomicBool>,
-            notify: Arc<Notify>,
-        }
-        impl ClosedSignal {
-            fn new() -> Self {
-                Self {
-                    flag: Arc::new(AtomicBool::new(false)),
-                    notify: Arc::new(Notify::new()),
+    async fn parked_closed_waiter(socket: &SignalingSocket) -> tokio::task::JoinHandle<()> {
+        use std::{future::Future, task::Poll};
+        let wait = socket.signaling_closed();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            tokio::pin!(wait);
+            let mut started = Some(started);
+            std::future::poll_fn(|cx| {
+                let result = wait.as_mut().poll(cx);
+                if let Some(started) = started.take() {
+                    assert!(matches!(result, Poll::Pending));
+                    started.send(()).unwrap();
                 }
-            }
-            async fn wait(&self) {
-                loop {
-                    let notified = self.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if self.flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    notified.await;
-                    if self.flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                }
-            }
-        }
-        let signal = Arc::new(ClosedSignal::new());
-        let waiter = signal.wait();
-        let setter_signal = Arc::clone(&signal);
-        let setter = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            setter_signal.flag.store(true, Ordering::Release);
-            setter_signal.notify.notify_waiters();
+                result
+            })
+            .await;
         });
-        tokio::time::timeout(Duration::from_millis(500), waiter)
+        tokio::time::timeout(Duration::from_secs(2), ready)
             .await
-            .expect("closed signal resolves within 500ms");
-        setter.await.unwrap();
+            .expect("closed waiter is polled")
+            .unwrap();
+        task
     }
 
-    /// P2 #2 fix: a future returned by `signaling_closed`
-    /// resolves immediately when the closed flag is already set.
     #[tokio::test]
-    async fn closed_signal_resolves_immediately_when_already_set() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct ClosedSignal {
-            flag: Arc<AtomicBool>,
-            notify: Arc<Notify>,
+    async fn mark_closed_wakes_all_waiters_and_preserves_closed_state() {
+        let (socket, _receiver) = socket_handle();
+        assert!(!socket.is_closed());
+        let first = parked_closed_waiter(&socket).await;
+        let second = parked_closed_waiter(&socket).await;
+
+        mark_closed(&socket.closed, &socket.closed_notify);
+        assert!(socket.is_closed());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            first.await.unwrap();
+            second.await.unwrap();
+        })
+        .await
+        .expect("all parked waiters wake on close");
+
+        // Repeated publication and waiters created after close must also work.
+        mark_closed(&socket.closed, &socket.closed_notify);
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(2), socket.signaling_closed())
+                .await
+                .expect("already-closed handle resolves immediately");
         }
-        impl ClosedSignal {
-            fn new() -> Self {
-                Self {
-                    flag: Arc::new(AtomicBool::new(false)),
-                    notify: Arc::new(Notify::new()),
-                }
-            }
-            async fn wait(&self) {
-                loop {
-                    let notified = self.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if self.flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    notified.await;
-                    if self.flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                }
-            }
-        }
-        let signal = ClosedSignal::new();
-        signal.flag.store(true, Ordering::Release);
-        signal.notify.notify_waiters();
-        tokio::time::timeout(Duration::from_millis(500), signal.wait())
-            .await
-            .expect("already-closed signal resolves immediately");
     }
 
-    /// P2 #2 fix: `mark_closed` is idempotent and observable
-    /// via both the atomic flag and the `Notify` future. A
-    /// pending `signaling_closed().await` future resolves
-    /// after `mark_closed` runs, even if the future was
-    /// bound BEFORE the I/O task exited (the `Drop` /
-    /// `close_and_drain`-timeout scenario).
     #[tokio::test]
-    async fn mark_closed_publishes_atomically() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
-        assert!(!flag.load(Ordering::Acquire));
-        mark_closed(&flag, &notify);
-        assert!(flag.load(Ordering::Acquire));
-        // Calling twice is a no-op.
-        mark_closed(&flag, &notify);
-        // A future returned by the (test-local) signaling_closed
-        // pattern resolves immediately after the publish.
-        let notify_for_wait = Arc::clone(&notify);
-        let flag_for_wait = Arc::clone(&flag);
-        let waiter = async move {
-            loop {
-                let notified = notify_for_wait.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if flag_for_wait.load(Ordering::Acquire) {
-                    return;
-                }
-                notified.await;
-                if flag_for_wait.load(Ordering::Acquire) {
-                    return;
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_millis(200), waiter)
+    async fn dropping_socket_wakes_a_pending_closed_waiter() {
+        let (socket, _receiver) = socket_handle();
+        let waiter = parked_closed_waiter(&socket).await;
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
-            .expect("mark_closed wakes the closed-signal future");
+            .expect("dropping the handle publishes closure")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_and_drain_timeout_aborts_io_and_wakes_a_pending_waiter() {
+        let (mut socket, mut receiver) = socket_handle();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        socket.task = Some(task);
+        let waiter = parked_closed_waiter(&socket).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            socket
+                .close_and_drain(Duration::from_millis(10))
+                .await
+                .unwrap();
+            assert!(matches!(
+                receiver.recv().await,
+                Some(WebSocketMessage::Close(_))
+            ));
+            waiter.await.unwrap();
+            while !abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stalled I/O is aborted and closure is published");
     }
 
     /// P1 fix: `try_recv` returns `Some` when a frame is

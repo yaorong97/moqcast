@@ -8,8 +8,8 @@ cd "$repo_root"
 sh tests/runners/test-infra.sh
 
 cargo fmt --check
-cargo clippy --locked --workspace --exclude moqcast-cli --all-targets -- -D warnings
-cargo test --locked --workspace --exclude moqcast-cli
+cargo clippy --locked --workspace --exclude moqcast-cli --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --exclude moqcast-cli --all-features
 cargo check --locked --workspace --exclude moqcast-cli
 cargo build --locked --release --bin moqcast-signaling-server --bin moqcast-relay-node
 

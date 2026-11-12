@@ -173,19 +173,7 @@ pub(crate) fn relay_track() -> RelayTrackStatsSnapshot {
     RelayTrackStatsSnapshot {
         namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
         track: "camera/main/video".to_string(),
-        ingested_objects: 0,
-        ingested_bytes: 0,
-        fanout_objects: 0,
-        fanout_bytes: 0,
-        slow_subscribers: 0,
-        ingested_datagram_objects: 0,
-        ingested_datagram_bytes: 0,
-        fanout_datagram_objects: 0,
-        fanout_datagram_send_failures: 0,
-        fanout_stream_objects: 0,
-        queued_fanout_objects: 0,
-        subscriber_queue_dropped_delta: 0,
-        subscriber_queue_dropped_non_delta: 0,
+        ..Default::default()
     }
 }
 
@@ -258,7 +246,7 @@ pub(crate) fn valid_session_request() -> CreateSessionRequest {
     }
 }
 
-fn integration_state() -> AppState {
+pub(crate) fn test_state() -> AppState {
     let events = Arc::new(RoomEventHub::new(16));
     AppState {
         session_service: Arc::new(SessionService {
@@ -293,7 +281,7 @@ fn integration_router(state: AppState) -> axum::Router {
 }
 
 fn integration_state_with_admin(admin_secret: &str) -> AppState {
-    let mut state = integration_state();
+    let mut state = test_state();
     state.admin = Some(AdminConfig {
         secret: admin_secret.to_string(),
     });

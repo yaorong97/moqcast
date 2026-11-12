@@ -299,14 +299,6 @@ mod tests {
         );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
-            publisher_connections: 0,
-            subscriber_connections: 0,
-            replay_objects: 0,
-            replay_bytes: 0,
-            dropped_subscribers: 0,
-            queued_fanout_objects: 0,
-            subscriber_queue_dropped_delta: 0,
-            subscriber_queue_dropped_non_delta: 0,
             active_publishers: 1,
             active_subscribers: 2,
             ingested_objects: 100,
@@ -314,13 +306,6 @@ mod tests {
             fanout_objects: 200,
             fanout_bytes: 2_000,
             slow_subscribers: 1,
-            slow_subscriber_disconnects: 0,
-            ingested_datagram_objects: 0,
-            ingested_datagram_bytes: 0,
-            fanout_datagram_objects: 0,
-            fanout_datagram_send_failures: 0,
-            fanout_stream_objects: 0,
-            replay_groups: Vec::new(),
             track_stats: vec![RelayTrackStatsSnapshot {
                 namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
                 track: "camera/main/video".to_string(),
@@ -329,14 +314,7 @@ mod tests {
                 fanout_objects: 200,
                 fanout_bytes: 2_000,
                 slow_subscribers: 1,
-                ingested_datagram_objects: 0,
-                ingested_datagram_bytes: 0,
-                fanout_datagram_objects: 0,
-                fanout_datagram_send_failures: 0,
-                fanout_stream_objects: 0,
-                queued_fanout_objects: 0,
-                subscriber_queue_dropped_delta: 0,
-                subscriber_queue_dropped_non_delta: 0,
+                ..Default::default()
             }],
             subscriber_stats: vec![
                 RelaySubscriberStatsSnapshot {
@@ -356,6 +334,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         };
 
         let pressure = relay_pressure_after_zero_baseline(&relay);
@@ -386,65 +365,24 @@ mod tests {
         );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
-            publisher_connections: 0,
-            subscriber_connections: 0,
-            replay_objects: 0,
-            replay_bytes: 0,
-            dropped_subscribers: 0,
-            queued_fanout_objects: 0,
-            subscriber_queue_dropped_delta: 0,
-            subscriber_queue_dropped_non_delta: 0,
             active_publishers: 2,
-            active_subscribers: 0,
-            ingested_objects: 0,
-            ingested_bytes: 0,
-            fanout_objects: 0,
-            fanout_bytes: 0,
-            slow_subscribers: 0,
-            slow_subscriber_disconnects: 0,
-            ingested_datagram_objects: 0,
-            ingested_datagram_bytes: 0,
-            fanout_datagram_objects: 0,
-            fanout_datagram_send_failures: 0,
-            fanout_stream_objects: 0,
-            replay_groups: Vec::new(),
             track_stats: vec![
                 RelayTrackStatsSnapshot {
                     namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
                     track: "camera/main/video".to_string(),
-                    ingested_objects: 0,
-                    ingested_bytes: 0,
-                    fanout_objects: 0,
-                    fanout_bytes: 0,
-                    slow_subscribers: 0,
                     ingested_datagram_objects: 30,
                     ingested_datagram_bytes: 30,
                     fanout_datagram_objects: 30,
-                    fanout_datagram_send_failures: 0,
-                    fanout_stream_objects: 0,
-                    queued_fanout_objects: 0,
-                    subscriber_queue_dropped_delta: 0,
-                    subscriber_queue_dropped_non_delta: 0,
+                    ..Default::default()
                 },
                 RelayTrackStatsSnapshot {
                     namespace: "tenant/demo/room/live_123/publisher/publisher-2".to_string(),
                     track: "screen/main/video".to_string(),
-                    ingested_objects: 0,
-                    ingested_bytes: 0,
-                    fanout_objects: 0,
-                    fanout_bytes: 0,
-                    slow_subscribers: 0,
-                    ingested_datagram_objects: 0,
-                    ingested_datagram_bytes: 0,
-                    fanout_datagram_objects: 0,
                     fanout_datagram_send_failures: 4,
-                    fanout_stream_objects: 0,
-                    queued_fanout_objects: 0,
-                    subscriber_queue_dropped_delta: 0,
-                    subscriber_queue_dropped_non_delta: 0,
+                    ..Default::default()
                 },
             ],
-            subscriber_stats: Vec::new(),
+            ..Default::default()
         };
 
         let pressure = relay_pressure_after_zero_baseline(&relay);

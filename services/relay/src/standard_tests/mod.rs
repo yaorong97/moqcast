@@ -1211,39 +1211,21 @@ async fn trickle_byte_attack_does_not_pin_object_stream_slot() {
             ),
         };
 
-        // After IO_TIMEOUT + 3s safety margin, the
-        // header-phase deadline has tripped, the
-        // supervisor has called close_protocol, and the
-        // connection is torn down. Pre-fix code (round
-        // 13): the receive task is parked in the
-        // no-timeout recv.read after the first byte —
-        // the connection stays open indefinitely. The
-        // post-fix code (round 14): timeout_at trips
-        // and the supervisor closes the connection.
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let post_probe = tokio::time::timeout(Duration::from_secs(2), async {
-            let opening = client.open_bi().await.map_err(|e| e.to_string())?;
-            opening.await.map_err(|e| e.to_string())
-        })
-        .await;
-        let connection_closed = match post_probe {
-            Ok(Err(_)) => true,
-            Err(_elapsed) => true,
-            Ok(Ok(_)) => false,
+        // Require an explicit protocol close. An unresponsive connection must
+        // fail this test rather than being mistaken for a successful teardown.
+        let error = tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("incomplete object header must close the connection");
+        let wtransport::error::ConnectionError::ApplicationClosed(close) = error else {
+            panic!("expected application protocol close, got {error:?}");
         };
-        assert!(
-            connection_closed,
-            "post-fix: expected the connection to be torn down after the \
-                 header-phase deadline tripped. Pre-fix the receive task parks \
-                 indefinitely after the first byte and the connection stays open. \
-                 Probing open_bi after IO_TIMEOUT + 3s should fail (or hang) at \
-                 this point."
-        );
+        assert_eq!(close.code(), VarInt::from_u32(3));
+        assert_eq!(close.reason(), b"invalid object stream");
 
         // Clean up.
         drop(objects);
         drop(client);
-        let _ = handler.await;
+        let _ = handler.await.expect("connection handler did not panic");
     })
     .await
     .expect("test did not finish within 25s");

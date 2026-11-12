@@ -369,7 +369,8 @@ mod tests {
         // Two publisher identities so the cleanup path
         // (publisher_id == "publisher-1") never accidentally
         // drops tracks owned by the other.
-        const N_PUBLISH: usize = 32;
+        // Keep both publication bursts below the per-publisher track quota.
+        const N_PUBLISH: usize = 16;
         const N_CLEANUP: usize = 32;
         let owner_p1 = Uuid::new_v4();
         let owner_p2 = Uuid::new_v4();
@@ -386,7 +387,7 @@ mod tests {
             };
             handles.push(tokio::spawn(async move {
                 let entry = track(publisher_id, &format!("camera/main/video/{i}"));
-                catalog.publish_track(&room, owner, entry);
+                assert!(catalog.publish_track(&room, owner, entry));
             }));
         }
         for handle in handles.drain(..) {
@@ -409,56 +410,69 @@ mod tests {
             let room = room.clone();
             handles.push(tokio::spawn(async move {
                 let entry = track("publisher-2", &format!("camera/main/video/round2/{i}"));
-                catalog.publish_track(&room, owner_p2, entry);
+                assert!(catalog.publish_track(&room, owner_p2, entry));
             }));
         }
         for handle in handles {
             handle.await.expect("racing task");
         }
-        // Drain broadcast events and assert revision order. We
-        // expect at least N_PUBLISH * 2 events (publish burst +
-        // publish burst + cleanup unpublishes).
+        // All producers have completed, so every synchronous broadcast must
+        // already be queued. Missing events and receiver lag are failures.
         let mut last_revision = 0u64;
-        let mut count = 0usize;
-        // Bound the drain so a regression doesn't hang the test.
-        let expected_min = N_PUBLISH;
+        let mut published = 0;
+        let mut unpublished = std::collections::HashSet::new();
         loop {
-            let envelope =
-                match tokio::time::timeout(Duration::from_millis(500), receiver.recv()).await {
-                    Ok(Ok(envelope)) => envelope,
-                    // Lagged: we missed events; that's fine for the
-                    // monotonic check on what we do see.
-                    Ok(Err(_)) => break,
-                    Err(_) => break,
-                };
+            let envelope = match receiver.try_recv() {
+                Ok(envelope) => envelope,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(error) => panic!("catalog events must not be lost: {error}"),
+            };
             let message = serde_json::from_str::<
                 crate::signaling::ws_protocol::ServerSignalingMessage,
             >(&envelope.text)
             .expect("parse catalog event");
             let revision = match message.event {
-                crate::signaling::ws_protocol::ServerSignalingEvent::TrackPublished(ev) => {
-                    ev.revision
+                crate::signaling::ws_protocol::ServerSignalingEvent::TrackPublished(event) => {
+                    published += 1;
+                    event.revision
                 }
-                crate::signaling::ws_protocol::ServerSignalingEvent::TrackUnpublished(ev) => {
-                    ev.revision
+                crate::signaling::ws_protocol::ServerSignalingEvent::TrackUnpublished(event) => {
+                    assert_eq!(event.track.namespace.publisher_id, "publisher-1");
+                    assert!(unpublished.insert(event.track.track));
+                    event.revision
                 }
-                _ => continue,
+                other => panic!("unexpected catalog event: {other:?}"),
             };
-            assert!(
-                revision > last_revision,
-                "revision must be strictly monotonic, got {revision} after {last_revision}",
+            assert_eq!(
+                revision,
+                last_revision + 1,
+                "catalog revisions must be contiguous"
             );
             last_revision = revision;
-            count += 1;
-            if count >= expected_min {
-                // Keep draining briefly to catch any straggler
-                // that would violate the invariant.
-            }
         }
-        assert!(
-            count >= expected_min,
-            "expected at least {expected_min} catalog events, got {count}"
-        );
+        assert_eq!(published, N_PUBLISH * 2);
+        let expected_removed = (0..N_PUBLISH)
+            .step_by(2)
+            .map(|i| format!("camera/main/video/{i}"))
+            .collect();
+        assert_eq!(unpublished, expected_removed);
+        assert_eq!(last_revision, (N_PUBLISH * 2 + N_PUBLISH / 2) as u64);
+
+        let (revision, tracks) = catalog.snapshot_with_revision(&room).unwrap();
+        assert_eq!(revision, last_revision);
+        assert!(tracks
+            .iter()
+            .all(|track| track.namespace.publisher_id == "publisher-2"));
+        let remaining = tracks
+            .into_iter()
+            .map(|track| track.track)
+            .collect::<std::collections::HashSet<_>>();
+        let expected_remaining = (1..N_PUBLISH)
+            .step_by(2)
+            .map(|i| format!("camera/main/video/{i}"))
+            .chain((0..N_PUBLISH).map(|i| format!("camera/main/video/round2/{i}")))
+            .collect();
+        assert_eq!(remaining, expected_remaining);
     }
 
     /// P1 #2 regression: two concurrent `commit()` calls for the

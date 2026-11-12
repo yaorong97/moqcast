@@ -108,38 +108,12 @@ fn prune_expired_state(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::session_service::{SessionService, VideoProfilePolicy};
-    use crate::{
-        adaptation::qoe_controller::QoeController, catalog::catalog_service::CatalogService,
-        catalog::room_registry::RoomRegistry, session::session_registry::SessionRegistry,
-        signaling::event_hub::RoomEventHub, state::AppState,
-    };
-    use std::{
-        sync::{Arc, Mutex, RwLock},
-        time::Duration,
-    };
+    use crate::tests::{session_record, test_state};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn state_janitor_stops_on_shutdown() {
-        let events = Arc::new(RoomEventHub::new(1));
-        let state = AppState {
-            session_service: Arc::new(SessionService {
-                media_endpoint: "https://relay.example.test/moq".to_string(),
-                media_certificate_hash: None,
-                token_secret: None,
-                token_ttl_seconds: 3600,
-                max_video_profile: VideoProfilePolicy::default(),
-            }),
-            sessions: Arc::new(RwLock::new(SessionRegistry::default())),
-            events: Arc::clone(&events),
-            catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
-            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
-            session_creation_auth: None,
-            admin: None,
-            relay_stats: None,
-            relay_pressure_enabled: false,
-            shutdown: tokio::sync::watch::channel(false).0,
-        };
+        let state = test_state();
         let task = tokio::spawn(run_state_janitor(state.clone()));
         tokio::task::yield_now().await;
         state.shutdown.send_replace(true);
@@ -158,56 +132,24 @@ mod tests {
     /// forever.
     #[tokio::test]
     async fn janitor_drains_a_half_open_connection() {
-        use crate::session::session_registry::SessionRecord;
         use moqcast_core::SessionRole;
         use std::time::Instant;
         use uuid::Uuid;
 
-        let events = Arc::new(RoomEventHub::new(1));
-        let state = AppState {
-            session_service: Arc::new(SessionService {
-                media_endpoint: "https://relay.example.test/moq".to_string(),
-                media_certificate_hash: None,
-                token_secret: None,
-                token_ttl_seconds: 3600,
-                max_video_profile: VideoProfilePolicy::default(),
-            }),
-            sessions: Arc::new(RwLock::new(SessionRegistry::default())),
-            events: Arc::clone(&events),
-            catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
-            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
-            session_creation_auth: None,
-            admin: None,
-            relay_stats: None,
-            relay_pressure_enabled: false,
-            shutdown: tokio::sync::watch::channel(false).0,
-        };
+        let state = test_state();
         let session_id = Uuid::new_v4();
         let now = Instant::now();
         let stale = now - IDLE_CONNECTION_THRESHOLD - Duration::from_secs(1);
 
-        // Plant a live-but-stale record: connection_id set,
-        // last_seen_at well past the threshold. This is the state
-        // that would arise from a network drop without FIN/RST.
+        let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
+        record.active_connection_id = Some(Uuid::new_v4());
+        *record.last_seen_at.lock().unwrap() = stale;
         state
             .sessions
             .write()
             .expect("registry lock")
             .sessions
-            .insert(
-                session_id,
-                SessionRecord {
-                    session_id,
-                    room: crate::tests::room("live_123"),
-                    role: SessionRole::Publisher,
-                    publisher_id: "publisher-1".to_string(),
-                    user_id: "test-user".into(),
-                    signaling_ticket: None,
-                    active_connection_id: Some(Uuid::new_v4()),
-                    expires_at: now + Duration::from_secs(3600),
-                    last_seen_at: std::sync::Mutex::new(stale),
-                },
-            );
+            .insert(session_id, record);
 
         prune_expired_state(&state);
 

@@ -50,93 +50,38 @@ pub(crate) async fn metrics(State(state): State<AppState>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{room, session_record, track};
-    use crate::{
-        adaptation::qoe_controller::QoeController,
-        catalog::catalog_service::CatalogService,
-        catalog::room_registry::RoomRegistry,
-        session::session_registry::SessionRegistry,
-        session::session_service::{SessionService, VideoProfilePolicy},
-        signaling::event_hub::RoomEventHub,
-        state::AppState,
-    };
+    use crate::tests::{room, session_record, test_state, track};
     use moqcast_core::SessionRole;
-    use std::sync::{Arc, Mutex, RwLock};
     use uuid::Uuid;
 
-    #[test]
-    fn metrics_expose_current_control_plane_counts() {
-        let events = Arc::new(RoomEventHub::new(1));
-        let mut sessions = SessionRegistry::default();
+    #[tokio::test]
+    async fn metrics_expose_current_control_plane_counts() {
+        let state = test_state();
         let session_id = Uuid::new_v4();
-        sessions.sessions.insert(
+        state.sessions.write().unwrap().sessions.insert(
             session_id,
             session_record(session_id, SessionRole::Publisher, "publisher-1"),
         );
-        let mut rooms = RoomRegistry::default();
-        rooms.publish_track(
+        state.catalog.publish_track(
             &room("live_123"),
-            track("publisher-1", "camera/main/video"),
             session_id,
+            track("publisher-1", "camera/main/video"),
         );
-        let state = AppState {
-            session_service: Arc::new(SessionService {
-                media_endpoint: "https://relay.example.test/moq".to_string(),
-                media_certificate_hash: None,
-                token_secret: None,
-                token_ttl_seconds: 3600,
-                max_video_profile: VideoProfilePolicy::default(),
-            }),
-            sessions: Arc::new(RwLock::new(sessions)),
-            events: Arc::clone(&events),
-            catalog: Arc::new(CatalogService::new(rooms, events, None)),
-            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
-            session_creation_auth: None,
-            admin: None,
-            relay_stats: None,
-            relay_pressure_enabled: false,
-            shutdown: tokio::sync::watch::channel(false).0,
-        };
 
-        let output = tokio::runtime::Runtime::new()
-            .expect("test runtime")
-            .block_on(metrics(State(state)));
+        let output = metrics(State(state)).await;
         assert!(output.contains("moqcast_signaling_active_sessions 1"));
         assert!(output.contains("moqcast_signaling_rooms 1"));
         assert!(output.contains("moqcast_signaling_tracks 1"));
     }
 
-    #[test]
-    fn readyz_accepts_an_initialized_control_plane() {
-        let events = Arc::new(RoomEventHub::new(1));
-        let state = AppState {
-            session_service: Arc::new(SessionService {
-                media_endpoint: "https://relay.example.test/moq".to_string(),
-                media_certificate_hash: None,
-                token_secret: None,
-                token_ttl_seconds: 3600,
-                max_video_profile: VideoProfilePolicy::default(),
-            }),
-            sessions: Arc::new(RwLock::new(SessionRegistry::default())),
-            events: Arc::clone(&events),
-            catalog: Arc::new(CatalogService::new(RoomRegistry::default(), events, None)),
-            qoe_controller: Arc::new(Mutex::new(QoeController::default())),
-            session_creation_auth: None,
-            admin: None,
-            relay_stats: None,
-            relay_pressure_enabled: false,
-            shutdown: tokio::sync::watch::channel(false).0,
-        };
-
-        tokio::runtime::Runtime::new()
-            .expect("test runtime")
-            .block_on(async {
-                assert_eq!(readyz(State(state.clone())).await, Ok("ok"));
-                state.shutdown.send_replace(true);
-                assert_eq!(
-                    readyz(State(state)).await,
-                    Err(StatusCode::SERVICE_UNAVAILABLE)
-                );
-            });
+    #[tokio::test]
+    async fn readyz_accepts_an_initialized_control_plane() {
+        let state = test_state();
+        assert_eq!(readyz(State(state.clone())).await, Ok("ok"));
+        state.shutdown.send_replace(true);
+        assert_eq!(
+            readyz(State(state)).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 }
