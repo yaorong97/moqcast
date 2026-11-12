@@ -1342,227 +1342,64 @@ async fn stats_snapshot_populates_per_track_and_per_subscriber_arrays() {
     .unwrap();
 }
 
-/// When a subscriber can't keep up with the publisher (the broadcast
-/// drops the listener due to byte-budget overflow or because the
-/// delivery channel is closed), the slow / dropped accounting must
-/// STILL be reachable from the snapshot — but the listener itself
-/// must be removed so its `Subscription` can wind down. Otherwise
-/// `events.recv()` parks forever, `active_subscribers` never drops,
-/// and the subscription slot / publisher stream resources leak.
-///
-/// Before this fix the listener was retained on `track.listeners`
-/// with `closed = true` but no termination event was emitted, so the
-/// subscribe task waited on `events.recv()` indefinitely. The new
-/// design drops the listener on the slow event, which releases the
-/// relay-side `mpsc::Sender` and lets the receiver return `None`.
-/// The historical accounting lives on `Registry::cumulative` (and
-/// its per-track projection in `TrackCounters`) and survives
-/// listener removal AND track eviction.
+// Removing a closed listener must release its subscription while retaining
+// process counters, including after the originating track is evicted.
 #[test]
-fn slow_subscriber_counters_survive_in_snapshot_when_listener_is_marked_closed() {
-    let mut registry = storage::Registry::default();
-    let owner = uuid::Uuid::new_v4();
-    let key = key();
-    registry.test_publish(key.clone(), owner);
-
-    // Register a listener whose delivery channel is already closed —
-    // every ingest will fail at `try_send`, hitting the channel-error
-    // branch and dropping the listener.
-    let (sender, _receiver) = mpsc::channel::<Event>(8);
-    drop(_receiver);
+fn slow_subscriber_counters_survive_listener_removal_and_track_eviction() {
+    let (mut registry, owner, key) = registry();
+    let (sender, receiver) = mpsc::channel::<Event>(8);
+    drop(receiver);
     registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 7);
+    let mut stored = (*stored(3, 1)).clone();
+    stored.object.priority = 200;
+    stored.header.as_mut().unwrap().priority = Some(200);
+    registry.ingest(&key, owner, Arc::new(stored)).unwrap();
 
-    let mut stored_obj = object(3, 1);
-    stored_obj.priority = 200; // > 128 ⇒ delta priority bucket
-    let stored = Arc::new(Stored {
-        object: stored_obj,
-        header: Some(wire::SubgroupHeader {
-            track_alias: 2,
-            group_id: 3,
-            subgroup_id: wire::SubgroupIdMode::Explicit(7),
-            priority: Some(200),
-            properties: true,
-            end_of_group: false,
-            first_object: true,
-        }),
-        datagram: None,
-        first: true,
-        received: std::time::Instant::now(),
-    });
-    registry.ingest(&key, owner, stored).unwrap();
-
-    // The listener must be gone from the track — its mpsc::Sender is
-    // released, so the subscriber's `events.recv()` returns `None`
-    // and the subscribe task ends. Retaining it would leak the
-    // subscription slot and pin `active_subscribers` above the
-    // configured limit.
-    assert_eq!(
-        registry.test_listener_count(&key),
-        0,
-        "slow listener must be removed from the track so its \
-             subscription can wind down"
-    );
-    assert_eq!(
-        registry.subscriber_stats().len(),
-        0,
-        "subscriber_stats reflects only live listeners; closed \
-             listeners are dropped immediately to release the relay-side \
-             mpsc::Sender"
-    );
-
-    // The historical accounting is preserved on the per-track
-    // projection AND on the process-wide cumulative. The latter
-    // is the source of truth for the top-level
-    // `RelayStatsResponse.queued_fanout_objects` /
-    // `subscriber_queue_dropped_*` / `slow_subscribers` /
-    // `slow_subscriber_disconnects` fields and MUST survive track
-    // eviction — see the next assertion.
-    let track_stats = registry.track_stats();
-    assert_eq!(track_stats.len(), 1);
-    // `slow_subscribers` is cumulative on purpose — the signaling
-    // pressure controller subtracts the previous tick's value to
-    // detect sustained pressure, so emitting an instantaneous count
-    // here would collapse to zero on every quiet snapshot.
-    assert_eq!(
-        track_stats[0].slow_subscribers, 1,
-        "track slow_subscribers must be cumulative (sum of slow_events)"
-    );
-    assert_eq!(track_stats[0].subscriber_queue_dropped_delta, 1);
-
+    assert_eq!(registry.test_listener_count(&key), 0);
+    assert!(registry.subscriber_stats().is_empty());
+    let tracks = registry.track_stats();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].slow_subscribers, 1);
+    assert_eq!(tracks[0].subscriber_queue_dropped_delta, 1);
     let sums = registry.test_cumulative();
-    assert_eq!(
-        sums.slow_subscribers, 1,
-        "top-level slow_subscribers must be bumped in tandem with the \
-             per-track counter, not derived from live listeners"
-    );
-    assert_eq!(
-        sums.slow_subscriber_disconnects, 1,
-        "top-level slow_subscriber_disconnects records the unique \
-             closed transition on the listener"
-    );
-    // Round 5: a relay-initiated listener removal must also advance
-    // the top-level `dropped_subscribers` counter — otherwise the
-    // web demo's `断开的观看者` column stays at 0 even when the
-    // relay has been actively shedding slow subscribers.
-    assert_eq!(
-        sums.dropped_subscribers, 1,
-        "dropped_subscribers must be bumped in lockstep with the \
-             slow-drop branch in Registry::ingest"
-    );
+    assert_eq!(sums.slow_subscribers, 1);
+    assert_eq!(sums.slow_subscriber_disconnects, 1);
+    assert_eq!(sums.dropped_subscribers, 1);
     assert_eq!(sums.queued_fanout_objects, 0);
     assert_eq!(sums.subscriber_queue_dropped_delta, 1);
 
-    // Issue 2: evictions must not erase the cumulative counter.
-    // The per-track `TrackCounters` is dropped with the track, but
-    // the registry-level `cumulative` is independent of the track's
-    // lifetime. A slow event bumped on a track that later gets
-    // evicted (e.g. when `MAX_TRACKS` is reached and a different
-    // unused track is reclaimed) must still be reported in the
-    // top-level /stats response — otherwise the signaling pressure
-    // controller's `RelayStatsWindow` delta collapses to zero and
-    // the admin overview's slow_viewers column appears empty.
     registry.test_remove_track(&key);
-
-    // Per-track view: gone (the track was evicted).
-    assert_eq!(registry.track_stats().len(), 0);
-    // Process-wide view: unchanged. This is the contract the wire
-    // promises — `slow_subscribers` / `slow_subscriber_disconnects`
-    // / `dropped_subscribers` / `subscriber_queue_dropped_*` /
-    // `queued_fanout_objects` are documented as monotonic from
-    // relay start.
-    let sums_after_evict = registry.test_cumulative();
-    assert_eq!(
-        sums_after_evict.slow_subscribers, 1,
-        "top-level slow_subscribers must survive the eviction of the \
-             originating track"
-    );
-    assert_eq!(sums_after_evict.slow_subscriber_disconnects, 1);
-    assert_eq!(
-        sums_after_evict.dropped_subscribers, 1,
-        "top-level dropped_subscribers must survive the eviction of \
-             the originating track"
-    );
-    assert_eq!(sums_after_evict.subscriber_queue_dropped_delta, 1);
+    assert!(registry.track_stats().is_empty());
+    let after = registry.test_cumulative();
+    assert_eq!(after.slow_subscribers, 1);
+    assert_eq!(after.slow_subscriber_disconnects, 1);
+    assert_eq!(after.dropped_subscribers, 1);
+    assert_eq!(after.subscriber_queue_dropped_delta, 1);
 }
 
-/// Issue 3: `subscriber_stats.queued_bytes` is the field the
-/// signaling `relay_track_pressure` reads and compares against
-/// 262_144 / 786_432 byte thresholds. It MUST report payload bytes
-/// only — NOT the cache-budget `Stored::bytes()` value, which folds
-/// in properties, the 256-byte fixed overhead, and a 2× multiplier
-/// for datagrams. Reporting the over-counted value here would trip
-/// the Congested threshold prematurely for any subscriber receiving
-/// small payloads (e.g. datagrams) and silently corrupt the
-/// pressure adaptation signal.
+// Signaling queue thresholds use payload bytes; cache accounting also includes
+// properties and overhead. Consuming the queued event must release both counts.
 #[test]
 fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
-    let mut registry = storage::Registry::default();
-    let owner = uuid::Uuid::new_v4();
-    let key = key();
-    registry.test_publish(key.clone(), owner);
-
-    // A live listener with room to receive the full object.
+    let (mut registry, owner, key) = registry();
     let (sender, mut receiver) = mpsc::channel::<Event>(64);
-    let session = uuid::Uuid::new_v4();
-    let request = 5;
-    registry.test_add_listener(&key, sender, session, request);
-
-    // Build an object with a measurable payload + a property so the
-    // cache-basis (`Stored::bytes()`) is meaningfully larger than
-    // the payload basis. The signaling threshold is in payload
-    // bytes, so the snapshot MUST report the payload basis only.
+    registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 5);
     const PAYLOAD_LEN: usize = 1024;
-    let mut obj = object(4, 0);
-    obj.priority = 200; // delta bucket so cached FFI priorities match
-    obj.payload = vec![0xAB; PAYLOAD_LEN];
-    obj.properties.push(Property {
-        kind: 0x0E, // delivery timeout
+    let mut stored = (*stored(4, 0)).clone();
+    stored.object.priority = 200;
+    stored.object.payload = vec![0xAB; PAYLOAD_LEN];
+    stored.object.properties.push(Property {
+        kind: 0x0E,
         value: PropertyValue::VarInt(60),
     });
-    let stored = Arc::new(Stored {
-        object: obj,
-        header: Some(wire::SubgroupHeader {
-            track_alias: 2,
-            group_id: 4,
-            subgroup_id: wire::SubgroupIdMode::Explicit(7),
-            priority: Some(200),
-            properties: true,
-            end_of_group: false,
-            first_object: true,
-        }),
-        datagram: None,
-        first: true,
-        received: std::time::Instant::now(),
-    });
-    registry.ingest(&key, owner, stored.clone()).unwrap();
+    stored.header.as_mut().unwrap().priority = Some(200);
+    registry.ingest(&key, owner, Arc::new(stored)).unwrap();
 
-    // The listener is live and the object was successfully fanned
-    // out — its `queued_payload_bytes` should be exactly the
-    // payload length, and `subscriber_stats.queued_bytes` should
-    // reflect that, NOT the cache-budget over-counted value.
     let stats = registry.subscriber_stats();
     assert_eq!(stats.len(), 1);
-    let subscriber = &stats[0];
-    assert_eq!(
-        subscriber.queued_bytes, PAYLOAD_LEN as u64,
-        "subscriber_stats.queued_bytes must use the payload-only \
-             basis — signaling compares this against 262_144/786_432 \
-             byte pressure thresholds"
-    );
-
-    // Drop the queued event (simulates the consumer processing it
-    // off the channel). The Queued::drop must decrement both
-    // queued_bytes (cache basis) and queued_payload_bytes
-    // (signaling basis) — leaving `subscriber.queued_bytes` back
-    // at zero and confirming the two atomics stay in lockstep.
-    let event = receiver.try_recv().expect("event enqueued");
-    drop(event);
-    let stats_after = registry.subscriber_stats();
-    assert_eq!(
-        stats_after[0].queued_bytes, 0,
-        "Queued::drop must roll back both the cache-budget and the \
-             payload-only depth atomics"
-    );
+    assert_eq!(stats[0].queued_bytes, PAYLOAD_LEN as u64);
+    drop(receiver.try_recv().expect("event enqueued"));
+    assert_eq!(registry.subscriber_stats()[0].queued_bytes, 0);
 }
 
 fn test_session(connection: Connection, state: Arc<StandardRelayState>) -> Arc<Session> {

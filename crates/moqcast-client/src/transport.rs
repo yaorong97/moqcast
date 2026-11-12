@@ -207,13 +207,6 @@ mod tests {
     use wtransport::{Identity, ServerConfig};
 
     #[tokio::test]
-    async fn ipv4_endpoint_does_not_require_ipv6() -> Result<()> {
-        let endpoint = create_client_endpoint(&Url::parse("https://127.0.0.1:4443/moq")?, true)?;
-        assert!(endpoint.local_addr()?.is_ipv4());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn hostname_falls_back_to_ipv4_when_dual_stack_is_unavailable() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let server = server()?;
@@ -352,6 +345,7 @@ mod tests {
     async fn standard_control_fin_closes_media_connection() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (client, mut peer) = connected_pair().await?;
+            assert!(client.endpoint.local_addr()?.is_ipv4());
             peer.control._send.finish().await?;
             let _ = client.connection.closed().await;
             Ok::<_, anyhow::Error>(())

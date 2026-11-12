@@ -311,7 +311,8 @@ mod tests {
             assert_eq!(registry.admit(&request, Instant::now()), Err(expected));
             if count == MAX_USER_SESSIONS {
                 let id = *registry.sessions.keys().next().unwrap();
-                registry.remove(&id);
+                assert!(registry.remove(&id).is_some());
+                assert!(registry.remove(&id).is_none());
                 assert!(registry.admit(&request, Instant::now()).is_ok());
             }
         }
@@ -332,19 +333,6 @@ mod tests {
         assert!(registry
             .admit(&request, now + Duration::from_secs(1))
             .is_ok());
-    }
-
-    #[test]
-    fn session_registry_removes_session_once() {
-        let session_id = Uuid::new_v4();
-        let mut registry = SessionRegistry::default();
-        registry.sessions.insert(
-            session_id,
-            session_record(session_id, SessionRole::Publisher, "publisher-1"),
-        );
-
-        assert!(registry.remove(&session_id).is_some());
-        assert!(registry.remove(&session_id).is_none());
     }
 
     #[test]

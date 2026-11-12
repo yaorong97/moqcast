@@ -619,35 +619,35 @@ mod relay_pressure_tests {
     use crate::tests::{report, room};
 
     #[test]
-    fn relay_queue_pressure_counts_as_congested() {
-        let mut controller = QoeController::default();
-        let mut first = report("subscriber-1", "camera/main/video");
-        first.relay.relay_subscriber_queued_objects = Some(16);
-        let mut second = report("subscriber-2", "camera/main/video");
-        second.relay.relay_subscriber_queued_objects = Some(16);
-
-        assert!(controller.observe_report(room("live_123"), first).is_none());
-        let suggestion = controller
-            .observe_report(room("live_123"), second)
-            .expect("confirmed relay queue pressure should trigger congested adaptation");
-
-        assert_eq!(suggestion.target_state, MediaCongestionState::Congested);
-        assert_eq!(suggestion.source, "subscriber_relay_queue");
-        assert_eq!(suggestion.reason, "relay_queue_congested");
-    }
-
-    #[test]
-    fn severe_relay_queue_pressure_triggers_immediately() {
-        let mut controller = QoeController::default();
-        let mut report = report("subscriber-1", "camera/main/video");
-        report.relay.relay_subscriber_slow_strikes = Some(8);
-
-        let suggestion = controller
-            .observe_report(room("live_123"), report)
-            .expect("severe relay queue pressure should trigger immediately");
-
-        assert_eq!(suggestion.target_state, MediaCongestionState::Severe);
-        assert_eq!(suggestion.source, "subscriber_relay_queue");
-        assert_eq!(suggestion.reason, "relay_queue_severe");
+    fn relay_queue_pressure_requires_confirmation_unless_hard_severe() {
+        for (hard_severe, state, reason) in [
+            (
+                false,
+                MediaCongestionState::Congested,
+                "relay_queue_congested",
+            ),
+            (true, MediaCongestionState::Severe, "relay_queue_severe"),
+        ] {
+            let mut controller = QoeController::default();
+            let mut sample = report("subscriber-1", "camera/main/video");
+            if hard_severe {
+                sample.relay.relay_subscriber_slow_strikes = Some(8);
+            } else {
+                sample.relay.relay_subscriber_queued_objects = Some(16);
+            }
+            let first = controller.observe_report(room("live_123"), sample.clone());
+            assert_eq!(first.is_some(), hard_severe, "{reason}");
+            let suggestion = if hard_severe {
+                first.unwrap()
+            } else {
+                sample.context.session_id = Some("subscriber-2".into());
+                controller
+                    .observe_report(room("live_123"), sample)
+                    .expect(reason)
+            };
+            assert_eq!(suggestion.target_state, state);
+            assert_eq!(suggestion.source, "subscriber_relay_queue");
+            assert_eq!(suggestion.reason, reason);
+        }
     }
 }

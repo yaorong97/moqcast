@@ -298,48 +298,33 @@ mod service_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn relay_stats_cache_starts_unavailable_and_expires_stale_readings() {
-        let service = RelayStatsService::new(
-            "http://relay.invalid/stats".to_string(),
-            reqwest::Client::new(),
-        );
-        let observed_at = Instant::now();
-        assert!(service.latest_at(observed_at).is_none());
-        service
-            .cache
-            .write()
-            .expect("relay stats cache lock")
-            .observe(RelayStatsSnapshot::default(), observed_at);
-        assert!(service.latest_at(observed_at).is_some());
-        assert!(service
-            .latest_at(observed_at + RELAY_STATS_MAX_AGE + Duration::from_millis(1))
-            .is_none());
-    }
-
-    #[test]
-    fn relay_stats_cache_recovers_with_a_fresh_snapshot() {
+    fn relay_stats_cache_expires_and_recovers_with_a_fresh_snapshot() {
         let service = RelayStatsService::new(
             "http://relay.invalid/stats".to_string(),
             reqwest::Client::new(),
         );
         let first_at = Instant::now();
+        assert!(service.latest_at(first_at).is_none());
         service
             .cache
             .write()
             .expect("relay stats cache lock")
             .observe(RelayStatsSnapshot::default(), first_at);
+        assert!(service.latest_at(first_at).is_some());
+
         let recovered_at = first_at + RELAY_STATS_MAX_AGE + Duration::from_secs(1);
         assert!(service.latest_at(recovered_at).is_none());
-
-        let recovered = RelayStatsSnapshot {
-            active_publishers: 2,
-            ..Default::default()
-        };
         service
             .cache
             .write()
             .expect("relay stats cache lock")
-            .observe(recovered, recovered_at);
+            .observe(
+                RelayStatsSnapshot {
+                    active_publishers: 2,
+                    ..Default::default()
+                },
+                recovered_at,
+            );
         assert_eq!(
             service
                 .latest_at(recovered_at)

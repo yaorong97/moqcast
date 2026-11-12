@@ -977,90 +977,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn closed_subgroups_rejects_a_recently_closed_duplicate() {
-        let mut closed = ClosedSubgroups::new(4);
-        closed.insert((0, 1));
-        closed.insert((0, 2));
-        assert!(closed.contains(&(0, 1)));
-        assert!(closed.contains(&(0, 2)));
-        assert!(!closed.contains(&(0, 3)));
-    }
-
-    #[test]
-    fn closed_subgroups_evicts_to_max_when_full() {
-        let mut closed = ClosedSubgroups::new(3);
-        closed.insert((0, 1));
-        closed.insert((0, 2));
-        closed.insert((0, 3));
-        // Insert a 4th: must trigger eviction to the lexicographic max (0, 3).
-        closed.insert((0, 4));
-        assert_eq!(closed.closed.len(), 1);
-        assert!(closed.contains(&(0, 4)));
-        assert!(!closed.contains(&(0, 1)));
-        assert!(!closed.contains(&(0, 3)));
-    }
-
-    #[test]
-    fn closed_subgroups_does_not_grow_unbounded() {
-        let mut closed = ClosedSubgroups::new(8);
-        for group in 0..10_000u64 {
-            closed.insert((group, 0));
+    fn closed_subgroups_evict_to_latest_and_remain_bounded() {
+        for capacity in [2, 3, 8] {
+            let mut closed = ClosedSubgroups::new(capacity);
+            for id in 1..=capacity as u64 {
+                closed.insert((1, id));
+                assert!(closed.contains(&(1, id)));
+            }
+            assert_eq!(closed.closed.len(), capacity);
+            for id in 1..=capacity as u64 {
+                assert!(closed.contains(&(1, id)));
+            }
+            assert!(!closed.contains(&(1, capacity as u64 + 1)));
+            let latest = (1, capacity as u64 + 1);
+            closed.insert(latest);
+            assert_eq!(closed.closed.len(), 1);
+            assert!(closed.contains(&latest));
+            for id in 1..=capacity as u64 {
+                assert!(!closed.contains(&(1, id)));
+            }
+            for group in 2..10_000 {
+                closed.insert((group, 0));
+                assert!(closed.closed.len() <= capacity);
+            }
         }
-        assert!(closed.closed.len() <= 8);
     }
 
     #[test]
-    fn closed_subgroups_eviction_preserves_detection_of_lower_duplicates() {
-        // Monotonic `(group, subgroup)` sequences still detect duplicates
-        // of any entry that survives eviction: only the max is kept, and
-        // any duplicate worth catching is `<=` the max.
-        let mut closed = ClosedSubgroups::new(2);
-        closed.insert((1, 5));
-        closed.insert((1, 6));
-        closed.insert((1, 7)); // triggers eviction; only (1, 7) remains
-        assert!(closed.contains(&(1, 7)));
-        assert!(!closed.contains(&(1, 5)));
-        assert!(!closed.contains(&(1, 6)));
-    }
-
-    #[test]
-    fn awaiting_keyframe_gate_starts_clear_and_is_per_track() {
-        let mut gate = super::AwaitingKeyframe::default();
-        let video = super::TrackName("camera/main/video".into());
-        let audio = super::TrackName("microphone/main/audio".into());
-
+    fn awaiting_keyframe_gate_is_per_track_and_clear_is_idempotent() {
+        let mut gate = AwaitingKeyframe::default();
+        let video = TrackName("camera/main/video".into());
+        let second = TrackName("screen/main/video".into());
         assert!(gate.is_empty());
         assert!(!gate.is_awaiting(&video));
-        assert!(!gate.is_awaiting(&audio));
+        assert!(!gate.is_awaiting(&second));
+        gate.clear(&video);
+        assert!(gate.is_empty());
 
         gate.arm(video.clone());
         assert!(gate.is_awaiting(&video));
-        assert!(!gate.is_awaiting(&audio));
+        assert!(!gate.is_awaiting(&second));
         assert!(!gate.is_empty());
-    }
-
-    #[test]
-    fn awaiting_keyframe_gate_clears_only_the_published_track() {
-        let mut gate = super::AwaitingKeyframe::default();
-        let video = super::TrackName("camera/main/video".into());
-        let second = super::TrackName("screen/main/video".into());
-
-        gate.arm(video.clone());
         gate.arm(second.clone());
+        gate.clear(&video);
         gate.clear(&video);
         assert!(!gate.is_awaiting(&video));
         assert!(gate.is_awaiting(&second));
-    }
-
-    #[test]
-    fn awaiting_keyframe_gate_clear_is_idempotent() {
-        let mut gate = super::AwaitingKeyframe::default();
-        let video = super::TrackName("camera/main/video".into());
-        gate.clear(&video);
-        assert!(!gate.is_awaiting(&video));
-        gate.arm(video.clone());
-        gate.clear(&video);
-        gate.clear(&video);
+        gate.clear(&second);
         assert!(gate.is_empty());
     }
 
