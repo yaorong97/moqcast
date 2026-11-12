@@ -197,37 +197,14 @@ pub(super) async fn read_control_message(
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{connected_pair, server, session};
     use super::*;
-    use moqcast_core::{MediaCongestionPolicy, Namespace, RoomId, SelectedCapabilities, UserId};
     use std::time::Duration;
     use wtransport::{Identity, ServerConfig};
-
-    fn session(endpoint: String) -> CreateSessionResponse {
-        CreateSessionResponse {
-            schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
-            session_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
-            endpoint,
-            namespace: Namespace {
-                tenant_id: "test".into(),
-                room_id: RoomId("opaque".into()),
-                publisher_id: UserId("publisher".into()),
-            },
-            token: "test-token".into(),
-            signaling_ticket: "ticket".into(),
-            media_certificate_hash: None,
-            congestion_policy: MediaCongestionPolicy::default(),
-            selected: SelectedCapabilities {
-                transport: "webtransport".into(),
-                moq_draft: "draft-18".into(),
-                object_format: "opaque-test".into(),
-                media_protocol: moqcast_core::MediaProtocolVersion::Moqt,
-                video_codec: None,
-                audio_codec: None,
-                allowed_video_profiles: Vec::new(),
-            },
-        }
-    }
 
     #[tokio::test]
     async fn ipv4_endpoint_does_not_require_ipv6() -> Result<()> {
@@ -239,12 +216,7 @@ mod tests {
     #[tokio::test]
     async fn hostname_falls_back_to_ipv4_when_dual_stack_is_unavailable() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let server = Endpoint::server(
-                ServerConfig::builder()
-                    .with_bind_address("127.0.0.1:0".parse()?)
-                    .with_identity(Identity::self_signed(["localhost"])?)
-                    .build(),
-            )?;
+            let server = server()?;
             let mut attempts = 0;
             let client =
                 client_endpoint_with_fallback(IpBindConfig::InAddrAnyDual, true, |config| {
@@ -293,12 +265,7 @@ mod tests {
     #[tokio::test]
     async fn ipv4_fallback_preserves_certificate_validation() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let server = Endpoint::server(
-                ServerConfig::builder()
-                    .with_bind_address("127.0.0.1:0".parse()?)
-                    .with_identity(Identity::self_signed(["localhost"])?)
-                    .build(),
-            )?;
+            let server = server()?;
             let mut attempts = 0;
             let client =
                 client_endpoint_with_fallback(IpBindConfig::InAddrAnyDual, false, |config| {
@@ -364,29 +331,17 @@ mod tests {
     #[tokio::test]
     async fn queued_audio_datagrams_evict_old_packets_before_delivery() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let server = Endpoint::server(
-                ServerConfig::builder()
-                    .with_bind_address("127.0.0.1:0".parse()?)
-                    .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
-                    .build(),
-            )?;
-            let session = session(format!("https://{}/moq", server.local_addr()?));
-            let (client, (peer, _control)) =
-                tokio::try_join!(NativeConnection::connect(&session, false, true), async {
-                    let peer = server.accept().await.await?.accept().await?;
-                    let control = establish_moqt_session(&peer).await?;
-                    Ok::<_, anyhow::Error>((peer, control))
-                })?;
+            let (client, peer) = connected_pair().await?;
             // No yield on this current-thread runtime: QUIC cannot drain until
             // the entire burst has been queued, just as during a blocked path.
             for sequence in 0..100u8 {
                 client.connection.send_datagram([sequence; 200])?;
             }
-            let first = peer.receive_datagram().await?;
+            let first = peer.connection.receive_datagram().await?;
             assert!(first.as_ref()[0] >= 80, "old audio must be evicted");
             let mut latest = first.as_ref()[0];
             while latest < 99 {
-                latest = peer.receive_datagram().await?.as_ref()[0];
+                latest = peer.connection.receive_datagram().await?.as_ref()[0];
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -396,35 +351,9 @@ mod tests {
     #[tokio::test]
     async fn standard_control_fin_closes_media_connection() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let server = Endpoint::server(
-                ServerConfig::builder()
-                    .with_bind_address("127.0.0.1:0".parse()?)
-                    .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
-                    .build(),
-            )?;
-            let client = Endpoint::client(
-                ClientConfig::builder()
-                    .with_bind_default()
-                    .with_no_cert_validation()
-                    .build(),
-            )?;
-            let (connection, peer) = tokio::try_join!(
-                async {
-                    Ok::<_, anyhow::Error>(
-                        client
-                            .connect(format!("https://{}/moq", server.local_addr()?))
-                            .await?,
-                    )
-                },
-                async { Ok::<_, anyhow::Error>(server.accept().await.await?.accept().await?) },
-            )?;
-            let (streams, mut peer_streams) = tokio::try_join!(
-                establish_moqt_session(&connection),
-                establish_moqt_session(&peer),
-            )?;
-            peer_streams._send.finish().await?;
-            let _ = connection.closed().await;
-            drop(streams);
+            let (client, mut peer) = connected_pair().await?;
+            peer.control._send.finish().await?;
+            let _ = client.connection.closed().await;
             Ok::<_, anyhow::Error>(())
         })
         .await?
@@ -434,12 +363,7 @@ mod tests {
     async fn standard_connect_offers_protocol_and_handles_connect_rejection() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
             for accepted in [false, true] {
-                let server = Endpoint::server(
-                    ServerConfig::builder()
-                        .with_bind_address("127.0.0.1:0".parse()?)
-                        .with_identity(Identity::self_signed(["localhost", "127.0.0.1"])?)
-                        .build(),
-                )?;
+                let server = server()?;
                 let session = session(format!("https://{}/moq", server.local_addr()?));
                 let (result, peer) =
                     tokio::join!(NativeConnection::connect(&session, true, true), async {

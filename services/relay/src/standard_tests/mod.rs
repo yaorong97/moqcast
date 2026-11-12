@@ -240,12 +240,10 @@ fn per_track_cache_is_bounded() {
     assert!(snapshot.objects.first().unwrap().object.object_id > 0);
 }
 
-async fn loopback() -> (
-    Connection,
-    Connection,
-    wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>,
-    wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
-) {
+type ServerEndpoint = wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>;
+type ClientEndpoint = wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>;
+
+fn loopback_endpoints() -> (ServerEndpoint, wtransport::ClientConfig) {
     let identity = wtransport::Identity::self_signed(["127.0.0.1"]).unwrap();
     let digest = identity.certificate_chain().as_slice()[0].hash();
     let server = wtransport::Endpoint::server(
@@ -255,23 +253,51 @@ async fn loopback() -> (
             .build(),
     )
     .unwrap();
-    let client = wtransport::Endpoint::client(
-        wtransport::ClientConfig::builder()
-            .with_bind_address("127.0.0.1:0".parse().unwrap())
-            .with_server_certificate_hashes([digest])
-            .build(),
-    )
-    .unwrap();
+    let client = wtransport::ClientConfig::builder()
+        .with_bind_address("127.0.0.1:0".parse().unwrap())
+        .with_server_certificate_hashes([digest])
+        .build();
+    (server, client)
+}
+
+async fn connect_loopback(
+    server: &ServerEndpoint,
+    client: &ClientEndpoint,
+) -> (Connection, Connection) {
     // Match the IPv4 listener without depending on localhost DNS ordering.
     let url = format!("https://{}/moq", server.local_addr().unwrap());
-    let accepted = async { server.accept().await.await.unwrap().accept().await.unwrap() };
-    let connected = client.connect(url);
-    let (server_conn, client_conn) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(accepted, connected)
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            async { server.accept().await.await.unwrap().accept().await.unwrap() },
+            async { client.connect(url).await.unwrap() },
+        )
     })
     .await
-    .expect("loopback connection did not complete within 5s");
-    (server_conn, client_conn.unwrap(), server, client)
+    .expect("loopback connection did not complete within 5s")
+}
+
+async fn loopback() -> (Connection, Connection, ServerEndpoint, ClientEndpoint) {
+    let (server, config) = loopback_endpoints();
+    let client = wtransport::Endpoint::client(config).unwrap();
+    let (server_conn, client_conn) = connect_loopback(&server, &client).await;
+    (server_conn, client_conn, server, client)
+}
+
+fn start_relay(
+    connection: Connection,
+    role: SessionRole,
+) -> (
+    Arc<StandardRelayState>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let state = Arc::new(StandardRelayState::default());
+    let handler = tokio::spawn(handle_standard_connection(
+        connection,
+        state.clone(),
+        namespace(),
+        role,
+    ));
+    (state, handler)
 }
 #[tokio::test]
 async fn fin_enqueue_never_waits_for_ack_and_reset_retains_ownership() {
@@ -347,13 +373,7 @@ async fn setup(client: &Connection) -> (SendStream, RecvStream) {
 async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
-        let state = Arc::new(StandardRelayState::default());
-        let handler = tokio::spawn(handle_standard_connection(
-            server,
-            state.clone(),
-            namespace(),
-            SessionRole::Publisher,
-        ));
+        let (state, handler) = start_relay(server, SessionRole::Publisher);
         let _control = setup(&client).await;
         let (mut publish_send, mut publish_recv) = client.open_bi().await.unwrap().await.unwrap();
         let key = key();
@@ -473,13 +493,7 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
 async fn actual_loopback_self_subscribe_fragmented_update_and_cancel() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
-        let state = Arc::new(StandardRelayState::default());
-        let handler = tokio::spawn(handle_standard_connection(
-            server,
-            state.clone(),
-            namespace(),
-            SessionRole::Publisher,
-        ));
+        let (state, handler) = start_relay(server, SessionRole::Publisher);
         let _control = setup(&client).await;
         let key = key();
         let (mut publish_send, mut publish_recv) = client.open_bi().await.unwrap().await.unwrap();
@@ -579,12 +593,7 @@ async fn actual_loopback_self_subscribe_fragmented_update_and_cancel() {
 async fn actual_loopback_subscriber_token_cannot_publish_and_auth_is_exact_tuple() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
-        let handler = tokio::spawn(handle_standard_connection(
-            server,
-            Arc::new(StandardRelayState::default()),
-            namespace(),
-            SessionRole::Subscriber,
-        ));
+        let (_state, handler) = start_relay(server, SessionRole::Subscriber);
         let _control = setup(&client).await;
         let key = key();
         let (mut send, mut recv) = client.open_bi().await.unwrap().await.unwrap();
@@ -654,36 +663,9 @@ async fn subscriber_rendezvouses_when_publisher_late_to_register() {
         // `state.created.notify_waiters()` lands on the
         // subscriber's rendezvous loop.
         let state = Arc::new(StandardRelayState::default());
-        let identity = wtransport::Identity::self_signed(["127.0.0.1"]).unwrap();
-        let digest = identity.certificate_chain().as_slice()[0].hash();
-        let server = Arc::new(
-            wtransport::Endpoint::server(
-                wtransport::ServerConfig::builder()
-                    .with_bind_address("127.0.0.1:0".parse().unwrap())
-                    .with_identity(identity)
-                    .build(),
-            )
-            .unwrap(),
-        );
-        let client = Arc::new(
-            wtransport::Endpoint::client(
-                wtransport::ClientConfig::builder()
-                    .with_bind_address("127.0.0.1:0".parse().unwrap())
-                    .with_server_certificate_hashes([digest])
-                    .build(),
-            )
-            .unwrap(),
-        );
-        let url = format!("https://{}/moq", server.local_addr().unwrap());
-        // First connection: subscriber.
-        let sub_server = {
-            let server = Arc::clone(&server);
-            tokio::spawn(
-                async move { server.accept().await.await.unwrap().accept().await.unwrap() },
-            )
-        };
-        let sub_client = client.connect(url.clone()).await.unwrap();
-        let sub_server = sub_server.await.unwrap();
+        let (server, config) = loopback_endpoints();
+        let client = wtransport::Endpoint::client(config).unwrap();
+        let (sub_server, sub_client) = connect_loopback(&server, &client).await;
         let sub_handler = tokio::spawn(handle_standard_connection(
             sub_server,
             state.clone(),
@@ -721,19 +703,7 @@ async fn subscriber_rendezvouses_when_publisher_late_to_register() {
         // rendezvous loop should wake, retry
         // `Subscription::register`, and get a SUBSCRIBE_OK
         // back.
-        //
-        // The `loopback` helper is one-shot (one server
-        // endpoint, one accept), so we manually drive the
-        // second accept with the same `server` and `client`
-        // endpoints already created above.
-        let pub_server = {
-            let server = Arc::clone(&server);
-            tokio::spawn(
-                async move { server.accept().await.await.unwrap().accept().await.unwrap() },
-            )
-        };
-        let pub_client = client.connect(url).await.unwrap();
-        let pub_server = pub_server.await.unwrap();
+        let (pub_server, pub_client) = connect_loopback(&server, &client).await;
         let pub_handler = tokio::spawn(handle_standard_connection(
             pub_server,
             state.clone(),
@@ -1032,13 +1002,7 @@ fn fetch_global_slots_bound_pinned_snapshots_and_recover_on_cancel() {
 async fn idle_object_stream_does_not_close_connection() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
-        let state = Arc::new(StandardRelayState::default());
-        let handler = tokio::spawn(handle_standard_connection(
-            server,
-            state.clone(),
-            namespace(),
-            SessionRole::Publisher,
-        ));
+        let (_state, handler) = start_relay(server, SessionRole::Publisher);
         let _control = setup(&client).await;
         let (mut publish_send, mut publish_recv) = client.open_bi().await.unwrap().await.unwrap();
         let key = key();
@@ -1138,13 +1102,7 @@ async fn idle_object_stream_does_not_close_connection() {
 async fn trickle_byte_attack_does_not_pin_object_stream_slot() {
     tokio::time::timeout(Duration::from_secs(25), async {
         let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
-        let state = Arc::new(StandardRelayState::default());
-        let handler = tokio::spawn(handle_standard_connection(
-            server,
-            state.clone(),
-            namespace(),
-            SessionRole::Publisher,
-        ));
+        let (_state, handler) = start_relay(server, SessionRole::Publisher);
         let _control = setup(&client).await;
         let (mut publish_send, mut publish_recv) = client.open_bi().await.unwrap().await.unwrap();
         let key = key();
@@ -1240,13 +1198,7 @@ async fn trickle_byte_attack_does_not_pin_object_stream_slot() {
 async fn stats_snapshot_populates_per_track_and_per_subscriber_arrays() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
-        let state = Arc::new(StandardRelayState::default());
-        let handler = tokio::spawn(handle_standard_connection(
-            server,
-            state.clone(),
-            namespace(),
-            SessionRole::Publisher,
-        ));
+        let (state, handler) = start_relay(server, SessionRole::Publisher);
         let _control = setup(&client).await;
         let key = key();
         let (mut publish_send, mut publish_recv) = client.open_bi().await.unwrap().await.unwrap();
@@ -1768,35 +1720,14 @@ async fn duplicate_datagrams_preserve_global_and_track_ingress_totals() {
 
 #[tokio::test]
 async fn fetch_cancel_during_open_uni_releases_global_slot() {
-    let identity = wtransport::Identity::self_signed(["127.0.0.1"]).unwrap();
-    let digest = identity.certificate_chain().as_slice()[0].hash();
-    let se = wtransport::Endpoint::server(
-        wtransport::ServerConfig::builder()
-            .with_bind_address("127.0.0.1:0".parse().unwrap())
-            .with_identity(identity)
-            .build(),
-    )
-    .unwrap();
-    let mut client_config = wtransport::ClientConfig::builder()
-        .with_bind_address("127.0.0.1:0".parse().unwrap())
-        .with_server_certificate_hashes([digest])
-        .build();
+    let (se, mut client_config) = loopback_endpoints();
     let mut transport = wtransport::config::QuicTransportConfig::default();
     transport.max_concurrent_uni_streams(3u32.into());
     client_config
         .quic_config_mut()
         .transport_config(Arc::new(transport));
     let ce = wtransport::Endpoint::client(client_config).unwrap();
-    let url = format!("https://{}/moq", se.local_addr().unwrap());
-    let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            async { se.accept().await.await.unwrap().accept().await.unwrap() },
-            ce.connect(url)
-        )
-    })
-    .await
-    .expect("connection setup");
-    let client = client.unwrap();
+    let (server, client) = connect_loopback(&se, &ce).await;
     let mut occupied_streams = Vec::new();
     for _ in 0..2 {
         let mut occupied = server.open_uni().await.unwrap().await.unwrap();

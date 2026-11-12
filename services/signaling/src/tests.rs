@@ -116,21 +116,8 @@ pub(crate) fn report(session_id: &str, track: &str) -> SubscriberQoeReport {
             decode_errors: 0,
             waiting_for_keyframe: false,
         },
-        audio: AudioQoe {
-            audio_playout_queue_ms: None,
-            audio_playout_latency_ms: None,
-            av_sync_skew_ms: None,
-            av_sync_corrections: None,
-            audio_jitter_underflow_frames: None,
-            audio_jitter_dropped_frames: None,
-        },
-        relay: RelayPressure {
-            relay_track_dropped_delta: None,
-            relay_track_slow_subscribers: None,
-            relay_subscriber_queued_objects: None,
-            relay_subscriber_queued_bytes: None,
-            relay_subscriber_slow_strikes: None,
-        },
+        audio: AudioQoe::default(),
+        relay: RelayPressure::default(),
     }
 }
 

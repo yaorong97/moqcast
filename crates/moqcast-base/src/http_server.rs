@@ -136,6 +136,31 @@ mod tests {
     use axum::{extract::ws::WebSocketUpgrade, routing::get};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    async fn start_server(
+        app: Router,
+        header_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve(
+            listener,
+            app,
+            1,
+            header_timeout,
+            idle_timeout,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        (addr, stop, task)
+    }
+
     async fn read_response(stream: &mut TcpStream) -> Vec<u8> {
         let mut response = Vec::new();
         // EOF or reset both mean the excess connection was rejected.
@@ -166,19 +191,12 @@ mod tests {
 
     #[tokio::test]
     async fn idle_keep_alive_expires_and_releases_the_connection_slot() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(serve(
-            listener,
+        let (addr, stop, task) = start_server(
             Router::new().route("/", get(|| async { "ok" })),
-            1,
             Duration::from_secs(1),
             Duration::from_millis(300),
-            async {
-                let _ = stopped.await;
-            },
-        ));
+        )
+        .await;
         let mut first = TcpStream::connect(addr).await.unwrap();
         request_ok(&mut first).await;
         let mut rejected = TcpStream::connect(addr).await.unwrap();
@@ -197,19 +215,12 @@ mod tests {
 
     #[tokio::test]
     async fn keep_alive_activity_renews_the_idle_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(serve(
-            listener,
+        let (addr, stop, task) = start_server(
             Router::new().route("/", get(|| async { "ok" })),
-            1,
             Duration::from_secs(1),
             Duration::from_millis(300),
-            async {
-                let _ = stopped.await;
-            },
-        ));
+        )
+        .await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
         request_ok(&mut stream).await;
         // Reuse the same socket beyond its original idle deadline.
@@ -224,19 +235,12 @@ mod tests {
 
     #[tokio::test]
     async fn partial_headers_expire_and_release_the_connection_slot() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(serve(
-            listener,
+        let (addr, stop, task) = start_server(
             Router::new().route("/", get(|| async { "ok" })),
-            1,
             Duration::from_millis(100),
             Duration::from_secs(1),
-            async {
-                let _ = stopped.await;
-            },
-        ));
+        )
+        .await;
         let mut first = TcpStream::connect(addr).await.unwrap();
         first.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
         // The first accepted socket occupies the only slot even before a request exists.
@@ -258,25 +262,14 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_upgrade_keeps_its_connection_permit_until_socket_drops() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
             "/",
             get(|ws: WebSocketUpgrade| async {
                 ws.on_upgrade(|mut socket| async move { while socket.recv().await.is_some() {} })
             }),
         );
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(serve(
-            listener,
-            app,
-            1,
-            Duration::from_secs(1),
-            Duration::from_millis(100),
-            async {
-                let _ = stopped.await;
-            },
-        ));
+        let (addr, stop, task) =
+            start_server(app, Duration::from_secs(1), Duration::from_millis(100)).await;
         let mut socket = TcpStream::connect(addr).await.unwrap();
         socket.write_all(b"GET / HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
         let mut header = Vec::new();

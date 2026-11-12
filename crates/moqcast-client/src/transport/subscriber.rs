@@ -717,49 +717,20 @@ async fn read_all_stream(stream: &mut wtransport::stream::RecvStream) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support;
     use super::*;
     use standard::protocol;
-    use wtransport::{ClientConfig, Identity, ServerConfig};
 
     struct Peer {
         subscriber: Subscriber,
-        connection: Connection,
+        transport: test_support::Peer,
         response: wtransport::stream::SendStream,
         _request: wtransport::stream::RecvStream,
-        _endpoint: Endpoint<wtransport::endpoint::endpoint_side::Server>,
-        _control: MoqtControlStreams,
     }
 
     async fn peer() -> Peer {
-        let server = Endpoint::server(
-            ServerConfig::builder()
-                .with_bind_address("127.0.0.1:0".parse().unwrap())
-                .with_identity(Identity::self_signed(["localhost", "127.0.0.1"]).unwrap())
-                .build(),
-        )
-        .unwrap();
-        let endpoint = Endpoint::client(
-            ClientConfig::builder()
-                .with_bind_address("127.0.0.1:0".parse().unwrap())
-                .with_no_cert_validation()
-                .build(),
-        )
-        .unwrap();
-        // Match the IPv4 listener directly: localhost may resolve to ::1 first.
-        let url = format!("https://{}/moq", server.local_addr().unwrap());
-        let (client, connection) = tokio::join!(endpoint.connect(url), async {
-            server.accept().await.await.unwrap().accept().await.unwrap()
-        });
-        let client = client.unwrap();
-        let (client_control, server_control) = tokio::join!(
-            super::super::establish_moqt_session(&client),
-            super::super::establish_moqt_session(&connection)
-        );
-        let native = NativeConnection {
-            connection: client,
-            endpoint,
-            control_streams: client_control.unwrap(),
-        };
+        let (native, transport) = test_support::connected_pair().await.unwrap();
+        let connection = &transport.connection;
         let namespace = Namespace {
             tenant_id: "test".into(),
             room_id: moqcast_core::RoomId("room".into()),
@@ -797,11 +768,9 @@ mod tests {
         let _ = fetch_response.finish().await;
         Peer {
             subscriber: subscriber.unwrap(),
-            connection,
+            transport,
             response,
             _request: request,
-            _endpoint: server,
-            _control: server_control.unwrap(),
         }
     }
 
@@ -857,7 +826,7 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(20), peer.subscriber.next_event()).await.is_err());
             assert!(peer.subscriber.subscriptions["video"].done.is_some());
             let (object, bytes) = bytes();
-            let mut stream = peer.connection.open_uni().await.unwrap().await.unwrap();
+            let mut stream = peer.transport.connection.open_uni().await.unwrap().await.unwrap();
             stream.write_all(&bytes[..bytes.len() / 2]).await.unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(20), peer.subscriber.next_event()).await.is_err());
             stream.write_all(&bytes[bytes.len() / 2..]).await.unwrap();
@@ -867,7 +836,7 @@ mod tests {
             assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::SubgroupFin { group_id: 3, subgroup_id: 9, .. })));
             assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::PublishDone { .. })));
             assert!(peer.subscriber.next_event().await.unwrap().is_none());
-            assert!(tokio::time::timeout(Duration::from_millis(20), peer.connection.closed()).await.is_err());
+            assert!(tokio::time::timeout(Duration::from_millis(20), peer.transport.connection.closed()).await.is_err());
         }).await.unwrap();
     }
 
@@ -876,7 +845,14 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut peer = peer().await;
             let (_, bytes) = bytes();
-            let mut stream = peer.connection.open_uni().await.unwrap().await.unwrap();
+            let mut stream = peer
+                .transport
+                .connection
+                .open_uni()
+                .await
+                .unwrap()
+                .await
+                .unwrap();
             stream.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
             stream.finish().await.unwrap();
             let error = peer.subscriber.next_event().await.unwrap_err();
@@ -894,7 +870,14 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut peer = peer().await;
             let (object, bytes) = bytes();
-            let mut stream = peer.connection.open_uni().await.unwrap().await.unwrap();
+            let mut stream = peer
+                .transport
+                .connection
+                .open_uni()
+                .await
+                .unwrap()
+                .await
+                .unwrap();
             stream.write_all(&bytes).await.unwrap();
             assert_eq!(peer.subscriber.next().await.unwrap(), object);
             stream.reset(wtransport::VarInt::from_u32(42)).unwrap();

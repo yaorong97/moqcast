@@ -377,88 +377,62 @@ mod tests {
     }
 
     #[test]
-    fn session_registry_drains_expired_sessions() {
-        let session_id = Uuid::new_v4();
-        let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
-        record.expires_at = Instant::now();
-        let mut registry = SessionRegistry::default();
-        registry.sessions.insert(session_id, record);
-
-        assert!(registry.get(&session_id).is_none());
-        let expired = registry.drain_expired(Instant::now());
-        assert_eq!(expired.len(), 1);
-        assert!(registry.sessions.is_empty());
-    }
-
-    #[test]
-    fn session_registry_drain_skips_live_connections() {
-        use std::time::Duration;
+    fn drain_expired_removes_only_expired_sessions_without_a_connection() {
         let mut registry = SessionRegistry::default();
         let now = Instant::now();
-
-        // Live-but-expired publisher: drain must NOT remove it.
-        let live_id = Uuid::new_v4();
-        let mut live = session_record(live_id, SessionRole::Publisher, "publisher-1");
-        live.expires_at = now;
-        live.active_connection_id = Some(Uuid::new_v4());
-        registry.sessions.insert(live_id, live);
-
-        // Idle-expired publisher: drain MUST remove it.
-        let idle_id = Uuid::new_v4();
-        let mut idle = session_record(idle_id, SessionRole::Publisher, "publisher-2");
-        idle.expires_at = now;
-        idle.active_connection_id = None;
-        registry.sessions.insert(idle_id, idle);
-
-        // Live-but-not-yet-expired subscriber: drain must NOT remove it
-        // (sanity check that the new conjunction does not over-drain).
-        let future_id = Uuid::new_v4();
-        let mut future = session_record(future_id, SessionRole::Subscriber, "viewer-1");
-        future.expires_at = now + Duration::from_secs(60);
-        future.active_connection_id = Some(Uuid::new_v4());
-        registry.sessions.insert(future_id, future);
+        let mut expected = Vec::new();
+        for expired in [false, true] {
+            for connected in [false, true] {
+                let id = Uuid::new_v4();
+                let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
+                record.expires_at = if expired {
+                    now
+                } else {
+                    now + Duration::from_secs(60)
+                };
+                record.active_connection_id = connected.then(Uuid::new_v4);
+                registry.sessions.insert(id, record);
+                if expired {
+                    assert!(registry.get(&id).is_none());
+                    assert_eq!(registry.get_raw(&id).unwrap().session_id, id);
+                }
+                if expired && !connected {
+                    expected.push(id);
+                }
+            }
+        }
 
         let removed = registry.drain_expired(now);
-
-        assert_eq!(removed.len(), 1, "only the idle-expired record drains");
-        assert_eq!(removed[0].session_id, idle_id);
-        assert_eq!(registry.sessions.len(), 2);
-        assert!(registry.sessions.contains_key(&live_id));
-        assert!(registry.sessions.contains_key(&future_id));
-        assert!(!registry.sessions.contains_key(&idle_id));
+        assert_eq!(
+            removed
+                .iter()
+                .map(|record| record.session_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(registry.sessions.len(), 3);
+        assert!(!registry.sessions.contains_key(&expected[0]));
+        assert!(registry.drain_expired(now).is_empty());
     }
 
     #[test]
-    fn session_registry_is_current_connection_ignores_ttl() {
+    fn expired_live_session_is_current_and_raw_lookup_bypasses_ttl() {
         let session_id = Uuid::new_v4();
         let connection_id = Uuid::new_v4();
         let mut registry = SessionRegistry::default();
         let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
-        record.expires_at = Instant::now(); // expired
-        record.active_connection_id = Some(connection_id);
-        registry.sessions.insert(session_id, record);
-
-        assert!(registry.is_current_connection(&session_id, connection_id));
-        // A different connection_id is not current.
-        assert!(!registry.is_current_connection(&session_id, Uuid::new_v4()));
-        // A missing session is not current.
-        assert!(!registry.is_current_connection(&Uuid::new_v4(), connection_id));
-    }
-
-    #[test]
-    fn session_registry_get_still_filters_expired_records() {
-        let session_id = Uuid::new_v4();
-        let connection_id = Uuid::new_v4();
-        let mut registry = SessionRegistry::default();
-        let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
-        record.expires_at = Instant::now(); // expired
+        record.expires_at = Instant::now();
         record.active_connection_id = Some(connection_id);
         registry.sessions.insert(session_id, record);
 
         assert!(registry.get(&session_id).is_none());
-        // Ownership ignores TTL, so the live-but-expired record is
-        // still considered current — this is the gap that P2 #1 closed.
+        assert_eq!(
+            registry.get_raw(&session_id).unwrap().session_id,
+            session_id
+        );
         assert!(registry.is_current_connection(&session_id, connection_id));
+        assert!(!registry.is_current_connection(&session_id, Uuid::new_v4()));
+        assert!(!registry.is_current_connection(&Uuid::new_v4(), connection_id));
     }
 
     #[test]
@@ -485,91 +459,55 @@ mod tests {
     }
 
     #[test]
-    fn drain_idle_returns_live_but_quiet_records() {
+    fn drain_idle_requires_a_connection_and_reaching_the_idle_threshold() {
         let mut registry = SessionRegistry::default();
         let now = Instant::now();
+        let threshold = Duration::from_secs(30);
+        let mut expected = Vec::new();
+        for connected in [false, true] {
+            for age in [0, 5, 29, 30, 60] {
+                let id = Uuid::new_v4();
+                let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
+                *record.last_seen_at.lock().unwrap() = now - Duration::from_secs(age);
+                record.active_connection_id = connected.then(Uuid::new_v4);
+                registry.sessions.insert(id, record);
 
-        let quiet_id = Uuid::new_v4();
-        let mut quiet = session_record(quiet_id, SessionRole::Publisher, "publisher-1");
-        *quiet.last_seen_at.lock().unwrap() = now - Duration::from_secs(60);
-        quiet.active_connection_id = Some(Uuid::new_v4());
-        registry.sessions.insert(quiet_id, quiet);
-
-        let fresh_id = Uuid::new_v4();
-        let mut fresh = session_record(fresh_id, SessionRole::Publisher, "publisher-2");
-        *fresh.last_seen_at.lock().unwrap() = now;
-        fresh.active_connection_id = Some(Uuid::new_v4());
-        registry.sessions.insert(fresh_id, fresh);
-
-        let removed = registry.drain_idle(now, Duration::from_secs(30));
-        assert_eq!(removed.len(), 1, "only the quiet record drains");
-        assert_eq!(removed[0].session_id, quiet_id);
-        assert!(!registry.sessions.contains_key(&quiet_id));
-        assert!(registry.sessions.contains_key(&fresh_id));
+                let should_remove = connected && age >= 30;
+                expected.push((id, should_remove, connected, age));
+            }
+        }
+        let removed = registry.drain_idle(now, threshold);
+        assert_eq!(removed.len(), 2);
+        for (id, should_remove, connected, age) in expected {
+            assert_eq!(
+                removed.iter().any(|record| record.session_id == id),
+                should_remove,
+                "connected={connected}, age={age}"
+            );
+            assert_eq!(registry.sessions.contains_key(&id), !should_remove);
+        }
     }
 
     #[test]
-    fn drain_idle_does_not_touch_records_without_a_connection() {
-        let mut registry = SessionRegistry::default();
-        let now = Instant::now();
-        let idle_id = Uuid::new_v4();
-        let mut idle = session_record(idle_id, SessionRole::Publisher, "publisher-1");
-        *idle.last_seen_at.lock().unwrap() = now - Duration::from_secs(60);
-        idle.active_connection_id = None;
-        registry.sessions.insert(idle_id, idle);
-
-        let removed = registry.drain_idle(now, Duration::from_secs(30));
-        assert!(removed.is_empty());
-        assert!(registry.sessions.contains_key(&idle_id));
-    }
-
-    #[test]
-    fn drain_idle_does_not_touch_fresh_records() {
-        let mut registry = SessionRegistry::default();
-        let now = Instant::now();
-        let id = Uuid::new_v4();
-        let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
-        *record.last_seen_at.lock().unwrap() = now - Duration::from_secs(5);
-        record.active_connection_id = Some(Uuid::new_v4());
-        registry.sessions.insert(id, record);
-
-        let removed = registry.drain_idle(now, Duration::from_secs(30));
-        assert!(removed.is_empty());
-        assert!(registry.sessions.contains_key(&id));
-    }
-
-    #[test]
-    fn touch_updates_last_seen_at() {
+    fn touch_refreshes_last_seen_and_ignores_missing_sessions() {
         let mut registry = SessionRegistry::default();
         let id = Uuid::new_v4();
         let record = session_record(id, SessionRole::Publisher, "publisher-1");
         *record.last_seen_at.lock().unwrap() = Instant::now() - Duration::from_secs(60);
         registry.sessions.insert(id, record);
-        let before = *registry
-            .sessions
-            .get(&id)
-            .unwrap()
-            .last_seen_at
-            .lock()
-            .unwrap();
-        // Yield to ensure the clock advances measurably on coarse timers.
-        std::thread::sleep(Duration::from_millis(5));
-        registry.touch(&id);
-        let after = *registry
-            .sessions
-            .get(&id)
-            .unwrap()
-            .last_seen_at
-            .lock()
-            .unwrap();
-        assert!(after > before);
-    }
 
-    #[test]
-    fn touch_is_noop_for_missing_session() {
-        let registry = SessionRegistry::default();
+        let before = Instant::now();
+        registry.touch(&id);
+        let after = Instant::now();
+        let stored = *registry.get_raw(&id).unwrap().last_seen_at.lock().unwrap();
+        assert!((before..=after).contains(&stored));
+
         registry.touch(&Uuid::new_v4());
-        assert!(registry.sessions.is_empty());
+        assert_eq!(registry.sessions.len(), 1);
+        assert_eq!(
+            *registry.get_raw(&id).unwrap().last_seen_at.lock().unwrap(),
+            stored
+        );
     }
 
     #[test]
@@ -595,23 +533,5 @@ mod tests {
             .lock()
             .unwrap();
         assert_eq!(stored, claimed_at);
-    }
-
-    #[test]
-    fn get_raw_returns_expired_records() {
-        let id = Uuid::new_v4();
-        let mut registry = SessionRegistry::default();
-        let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
-        record.expires_at = Instant::now();
-        registry.sessions.insert(id, record);
-
-        assert!(
-            registry.get(&id).is_none(),
-            "TTL-filtered get hides expired"
-        );
-        assert!(
-            registry.get_raw(&id).is_some(),
-            "get_raw returns the record regardless of TTL"
-        );
     }
 }

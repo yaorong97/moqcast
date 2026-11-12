@@ -5,30 +5,35 @@ use moqcast_client::{
 };
 use std::time::Duration;
 
+fn create_session_request() -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri("/v1/session")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&valid_session_request()).expect("serialize request"),
+        ))
+        .expect("build create-session request")
+}
+
+async fn create_session(app: &axum::Router) -> CreateSessionResponse {
+    let response = app
+        .clone()
+        .oneshot(create_session_request())
+        .await
+        .expect("create-session response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read create-session body");
+    serde_json::from_slice(&body).expect("deserialize create-session response")
+}
+
 #[tokio::test]
 async fn http_routes_create_and_delete_a_session() {
     let state = test_state();
     let app = integration_router(state.clone());
-    let create_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/session")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&valid_session_request()).expect("serialize request"),
-                ))
-                .expect("build create-session request"),
-        )
-        .await
-        .expect("create-session response");
-    assert_eq!(create_response.status(), StatusCode::OK);
-    let body = to_bytes(create_response.into_body(), usize::MAX)
-        .await
-        .expect("read create-session body");
-    let session: CreateSessionResponse =
-        serde_json::from_slice(&body).expect("deserialize create-session response");
+    let session = create_session(&app).await;
     assert!(state
         .sessions
         .read()
@@ -82,16 +87,7 @@ async fn create_session_reports_an_unavailable_registry() {
     .join();
 
     let response = integration_router(state)
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/session")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&valid_session_request()).expect("serialize request"),
-                ))
-                .expect("build create-session request"),
-        )
+        .oneshot(create_session_request())
         .await
         .expect("create-session response");
 
@@ -312,26 +308,7 @@ async fn native_client_uses_the_server_signaling_contract() {
 async fn delete_session_clears_a_live_but_expired_session() {
     let state = test_state();
     let app = integration_router(state.clone());
-    let create_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/session")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&valid_session_request()).expect("serialize request"),
-                ))
-                .expect("build create-session request"),
-        )
-        .await
-        .expect("create-session response");
-    assert_eq!(create_response.status(), StatusCode::OK);
-    let body = to_bytes(create_response.into_body(), usize::MAX)
-        .await
-        .expect("read create-session body");
-    let session: CreateSessionResponse =
-        serde_json::from_slice(&body).expect("deserialize create-session response");
+    let session = create_session(&app).await;
 
     // Mutate the registry to force the live-but-expired state:
     // expires_at in the past, active_connection_id set (so the
@@ -382,26 +359,7 @@ async fn delete_session_clears_a_live_but_expired_session() {
 async fn delete_session_admin_secret_clears_an_expired_live_session() {
     let state = integration_state_with_admin("admin-secret");
     let app = integration_router(state.clone());
-    let create_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/session")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&valid_session_request()).expect("serialize request"),
-                ))
-                .expect("build create-session request"),
-        )
-        .await
-        .expect("create-session response");
-    assert_eq!(create_response.status(), StatusCode::OK);
-    let body = to_bytes(create_response.into_body(), usize::MAX)
-        .await
-        .expect("read create-session body");
-    let session: CreateSessionResponse =
-        serde_json::from_slice(&body).expect("deserialize create-session response");
+    let session = create_session(&app).await;
 
     // Plant the live-but-expired state.
     {
@@ -441,18 +399,9 @@ async fn delete_session_admin_secret_clears_an_expired_live_session() {
 async fn concurrent_session_creations_cannot_overrun_user_quota() {
     let state = test_state();
     let app = integration_router(state.clone());
-    let responses = futures_util::future::join_all((0..32).map(|_| {
-        app.clone().oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/session")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&valid_session_request()).unwrap(),
-                ))
-                .unwrap(),
-        )
-    }))
+    let responses = futures_util::future::join_all(
+        (0..32).map(|_| app.clone().oneshot(create_session_request())),
+    )
     .await;
     assert_eq!(
         responses

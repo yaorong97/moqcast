@@ -395,8 +395,8 @@ mod tests {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
         first.video.paint_fps = 8.0;
-        let mut congested = report("subscriber-2", "camera/main/video");
-        congested.video.paint_fps = 8.0;
+        let mut congested = first.clone();
+        congested.context.session_id = Some("subscriber-2".into());
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -445,50 +445,32 @@ mod tests {
     }
 
     #[test]
-    fn single_latency_severe_sample_does_not_trigger_immediately() {
-        let mut controller = QoeController::default();
-        let mut severe = report("subscriber-1", "camera/main/video");
-        severe.video.paint_latency_ms = Some(1_500);
+    fn single_subscriber_pressure_requires_consecutive_reports() {
+        for (state, reason) in [
+            (MediaCongestionState::Severe, "media_latency_severe"),
+            (MediaCongestionState::Congested, "paint_fps_low"),
+        ] {
+            let mut controller = QoeController::default();
+            let mut sample = report("subscriber-1", "camera/main/video");
+            if state == MediaCongestionState::Severe {
+                sample.video.paint_latency_ms = Some(1_500);
+            } else {
+                sample.video.paint_fps = 8.0;
+            }
 
-        assert!(controller
-            .observe_report(room("live_123"), severe)
-            .is_none());
-    }
-
-    #[test]
-    fn consecutive_latency_severe_reports_from_one_subscriber_trigger_adaptation() {
-        let mut controller = QoeController::default();
-        let mut first = report("subscriber-1", "camera/main/video");
-        first.video.paint_latency_ms = Some(1_500);
-        let mut second = report("subscriber-1", "camera/main/video");
-        second.video.paint_latency_ms = Some(1_500);
-
-        assert!(controller.observe_report(room("live_123"), first).is_none());
-        let suggestion = controller
-            .observe_report(room("live_123"), second)
-            .expect("repeated severe latency from one subscriber should trigger adaptation");
-
-        assert_eq!(suggestion.target_state, MediaCongestionState::Severe);
-        assert_eq!(suggestion.reason, "media_latency_severe");
-        assert_eq!(suggestion.sample_count, 1);
-    }
-
-    #[test]
-    fn consecutive_congested_reports_from_one_subscriber_trigger_adaptation() {
-        let mut controller = QoeController::default();
-        let mut first = report("subscriber-1", "camera/main/video");
-        first.video.paint_fps = 8.0;
-        let mut second = report("subscriber-1", "camera/main/video");
-        second.video.paint_fps = 8.0;
-
-        assert!(controller.observe_report(room("live_123"), first).is_none());
-        let suggestion = controller
-            .observe_report(room("live_123"), second)
-            .expect("repeated congestion from one subscriber should trigger adaptation");
-
-        assert_eq!(suggestion.target_state, MediaCongestionState::Congested);
-        assert_eq!(suggestion.reason, "paint_fps_low");
-        assert_eq!(suggestion.sample_count, 1);
+            assert!(
+                controller
+                    .observe_report(room("live_123"), sample.clone())
+                    .is_none(),
+                "{reason}"
+            );
+            let suggestion = controller
+                .observe_report(room("live_123"), sample)
+                .expect(reason);
+            assert_eq!(suggestion.target_state, state, "{reason}");
+            assert_eq!(suggestion.reason, reason);
+            assert_eq!(suggestion.sample_count, 1);
+        }
     }
 
     #[test]
@@ -503,8 +485,7 @@ mod tests {
 
         let mut first = report("subscriber-1", "camera/main/video");
         first.video.paint_fps = 8.0;
-        let mut second = report("subscriber-1", "camera/main/video");
-        second.video.paint_fps = 8.0;
+        let second = first.clone();
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         assert!(controller
@@ -541,9 +522,8 @@ mod tests {
         let mut first = report("subscriber-1", "camera/main/video");
         first.video.latency_ms = None;
         first.video.paint_latency_ms = Some(1_500);
-        let mut second = report("subscriber-2", "camera/main/video");
-        second.video.latency_ms = None;
-        second.video.paint_latency_ms = Some(1_500);
+        let mut second = first.clone();
+        second.context.session_id = Some("subscriber-2".into());
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
@@ -558,8 +538,8 @@ mod tests {
         let mut controller = QoeController::default();
         let mut first = report("subscriber-1", "camera/main/video");
         first.audio.audio_jitter_underflow_frames = Some(960);
-        let mut second = report("subscriber-2", "camera/main/video");
-        second.audio.audio_jitter_underflow_frames = Some(960);
+        let mut second = first.clone();
+        second.context.session_id = Some("subscriber-2".into());
 
         assert!(controller.observe_report(room("live_123"), first).is_none());
         let suggestion = controller
