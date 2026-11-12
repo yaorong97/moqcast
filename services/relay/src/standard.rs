@@ -143,6 +143,7 @@ struct Session {
 #[derive(Clone)]
 struct Joining {
     key: Key,
+    generation: uuid::Uuid,
     location: Option<wire::Location>,
     forward: bool,
 }
@@ -647,6 +648,7 @@ async fn subscribe(
         request.request_id,
         Joining {
             key: key.clone(),
+            generation: snapshot.generation,
             location: snapshot.largest,
             forward: filter.forward,
         },
@@ -1064,19 +1066,24 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
             storage::validate_properties(&stored.object.properties)?;
             first = false;
             let payload_len = stored.object.payload.len() as u64;
-            if let Err(error) =
-                session
-                    .state
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .ingest(k_ref, *generation, stored)
-            {
-                if !publication_is_current(&session, alias, k_ref, *generation) {
-                    recv.stop(VarInt::from_u32(1));
-                    return Ok(());
+            let ingested = session
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .ingest(k_ref, *generation, stored);
+            let accepted = match ingested {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    if !publication_is_current(&session, alias, k_ref, *generation) {
+                        recv.stop(VarInt::from_u32(1));
+                        return Ok(());
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            };
+            if !accepted {
+                continue;
             }
             let mut stats = session.state.stats.lock().unwrap();
             stats.ingested_objects += 1;
@@ -1170,12 +1177,16 @@ fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyh
         received: std::time::Instant::now(),
     });
     let payload_len = stored.object.payload.len() as u64;
-    session
-        .state
-        .inner
-        .lock()
-        .unwrap()
-        .ingest(key_arc.as_ref(), generation, stored)?;
+    let accepted =
+        session
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .ingest(key_arc.as_ref(), generation, stored)?;
+    if !accepted {
+        return Ok(());
+    }
     let mut stats = session.state.stats.lock().unwrap();
     stats.ingested_objects += 1;
     stats.ingested_bytes += payload_len;
@@ -1204,7 +1215,7 @@ async fn fetch_request(
         Some(p) => p,
         None => return reject(&mut send, 0, "FETCH concurrency limit").await,
     };
-    let (key, start, end) = match &fetch {
+    let (key, start, end, generation) = match &fetch {
         p::Fetch::Standalone {
             namespace,
             track,
@@ -1218,6 +1229,7 @@ async fn fetch_request(
             },
             *start,
             *end,
+            None,
         ),
         p::Fetch::RelativeJoining {
             joining_request_id,
@@ -1263,6 +1275,7 @@ async fn fetch_request(
                     object_id: 0,
                 },
                 end,
+                Some(joining.generation),
             )
         }
     };
@@ -1273,12 +1286,18 @@ async fn fetch_request(
         Ok(slot) => slot,
         Err(_) => return reject(&mut send, 0, "relay FETCH capacity exhausted").await,
     };
-    let snapshot = session
-        .state
-        .inner
-        .lock()
-        .unwrap()
-        .fetch_snapshot(&key, start, end);
+    let snapshot = {
+        let registry = session.state.inner.lock().unwrap();
+        registry
+            .fetch_snapshot(&key, start, end)
+            .and_then(|snapshot| {
+                if generation.is_some_and(|expected| expected != snapshot.generation) {
+                    Err(0x1b)
+                } else {
+                    Ok(snapshot)
+                }
+            })
+    };
     let snapshot = match snapshot {
         Ok(s) => s,
         Err(code) => return reject(&mut send, code, "FETCH range unavailable").await,
@@ -1298,47 +1317,60 @@ async fn fetch_request(
             }
         })
         .unwrap_or(1);
-    let mut output = session.connection.open_uni().await?.await?;
     let priority = fetch
         .parameters()
         .iter()
         .find_map(|p| {
-            if p.kind == 32 {
-                if let p::ParameterValue::Uint8(v) = p.value {
-                    Some(v)
-                } else {
-                    None
-                }
+            if let (32, p::ParameterValue::Uint8(v)) = (p.kind, &p.value) {
+                Some(*v)
             } else {
                 None
             }
         })
         .unwrap_or(128);
-    output.set_priority(255 - i32::from(priority));
-    send.write_all(&p::encode_fetch_ok(&p::FetchOk {
+    let response = p::encode_fetch_ok(&p::FetchOk {
         end_of_track: snapshot.ended && snapshot.end == snapshot.largest.unwrap(),
         end: snapshot.end,
         parameters: Vec::new(),
         track_properties: snapshot.properties.clone(),
-    })?)
-    .await?;
-    let completed = {
-        let transfer = send_fetch(&mut output, fetch.request_id(), snapshot, order == 2);
+    })?;
+    let stopped = send.quic_stream().stopped();
+    let mut output = None;
+    // Cover admission-held setup as well as payload transfer. In particular,
+    // waiting for uni-stream credit must remain cancellable and time bounded.
+    let result = {
+        let transfer = async {
+            output = Some(session.connection.open_uni().await?.await?);
+            let output = output.as_mut().unwrap();
+            output.set_priority(255 - i32::from(priority));
+            send.write_all(&response).await?;
+            send_fetch(
+                output,
+                fetch.request_id(),
+                snapshot,
+                order == 2,
+            )
+            .await?;
+            send.finish().await?;
+            Ok::<_, anyhow::Error>(())
+        };
         tokio::pin!(transfer);
         tokio::select! {
-            result=&mut transfer=>{result?;true},
-            _=send.stopped()=>false,
-            _=monitor_fetch_request(&mut recv)=>false,
-            _=session.connection.closed()=>false,
+            result = tokio::time::timeout(IO_TIMEOUT, &mut transfer) => {
+                result.map_err(anyhow::Error::from).and_then(|r| r).map(|()| true)
+            },
+            _ = stopped => Ok(false),
+            _ = monitor_fetch_request(&mut recv) => Ok(false),
+            _ = session.connection.closed() => Ok(false),
         }
     };
-    if completed {
-        tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
-    } else {
-        let _ = output.reset(VarInt::from_u32(1));
+    if !matches!(result, Ok(true)) {
+        if let Some(output) = output.as_mut() {
+            let _ = output.reset(VarInt::from_u32(1));
+        }
         let _ = send.reset(VarInt::from_u32(1));
     }
-    Ok(())
+    result.map(|_| ())
 }
 async fn monitor_fetch_request(recv: &mut RecvStream) {
     let mut b = [0; 1];

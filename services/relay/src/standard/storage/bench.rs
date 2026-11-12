@@ -48,6 +48,7 @@ impl QueueBench {
             key.as_ref().clone(),
             Track {
                 owner: Some(owner),
+                generation: owner,
                 ..Track::default()
             },
         );

@@ -259,6 +259,7 @@ pub(super) struct RelayTrackCountersSnapshot {
 }
 pub(super) struct Track {
     owner: Option<uuid::Uuid>,
+    generation: uuid::Uuid,
     properties: Vec<wire::Property>,
     largest: Option<wire::Location>,
     ended: bool,
@@ -310,6 +311,7 @@ impl Track {
     fn empty() -> Self {
         Self {
             owner: None,
+            generation: uuid::Uuid::nil(),
             properties: Vec::new(),
             largest: None,
             ended: false,
@@ -379,6 +381,7 @@ impl Registry {
             return Err(0x19);
         }
         let snapshot = TrackSnapshot {
+            generation: track.generation,
             properties: track.properties.clone(),
             largest: track.largest,
             end: track.largest.unwrap_or_default(),
@@ -455,7 +458,9 @@ impl Registry {
     }
     #[cfg(test)]
     pub fn test_publish(&mut self, key: Key, owner: uuid::Uuid) {
-        self.tracks.entry(key).or_insert_with(Track::empty).owner = Some(owner);
+        let track = self.tracks.entry(key).or_insert_with(Track::empty);
+        track.owner = Some(owner);
+        track.generation = owner;
     }
     #[cfg(test)]
     pub fn test_add_listener(
@@ -504,6 +509,7 @@ impl Registry {
     }
     pub fn snapshot(&self, key: &Key) -> Option<TrackSnapshot> {
         self.tracks.get(key).map(|t| TrackSnapshot {
+            generation: t.generation,
             properties: t.properties.clone(),
             largest: t.largest,
             end: t.largest.unwrap_or_default(),
@@ -551,12 +557,12 @@ impl Registry {
                 t.closed_streams.clear();
                 t.closed_streams.insert(keep);
             }
-            broadcast(t, || Event::Fin { group, subgroup });
+            broadcast(t, &mut self.cumulative, || Event::Fin { group, subgroup });
             let done = t
                 .expected
                 .is_some_and(|count| t.streams.is_empty() && t.completed_streams >= count);
             if done {
-                broadcast(t, || Event::Done);
+                broadcast(t, &mut self.cumulative, || Event::Done);
             }
             // Wake any publisher waiting on this track's
             // completion. Cheap when no one is waiting
@@ -569,7 +575,7 @@ impl Registry {
         if let Some(t) = self.tracks.get_mut(key) {
             if t.owner == Some(owner) && t.streams.remove(&(group, subgroup)) {
                 t.completed_streams += 1;
-                broadcast(t, || Event::Reset { group, subgroup });
+                broadcast(t, &mut self.cumulative, || Event::Reset { group, subgroup });
                 t.notify.notify_waiters();
             }
         }
@@ -579,7 +585,7 @@ impl Registry {
         key: &Key,
         owner: uuid::Uuid,
         stored: Arc<Stored>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let t = self
             .tracks
             .get_mut(key)
@@ -592,7 +598,7 @@ impl Registry {
             if previous.object != stored.object {
                 anyhow::bail!("immutable object was modified")
             }
-            return Ok(());
+            return Ok(false);
         }
         if t.terminal.is_some_and(|end| location >= end) {
             anyhow::bail!("object at or after end of track")
@@ -848,7 +854,7 @@ impl Registry {
                 self.eviction_order.push_back(key);
             }
         }
-        Ok(())
+        Ok(true)
     }
     pub fn fetch_snapshot(
         &self,
@@ -882,6 +888,7 @@ impl Registry {
             .map(|(_, object)| object.clone())
             .collect();
         Ok(TrackSnapshot {
+            generation: t.generation,
             properties: t.properties.clone(),
             largest: Some(largest),
             end: actual,
@@ -950,10 +957,28 @@ pub(super) fn expired(stored: &Stored, properties: &[wire::Property]) -> bool {
         .is_some_and(|ms| stored.received.elapsed() > std::time::Duration::from_millis(ms))
 }
 
-fn broadcast(track: &mut Track, mut event: impl FnMut() -> Event) {
-    track
-        .listeners
-        .retain(|l| l.sender.try_send(event()).is_ok());
+fn broadcast(
+    track: &mut Track,
+    cumulative: &mut CumulativeCounters,
+    mut event: impl FnMut() -> Event,
+) {
+    track.listeners.retain(|listener| {
+        if listener.sender.try_send(event()).is_ok() {
+            return true;
+        }
+        track
+            .counters
+            .slow_subscribers
+            .fetch_add(1, Ordering::Relaxed);
+        track
+            .counters
+            .slow_subscriber_disconnects
+            .fetch_add(1, Ordering::Relaxed);
+        cumulative.slow_subscribers += 1;
+        cumulative.slow_subscriber_disconnects += 1;
+        cumulative.dropped_subscribers += 1;
+        false
+    });
 }
 
 pub(super) struct Publication {
@@ -1004,24 +1029,30 @@ impl Publication {
                     return Err(0);
                 }
             }
+            if let Some(previous) = registry.tracks.get_mut(&key) {
+                let bytes = previous.bytes;
+                previous.objects.clear();
+                previous.order.clear();
+                previous.bytes = 0;
+                // Old subscription guards still release their own admission slots.
+                previous.listeners.clear();
+                registry.bytes -= bytes;
+                registry.eviction_order.retain(|entry| entry != &key);
+            }
             let track = registry
                 .tracks
                 .entry(key.clone())
                 .or_insert_with(Track::empty);
             track.owner = Some(generation);
+            track.generation = generation;
             track.properties = request.track_properties.clone();
-            let previous_largest = track.largest;
-            track.largest = request
-                .parameters
-                .iter()
-                .find_map(|p| {
-                    if let (9, p::ParameterValue::Location(l)) = (p.kind, &p.value) {
-                        Some(*l)
-                    } else {
-                        None
-                    }
-                })
-                .max(previous_largest);
+            track.largest = request.parameters.iter().find_map(|p| {
+                if let (9, p::ParameterValue::Location(l)) = (p.kind, &p.value) {
+                    Some(*l)
+                } else {
+                    None
+                }
+            });
             track.ended = false;
             track.terminal = None;
             track.streams.clear();
@@ -1040,10 +1071,13 @@ impl Publication {
     pub fn finish(&mut self, stream_count: u64) {
         self.graceful = true;
         let mut registry = self.session.state.inner.lock().unwrap();
-        if let Some(t) = registry.tracks.get_mut(&self.key) {
+        let Registry {
+            tracks, cumulative, ..
+        } = &mut *registry;
+        if let Some(t) = tracks.get_mut(&self.key) {
             t.expected = Some(stream_count);
             if t.streams.is_empty() && t.completed_streams >= stream_count {
-                broadcast(t, || Event::Done);
+                broadcast(t, cumulative, || Event::Done);
             }
         }
     }
@@ -1070,10 +1104,13 @@ impl Drop for Publication {
             .unwrap()
             .insert(self.alias);
         let mut registry = self.session.state.inner.lock().unwrap();
-        if let Some(track) = registry.tracks.get_mut(&self.key) {
+        let Registry {
+            tracks, cumulative, ..
+        } = &mut *registry;
+        if let Some(track) = tracks.get_mut(&self.key) {
             if track.owner == Some(self.generation) {
                 track.owner = None;
-                broadcast(track, || Event::Done);
+                broadcast(track, cumulative, || Event::Done);
             }
             // Wake only the waiters for this track (any subscriber
             // rendezvousing on `Track::notify` for this `key`).
@@ -1287,6 +1324,7 @@ struct CumulativeCounters {
 }
 
 pub(super) struct TrackSnapshot {
+    pub generation: uuid::Uuid,
     pub properties: Vec<wire::Property>,
     pub largest: Option<wire::Location>,
     pub end: wire::Location,
