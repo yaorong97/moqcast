@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { configurePage } from "../support/configure-page.mjs";
 import { analyzeRecovery, summarizeSamples, summarizePlayback, validatePlaybackRecovery, validateHealthyViewer, validateUplinkPlayback } from "../support/latency-metrics.mjs";
 
 const exec = promisify(execCallback);
@@ -121,7 +122,7 @@ try {
       await route.fulfill({ response, json: session });
     });
   }
-  await configurePage(publisher, {
+  await configurePage(publisher, baseUrl, {
     ...endpointConfig,
     tenantId: "e2e",
     roomId,
@@ -141,7 +142,7 @@ try {
     { timeout: timeoutMs },
   );
 
-  await configurePage(subscriber, {
+  await configurePage(subscriber, baseUrl, {
     ...endpointConfig,
     tenantId: "e2e",
     roomId,
@@ -180,7 +181,7 @@ try {
     initialAudioFrames = await subscriber.evaluate(() => window.MOQCAST_TEST.snapshot().audio_rendered_frames);
   }
   if (healthyViewer) {
-    await configurePage(healthyViewer, { ...endpointConfig, tenantId: "e2e", roomId,
+    await configurePage(healthyViewer, baseUrl, { ...endpointConfig, tenantId: "e2e", roomId,
       userId: "latency-healthy-viewer", targetPublisherId: publisherId, videoDeltaTransportMode: videoMode });
     await healthyViewer.evaluate(() => window.MOQCAST_TEST.subscribe());
     await healthyViewer.waitForFunction(() => {
@@ -340,54 +341,6 @@ try {
   await subscriberContext.close();
   await healthyContext?.close();
   await browser.close();
-}
-
-async function configurePage(page, config) {
-  const pageLoadAttempts = 3;
-  let lastError;
-  for (let attempt = 1; attempt <= pageLoadAttempts; attempt += 1) {
-    await navigateToTestPage(page);
-    try {
-      // The module normally registers this immediately. Keep the final
-      // attempt longer for a genuinely slow public deployment, while letting
-      // an initial namespace network-change retry quickly.
-      await page.waitForFunction(
-        () => typeof window.MOQCAST_TEST?.setConfig === "function",
-        undefined,
-        { timeout: attempt === pageLoadAttempts ? 15_000 : 3_000 },
-      );
-      await page.evaluate((patch) => window.MOQCAST_TEST.setConfig(patch), config);
-      return;
-    } catch (error) {
-      lastError = error;
-      if (attempt < pageLoadAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 1_000));
-      }
-    }
-  }
-  throw new Error(
-    "页面测试接口 MOQCAST_TEST.setConfig 未就绪；" +
-    `页面诊断将写入 failure.json；原始错误：${String(lastError)}`,
-  );
-}
-
-async function navigateToTestPage(page) {
-  const navigationAttempts = 3;
-  let lastError;
-  for (let attempt = 1; attempt <= navigationAttempts; attempt += 1) {
-    try {
-      // `networkidle` is unnecessary for the test hook and can turn Chromium's
-      // initial network-namespace change notification into a failed navigation.
-      await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-      return;
-    } catch (error) {
-      lastError = error;
-      const networkChanged = String(error).includes("ERR_NETWORK_CHANGED");
-      if (!networkChanged || attempt === navigationAttempts) break;
-      await new Promise((resolve) => setTimeout(resolve, attempt * 1_000));
-    }
-  }
-  throw lastError;
 }
 
 async function inspectPage(page) {

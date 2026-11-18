@@ -13,6 +13,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 TEST_ROOT = HERE.parent
+sys.path.insert(0, str(TEST_ROOT / 'runners'))
 
 
 def module(name, path):

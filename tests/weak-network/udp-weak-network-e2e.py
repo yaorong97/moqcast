@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 """Run a local Native or Chromium media stack through UDP proxy or private netem."""
 import argparse
-import importlib.util
 import os
 from pathlib import Path
 import signal
 import shutil
 import subprocess
 import sys
-import time
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('native_driver', ROOT / 'tests/runners/latency-e2e-native.py')
-native = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(native)
+sys.path.insert(0, str(ROOT / 'tests/runners'))
+from local_stack import local_stack, override_config, stack_environment
 
 
 def main():
@@ -53,71 +49,17 @@ def main():
                                 '--parent-netns', os.readlink('/proc/self/ns/net')], cwd=ROOT)
     output, binaries = args.output.resolve(), args.bin_dir.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    processes, logs = [], []
-    env = dict(os.environ)
-    # The test stack must not inherit production endpoint/auth configuration.
-    for key in list(env):
-        if key.startswith('MOQCAST_') or key in ('PUBLISH_CONFIG', 'WATCH_CONFIG'):
-            del env[key]
-    env.update(MOQCAST_MEDIA_ENDPOINT='https://127.0.0.1:4445/moq',
-               MOQCAST_WEB_ORIGIN='http://127.0.0.1:5173',
-               MOQCAST_MEDIA_CERTIFICATE_HASH_ENABLED='true' if args.client == 'web' else 'false',
-               MOQCAST_MEDIA_CERT_PEM=str(output / 'relay.cert.pem'),
-               MOQCAST_RELAY_CERT_PEM=str(output / 'relay.cert.pem'),
-               MOQCAST_RELAY_KEY_PEM=str(output / 'relay.key.pem'))
+    env = stack_environment(output, args.client == 'web', 'https://127.0.0.1:4445/moq')
     proxy = ROOT / 'tests/weak-network/udp-impairment-proxy.py'
     netem = ROOT / 'tests/weak-network/local-netem.py'
-    try:
-        if args.backend == 'netem':
-            subprocess.run([sys.executable, str(netem), 'setup', '--parent-netns', args.parent_netns], check=True)
-            env['MOQCAST_MEDIA_ENDPOINT'] = 'https://127.0.0.1:4443/moq'
-            if args.client == 'web' and args.scenario == 'downlink400':
-                # The private namespace has loopback only. Serve both .1
-                # (publisher/healthy viewer) and .2 (shaped viewer).
-                env['MOQCAST_RELAY_ADDR'] = '0.0.0.0:4443'
-        services = [
-            ('relay', [str(binaries / 'moqcast-relay-node')]),
-            ('signaling', [str(binaries / 'moqcast-signaling-server')]),
-        ]
-        if args.backend == 'udp':
-            services.append(('proxy', [sys.executable, str(proxy)]))
-        if args.client == 'web':
-            services.append(('web', ['npm', 'run', 'dev', '--workspace', 'apps/web-demo', '--', '--strictPort']))
-        for name, command in services:
-            if name == 'signaling' and args.client == 'web':
-                # Hash advertisement needs the certificate minted by Relay.
-                for _ in range(50):
-                    if (output / 'relay.cert.pem').exists():
-                        break
-                    if processes[0].poll() is not None:
-                        raise RuntimeError('relay exited before certificate creation')
-                    time.sleep(.1)
-                else:
-                    raise RuntimeError('relay certificate creation timed out')
-            log = (output / f'{name}.log').open('w')
-            logs.append(log)
-            processes.append(subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=log, start_new_session=True))
-        for _ in range(50):
-            if any(p.poll() is not None for p in processes):
-                raise RuntimeError('test service exited; inspect service logs')
-            try:
-                with urllib.request.urlopen('http://127.0.0.1:4444/stats', timeout=.2):
-                    pass
-                import socket
-                with socket.create_connection(('127.0.0.1', 8080), timeout=.2):
-                    pass
-                if args.backend == 'udp':
-                    with socket.create_connection(('127.0.0.1', 4446), timeout=.2) as control:
-                        control.sendall(b'stats\n')
-                        control.recv(4096)
-                if args.client == 'web':
-                    with urllib.request.urlopen('http://127.0.0.1:5173/', timeout=.2):
-                        pass
-                break
-            except OSError:
-                time.sleep(.1)
-        else:
-            raise RuntimeError('relay startup timeout')
+    if args.backend == 'netem':
+        subprocess.run([sys.executable, str(netem), 'setup', '--parent-netns', args.parent_netns], check=True)
+        env['MOQCAST_MEDIA_ENDPOINT'] = 'https://127.0.0.1:4443/moq'
+        if args.client == 'web' and args.scenario == 'downlink400':
+            # The private namespace has loopback only. Serve both .1
+            # (publisher/healthy viewer) and .2 (shaped viewer).
+            env['MOQCAST_RELAY_ADDR'] = '0.0.0.0:4443'
+    with local_stack(output, binaries, env, web=args.client == 'web', proxy=args.backend == 'udp'):
         # Safe shell quoting is necessary because the native driver accepts hooks.
         import shlex
         control = shlex.join([sys.executable, str(proxy), '--profile'])
@@ -145,14 +87,14 @@ def main():
                    MOQCAST_WEAK_CLEAR_COMMAND=clear)
         if args.client == 'native' and args.real_camera:
             config = (ROOT / 'tests/runners/native-config/publish.toml').read_text()
-            config = native.override_config(config, 'video.source', 'factory', 'v4l2src')
+            config = override_config(config, 'video.source', 'factory', 'v4l2src')
             # Testsrc-only properties are invalid for v4l2src.
             start = config.index('[video.source.properties]')
             end = config.index('[video.encoding]', start)
             config = config[:start] + '[video.source.properties]\ndevice = \"/dev/video0\"\n\n' + config[end:]
-            config = native.override_config(config, 'video.encoding', 'width', 1280)
-            config = native.override_config(config, 'video.encoding', 'height', 720)
-            config = native.override_config(config, 'video.encoding', 'bitrate_bps', 1000000)
+            config = override_config(config, 'video.encoding', 'width', 1280)
+            config = override_config(config, 'video.encoding', 'height', 720)
+            config = override_config(config, 'video.encoding', 'bitrate_bps', 1000000)
             camera_config = output / 'camera-publish.toml'
             camera_config.write_text(config)
             env['PUBLISH_CONFIG'] = str(camera_config)
@@ -184,11 +126,6 @@ def main():
             command = [sys.executable, str(proxy), '--profile', 'stats'] if args.backend == 'udp' else ['tc', '-s', 'qdisc', 'show', 'dev', 'lo']
             subprocess.run(command, stdout=stream, check=True)
         return result
-    finally:
-        for process in reversed(processes):
-            native.stop(process)
-        for log in logs:
-            log.close()
 
 
 if __name__ == '__main__':

@@ -17,6 +17,8 @@ import tempfile
 import time
 import urllib.request
 
+from runners.local_stack import stop
+
 ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = ROOT / 'tests'
 QUICK = ['infra', 'rust', 'web']
@@ -69,23 +71,6 @@ def preflight(suites, args):
         raise ValueError(f'Chromium executable not found: {args.chromium}')
 
 
-def stop(process):
-    # Drivers start their own children; signal the complete process group.
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
-        if process.poll() is not None:
-            return
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            process.wait(timeout=10 if sig == signal.SIGINT else 3)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    raise RuntimeError(f'could not stop process {process.pid}')
-
-
 class Runner:
     def __init__(self, args, output):
         self.args, self.output = args, output
@@ -115,7 +100,7 @@ class Runner:
             if process.wait():
                 raise RuntimeError(f'command exited {process.returncode}: {shlex.join(command)}')
         finally:
-            stop(process)
+            stop(process, interrupt_timeout=10, escalation_timeout=3)
             process.stdout.close()
 
     def prepare(self, kind):
@@ -188,7 +173,7 @@ class Runner:
                     raise RuntimeError('Relay startup timed out; inspect relay/relay.log')
                 yield f'https://127.0.0.1:{media_port}/moq', env
             finally:
-                stop(process)
+                stop(process, interrupt_timeout=10, escalation_timeout=3)
 
     def run_suite(self, suite):
         if suite == 'infra':

@@ -3,13 +3,14 @@
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+
+from local_stack import override_config, stop
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -19,40 +20,6 @@ def number(name, default, minimum=0):
     if value < minimum:
         raise ValueError(f'{name} must be >= {minimum}')
     return value
-
-
-def stop(process):
-    if process.poll() is not None:
-        return
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            process.wait(timeout=5 if sig == signal.SIGINT else 1)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    raise RuntimeError(f'process {process.pid} did not stop')
-
-
-def override_config(text, section, key, value):
-    """Override a simple table's scalar, preserving unrelated TOML and comments."""
-    lines = text.splitlines()
-    section_start = next((i for i, line in enumerate(lines)
-                          if re.fullmatch(r'\s*\[' + re.escape(section) + r'\]\s*(?:#.*)?', line)), None)
-    assignment = f'{key} = {json.dumps(value)}'
-    if section_start is None:
-        return text + f'\n[{section}]\n{assignment}\n'
-    end = next((i for i in range(section_start + 1, len(lines)) if lines[i].lstrip().startswith('[')), len(lines))
-    index = next((i for i in range(section_start + 1, end)
-                  if re.match(r'\s*' + re.escape(key) + r'\s*=', lines[i])), None)
-    if index is None:
-        lines.insert(end, assignment)
-    else:
-        lines[index] = assignment
-    return '\n'.join(lines) + '\n'
 
 
 def run():
