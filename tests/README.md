@@ -23,6 +23,7 @@ python3 tests/runtest.py all --dry-run
 
 # 也可选择多个测试集合，重复选择会自动去重。
 python3 tests/runtest.py rust cli
+python3 tests/runtest.py interop
 python3 tests/runtest.py e2e --client web
 python3 tests/runtest.py weak --client native --backend netem --repeats 3
 python3 tests/runtest.py relay --duration 30
@@ -32,11 +33,12 @@ python3 tests/runtest.py check
 | 集合 | 实际执行 | 运行条件 |
 |---|---|---|
 | `quick`（默认） | `infra`、`rust`、`web` | Rust、Node.js 20+、npm；无需 GStreamer |
-| `all` | `quick` + CLI + Relay 探针/小规模压测 + Native/Web 正常网络 E2E 与弱网矩阵 | Linux 及下列全部工具链 |
+| `all` | `quick` + CLI + Relay 探针/小规模压测 + CLI/Web 双向冒烟 + Native/Web 正常网络 E2E 与弱网矩阵 | Linux 及下列全部工具链 |
 | `infra` | 测试工具自身的回归 | Python；Linux 专属用例在其他平台跳过 |
 | `rust` | workspace 中除 CLI 外的 Rust 测试，包括 HTTP/WS/QUIC 回环集成 | Rust；允许本机监听端口 |
 | `web` | 协议生成、SDK 类型检查、两个 Web 应用构建及 SDK/Demo 测试 | Rust、Node.js 20+、npm |
 | `cli` | CLI 单元和配置测试 | GStreamer 开发库；macOS 必要时自动加载 `macos-env.sh` |
+| `interop` | 启动本地服务，用 VP8 + Opus 跑 Web → CLI 和 CLI → Web，每个方向覆盖首次发布和同房间重发 | Linux、Rust、Node.js 20+、npm、Chromium、GStreamer 开发库和媒体插件 |
 | `e2e` / `e2e-web` / `e2e-native` | 自动构建并启动本机服务，运行 `clear` 健康网络场景 | 默认 Web；Native 需要 Linux 和 GStreamer 媒体插件 |
 | `weak` / `weak-web` / `weak-native` | 自动构建并启动本机服务，运行现有弱网矩阵 | 默认 Web、UDP 后端、每场景一次；可选 netem 和重复次数 |
 | `relay` | 自动启动独立回环 Relay，执行 MOQT 内部探针和两种小规模压测 | Rust；使用 release 构建，默认每种压测 10 秒 |
@@ -58,6 +60,12 @@ netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/n
 不会把未执行的测试算作通过。Ctrl-C 会停止当前进程组并保留部分结果。
 本机媒体测试共用固定服务端口，应串行运行；运行器自身也按集合顺序执行。
 
+`interop` 使用模拟摄像头和麦克风，无需真实采集设备。GStreamer 需提供
+`videotestsrc`、`audiotestsrc`、`vp8enc`、`vp8dec`、`opusenc` 和 `opusdec` 等元素。
+重发时会启动新的观看端，验证同一房间可重新订阅，不覆盖原观看端的自动恢复。
+CLI 观看端验证媒体持续进入 GStreamer 播放管线，使用 `fakesink`，不验证实际音画输出。
+四个场景的结果和日志保存在报告目录的 `interop/` 下。
+
 ## 测试归属
 
 | 类别 | 位置 | 入口与条件 | 默认 CI |
@@ -71,6 +79,7 @@ netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/n
 | Native 延迟与弱网 | 本目录 `runners/`、`weak-network/` | 见下文；真实 Native 媒体需要 Linux、CLI 和 GStreamer 插件 | 否，手动运行 |
 | Relay 队列/QUIC 压测 | `tools/relay-bench/` | 见[队列压测](../docs/testing/relay-queue-bench.md)和[QUIC 压测](../docs/testing/relay-e2e-bench.md) | 否，手动运行 |
 | 内部 MOQT 探针 | `tools/relay-bench/src/bin/moqt-interop.rs` | 见[传输验证](../docs/testing/moqt-interoperability.md)，需要本地 Relay | 否，手动运行 |
+| CLI/Web 自动冒烟 | `runners/cli-web-smoke.py`、`apps/web-demo/test/e2e/cli-web-peer.mjs` | `python3 tests/runtest.py interop`，自动启动本地服务 | 否，手动运行 |
 | CLI/Web 人工冒烟 | 本目录 `smoke/cli-web-smoke.sh` | `sh tests/smoke/cli-web-smoke.sh watch-web` 或 `publish-web`，需要人工操作与服务 | 否，人工操作 |
 
 `npm test` 运行普通 `*.test.mjs`，不包含浏览器 E2E。`cargo test` 不执行压测二进制；

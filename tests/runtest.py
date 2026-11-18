@@ -22,7 +22,7 @@ from runners.local_stack import stop
 ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = ROOT / 'tests'
 QUICK = ['infra', 'rust', 'web']
-ALL = QUICK + ['cli', 'relay', 'e2e-native', 'e2e-web', 'weak-native', 'weak-web']
+ALL = QUICK + ['cli', 'relay', 'interop', 'e2e-native', 'e2e-web', 'weak-native', 'weak-web']
 CHOICES = ['quick', 'all', 'check', 'e2e', 'weak', *ALL]
 
 
@@ -54,13 +54,13 @@ def expand_suites(names, client):
 
 def preflight(suites, args):
     media = any(name.startswith(('e2e-', 'weak-')) for name in suites)
-    if sys.platform != 'linux' and (any(name.endswith('-native') for name in suites)
+    if sys.platform != 'linux' and ('interop' in suites or any(name.endswith('-native') for name in suites)
                                     or (media and args.backend == 'netem')):
         raise ValueError('Native media and netem suites require Linux; use quick or select supported suites explicitly')
     needed = {'sh'}
     if any(name != 'infra' for name in suites):
         needed.add('cargo')
-    if any(name in ('web', 'check') or name.endswith('-web') for name in suites):
+    if any(name in ('web', 'check', 'interop') or name.endswith('-web') for name in suites):
         needed.update(['node', 'npm'])
     if media and args.backend == 'netem':
         needed.update(['unshare', 'ip', 'tc', 'ethtool'])
@@ -187,6 +187,12 @@ class Runner:
         elif suite == 'cli':
             self.prepare('cli-env')
             self.command(['cargo', 'test', '--locked', '-p', 'moqcast-cli'])
+        elif suite == 'interop':
+            self.prepare('media')
+            self.prepare('browser')
+            self.command([sys.executable, TEST_ROOT / 'runners/cli-web-smoke.py',
+                          '--bin-dir', self.bin_dir, '--chromium', self.chromium,
+                          '--output', self.output / suite])
         elif suite == 'check':
             self.command(['sh', ROOT / 'scripts/ci/check.sh'])
         elif suite.startswith(('e2e-', 'weak-')):
