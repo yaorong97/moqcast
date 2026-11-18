@@ -1,5 +1,9 @@
 class MoqcastAudioCaptureProcessor extends AudioWorkletProcessor {
-  constructor() { super(); this.channels = []; this.offset = 0; }
+  constructor() {
+    super();
+    this.channels = [];
+    this.offset = 0;
+  }
   process(inputs) {
     const input = inputs[0];
     if (!input?.length || !input[0]?.length) return true;
@@ -11,14 +15,20 @@ class MoqcastAudioCaptureProcessor extends AudioWorkletProcessor {
     }
     let read = 0;
     while (read < input[0].length) {
-      if (this.offset === 0) this.timestampUs = Math.round((currentFrame + read) * 1000000 / sampleRate);
+      if (this.offset === 0)
+        this.timestampUs = Math.round(((currentFrame + read) * 1000000) / sampleRate);
       const count = Math.min(size - this.offset, input[0].length - read);
-      this.channels.forEach((channel, index) => channel.set(input[index].subarray(read, read + count), this.offset));
+      this.channels.forEach((channel, index) =>
+        channel.set(input[index].subarray(read, read + count), this.offset),
+      );
       read += count;
       this.offset += count;
       if (this.offset === size) {
         const channels = this.channels.map((channel) => channel.buffer);
-        this.port.postMessage({ channels, sampleRate, frames: size, timestampUs: this.timestampUs }, channels);
+        this.port.postMessage(
+          { channels, sampleRate, frames: size, timestampUs: this.timestampUs },
+          channels,
+        );
         this.channels = Array.from({ length: channelCount }, () => new Float32Array(size));
         this.offset = 0;
       }

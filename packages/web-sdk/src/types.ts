@@ -20,13 +20,9 @@ export type BrowserClientConfig = {
   signalingWsUrl: string;
 };
 
-export type BrowserClientErrorCode =
-  "configuration" | "network" | "http" | "protocol" | "closed";
+export type BrowserClientErrorCode = "configuration" | "network" | "http" | "protocol" | "closed";
 
-export type SignalingEventHandler = (
-  event: SignalingEvent,
-  raw: string,
-) => void;
+export type SignalingEventHandler = (event: SignalingEvent, raw: string) => void;
 
 export type BrowserMediaRole = "publisher" | "subscriber";
 

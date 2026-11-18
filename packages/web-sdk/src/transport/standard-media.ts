@@ -15,15 +15,10 @@ import { moqtNamespaceFields, type EncodedObjectHeader, type DecodedMoqtObject }
 import { priorityToMoq, priorityFromMoq } from "../media-protocol";
 import type { SessionResponse } from "../types";
 
-export function standardTrack(
-  session: SessionResponse,
-  track: string,
-): FullTrackName {
+export function standardTrack(session: SessionResponse, track: string): FullTrackName {
   const encoder = new TextEncoder();
   return {
-    namespace: moqtNamespaceFields(session.namespace).map((value) =>
-      encoder.encode(value),
-    ),
+    namespace: moqtNamespaceFields(session.namespace).map((value) => encoder.encode(value)),
     name: encoder.encode(track),
   };
 }
@@ -82,15 +77,20 @@ export function decodeStandardMedia(object: OpaqueObject, alias: bigint) {
   const priority = priorityFromMoq(object.priority);
   const property = (type: bigint) => propertyNumber(object.properties, type);
   return {
-    trackAlias: Number(alias), groupId: object.groupId, objectId: object.objectId,
-    priority, payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk",
+    trackAlias: Number(alias),
+    groupId: object.groupId,
+    objectId: object.objectId,
+    priority,
+    payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk",
     captureTimestampUs: property(LOC_TIMESTAMP_PROPERTY) ?? 0,
     encodeTimestampUs: property(MOQCAST_ENCODE_TIMESTAMP_PROPERTY) ?? 0,
     sendTimestampUs: property(MOQCAST_SEND_TIMESTAMP_PROPERTY) ?? 0,
     // Relay timing is not carried on the wire.
-    relayIngestTimestampUs: 0, relayFanoutTimestampUs: 0,
+    relayIngestTimestampUs: 0,
+    relayFanoutTimestampUs: 0,
     durationUs: property(MOQCAST_DURATION_PROPERTY),
-    payloadLen: object.payload.byteLength, payload: object.payload,
+    payloadLen: object.payload.byteLength,
+    payload: object.payload,
   } satisfies DecodedMoqtObject;
 }
 export function encodeOpaqueSubgroup(object: OpaqueObject, alias: bigint) {
@@ -121,10 +121,7 @@ const responseReaders = new WeakMap<
   ReadableStream<Uint8Array>,
   ReadableStreamDefaultReader<Uint8Array>
 >();
-export function cancelStandardResponse(
-  stream: ReadableStream<Uint8Array>,
-  reason: string,
-) {
+export function cancelStandardResponse(stream: ReadableStream<Uint8Array>, reason: string) {
   const reader = responseReaders.get(stream);
   return reader
     ? reader.cancel(reason).catch(() => undefined)
@@ -144,11 +141,9 @@ export async function readStandardResponse(
       if (done) throw new Error("MOQT request closed before response");
       const frames = decoder.push(value);
       if (!frames.length) continue;
-      if (frames.length !== 1)
-        throw new Error("unexpected additional MOQT response");
+      if (frames.length !== 1) throw new Error("unexpected additional MOQT response");
       decoder.finish();
-      if (frames[0].type === ControlType.RequestError)
-        throw new Error("MOQT request rejected");
+      if (frames[0].type === ControlType.RequestError) throw new Error("MOQT request rejected");
       const message = decodeStandardControl(frames[0]);
       succeeded = true;
       responseReaders.set(stream, reader);
@@ -180,17 +175,14 @@ export async function initializeStandardSession(transport: WebTransport) {
     await writer.write(
       encodeStandardControl({
         kind: "setup",
-        options: [
-          { type: 7n, value: new TextEncoder().encode("moqcast-web/0.1") },
-        ],
+        options: [{ type: 7n, value: new TextEncoder().encode("moqcast-web/0.1") }],
       }),
     );
     const streams = transport.incomingUnidirectionalStreams.getReader();
     let stream: ReadableStream<Uint8Array>;
     try {
       const result = await streams.read();
-      if (result.done)
-        throw new Error("Relay did not open a MOQT control stream");
+      if (result.done) throw new Error("Relay did not open a MOQT control stream");
       stream = result.value;
     } finally {
       streams.releaseLock();
@@ -202,10 +194,7 @@ export async function initializeStandardSession(transport: WebTransport) {
       if (result.done) throw new Error("Relay closed before SETUP");
       const frames = decoder.push(result.value);
       if (!frames.length) continue;
-      if (
-        frames.length !== 1 ||
-        decodeStandardControl(frames[0]).kind !== "setup"
-      )
+      if (frames.length !== 1 || decodeStandardControl(frames[0]).kind !== "setup")
         throw new Error("invalid MOQT SETUP");
       decoder.finish();
       return { writer, reader };

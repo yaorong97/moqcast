@@ -113,7 +113,8 @@ export class VideoEncodingController {
         if (done) break;
         const currentState = this.options.state();
         const now = performance.now();
-        const shouldKeyframe = this.needsKeyframe ||
+        const shouldKeyframe =
+          this.needsKeyframe ||
           (currentState.adaptation.video.forceNextKeyframe && now - lastKeyframeAt >= 500) ||
           now - lastKeyframeAt >= this.options.keyframeIntervalMs;
         // Avoid encoding dependants while a recovery keyframe is still being
@@ -122,7 +123,13 @@ export class VideoEncodingController {
           value.close();
           continue;
         }
-        if (!framePacer.shouldEncode(value.timestamp, this.options.currentVideoProfile().fps, shouldKeyframe)) {
+        if (
+          !framePacer.shouldEncode(
+            value.timestamp,
+            this.options.currentVideoProfile().fps,
+            shouldKeyframe,
+          )
+        ) {
           value.close();
           continue;
         }
@@ -130,7 +137,10 @@ export class VideoEncodingController {
           this.options.recordDrop("video_delta", "encoder_queue");
           if (encoder.encodeQueueSize >= 5) {
             currentState.adaptation.video.forceNextKeyframe = true;
-            this.options.promoteCongestionImmediately("severe", `encoder_queue=${encoder.encodeQueueSize}`);
+            this.options.promoteCongestionImmediately(
+              "severe",
+              `encoder_queue=${encoder.encodeQueueSize}`,
+            );
           }
           value.close();
           continue;
@@ -157,14 +167,26 @@ export class VideoEncodingController {
   }
 
   async cancelInput() {
-    try { await this.videoFrameReader?.cancel(); } catch { /* Reader already closed. */ }
+    try {
+      await this.videoFrameReader?.cancel();
+    } catch {
+      /* Reader already closed. */
+    }
     this.videoFrameReader = undefined;
     this.videoTrackProcessor = undefined;
   }
 
   async flushAndClose() {
-    try { await this.videoEncoder?.flush(); } catch { /* Realtime encoder may reject flush. */ }
-    try { this.videoEncoder?.close(); } catch { /* Already closed. */ }
+    try {
+      await this.videoEncoder?.flush();
+    } catch {
+      /* Realtime encoder may reject flush. */
+    }
+    try {
+      this.videoEncoder?.close();
+    } catch {
+      /* Already closed. */
+    }
     this.videoEncoder = undefined;
   }
 }

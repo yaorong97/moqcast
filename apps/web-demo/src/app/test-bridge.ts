@@ -1,4 +1,9 @@
-import type { MediaRateConfidence, MediaRateSource, MediaRateState, WebMediaRateControlMode } from "@moqcast/web-sdk";
+import type {
+  MediaRateConfidence,
+  MediaRateSource,
+  MediaRateState,
+  WebMediaRateControlMode,
+} from "@moqcast/web-sdk";
 import type { ConnectionConfig } from "./client-config";
 import { formatLogEntry } from "../ui/client-logs";
 import type { ClientAppState } from "./client-state";
@@ -168,7 +173,9 @@ export type TestBridgeHandlers<Snapshot, Sample, Config> = {
   setConfig: (patch: Partial<Config>) => Config;
 };
 
-export function installTestBridge<Snapshot, Sample, Config>(handlers: TestBridgeHandlers<Snapshot, Sample, Config>) {
+export function installTestBridge<Snapshot, Sample, Config>(
+  handlers: TestBridgeHandlers<Snapshot, Sample, Config>,
+) {
   return handlers;
 }
 

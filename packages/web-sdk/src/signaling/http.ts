@@ -21,10 +21,7 @@ export function signalingWebSocketSessionUrl(
   return url.toString();
 }
 
-export function signalingFetchFailureHint(
-  url: string,
-  pageLocation: Location = window.location,
-) {
+export function signalingFetchFailureHint(url: string, pageLocation: Location = window.location) {
   const target = new URL(url, pageLocation.href);
   const hints = [`当前页面 Origin=${pageLocation.origin}`];
   if (pageLocation.protocol === "https:" && target.protocol === "http:") {
@@ -34,11 +31,7 @@ export function signalingFetchFailureHint(
   return hints.join("；");
 }
 
-export async function fetchSignaling(
-  url: string,
-  init: RequestInit,
-  label: string,
-) {
+export async function fetchSignaling(url: string, init: RequestInit, label: string) {
   try {
     return await fetch(url, init);
   } catch (error) {

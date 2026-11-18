@@ -5,11 +5,14 @@ import {
 } from "@moqcast/web-sdk";
 import type { ClientLogLevel, ClientLogSource } from "../ui/client-logs";
 import { formatBytes } from "../ui/display-format";
-import type {
-  ClientAppState,
-} from "../app/client-state";
+import type { ClientAppState } from "../app/client-state";
 import type { CongestionState } from "../media/publisher-send-controller";
-import { videoProfileIndex, VIDEO_PROFILES, type VideoProfile, type VideoProfileId } from "../media/video-profiles";
+import {
+  videoProfileIndex,
+  VIDEO_PROFILES,
+  type VideoProfile,
+  type VideoProfileId,
+} from "../media/video-profiles";
 
 export type ClientTelemetryState = {
   keyframe: {
@@ -38,8 +41,19 @@ export type ClientTelemetryState = {
   };
 };
 
-type QoeTelemetryState =
-  Pick<ClientAppState, "session" | "codec" | "audio" | "transport" | "catalog" | "relayStats" | "view" | "telemetry" | "adaptation" | "publisherSend">;
+type QoeTelemetryState = Pick<
+  ClientAppState,
+  | "session"
+  | "codec"
+  | "audio"
+  | "transport"
+  | "catalog"
+  | "relayStats"
+  | "view"
+  | "telemetry"
+  | "adaptation"
+  | "publisherSend"
+>;
 
 export function createQoeTelemetryState(): ClientTelemetryState {
   return {
@@ -91,7 +105,10 @@ export class QoeTelemetryController {
       return;
     }
     const now = performance.now();
-    if (state.telemetry.publisher.lastReportAt && now - state.telemetry.publisher.lastReportAt < this.options.publisherTelemetryIntervalMs) {
+    if (
+      state.telemetry.publisher.lastReportAt &&
+      now - state.telemetry.publisher.lastReportAt < this.options.publisherTelemetryIntervalMs
+    ) {
       return;
     }
     state.telemetry.publisher.lastReportAt = now;
@@ -126,11 +143,16 @@ export class QoeTelemetryController {
         ? Math.round(state.adaptation.profile.lastTransitionDwellMs)
         : undefined,
       healthy_recovery_score: state.adaptation.recovery.healthyScore,
-      healthy_recovery_age_ms: state.adaptation.recovery.healthySince ? Math.round(now - state.adaptation.recovery.healthySince) : undefined,
-      profile_window_dropped_objects: state.publisherSend.drops.objects - state.adaptation.profile.lastChangeDrops,
-      profile_window_playback_gaps: state.adaptation.video.decodeGapCount - state.adaptation.profile.lastChangePlaybackGaps,
+      healthy_recovery_age_ms: state.adaptation.recovery.healthySince
+        ? Math.round(now - state.adaptation.recovery.healthySince)
+        : undefined,
+      profile_window_dropped_objects:
+        state.publisherSend.drops.objects - state.adaptation.profile.lastChangeDrops,
+      profile_window_playback_gaps:
+        state.adaptation.video.decodeGapCount - state.adaptation.profile.lastChangePlaybackGaps,
       profile_window_remote_adaptations:
-        state.telemetry.qoe.adaptationRequestsReceived - state.adaptation.profile.lastChangeRemoteAdaptations,
+        state.telemetry.qoe.adaptationRequestsReceived -
+        state.adaptation.profile.lastChangeRemoteAdaptations,
       send_kbps: Number(state.view.derived.sendKbps.toFixed(1)),
       pending_objects: state.publisherSend.pending.objects,
       pending_bytes: state.publisherSend.pending.bytes,
@@ -156,11 +178,14 @@ export class QoeTelemetryController {
       datagram_preferred_objects: state.transport.sendPath.datagramPreferredObjects,
       datagram_fallback_objects: state.transport.sendPath.datagramFallbackObjects,
       datagram_fallback_ratio:
-        state.transport.sendPath.datagramPreferredObjects + state.transport.sendPath.datagramFallbackObjects > 0
+        state.transport.sendPath.datagramPreferredObjects +
+          state.transport.sendPath.datagramFallbackObjects >
+        0
           ? Number(
               (
                 state.transport.sendPath.datagramFallbackObjects /
-                (state.transport.sendPath.datagramPreferredObjects + state.transport.sendPath.datagramFallbackObjects)
+                (state.transport.sendPath.datagramPreferredObjects +
+                  state.transport.sendPath.datagramFallbackObjects)
               ).toFixed(3),
             )
           : undefined,
@@ -183,10 +208,14 @@ export class QoeTelemetryController {
       media_transport_packets_sent_delta: state.transport.media.stats?.packetsSentDelta,
       media_transport_packets_lost_delta: state.transport.media.stats?.packetsLostDelta,
       media_transport_loss_per_mille:
-        state.transport.media.stats?.packetsSentDelta && state.transport.media.stats.packetsLostDelta !== undefined
+        state.transport.media.stats?.packetsSentDelta &&
+        state.transport.media.stats.packetsLostDelta !== undefined
           ? Number(
-              ((state.transport.media.stats.packetsLostDelta / state.transport.media.stats.packetsSentDelta) * 1000)
-                .toFixed(1),
+              (
+                (state.transport.media.stats.packetsLostDelta /
+                  state.transport.media.stats.packetsSentDelta) *
+                1000
+              ).toFixed(1),
             )
           : undefined,
       media_transport_pto_count_delta: state.transport.media.stats?.ptoCountDelta,
@@ -211,7 +240,10 @@ export class QoeTelemetryController {
       return;
     }
     const now = performance.now();
-    if (state.telemetry.qoe.lastReportAt && now - state.telemetry.qoe.lastReportAt < this.options.qoeReportIntervalMs) {
+    if (
+      state.telemetry.qoe.lastReportAt &&
+      now - state.telemetry.qoe.lastReportAt < this.options.qoeReportIntervalMs
+    ) {
       return;
     }
     this.options.updateDerivedMetrics();
@@ -224,13 +256,15 @@ export class QoeTelemetryController {
       : 0;
     const audioUnderflowFrames = Math.max(
       0,
-      state.audio.jitterStats.underflowFrames - state.telemetry.audioJitter.lastReportedUnderflowFrames,
+      state.audio.jitterStats.underflowFrames -
+        state.telemetry.audioJitter.lastReportedUnderflowFrames,
     );
     const audioDroppedFrames = Math.max(
       0,
       state.audio.jitterStats.droppedFrames - state.telemetry.audioJitter.lastReportedDroppedFrames,
     );
-    state.telemetry.audioJitter.lastReportedUnderflowFrames = state.audio.jitterStats.underflowFrames;
+    state.telemetry.audioJitter.lastReportedUnderflowFrames =
+      state.audio.jitterStats.underflowFrames;
     state.telemetry.audioJitter.lastReportedDroppedFrames = state.audio.jitterStats.droppedFrames;
     this.options.sendSignalingEvent({
       type: "subscriber.qoe.report",
@@ -249,7 +283,8 @@ export class QoeTelemetryController {
       decode_to_paint_ms: state.codec.latency.lastDecodeToPaintMs,
       audio_playout_queue_ms: audioQueueMs,
       audio_playout_latency_ms: state.audio.lastPlayoutLatencyMs,
-      av_sync_skew_ms: state.audio.avSyncSkewMs === undefined ? undefined : Math.round(state.audio.avSyncSkewMs),
+      av_sync_skew_ms:
+        state.audio.avSyncSkewMs === undefined ? undefined : Math.round(state.audio.avSyncSkewMs),
       av_sync_corrections: state.audio.avSyncCorrections,
       audio_jitter_underflow_frames: audioUnderflowFrames,
       audio_jitter_dropped_frames: audioDroppedFrames,
@@ -266,7 +301,9 @@ export class QoeTelemetryController {
     this.options.scheduleMetricsRender();
   }
 
-  handleAdaptationRequest(event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>) {
+  handleAdaptationRequest(
+    event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>,
+  ) {
     const state = this.options.state();
     if (state.session.role !== "publisher" || state.session.clientState !== "publishing") {
       return;
@@ -279,10 +316,15 @@ export class QoeTelemetryController {
     }
     // A suggestion already satisfied by the active profile is not a new
     // failure. Repeated reports must not restart the local recovery hold.
-    const desiredIndex = videoProfileIndex(this.options.desiredProfileForCongestion(event.target_state));
+    const desiredIndex = videoProfileIndex(
+      this.options.desiredProfileForCongestion(event.target_state),
+    );
     if (desiredIndex <= videoProfileIndex(state.adaptation.profile.current)) return;
     const now = performance.now();
-    if (state.telemetry.remote.lastAdaptationAt && now - state.telemetry.remote.lastAdaptationAt < this.options.adaptationMinIntervalMs) {
+    if (
+      state.telemetry.remote.lastAdaptationAt &&
+      now - state.telemetry.remote.lastAdaptationAt < this.options.adaptationMinIntervalMs
+    ) {
       this.options.scheduleMetricsRender();
       return;
     }
@@ -298,7 +340,10 @@ export class QoeTelemetryController {
       return;
     }
     const now = performance.now();
-    if (state.adaptation.congestion.lastSummaryAt && now - state.adaptation.congestion.lastSummaryAt < 5_000) {
+    if (
+      state.adaptation.congestion.lastSummaryAt &&
+      now - state.adaptation.congestion.lastSummaryAt < 5_000
+    ) {
       return;
     }
     state.adaptation.congestion.lastSummaryAt = now;
@@ -307,9 +352,11 @@ export class QoeTelemetryController {
       ` state=${state.adaptation.congestion.current}` +
       ` profile=${state.adaptation.profile.current}` +
       ` rate_control=${state.adaptation.rateControl.mode}` +
-      ` target=${state.adaptation.rateControl.estimate
-        ? `${Math.round(state.adaptation.rateControl.estimate.targetBitrateBps / 1_000)}kbps`
-        : "none"}` +
+      ` target=${
+        state.adaptation.rateControl.estimate
+          ? `${Math.round(state.adaptation.rateControl.estimate.targetBitrateBps / 1_000)}kbps`
+          : "none"
+      }` +
       ` signal=${state.adaptation.rateControl.estimate?.source ?? "none"}` +
       ` confidence=${state.adaptation.rateControl.estimate?.confidence ?? "none"}` +
       ` rate_state=${state.adaptation.rateControl.estimate?.state ?? "none"}` +
@@ -342,7 +389,11 @@ export class QoeTelemetryController {
     return state.catalog.videoTracks.find((track) => track.track === state.catalog.selectedTrack);
   }
 
-  private applyRemoteCongestionSuggestion(targetState: CongestionState, reason: string, source = "subscriber_qoe") {
+  private applyRemoteCongestionSuggestion(
+    targetState: CongestionState,
+    reason: string,
+    source = "subscriber_qoe",
+  ) {
     const state = this.options.state();
     if (!this.options.hasVideoEncoder()) {
       return;
@@ -365,6 +416,8 @@ export class QoeTelemetryController {
       return;
     }
     this.options.applyVideoProfile(nextProfile, "downgrade");
-    this.options.log(`根据服务端建议降级：${this.options.congestionLabel(targetState)} source=${source} reason=${reason}。`);
+    this.options.log(
+      `根据服务端建议降级：${this.options.congestionLabel(targetState)} source=${source} reason=${reason}。`,
+    );
   }
 }

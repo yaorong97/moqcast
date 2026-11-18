@@ -6,10 +6,7 @@ import {
 } from "../types";
 import { MoqCastClientError } from "../errors";
 import { MoqCastBrowserSession } from "./session";
-import {
-  fetchSignaling,
-  signalingWebSocketSessionUrl,
-} from "../signaling/http";
+import { fetchSignaling, signalingWebSocketSessionUrl } from "../signaling/http";
 import { PROTOCOL_SCHEMA_VERSION } from "../generated/defaults";
 import { parseServerSignalingMessage, parseSessionResponse } from "../protocol/decoders";
 
@@ -20,8 +17,7 @@ export class MoqCastBrowserClient {
       const websocket = new URL(config.signalingWsUrl);
       if (!/^https?:$/.test(signaling.protocol))
         throw new Error("signalingBaseUrl must use http(s)");
-      if (!/^wss?:$/.test(websocket.protocol))
-        throw new Error("signalingWsUrl must use ws(s)");
+      if (!/^wss?:$/.test(websocket.protocol)) throw new Error("signalingWsUrl must use ws(s)");
     } catch (error) {
       throw new MoqCastClientError("configuration", "无效的信令地址配置", {
         cause: error,
@@ -63,13 +59,9 @@ export class MoqCastBrowserClient {
       const raw = (await response.json()) as unknown;
       return parseSessionResponse(raw);
     } catch (error) {
-      throw new MoqCastClientError(
-        "protocol",
-        "信令 session 响应不是有效 JSON",
-        {
-          cause: error,
-        },
-      );
+      throw new MoqCastClientError("protocol", "信令 session 响应不是有效 JSON", {
+        cause: error,
+      });
     }
   }
 
@@ -85,11 +77,9 @@ export class MoqCastBrowserClient {
       "关闭信令 session",
     );
     if (!response.ok && response.status !== 404) {
-      throw new MoqCastClientError(
-        "http",
-        `关闭信令 session 失败：${response.status}`,
-        { status: response.status },
-      );
+      throw new MoqCastClientError("http", `关闭信令 session 失败：${response.status}`, {
+        status: response.status,
+      });
     }
     return response;
   }
@@ -119,19 +109,14 @@ export class MoqCastBrowserClient {
   }
 
   connectSignalingSocket(session: SessionResponse) {
-    return new WebSocket(
-      signalingWebSocketSessionUrl(this.config.signalingWsUrl, session),
-    );
+    return new WebSocket(signalingWebSocketSessionUrl(this.config.signalingWsUrl, session));
   }
 
   sendSignalingEvent(socket: WebSocket | undefined, event: unknown) {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return false;
     }
-    const record =
-      event && typeof event === "object"
-        ? (event as Record<string, unknown>)
-        : {};
+    const record = event && typeof event === "object" ? (event as Record<string, unknown>) : {};
     const { type, ...payload } = record;
     socket.send(
       JSON.stringify({

@@ -19,10 +19,7 @@ import {
   type VideoProfileId,
 } from "./media/video-profiles";
 import { UiRenderer } from "./ui/ui-renderer";
-import {
-  createClientAppState,
-  type ClientAppState,
-} from "./app/client-state";
+import { createClientAppState, type ClientAppState } from "./app/client-state";
 import {
   createClientLogEntry,
   downloadLogs,
@@ -57,7 +54,12 @@ let testPhase = "unlabeled";
 const KEYFRAME_INTERVAL_MS = 1000;
 const KEYFRAME_REQUEST_HOLD_MS = 1000;
 function congestionPolicy(): CongestionPolicy {
-  return state.session.response?.congestion_policy ?? (() => { throw new Error("session 缺少拥塞策略"); })();
+  return (
+    state.session.response?.congestion_policy ??
+    (() => {
+      throw new Error("session 缺少拥塞策略");
+    })()
+  );
 }
 
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 800;
@@ -109,10 +111,12 @@ const publisherSendController = new PublisherSendController({
   congestionPolicy,
   currentVideoProfile,
   hasVideoEncoder: () => mediaCodecs?.hasVideoEncoder() ?? false,
-  configureVideoEncoder: (profile, reset) => mediaCodecs?.configureVideoEncoder(profile, reset) ?? false,
+  configureVideoEncoder: (profile, reset) =>
+    mediaCodecs?.configureVideoEncoder(profile, reset) ?? false,
   hasMediaConnection: () => mediaTransport?.hasMediaConnection() ?? false,
   sendMediaObject: (object) => mediaTransport.send(object),
-  resetReliableTrackWriter: (track, reason) => mediaTransport?.resetReliableTrackWriter(track, reason),
+  resetReliableTrackWriter: (track, reason) =>
+    mediaTransport?.resetReliableTrackWriter(track, reason),
   log,
   scheduleMetricsRender,
 });
@@ -170,7 +174,9 @@ sessionSignaling = new SessionSignalingController({
   render,
   scheduleMetricsRender,
   log,
-  onAudioTracksChanged: () => { void mediaTransport.updateAudioSubscription(); },
+  onAudioTracksChanged: () => {
+    void mediaTransport.updateAudioSubscription();
+  },
   keyframeRequestHoldMs: KEYFRAME_REQUEST_HOLD_MS,
   keyframeRequestMinIntervalMs: KEYFRAME_REQUEST_MIN_INTERVAL_MS,
 });
@@ -198,7 +204,10 @@ mediaTransport = new MediaTransportController({
   writeTimeoutMs: () => congestionPolicy().severe_write_p95_ms,
   decodeMediaObject: (object, receivedAtMs) => mediaCodecs.decodeMediaObject(object, receivedAtMs),
   resetVideoReception: () => mediaCodecs.resetVideoReception(),
-  resetAudioReception: () => { mediaCodecs.resetAudioReception(); audioPlayback.resetJitterBuffer(); },
+  resetAudioReception: () => {
+    mediaCodecs.resetAudioReception();
+    audioPlayback.resetJitterBuffer();
+  },
   requestKeyframe: (reason) => sessionSignaling.requestKeyframe(reason),
   render,
   scheduleMetricsRender,
@@ -248,7 +257,9 @@ const uiRenderer = new UiRenderer({
   exportLogs,
   log,
   isIdleForDeviceRelease: () =>
-    state.session.clientState === "idle" || state.session.clientState === "closed" || state.session.clientState === "failed",
+    state.session.clientState === "idle" ||
+    state.session.clientState === "closed" ||
+    state.session.clientState === "failed",
 });
 
 function currentVideoProfile() {
@@ -297,7 +308,11 @@ function applyServerVideoProfilePolicy() {
   log(`服务端 profile 策略限制为 ${fallback.label} 或更低，已应用该上限。`);
 }
 
-function log(message: string, level: ClientLogLevel = "info", source: ClientLogSource = "web-demo") {
+function log(
+  message: string,
+  level: ClientLogLevel = "info",
+  source: ClientLogSource = "web-demo",
+) {
   const entry = createClientLogEntry(message, level, source);
   state.view.logs.unshift(entry);
   state.view.logs = state.view.logs.slice(0, 300);

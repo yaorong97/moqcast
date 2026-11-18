@@ -3,9 +3,16 @@ import { BrowserPublisher } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 
-const header = (priority, objectId = 0n) => ({ priority, track: priority === "audio" ? "audio" : "video",
-  payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk", groupId: 1n, objectId,
-  captureTimestampUs: 1000n, encodeTimestampUs: 1000n, sendTimestampUs: 1000n });
+const header = (priority, objectId = 0n) => ({
+  priority,
+  track: priority === "audio" ? "audio" : "video",
+  payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk",
+  groupId: 1n,
+  objectId,
+  captureTimestampUs: 1000n,
+  encodeTimestampUs: 1000n,
+  sendTimestampUs: 1000n,
+});
 
 test("live datagrams opt into browser expiry with both queue API versions", () => {
   for (const field of ["outgoingMaxBufferedDatagrams", "outgoingHighWaterMark"]) {
@@ -22,13 +29,21 @@ test("live datagrams opt into browser expiry with both queue API versions", () =
   assert.equal(untouched.outgoingMaxAge, null);
   assert.equal(untouched.outgoingHighWaterMark, 10);
   for (const age of [0, -1, NaN, Infinity]) {
-    assert.throws(() => new BrowserPublisher({ transport: { datagrams: {} } }, { datagramMaxAgeMs: age }), RangeError);
+    assert.throws(
+      () => new BrowserPublisher({ transport: { datagrams: {} } }, { datagramMaxAgeMs: age }),
+      RangeError,
+    );
   }
 });
 
 test("closing an independent publisher releases its connection once", async () => {
   let closed = 0;
-  const publisher = new BrowserPublisher({ transport: { datagrams: {} }, close() { closed++; } });
+  const publisher = new BrowserPublisher({
+    transport: { datagrams: {} },
+    close() {
+      closed++;
+    },
+  });
   await Promise.all([publisher.close(), publisher.close()]);
   assert.equal(closed, 1);
 });
@@ -36,12 +51,25 @@ test("closing an independent publisher releases its connection once", async () =
 test("concurrent audio/video datagrams share one writer without lock errors", async () => {
   let resolveWrite;
   const frames = [];
-  const writable = new WritableStream({ async write(frame) { frames.push(frame); if (frames.length === 1) await new Promise((resolve) => { resolveWrite = resolve; }); } });
-  const publisher = new BrowserPublisher({ transport: { datagrams: { maxDatagramSize: 1200, writable } } }, { videoDeltaTransportMode: "datagram_first" });
-  publisher.aliases.set("audio", 0); publisher.aliases.set("video", 1);
+  const writable = new WritableStream({
+    async write(frame) {
+      frames.push(frame);
+      if (frames.length === 1)
+        await new Promise((resolve) => {
+          resolveWrite = resolve;
+        });
+    },
+  });
+  const publisher = new BrowserPublisher(
+    { transport: { datagrams: { maxDatagramSize: 1200, writable } } },
+    { videoDeltaTransportMode: "datagram_first" },
+  );
+  publisher.aliases.set("audio", 0);
+  publisher.aliases.set("video", 1);
   const audio = publisher.send({ header: header("audio"), payload: new Uint8Array([1]) });
   const video = publisher.send({ header: header("video_delta"), payload: new Uint8Array([2]) });
-  await delay(1); resolveWrite();
+  await delay(1);
+  resolveWrite();
   await Promise.all([audio, video]);
   assert.equal(frames.length, 2);
   assert.equal(writable.locked, true);
@@ -50,17 +78,32 @@ test("concurrent audio/video datagrams share one writer without lock errors", as
 
 test("datagram timeouts bound outstanding writes and recover once the writer progresses", async () => {
   let release;
-  const writable = new WritableStream({ async write() { await new Promise((resolve) => { release = resolve; }); } });
-  const publisher = new BrowserPublisher({ transport: { datagrams: { maxDatagramSize: 1200, writable } } }, { writeTimeoutMs: 5 });
+  const writable = new WritableStream({
+    async write() {
+      await new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  const publisher = new BrowserPublisher(
+    { transport: { datagrams: { maxDatagramSize: 1200, writable } } },
+    { writeTimeoutMs: 5 },
+  );
   publisher.aliases.set("audio", 0);
   const send = () => publisher.send({ header: header("audio"), payload: new Uint8Array([1]) });
   await assert.rejects(send(), /stalled/);
   await assert.rejects(send(), /stalled/);
   await assert.rejects(send(), /queue is full/);
   assert.equal(publisher.pendingDatagrams, 2);
-  release(); await delay(1); release(); await delay(1);
+  release();
+  await delay(1);
+  release();
+  await delay(1);
   assert.equal(publisher.pendingDatagrams, 0);
-  const recovered = send(); await delay(1); release(); await recovered;
+  const recovered = send();
+  await delay(1);
+  release();
+  await recovered;
   await publisher.datagramWriter.abort();
 });
 
@@ -186,7 +229,7 @@ test("live sends advance after FIN is queued without treating slow acknowledgeme
   const releases = [];
   const streams = [];
   const publisher = reliablePublisher(async () => {
-    const stream = fakeStream({ close: () => new Promise(resolve => releases.push(resolve)) });
+    const stream = fakeStream({ close: () => new Promise((resolve) => releases.push(resolve)) });
     streams.push(stream);
     return stream;
   }, 50);
@@ -194,7 +237,9 @@ test("live sends advance after FIN is queued without treating slow acknowledgeme
   for (let i = 0; i < 8; i++) await reliableSend(publisher, BigInt(i));
   assert.equal(streams.length, 8);
   let advanced = false;
-  const next = reliableSend(publisher, 8n).then(() => { advanced = true; });
+  const next = reliableSend(publisher, 8n).then(() => {
+    advanced = true;
+  });
   await delay(1);
   assert.equal(advanced, false);
   assert.equal(streams.length, 8);
@@ -214,7 +259,7 @@ test("saturated live FIN slots time out queued sends and reset frees stalled slo
   publisher.options.reliableCompletion = "written";
   for (let i = 0; i < 8; i++) await reliableSend(publisher, BigInt(i));
   const queued = [reliableSend(publisher, 8n), reliableSend(publisher, 9n)];
-  await Promise.all(queued.map(send => assert.rejects(send, /exceeded/)));
+  await Promise.all(queued.map((send) => assert.rejects(send, /exceeded/)));
   assert.equal(opened, 8);
   publisher.resetReliableTrackWriter("video", "cancel stalled FINs");
   await delay(1);
@@ -226,9 +271,14 @@ test("saturated live FIN slots time out queued sends and reset frees stalled slo
 test("late live delivery failures are reported, while intentional track resets are quiet", async () => {
   let rejectClose;
   const failures = [];
-  const publisher = reliablePublisher(async () => fakeStream({
-    close: () => new Promise((_, reject) => { rejectClose = reject; }),
-  }));
+  const publisher = reliablePublisher(async () =>
+    fakeStream({
+      close: () =>
+        new Promise((_, reject) => {
+          rejectClose = reject;
+        }),
+    }),
+  );
   publisher.options.reliableCompletion = "written";
   publisher.options.onReliableError = (track, error) => failures.push([track, String(error)]);
   await reliableSend(publisher);

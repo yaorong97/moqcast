@@ -25,7 +25,9 @@ export class AudioDecodingController {
   private audioDecoderConfig?: AudioCodecConfig;
   private nextTimestampUs?: number;
   private receivedObjects = 0;
-  private readonly audioReceiveBuffer = new AudioReceiveBuffer((object) => this.decodeAudioObject(object));
+  private readonly audioReceiveBuffer = new AudioReceiveBuffer((object) =>
+    this.decodeAudioObject(object),
+  );
 
   constructor(private readonly options: AudioDecodingOptions) {}
 
@@ -35,7 +37,11 @@ export class AudioDecodingController {
   }
 
   close() {
-    try { this.audioDecoder?.close(); } catch { /* Already closed. */ }
+    try {
+      this.audioDecoder?.close();
+    } catch {
+      /* Already closed. */
+    }
     this.audioDecoder = undefined;
     this.audioDecoderConfig = undefined;
     this.nextTimestampUs = undefined;
@@ -61,7 +67,10 @@ export class AudioDecodingController {
     const decoder = new AudioDecoder({
       output: (audioData) => {
         const currentState = this.options.state();
-        if (this.audioDecoder !== decoder) { audioData.close(); return; }
+        if (this.audioDecoder !== decoder) {
+          audioData.close();
+          return;
+        }
         currentState.codec.audio.decodedFrames += 1;
         this.options.playDecodedAudio(audioData);
         this.options.scheduleMetricsRender();
@@ -76,7 +85,9 @@ export class AudioDecodingController {
           // Decoder may already be closed by the browser after an error.
         }
         this.audioDecoder = undefined;
-        this.options.log(`AudioDecoder 错误：${error.message}；last=${currentState.codec.audio.lastDebug ?? "none"}`);
+        this.options.log(
+          `AudioDecoder 错误：${error.message}；last=${currentState.codec.audio.lastDebug ?? "none"}`,
+        );
       },
     });
 
@@ -99,14 +110,19 @@ export class AudioDecodingController {
       const { config, chunk } = decodeAudioPayload(object.payload, AUDIO_CODEC);
       state.codec.audio.lastConfig = `${config.sampleRate} Hz / ${config.numberOfChannels} ch`;
       state.codec.audio.lastDebug = `${mediaObjectDebugSummary(object)} audio_config=${config.sampleRate}/${config.numberOfChannels} chunk_bytes=${chunk.byteLength} chunk_prefix=${hexPrefix(chunk)}`;
-      if (this.options.shouldDebugMedia(this.receivedObjects++, this.options.audioDebugLogInterval)) {
+      if (
+        this.options.shouldDebugMedia(this.receivedObjects++, this.options.audioDebugLogInterval)
+      ) {
         this.options.debugMedia(`音频 decode input：${state.codec.audio.lastDebug}`);
       }
       const timestampUs = Number(object.captureTimestampUs);
       // Chromium's Opus decoder advances its output clock by decoded samples,
       // even when input timestamps jump over lost packets. Start a new clock
       // at a discontinuity; otherwise audio stays behind live video forever.
-      if (this.nextTimestampUs !== undefined && Math.abs(timestampUs - this.nextTimestampUs) > 1000) {
+      if (
+        this.nextTimestampUs !== undefined &&
+        Math.abs(timestampUs - this.nextTimestampUs) > 1000
+      ) {
         this.close();
       }
       let decoder = this.ensureAudioDecoder(config);
@@ -127,12 +143,15 @@ export class AudioDecodingController {
           data: chunk,
         }),
       );
-      this.nextTimestampUs = object.durationUs !== undefined && Number(object.durationUs) > 0
-        ? timestampUs + Number(object.durationUs)
-        : undefined;
+      this.nextTimestampUs =
+        object.durationUs !== undefined && Number(object.durationUs) > 0
+          ? timestampUs + Number(object.durationUs)
+          : undefined;
     } catch (error) {
       state.codec.audio.decodeErrors += 1;
-      this.options.log(`音频 object 解码失败：${String(error)}；last=${state.codec.audio.lastDebug ?? mediaObjectDebugSummary(object)}`);
+      this.options.log(
+        `音频 object 解码失败：${String(error)}；last=${state.codec.audio.lastDebug ?? mediaObjectDebugSummary(object)}`,
+      );
     }
   }
 

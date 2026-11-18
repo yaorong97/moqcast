@@ -5,10 +5,7 @@ export type WebMediaRateControlMode = "off" | "shadow" | "enforced";
 export type MediaRateState = "normal" | "guarded" | "congested" | "severe";
 export type MediaRateConfidence = "low" | "medium" | "high";
 export type MediaRateSource =
-  | "quic_estimate"
-  | "acknowledged_goodput"
-  | "relay_ingress_goodput"
-  | "current_bitrate";
+  "quic_estimate" | "acknowledged_goodput" | "relay_ingress_goodput" | "current_bitrate";
 
 export type WebMediaRateObservation = {
   now: number;
@@ -99,13 +96,25 @@ export function isWebMediaRateControlMode(value: unknown): value is WebMediaRate
  * transport statistics adapter without changing its capacity-tuning constants. */
 export function withCongestionPressurePolicy(
   policy: WebMediaRatePolicy,
-  congestion: Pick<CongestionPolicy,
-    "guarded_queue_delay_ms" | "congested_queue_delay_ms" | "severe_queue_delay_ms" |
-    "rate_congested_pto_count" | "rate_severe_pto_count" |
-    "guarded_loss_per_mille" | "congested_loss_per_mille" | "severe_loss_per_mille" |
-    "guarded_pending_objects" | "congested_pending_objects" | "severe_pending_objects" |
-    "guarded_write_p95_ms" | "congested_write_p95_ms" | "severe_write_p95_ms" |
-    "guarded_object_age_ms" | "congested_object_age_ms" | "severe_object_age_ms"
+  congestion: Pick<
+    CongestionPolicy,
+    | "guarded_queue_delay_ms"
+    | "congested_queue_delay_ms"
+    | "severe_queue_delay_ms"
+    | "rate_congested_pto_count"
+    | "rate_severe_pto_count"
+    | "guarded_loss_per_mille"
+    | "congested_loss_per_mille"
+    | "severe_loss_per_mille"
+    | "guarded_pending_objects"
+    | "congested_pending_objects"
+    | "severe_pending_objects"
+    | "guarded_write_p95_ms"
+    | "congested_write_p95_ms"
+    | "severe_write_p95_ms"
+    | "guarded_object_age_ms"
+    | "congested_object_age_ms"
+    | "severe_object_age_ms"
   >,
 ): WebMediaRatePolicy {
   return {
@@ -152,28 +161,45 @@ function classifyPressure(observation: WebMediaRateObservation, policy: WebMedia
 
   const loss = stats?.packetLossPerMille;
   const queueDelay = stats?.queueDelayMs;
-  if ((loss ?? 0) >= policy.severeLossPerMille) promote("severe", `loss=${loss?.toFixed(1)}permille`);
-  else if ((loss ?? 0) >= policy.congestedLossPerMille) promote("congested", `loss=${loss?.toFixed(1)}permille`);
-  else if ((loss ?? 0) >= policy.guardedLossPerMille) promote("guarded", `loss=${loss?.toFixed(1)}permille`);
+  if ((loss ?? 0) >= policy.severeLossPerMille)
+    promote("severe", `loss=${loss?.toFixed(1)}permille`);
+  else if ((loss ?? 0) >= policy.congestedLossPerMille)
+    promote("congested", `loss=${loss?.toFixed(1)}permille`);
+  else if ((loss ?? 0) >= policy.guardedLossPerMille)
+    promote("guarded", `loss=${loss?.toFixed(1)}permille`);
 
-  if ((queueDelay ?? 0) >= policy.severeQueueDelayMs) promote("severe", `queue_delay=${queueDelay?.toFixed(1)}ms`);
-  else if ((queueDelay ?? 0) >= policy.congestedQueueDelayMs) promote("congested", `queue_delay=${queueDelay?.toFixed(1)}ms`);
-  else if ((queueDelay ?? 0) >= policy.guardedQueueDelayMs) promote("guarded", `queue_delay=${queueDelay?.toFixed(1)}ms`);
+  if ((queueDelay ?? 0) >= policy.severeQueueDelayMs)
+    promote("severe", `queue_delay=${queueDelay?.toFixed(1)}ms`);
+  else if ((queueDelay ?? 0) >= policy.congestedQueueDelayMs)
+    promote("congested", `queue_delay=${queueDelay?.toFixed(1)}ms`);
+  else if ((queueDelay ?? 0) >= policy.guardedQueueDelayMs)
+    promote("guarded", `queue_delay=${queueDelay?.toFixed(1)}ms`);
 
-  if ((stats?.ptoCountDelta ?? 0) >= policy.severePtoCount) promote("severe", `pto=${stats?.ptoCountDelta}`);
-  else if ((stats?.ptoCountDelta ?? 0) >= policy.congestedPtoCount) promote("congested", `pto=${stats?.ptoCountDelta}`);
+  if ((stats?.ptoCountDelta ?? 0) >= policy.severePtoCount)
+    promote("severe", `pto=${stats?.ptoCountDelta}`);
+  else if ((stats?.ptoCountDelta ?? 0) >= policy.congestedPtoCount)
+    promote("congested", `pto=${stats?.ptoCountDelta}`);
 
-  if (observation.pendingObjects >= policy.severePendingObjects) promote("severe", `pending=${observation.pendingObjects}`);
-  else if (observation.pendingObjects >= policy.congestedPendingObjects) promote("congested", `pending=${observation.pendingObjects}`);
-  else if (observation.pendingObjects >= policy.guardedPendingObjects) promote("guarded", `pending=${observation.pendingObjects}`);
+  if (observation.pendingObjects >= policy.severePendingObjects)
+    promote("severe", `pending=${observation.pendingObjects}`);
+  else if (observation.pendingObjects >= policy.congestedPendingObjects)
+    promote("congested", `pending=${observation.pendingObjects}`);
+  else if (observation.pendingObjects >= policy.guardedPendingObjects)
+    promote("guarded", `pending=${observation.pendingObjects}`);
 
-  if (observation.writeP95Ms >= policy.severeWriteP95Ms) promote("severe", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
-  else if (observation.writeP95Ms >= policy.congestedWriteP95Ms) promote("congested", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
-  else if (observation.writeP95Ms >= policy.guardedWriteP95Ms) promote("guarded", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
+  if (observation.writeP95Ms >= policy.severeWriteP95Ms)
+    promote("severe", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
+  else if (observation.writeP95Ms >= policy.congestedWriteP95Ms)
+    promote("congested", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
+  else if (observation.writeP95Ms >= policy.guardedWriteP95Ms)
+    promote("guarded", `write_p95=${observation.writeP95Ms.toFixed(1)}ms`);
 
-  if ((observation.objectAgeMs ?? 0) >= policy.severeObjectAgeMs) promote("severe", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
-  else if ((observation.objectAgeMs ?? 0) >= policy.congestedObjectAgeMs) promote("congested", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
-  else if ((observation.objectAgeMs ?? 0) >= policy.guardedObjectAgeMs) promote("guarded", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
+  if ((observation.objectAgeMs ?? 0) >= policy.severeObjectAgeMs)
+    promote("severe", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
+  else if ((observation.objectAgeMs ?? 0) >= policy.congestedObjectAgeMs)
+    promote("congested", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
+  else if ((observation.objectAgeMs ?? 0) >= policy.guardedObjectAgeMs)
+    promote("guarded", `object_age=${observation.objectAgeMs?.toFixed(1)}ms`);
 
   return {
     state: (["normal", "guarded", "congested", "severe"] as const)[rank] ?? "severe",
@@ -190,14 +216,28 @@ export class WebMediaRateController {
 
   constructor(private policy: WebMediaRatePolicy = DEFAULT_WEB_MEDIA_RATE_POLICY) {}
 
-  setCongestionPressurePolicy(congestion: Pick<CongestionPolicy,
-    "guarded_queue_delay_ms" | "congested_queue_delay_ms" | "severe_queue_delay_ms" |
-    "rate_congested_pto_count" | "rate_severe_pto_count" |
-    "guarded_loss_per_mille" | "congested_loss_per_mille" | "severe_loss_per_mille" |
-    "guarded_pending_objects" | "congested_pending_objects" | "severe_pending_objects" |
-    "guarded_write_p95_ms" | "congested_write_p95_ms" | "severe_write_p95_ms" |
-    "guarded_object_age_ms" | "congested_object_age_ms" | "severe_object_age_ms"
-  >) {
+  setCongestionPressurePolicy(
+    congestion: Pick<
+      CongestionPolicy,
+      | "guarded_queue_delay_ms"
+      | "congested_queue_delay_ms"
+      | "severe_queue_delay_ms"
+      | "rate_congested_pto_count"
+      | "rate_severe_pto_count"
+      | "guarded_loss_per_mille"
+      | "congested_loss_per_mille"
+      | "severe_loss_per_mille"
+      | "guarded_pending_objects"
+      | "congested_pending_objects"
+      | "severe_pending_objects"
+      | "guarded_write_p95_ms"
+      | "congested_write_p95_ms"
+      | "severe_write_p95_ms"
+      | "guarded_object_age_ms"
+      | "congested_object_age_ms"
+      | "severe_object_age_ms"
+    >,
+  ) {
     this.policy = withCongestionPressurePolicy(this.policy, congestion);
   }
 
@@ -219,25 +259,27 @@ export class WebMediaRateController {
     if (stats?.atSendCapacity === true && (stats.estimatedSendRateKbps ?? 0) > 0) {
       capacityBps = stats.estimatedSendRateKbps! * 1_000;
       confidence = stats.measurementSource === "relay_ingress" ? "medium" : "high";
-      source = stats.measurementSource === "relay_ingress"
-        ? "relay_ingress_goodput"
-        : "quic_estimate";
+      source =
+        stats.measurementSource === "relay_ingress" ? "relay_ingress_goodput" : "quic_estimate";
     } else if (state !== "normal" && (stats?.acknowledgedGoodputKbps ?? 0) > 0) {
       capacityBps = stats!.acknowledgedGoodputKbps! * 1_000;
       confidence = "medium";
-      source = stats?.measurementSource === "relay_ingress"
-        ? "relay_ingress_goodput"
-        : "acknowledged_goodput";
+      source =
+        stats?.measurementSource === "relay_ingress"
+          ? "relay_ingress_goodput"
+          : "acknowledged_goodput";
     }
 
     if (capacityBps !== undefined) {
       this.capacityObservedAt = observation.now;
       this.recoveringFromCapacity = true;
-      this.smoothedCapacityBps = this.smoothedCapacityBps === undefined
-        ? capacityBps
-        : capacityBps < this.smoothedCapacityBps
+      this.smoothedCapacityBps =
+        this.smoothedCapacityBps === undefined
           ? capacityBps
-          : this.policy.ewmaAlpha * capacityBps + (1 - this.policy.ewmaAlpha) * this.smoothedCapacityBps;
+          : capacityBps < this.smoothedCapacityBps
+            ? capacityBps
+            : this.policy.ewmaAlpha * capacityBps +
+              (1 - this.policy.ewmaAlpha) * this.smoothedCapacityBps;
     } else if (
       this.capacityObservedAt !== undefined &&
       observation.now - this.capacityObservedAt >= this.policy.capacityValidityMs
@@ -247,18 +289,21 @@ export class WebMediaRateController {
       reasons.push("capacity_estimate_expired");
     }
 
-    const capacityBudget = this.smoothedCapacityBps === undefined
-      ? undefined
-      : Math.max(
-          this.policy.minBitrateBps,
-          this.smoothedCapacityBps * this.policy.capacitySafetyMargin - this.policy.transportReserveBps,
-        );
+    const capacityBudget =
+      this.smoothedCapacityBps === undefined
+        ? undefined
+        : Math.max(
+            this.policy.minBitrateBps,
+            this.smoothedCapacityBps * this.policy.capacitySafetyMargin -
+              this.policy.transportReserveBps,
+          );
     let target = this.targetBitrateBps ?? observation.currentBitrateBps;
-    const decreaseFactor = state === "severe"
-      ? this.policy.severeDecreaseFactor
-      : state === "congested"
-        ? this.policy.congestedDecreaseFactor
-        : this.policy.guardedDecreaseFactor;
+    const decreaseFactor =
+      state === "severe"
+        ? this.policy.severeDecreaseFactor
+        : state === "congested"
+          ? this.policy.congestedDecreaseFactor
+          : this.policy.guardedDecreaseFactor;
 
     if (state !== "normal") {
       this.recoveringFromCapacity = true;
@@ -272,9 +317,12 @@ export class WebMediaRateController {
         reasons.push("quic_capacity_below_current_profile");
       } else if (this.healthySamples >= this.policy.healthySamplesBeforeIncrease) {
         const probe = Math.max(target, observation.currentBitrateBps) * this.policy.increaseFactor;
-        target = capacityBudget === undefined
-          ? this.recoveringFromCapacity ? probe : observation.currentBitrateBps
-          : Math.min(probe, capacityBudget);
+        target =
+          capacityBudget === undefined
+            ? this.recoveringFromCapacity
+              ? probe
+              : observation.currentBitrateBps
+            : Math.min(probe, capacityBudget);
         this.healthySamples = 0;
         if (target > observation.currentBitrateBps) reasons.push("healthy_capacity_probe");
       } else {
@@ -294,7 +342,8 @@ export class WebMediaRateController {
     return {
       observedAt: observation.now,
       targetBitrateBps: target,
-      capacityBps: this.smoothedCapacityBps === undefined ? undefined : Math.round(this.smoothedCapacityBps),
+      capacityBps:
+        this.smoothedCapacityBps === undefined ? undefined : Math.round(this.smoothedCapacityBps),
       state,
       confidence,
       source,

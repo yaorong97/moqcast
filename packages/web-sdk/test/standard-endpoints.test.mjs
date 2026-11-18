@@ -349,9 +349,7 @@ test("opaque subscription retains full unsigned 64-bit track alias", async () =>
   await subscriber.readStream(
     new ReadableStream({
       start(c) {
-        c.enqueue(
-          concatBytes(encoder.encodeHeader(), encoder.encodeObject(opaque())),
-        );
+        c.enqueue(concatBytes(encoder.encodeHeader(), encoder.encodeObject(opaque())));
         c.close();
       },
     }),
@@ -471,9 +469,7 @@ for (const kind of ["standalone", "relative", "absolute"]) {
     await subscriber.readStream(
       new ReadableStream({
         start(c) {
-          c.enqueue(
-            concatBytes(encoder.encodeHeader(), encoder.encodeObject(opaque())),
-          );
+          c.enqueue(concatBytes(encoder.encodeHeader(), encoder.encodeObject(opaque())));
           c.close();
         },
       }),
@@ -500,10 +496,7 @@ test("opaque publisher rejects reopening a group/subgroup but permits a new subg
   };
   const publisher = new BrowserPublisher(conn);
   await publisher.sendOpaque(track, opaque());
-  await assert.rejects(
-    publisher.sendOpaque(track, opaque(1n)),
-    /subgroup already sent/,
-  );
+  await assert.rejects(publisher.sendOpaque(track, opaque(1n)), /subgroup already sent/);
   await publisher.sendOpaque(track, { ...opaque(1n), subgroupId: 1n });
   assert.equal(streams, 2);
 });
@@ -627,9 +620,7 @@ test("large transport chunk of tiny subgroup records does not exceed per-push it
   });
   const parts = [encoder.encodeHeader()];
   for (let id = 0n; id < 6000n; id++)
-    parts.push(
-      encoder.encodeObject({ ...opaque(id), payload: new Uint8Array(0) }),
-    );
+    parts.push(encoder.encodeObject({ ...opaque(id), payload: new Uint8Array(0) }));
   let count = 0;
   const subscriber = new BrowserSubscriber(connection(), {
     onOpaqueObject() {
@@ -700,10 +691,7 @@ for (const role of ["publish", "subscribe"]) {
         },
       }),
     };
-    const endpoint =
-      role === "publish"
-        ? new BrowserPublisher(conn)
-        : new BrowserSubscriber(conn);
+    const endpoint = role === "publish" ? new BrowserPublisher(conn) : new BrowserSubscriber(conn);
     if (role === "publish") await endpoint.sendOpaque(track, opaque());
     else await endpoint.subscribeOpaqueTrack(track);
     await delay(5);

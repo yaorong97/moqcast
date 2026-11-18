@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-const sharedRateFixtures = JSON.parse(readFileSync(
-  path.join(process.env.MOQCAST_WORKSPACE_ROOT, "tests/fixtures/media-rate-controller.json"),
-  "utf8",
-));
+const sharedRateFixtures = JSON.parse(
+  readFileSync(
+    path.join(process.env.MOQCAST_WORKSPACE_ROOT, "tests/fixtures/media-rate-controller.json"),
+    "utf8",
+  ),
+);
 
 test("QUIC media rate controller ignores application-limited goodput without pressure", () => {
   const controller = new WebMediaRateController();
@@ -26,23 +28,28 @@ test("QUIC media rate controller ignores application-limited goodput without pre
 test("shared media rate fixtures match the Web controller", () => {
   for (const fixture of sharedRateFixtures) {
     const controller = new WebMediaRateController();
-    const estimates = fixture.observations.map((observation) => controller.observe({
-      now: observation.now_ms,
-      currentBitrateBps: observation.current_bitrate_bps,
-      pendingObjects: observation.pending_objects,
-      writeP95Ms: observation.write_p95_ms,
-      objectAgeMs: observation.oldest_object_age_ms,
-      stats: {
-        packetLossPerMille: observation.transport.packet_loss_per_mille,
-        queueDelayMs: observation.transport.queue_delay_ms,
-        ptoCountDelta: observation.transport.pto_count,
-        estimatedSendRateKbps: observation.transport.estimated_send_rate_kbps,
-        acknowledgedGoodputKbps: observation.transport.acknowledged_goodput_kbps,
-        atSendCapacity: observation.transport.at_send_capacity,
-      },
-    }));
+    const estimates = fixture.observations.map((observation) =>
+      controller.observe({
+        now: observation.now_ms,
+        currentBitrateBps: observation.current_bitrate_bps,
+        pendingObjects: observation.pending_objects,
+        writeP95Ms: observation.write_p95_ms,
+        objectAgeMs: observation.oldest_object_age_ms,
+        stats: {
+          packetLossPerMille: observation.transport.packet_loss_per_mille,
+          queueDelayMs: observation.transport.queue_delay_ms,
+          ptoCountDelta: observation.transport.pto_count,
+          estimatedSendRateKbps: observation.transport.estimated_send_rate_kbps,
+          acknowledgedGoodputKbps: observation.transport.acknowledged_goodput_kbps,
+          atSendCapacity: observation.transport.at_send_capacity,
+        },
+      }),
+    );
     assert.equal(estimates.length, fixture.expected.length, fixture.name);
-    for (const [estimate, expected] of estimates.map((value, index) => [value, fixture.expected[index]])) {
+    for (const [estimate, expected] of estimates.map((value, index) => [
+      value,
+      fixture.expected[index],
+    ])) {
       assert.equal(estimate.state, expected.state, fixture.name);
       assert.equal(estimate.targetBitrateBps, expected.target_bitrate_bps, fixture.name);
       assert.equal(estimate.source, expected.source, fixture.name);

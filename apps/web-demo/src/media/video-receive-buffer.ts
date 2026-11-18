@@ -27,11 +27,15 @@ export class VideoReceiveBuffer {
 
   push(object: DecodedMoqtObject, receivedAtMs: number) {
     const key = locationKey(object);
-    if ((this.last && compareObjectLocation(object, this.last) <= 0) || this.pending.has(key)) return;
+    if ((this.last && compareObjectLocation(object, this.last) <= 0) || this.pending.has(key))
+      return;
     if (object.priority === "video_keyframe") {
       // A newer independent frame supersedes missing data from older GOPs.
       for (const [pendingKey, entry] of this.pending) {
-        if (compareObjectLocation(entry.object, object) <= 0 || entry.object.groupId !== object.groupId) {
+        if (
+          compareObjectLocation(entry.object, object) <= 0 ||
+          entry.object.groupId !== object.groupId
+        ) {
           this.pending.delete(pendingKey);
         }
       }
@@ -65,7 +69,8 @@ export class VideoReceiveBuffer {
     const entries = [...this.pending.values()];
     const bytes = entries.reduce((sum, entry) => sum + entry.object.payload.byteLength, 0);
     const maxWaitMs = typeof this.maxWaitMs === "function" ? this.maxWaitMs() : this.maxWaitMs;
-    const remainingMs = maxWaitMs - (performance.now() - Math.min(...entries.map((entry) => entry.queuedAt)));
+    const remainingMs =
+      maxWaitMs - (performance.now() - Math.min(...entries.map((entry) => entry.queuedAt)));
     if (this.pending.size >= this.maxObjects || bytes >= this.maxBytes || remainingMs <= 0) {
       this.expire();
       return;
@@ -78,7 +83,8 @@ export class VideoReceiveBuffer {
     // Reject late packets from the abandoned reference chain, even if the
     // transport eventually retransmits them. Only a newer keyframe can resume.
     for (const { object } of this.pending.values()) {
-      if (!this.last || compareObjectLocation(object, this.last) > 0) this.last = locationOf(object);
+      if (!this.last || compareObjectLocation(object, this.last) > 0)
+        this.last = locationOf(object);
     }
     this.pending.clear();
     this.groupId = undefined;

@@ -18,10 +18,23 @@ test("audio timestamps follow codec PTS when two input blocks form one output pa
 test("capture worklet packetizes PCM on the sample clock, across render quanta", () => {
   let Processor;
   const packets = [];
-  const scope = { sampleRate: 48000, currentFrame: 0,
-    AudioWorkletProcessor: class { port = { postMessage: (packet) => packets.push(packet) }; },
-    registerProcessor: (_, value) => { Processor = value; } };
-  runInNewContext(readFileSync(path.join(process.env.MOQCAST_TEST_WEB_ROOT, "public/audio-capture-worklet.js"), "utf8"), scope);
+  const scope = {
+    sampleRate: 48000,
+    currentFrame: 0,
+    AudioWorkletProcessor: class {
+      port = { postMessage: (packet) => packets.push(packet) };
+    },
+    registerProcessor: (_, value) => {
+      Processor = value;
+    },
+  };
+  runInNewContext(
+    readFileSync(
+      path.join(process.env.MOQCAST_TEST_WEB_ROOT, "public/audio-capture-worklet.js"),
+      "utf8",
+    ),
+    scope,
+  );
   const processor = new Processor();
   for (let index = 0; index < 8; index++) {
     processor.process([[new Float32Array(128).fill(index)]]);

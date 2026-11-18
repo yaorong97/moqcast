@@ -64,9 +64,7 @@ export class MediaCaptureController {
 
     setClientState(state, "idle");
     this.options.log(
-      config.publishSource === "screen"
-        ? "已获取屏幕画面和麦克风。"
-        : "已获取本地摄像头和麦克风。",
+      config.publishSource === "screen" ? "已获取屏幕画面和麦克风。" : "已获取本地摄像头和麦克风。",
     );
   }
 
@@ -113,9 +111,9 @@ export class MediaCaptureController {
       const state = this.options.state();
       this.options.log("屏幕共享已停止。");
       if (state.session.clientState === "publishing") {
-        void this.options.stopMediaPipeline(true).catch((error) =>
-          this.options.log(`停止失败：${String(error)}`),
-        );
+        void this.options
+          .stopMediaPipeline(true)
+          .catch((error) => this.options.log(`停止失败：${String(error)}`));
       } else {
         this.releaseLocalStream();
         this.options.render();

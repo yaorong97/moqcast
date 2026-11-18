@@ -4,13 +4,29 @@ import {
   type VideoProfile,
   type VideoProfileId,
 } from "../video-profiles";
-import { calculateCongestionState, congestionLabel, congestionRank, desiredVideoProfile,
-  senderControllerDecision, type CongestionRank, type CongestionState, type DropReason,
-  type SenderControllerInput, type SenderControllerDecision } from "../publisher-congestion-policy";
+import {
+  calculateCongestionState,
+  congestionLabel,
+  congestionRank,
+  desiredVideoProfile,
+  senderControllerDecision,
+  type CongestionRank,
+  type CongestionState,
+  type DropReason,
+  type SenderControllerInput,
+  type SenderControllerDecision,
+} from "../publisher-congestion-policy";
 import type { PublisherSendControllerOptions } from "./types";
 
-type PublisherAdaptationOptions = Pick<PublisherSendControllerOptions,
-  "state" | "congestionPolicy" | "currentVideoProfile" | "hasVideoEncoder" | "configureVideoEncoder" | "log"> & {
+type PublisherAdaptationOptions = Pick<
+  PublisherSendControllerOptions,
+  | "state"
+  | "congestionPolicy"
+  | "currentVideoProfile"
+  | "hasVideoEncoder"
+  | "configureVideoEncoder"
+  | "log"
+> & {
   shedSevereCongestion: (reason: string) => void;
   requireFreshVideoKeyframe: (track: string, reason: string, restart?: boolean) => void;
   discardQueuedVideoDeltas: (reason: DropReason, requireKeyframe: boolean) => void;
@@ -25,13 +41,20 @@ export class PublisherAdaptationController {
   updateCongestionState() {
     const state = this.options.state();
     const previous = state.adaptation.congestion.current;
-    const next = calculateCongestionState({
-      transport: state.transport.media.stats,
-      writeP95Ms: Math.max(state.publisherSend.write.p95Ms,
-        state.publisherSend.write.videoStartedAt === undefined ? 0 : performance.now() - state.publisherSend.write.videoStartedAt),
-      pendingObjects: state.publisherSend.pending.objects,
-      lastObjectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
-    }, this.options.congestionPolicy());
+    const next = calculateCongestionState(
+      {
+        transport: state.transport.media.stats,
+        writeP95Ms: Math.max(
+          state.publisherSend.write.p95Ms,
+          state.publisherSend.write.videoStartedAt === undefined
+            ? 0
+            : performance.now() - state.publisherSend.write.videoStartedAt,
+        ),
+        pendingObjects: state.publisherSend.pending.objects,
+        lastObjectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
+      },
+      this.options.congestionPolicy(),
+    );
     const now = performance.now();
     if (next !== previous) {
       if (state.adaptation.congestion.candidateState !== next) {
@@ -43,9 +66,10 @@ export class PublisherAdaptationController {
       const nextRank = congestionRank(next);
       const dwellMs = now - state.adaptation.congestion.since;
       const policy = this.options.congestionPolicy();
-      const requiredHoldMs = nextRank < previousRank
-        ? this.recoveryHoldMs(policy.recovery_hold_ms)
-        : policy.promote_hold_ms;
+      const requiredHoldMs =
+        nextRank < previousRank
+          ? this.recoveryHoldMs(policy.recovery_hold_ms)
+          : policy.promote_hold_ms;
       if (candidateAgeMs >= requiredHoldMs) {
         state.adaptation.congestion.current = next;
         state.adaptation.congestion.since = now;
@@ -83,7 +107,9 @@ export class PublisherAdaptationController {
     state.adaptation.congestion.lastTransitionAt = now;
     state.adaptation.congestion.lastTransitionDwellMs = dwellMs;
     state.adaptation.congestion.candidateState = undefined;
-    this.options.log(`拥塞快速止损：${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`);
+    this.options.log(
+      `拥塞快速止损：${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`,
+    );
     if (target === "severe") {
       this.options.shedSevereCongestion(reason);
     }
@@ -96,7 +122,8 @@ export class PublisherAdaptationController {
 
   desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
     const state = this.options.state();
-    const useRateController = state.adaptation.rateControl.mode === "enforced" &&
+    const useRateController =
+      state.adaptation.rateControl.mode === "enforced" &&
       state.adaptation.rateControl.estimate !== undefined;
     const baseline = desiredVideoProfile(
       congestionState,
@@ -105,7 +132,9 @@ export class PublisherAdaptationController {
     );
     if (!useRateController) return baseline;
     const targetBitrate = state.adaptation.rateControl.estimate!.targetBitrateBps;
-    const capacityIndex = VIDEO_PROFILES.findIndex((profile) => profile.bitrateBps <= targetBitrate);
+    const capacityIndex = VIDEO_PROFILES.findIndex(
+      (profile) => profile.bitrateBps <= targetBitrate,
+    );
     const rateIndex = capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex;
     const baselineIndex = videoProfileIndex(baseline);
     return VIDEO_PROFILES[Math.max(baselineIndex, rateIndex)]?.id ?? baseline;
@@ -129,7 +158,8 @@ export class PublisherAdaptationController {
       state.adaptation.recovery.healthyScore = 0;
       state.adaptation.profile.lastChangeDrops = state.publisherSend.drops.objects;
       state.adaptation.profile.lastChangePlaybackGaps = state.adaptation.video.decodeGapCount;
-      state.adaptation.profile.lastChangeRemoteAdaptations = state.telemetry.qoe.adaptationRequestsReceived;
+      state.adaptation.profile.lastChangeRemoteAdaptations =
+        state.telemetry.qoe.adaptationRequestsReceived;
       if (reason !== "initial") {
         state.adaptation.profile.transitionCount += 1;
         state.adaptation.profile.lastTransitionFrom = previousProfile.id;
@@ -149,12 +179,17 @@ export class PublisherAdaptationController {
   private updateHealthyRecoveryScore(now = performance.now()) {
     const state = this.options.state();
     const policy = this.options.congestionPolicy();
-    const counters = [state.publisherSend.drops.objects, state.adaptation.video.decodeGapCount,
-      state.telemetry.qoe.adaptationRequestsReceived];
-    const noNewFailures = this.lastHealthCounters === undefined ||
+    const counters = [
+      state.publisherSend.drops.objects,
+      state.adaptation.video.decodeGapCount,
+      state.telemetry.qoe.adaptationRequestsReceived,
+    ];
+    const noNewFailures =
+      this.lastHealthCounters === undefined ||
       counters.every((value, index) => value === this.lastHealthCounters![index]);
     this.lastHealthCounters = counters;
-    const healthy = noNewFailures &&
+    const healthy =
+      noNewFailures &&
       state.adaptation.congestion.current === "normal" &&
       (state.transport.media.stats?.queueDelayMs ?? 0) < 50 &&
       (state.transport.media.stats?.packetLossPerMille ?? 0) < policy.guarded_loss_per_mille &&
@@ -176,18 +211,25 @@ export class PublisherAdaptationController {
     if (state.adaptation.recovery.healthySince === undefined) {
       state.adaptation.recovery.healthySince = now;
     }
-    state.adaptation.recovery.healthyScore = Math.min(100, Math.floor((now - state.adaptation.recovery.healthySince) / 1_000));
+    state.adaptation.recovery.healthyScore = Math.min(
+      100,
+      Math.floor((now - state.adaptation.recovery.healthySince) / 1_000),
+    );
   }
 
   senderDecision(input: SenderControllerInput): SenderControllerDecision {
     const state = this.options.state();
     const profileTarget = this.desiredProfileForCongestion(state.adaptation.congestion.current);
-    return senderControllerDecision(input, {
-      congestion: state.adaptation.congestion.current,
-      pendingObjects: state.publisherSend.pending.objects,
-      deltaTransportMode: state.adaptation.video.deltaTransportMode,
-      profileTarget,
-    }, this.options.congestionPolicy());
+    return senderControllerDecision(
+      input,
+      {
+        congestion: state.adaptation.congestion.current,
+        pendingObjects: state.publisherSend.pending.objects,
+        deltaTransportMode: state.adaptation.video.deltaTransportMode,
+        profileTarget,
+      },
+      this.options.congestionPolicy(),
+    );
   }
 
   private recoveryHoldMs(configured: number) {
@@ -237,8 +279,11 @@ export class PublisherAdaptationController {
     if (stateAgeMs < holdMs) {
       return;
     }
-    if (!isDowngrade && (state.adaptation.recovery.healthySince === undefined ||
-      now - state.adaptation.recovery.healthySince < upgradeHoldMs)) {
+    if (
+      !isDowngrade &&
+      (state.adaptation.recovery.healthySince === undefined ||
+        now - state.adaptation.recovery.healthySince < upgradeHoldMs)
+    ) {
       return;
     }
 

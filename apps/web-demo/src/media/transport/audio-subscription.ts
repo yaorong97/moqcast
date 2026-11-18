@@ -33,13 +33,30 @@ export class AudioSubscriptionController {
 
   async updateAudioSubscription() {
     const state = this.options.state();
-    if (state.session.role !== "subscriber" || !["subscribing", "connecting_media"].includes(state.session.clientState)) return;
+    if (
+      state.session.role !== "subscriber" ||
+      !["subscribing", "connecting_media"].includes(state.session.clientState)
+    )
+      return;
     const namespace = state.session.response?.namespace;
-    const track = state.catalog.audioTracks.find((entry) => entry.namespace.publisher_id === namespace?.publisher_id &&
-      entry.namespace.room_id === namespace?.room_id && entry.namespace.tenant_id === namespace?.tenant_id);
-    if (!track) { if (this.audioConnecting || state.catalog.pairedAudio) this.stopAudioSubscription(); return; }
-    const key = JSON.stringify([track.namespace.tenant_id, track.namespace.room_id, track.namespace.publisher_id, track.track]);
-    if ((this.audioConnecting || state.catalog.pairedAudio) && this.audioSubscriptionKey === key) return;
+    const track = state.catalog.audioTracks.find(
+      (entry) =>
+        entry.namespace.publisher_id === namespace?.publisher_id &&
+        entry.namespace.room_id === namespace?.room_id &&
+        entry.namespace.tenant_id === namespace?.tenant_id,
+    );
+    if (!track) {
+      if (this.audioConnecting || state.catalog.pairedAudio) this.stopAudioSubscription();
+      return;
+    }
+    const key = JSON.stringify([
+      track.namespace.tenant_id,
+      track.namespace.room_id,
+      track.namespace.publisher_id,
+      track.track,
+    ]);
+    if ((this.audioConnecting || state.catalog.pairedAudio) && this.audioSubscriptionKey === key)
+      return;
     const browserSession = this.options.browserSession();
     if (!browserSession || performance.now() < this.audioRetryAt) return;
     this.stopAudioSubscription();

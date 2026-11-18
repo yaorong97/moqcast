@@ -13,7 +13,10 @@ export class AudioReceiveBuffer {
   private readonly pending = new Map<string, DecodedMoqtObject>();
   private next?: Location;
   private timer?: ReturnType<typeof setTimeout>;
-  constructor(private readonly deliver: (object: DecodedMoqtObject) => void, private readonly waitMs = 30) {}
+  constructor(
+    private readonly deliver: (object: DecodedMoqtObject) => void,
+    private readonly waitMs = 30,
+  ) {}
 
   push(object: DecodedMoqtObject) {
     this.next ??= { groupId: object.groupId, objectId: object.objectId };
@@ -22,7 +25,8 @@ export class AudioReceiveBuffer {
     this.pending.set(key, object);
     this.drain();
     if (this.pending.size >= 8) this.skipGap();
-    if (this.pending.size && this.timer === undefined) this.timer = setTimeout(() => this.skipGap(), this.waitMs);
+    if (this.pending.size && this.timer === undefined)
+      this.timer = setTimeout(() => this.skipGap(), this.waitMs);
   }
 
   reset() {

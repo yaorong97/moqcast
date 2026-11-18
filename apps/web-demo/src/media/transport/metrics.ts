@@ -5,8 +5,10 @@ import {
 } from "@moqcast/web-sdk";
 import type { MediaTransportControllerOptions } from "./types";
 
-type TransportMetricsOptions = Pick<MediaTransportControllerOptions,
-  "state" | "onStatsUpdated" | "scheduleMetricsRender"> & {
+type TransportMetricsOptions = Pick<
+  MediaTransportControllerOptions,
+  "state" | "onStatsUpdated" | "scheduleMetricsRender"
+> & {
   connection: () => WebTransport | undefined;
 };
 

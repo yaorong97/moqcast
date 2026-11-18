@@ -1,9 +1,18 @@
-import { DEFAULT_WEB_MEDIA_RATE_POLICY, deriveRelayPublisherIngressRate, relayPublisherIngestedBytes, WebMediaRateController,
-  type RelayPublisherIngressSample, type RelayStatsResponse, type WebTransportStatsSnapshot } from "@moqcast/web-sdk";
+import {
+  DEFAULT_WEB_MEDIA_RATE_POLICY,
+  deriveRelayPublisherIngressRate,
+  relayPublisherIngestedBytes,
+  WebMediaRateController,
+  type RelayPublisherIngressSample,
+  type RelayStatsResponse,
+  type WebTransportStatsSnapshot,
+} from "@moqcast/web-sdk";
 import type { PublisherSendControllerOptions } from "./types";
 
-type PublisherRateControlOptions = Pick<PublisherSendControllerOptions,
-  "state" | "congestionPolicy" | "currentVideoProfile" | "scheduleMetricsRender"> & {
+type PublisherRateControlOptions = Pick<
+  PublisherSendControllerOptions,
+  "state" | "congestionPolicy" | "currentVideoProfile" | "scheduleMetricsRender"
+> & {
   updateCongestionState: () => void;
   maybeAdaptVideoProfile: () => void;
 };
@@ -50,7 +59,10 @@ export class PublisherRateControl {
   observeRelayStats(stats: RelayStatsResponse, now = performance.now()) {
     const state = this.options.state();
     if (state.session.role !== "publisher") return;
-    const relayIngestedBytes = relayPublisherIngestedBytes(stats, state.session.response?.namespace);
+    const relayIngestedBytes = relayPublisherIngestedBytes(
+      stats,
+      state.session.response?.namespace,
+    );
     if (relayIngestedBytes === undefined) return;
     const sample = {
       timestamp: now,
@@ -65,9 +77,7 @@ export class PublisherRateControl {
       this.relayCapacitySamples = 0;
       return;
     }
-    this.relayCapacitySamples = rate.atSendCapacity
-      ? this.relayCapacitySamples + 1
-      : 0;
+    this.relayCapacitySamples = rate.atSendCapacity ? this.relayCapacitySamples + 1 : 0;
     this.relayIngressStats = {
       timestamp: rate.timestamp,
       measurementSource: "relay_ingress",
@@ -86,24 +96,33 @@ export class PublisherRateControl {
     if (
       this.transportStats?.atSendCapacity === true &&
       this.transportStats.estimatedSendRateKbps !== undefined
-    ) return this.transportStats;
-    if (this.relayIngressStats?.atSendCapacity &&
+    )
+      return this.transportStats;
+    if (
+      this.relayIngressStats?.atSendCapacity &&
       this.relayCapacitySamples >= 2 &&
-      performance.now() - this.relayIngressStats.timestamp < 2_500) {
+      performance.now() - this.relayIngressStats.timestamp < 2_500
+    ) {
       return { ...this.transportStats, ...this.relayIngressStats };
     }
     // A single Relay interval can straddle a profile/keyframe transition and
     // briefly look capacity limited. Keep its goodput for telemetry, but wait
     // for a second consecutive sample before making it a bitrate ceiling.
     if (this.relayIngressStats?.atSendCapacity && this.relayCapacitySamples < 2) {
-      return this.transportStats ?? {
-        ...this.relayIngressStats,
-        atSendCapacity: false,
-        estimatedSendRateKbps: undefined,
-      };
+      return (
+        this.transportStats ?? {
+          ...this.relayIngressStats,
+          atSendCapacity: false,
+          estimatedSendRateKbps: undefined,
+        }
+      );
     }
-    return this.transportStats ?? (this.relayIngressStats &&
-      performance.now() - this.relayIngressStats.timestamp < 2_500 ? this.relayIngressStats : undefined);
+    return (
+      this.transportStats ??
+      (this.relayIngressStats && performance.now() - this.relayIngressStats.timestamp < 2_500
+        ? this.relayIngressStats
+        : undefined)
+    );
   }
 
   private observeRateControl(stats?: WebTransportStatsSnapshot) {
@@ -126,8 +145,12 @@ export class PublisherRateControl {
       currentBitrateBps: this.options.currentVideoProfile().bitrateBps,
       stats,
       pendingObjects: state.publisherSend.pending.objects,
-      writeP95Ms: Math.max(state.publisherSend.write.p95Ms,
-        state.publisherSend.write.videoStartedAt === undefined ? 0 : now - state.publisherSend.write.videoStartedAt),
+      writeP95Ms: Math.max(
+        state.publisherSend.write.p95Ms,
+        state.publisherSend.write.videoStartedAt === undefined
+          ? 0
+          : now - state.publisherSend.write.videoStartedAt,
+      ),
       objectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
     });
     this.options.updateCongestionState();

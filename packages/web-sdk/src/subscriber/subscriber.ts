@@ -1,9 +1,6 @@
 import type { DecodedMoqtObject } from "../moqt";
 import type { BrowserMediaConnection } from "../transport/connection";
-import {
-  type BrowserSubscriberOptions,
-  type BrowserSubscriberState,
-} from "../types";
+import { type BrowserSubscriberOptions, type BrowserSubscriberState } from "../types";
 import { mediaDeadline, nextRequestId } from "../transport/requests";
 import { MoqCastClientError } from "../errors";
 
@@ -37,17 +34,12 @@ export class BrowserSubscriber {
     }
   >();
   private readonly requestStreams = new Set<WebTransportBidirectionalStream>();
-  private readonly fetchStreams = new Map<
-    bigint,
-    WebTransportBidirectionalStream
-  >();
+  private readonly fetchStreams = new Map<bigint, WebTransportBidirectionalStream>();
   private readonly onOpaqueObject?: BrowserSubscriberOptions["onOpaqueObject"];
   private subscriptionId = -1;
   private readersStarted = false;
   private readonly readers = new Set<ReadableStreamDefaultReader<Uint8Array>>();
-  private streamsReader?: ReadableStreamDefaultReader<
-    ReadableStream<Uint8Array>
-  >;
+  private streamsReader?: ReadableStreamDefaultReader<ReadableStream<Uint8Array>>;
   private readonly streamTasks = new Set<Promise<void>>();
   private readonly maxStreamReaders = 32;
   private alias?: number;
@@ -69,41 +61,31 @@ export class BrowserSubscriber {
 
   subscribeTrack(track: string) {
     this.opaque = false;
-    return mediaDeadline(this.subscribeTrackRequest(track), () =>
-      this.close(),
-    ).then(Number);
+    return mediaDeadline(this.subscribeTrackRequest(track), () => this.close()).then(Number);
   }
 
   /** Subscribe to an opaque binary full track name. */
   subscribeOpaqueTrack(track: FullTrackName) {
     this.opaque = true;
-    return mediaDeadline(this.subscribeTrackRequest("", track), () =>
-      this.close(),
-    ).then(BigInt);
+    return mediaDeadline(this.subscribeTrackRequest("", track), () => this.close()).then(BigInt);
   }
 
-  private async subscribeTrackRequest(
-    track: string,
-    opaqueTrack?: FullTrackName,
-  ) {
-    if (this.stopped)
-      throw new MoqCastClientError("closed", "subscriber 已关闭");
+  private async subscribeTrackRequest(track: string, opaqueTrack?: FullTrackName) {
+    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
     const subscribeRequestId = nextRequestId(this.requestId);
     this.requestId += 2;
     const request = await this.connection.transport.createBidirectionalStream();
     this.requestStreams.add(request);
     const writer = request.writable.getWriter();
     try {
-      if (this.stopped)
-        throw new MoqCastClientError("closed", "subscriber 已关闭");
+      if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
       await writer.write(
         encodeStandardControl({
-              kind: "subscribe",
-              requestId: BigInt(subscribeRequestId),
-              track:
-                opaqueTrack ?? standardTrack(this.connection.session, track),
-              parameters: [],
-            })
+          kind: "subscribe",
+          requestId: BigInt(subscribeRequestId),
+          track: opaqueTrack ?? standardTrack(this.connection.session, track),
+          parameters: [],
+        }),
       );
     } catch (error) {
       void writer.abort(error).catch(() => undefined);
@@ -123,8 +105,7 @@ export class BrowserSubscriber {
       this.wireAliases.add(response.trackAlias);
       alias = Number(response.trackAlias);
     }
-    if (this.stopped)
-      throw new MoqCastClientError("closed", "subscriber 已关闭");
+    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
     this.alias = alias;
     this.subscriptionId = subscribeRequestId;
     this.subscribedTrack = track;
@@ -141,28 +122,17 @@ export class BrowserSubscriber {
   }
 
   get state(): BrowserSubscriberState {
-    return this.stopped
-      ? "closed"
-      : this.alias === undefined
-        ? "idle"
-        : "subscribed";
+    return this.stopped ? "closed" : this.alias === undefined ? "idle" : "subscribed";
   }
 
   async fetchJoining(joiningRequestId = this.subscribeRequestId) {
-    if (this.stopped)
-      throw new MoqCastClientError("closed", "subscriber 已关闭");
+    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
     if (joiningRequestId < 0) {
-      throw new MoqCastClientError(
-        "protocol",
-        "缺少有效的 SUBSCRIBE request ID",
-      );
+      throw new MoqCastClientError("protocol", "缺少有效的 SUBSCRIBE request ID");
     }
     {
       if (this.alias === undefined)
-        throw new MoqCastClientError(
-          "protocol",
-          "FETCH requires a subscription",
-        );
+        throw new MoqCastClientError("protocol", "FETCH requires a subscription");
       return this.requestFetch({
         kind: "relative",
         joiningRequestId: BigInt(joiningRequestId),
@@ -175,34 +145,23 @@ export class BrowserSubscriber {
    * trackAlias is local callback metadata because FETCH_HEADER contains only request ID.
    */
   requestFetch(
-    fetch: Extract<
-      import("../moqt-standard").StandardControl,
-      { kind: "fetch" }
-    >["fetch"],
+    fetch: Extract<import("../moqt-standard").StandardControl, { kind: "fetch" }>["fetch"],
     trackAlias = this.wireAlias ?? BigInt(this.alias ?? 0),
     groupOrder: import("../moqt-standard").GroupOrder = "ascending",
   ) {
-    return mediaDeadline(
-      this.requestFetchOperation(fetch, trackAlias, groupOrder),
-      () => this.close(),
+    return mediaDeadline(this.requestFetchOperation(fetch, trackAlias, groupOrder), () =>
+      this.close(),
     );
   }
 
   private async requestFetchOperation(
-    fetch: Extract<
-      import("../moqt-standard").StandardControl,
-      { kind: "fetch" }
-    >["fetch"],
+    fetch: Extract<import("../moqt-standard").StandardControl, { kind: "fetch" }>["fetch"],
     trackAlias: bigint,
     groupOrder: import("../moqt-standard").GroupOrder,
   ) {
-    if (this.stopped)
-      throw new MoqCastClientError("closed", "subscriber closed");
+    if (this.stopped) throw new MoqCastClientError("closed", "subscriber closed");
     if (this.pendingFetches.size >= MAX_PENDING_FETCHES)
-      throw new MoqCastClientError(
-        "network",
-        "too many outstanding FETCH requests",
-      );
+      throw new MoqCastClientError("network", "too many outstanding FETCH requests");
     const id = nextRequestId(this.requestId);
     this.requestId += 2;
     // Validate before opening a stream, and reserve routing before any await.
@@ -219,12 +178,10 @@ export class BrowserSubscriber {
     });
     this.startReaders();
     try {
-      const request =
-        await this.connection.transport.createBidirectionalStream();
+      const request = await this.connection.transport.createBidirectionalStream();
       const writer = request.writable.getWriter();
       try {
-        if (this.stopped)
-          throw new MoqCastClientError("closed", "subscriber closed");
+        if (this.stopped) throw new MoqCastClientError("closed", "subscriber closed");
         await writer.write(frame);
         // FETCH has no request updates. FIN the request half after the single
         // control message so the relay can distinguish completion from a
@@ -235,10 +192,7 @@ export class BrowserSubscriber {
         this.fetchStreams.set(BigInt(id), request);
         const response = await readStandardResponse(request.readable);
         if (response.kind !== "fetch-ok")
-          throw new MoqCastClientError(
-            "protocol",
-            "Relay did not return FETCH_OK",
-          );
+          throw new MoqCastClientError("protocol", "Relay did not return FETCH_OK");
       } catch (error) {
         void writer.abort(error).catch(() => undefined);
         throw error;
@@ -298,10 +252,7 @@ export class BrowserSubscriber {
     void (async () => {
       try {
         while (!this.stopped) {
-          while (
-            !this.stopped &&
-            this.streamTasks.size >= this.maxStreamReaders
-          ) {
+          while (!this.stopped && this.streamTasks.size >= this.maxStreamReaders) {
             await Promise.race(this.streamTasks);
           }
           if (this.stopped) break;
@@ -322,8 +273,7 @@ export class BrowserSubscriber {
               } | null;
               if (
                 reset?.source === "stream" &&
-                (reset.streamErrorCode === 0x4d43 ||
-                  reset.streamErrorCode === 0)
+                (reset.streamErrorCode === 0x4d43 || reset.streamErrorCode === 0)
               )
                 return;
               if (!this.stopped) this.onError?.(error);
@@ -388,12 +338,8 @@ export class BrowserSubscriber {
                 decoder instanceof FetchDecoder
                   ? this.pendingFetches.get(fetchId!)?.alias
                   : decoder.header?.trackAlias;
-              if (alias === undefined)
-                throw new Error("missing object stream association");
-              if (
-                fetchId !== undefined ||
-                this.acceptsAlias(alias)
-              )
+              if (alias === undefined) throw new Error("missing object stream association");
+              if (fetchId !== undefined || this.acceptsAlias(alias))
                 this.deliverStandard(event.object, alias, fetchId);
             }
           }
@@ -419,11 +365,7 @@ export class BrowserSubscriber {
     void stream.writable.close().catch(() => undefined);
   }
 
-  private deliverStandard(
-    object: OpaqueObject,
-    alias: bigint,
-    fetchRequestId?: bigint,
-  ) {
+  private deliverStandard(object: OpaqueObject, alias: bigint, fetchRequestId?: bigint) {
     if (this.stopped) return;
     this.onOpaqueObject?.({ ...object, trackAlias: alias, fetchRequestId });
     if (!this.opaque && this.onObject) {

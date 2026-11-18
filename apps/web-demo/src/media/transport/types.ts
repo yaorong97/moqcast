@@ -5,8 +5,10 @@ import type {
 } from "@moqcast/web-sdk";
 import type { ClientAppState } from "../../app/client-state";
 
-type MediaTransportState =
-  Pick<ClientAppState, "session" | "video" | "transport" | "catalog" | "counters" | "codec" | "adaptation">;
+type MediaTransportState = Pick<
+  ClientAppState,
+  "session" | "video" | "transport" | "catalog" | "counters" | "codec" | "adaptation"
+>;
 
 export type MediaTransportControllerOptions = {
   state: () => MediaTransportState;

@@ -8,13 +8,19 @@ export async function openAudioCapture(track: MediaStreamTrack) {
       reader = processor.readable.getReader();
       const first = await Promise.race([
         reader.read(),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("audio processor did not produce data")), 1500); }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("audio processor did not produce data")), 1500);
+        }),
       ]);
       if (first.done) throw new Error("audio capture ended");
       return { reader, first: first.value, processor, fallback: false, close: () => {} };
     } catch {
       const stale = reader;
-      if (stale) void stale.cancel().catch(() => undefined).finally(() => stale.releaseLock());
+      if (stale)
+        void stale
+          .cancel()
+          .catch(() => undefined)
+          .finally(() => stale.releaseLock());
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -28,8 +34,13 @@ export async function openAudioCapture(track: MediaStreamTrack) {
     if (closed) return;
     closed = true;
     track.removeEventListener("ended", close);
-    node?.disconnect(); source?.disconnect();
-    try { controller?.close(); } catch { /* The reader may already be cancelled. */ }
+    node?.disconnect();
+    source?.disconnect();
+    try {
+      controller?.close();
+    } catch {
+      /* The reader may already be cancelled. */
+    }
     void context.close().catch(() => undefined);
   };
   try {
@@ -37,14 +48,32 @@ export async function openAudioCapture(track: MediaStreamTrack) {
     await context.resume();
     node = new AudioWorkletNode(context, "moqcast-audio-capture");
     source = context.createMediaStreamSource(new MediaStream([track]));
-    const stream = new ReadableStream<AudioData>({ start(value) { controller = value; }, cancel: close }, { highWaterMark: 2 });
+    const stream = new ReadableStream<AudioData>(
+      {
+        start(value) {
+          controller = value;
+        },
+        cancel: close,
+      },
+      { highWaterMark: 2 },
+    );
     node.port.onmessage = ({ data }) => {
       if (closed || !controller || (controller.desiredSize ?? 0) <= 0) return;
       const channels = data.channels.map((buffer: ArrayBuffer) => new Float32Array(buffer));
       const samples = new Float32Array(data.frames * channels.length);
-      channels.forEach((channel: Float32Array, index: number) => samples.set(channel, index * data.frames));
-      controller.enqueue(new AudioData({ format: "f32-planar", sampleRate: data.sampleRate,
-        numberOfFrames: data.frames, numberOfChannels: channels.length, timestamp: data.timestampUs, data: samples }));
+      channels.forEach((channel: Float32Array, index: number) =>
+        samples.set(channel, index * data.frames),
+      );
+      controller.enqueue(
+        new AudioData({
+          format: "f32-planar",
+          sampleRate: data.sampleRate,
+          numberOfFrames: data.frames,
+          numberOfChannels: channels.length,
+          timestamp: data.timestampUs,
+          data: samples,
+        }),
+      );
     };
     source.connect(node);
     node.connect(context.destination); // Worklet output is silent; input is transferred as PCM.
@@ -52,13 +81,19 @@ export async function openAudioCapture(track: MediaStreamTrack) {
     const reader = stream.getReader();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const first = await Promise.race([reader.read(), new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("audio worklet did not produce data")), 2000);
-      })]);
+      const first = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("audio worklet did not produce data")), 2000);
+        }),
+      ]);
       if (first.done) throw new Error("audio capture ended");
       return { reader, first: first.value, processor: undefined, fallback: true, close };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
-  } catch (error) { close(); throw error; }
+  } catch (error) {
+    close();
+    throw error;
+  }
 }

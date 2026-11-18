@@ -50,7 +50,8 @@ export class MediaCodecsController {
   }
 
   decodeMediaObject(object: DecodedMoqtObject, receivedAtMs: number) {
-    if (object.payloadKind === "encoded_video_chunk") this.videoDecoding.receive(object, receivedAtMs);
+    if (object.payloadKind === "encoded_video_chunk")
+      this.videoDecoding.receive(object, receivedAtMs);
     if (object.payloadKind === "encoded_audio_batch") this.audioDecoding.receive(object);
   }
 

@@ -7,10 +7,7 @@ import {
   type SignalingEvent,
   type TrackCatalogEntry,
 } from "@moqcast/web-sdk";
-import {
-  connectionNamespace,
-  type ConnectionConfig,
-} from "../app/client-config";
+import { connectionNamespace, type ConnectionConfig } from "../app/client-config";
 import {
   advertisedVideoProfiles,
   AUDIO_CHANNELS,
@@ -44,8 +41,10 @@ export type ClientTrackCatalogState = {
   selectedTrackPublisherId?: string;
 };
 
-type SessionSignalingState =
-  Pick<ClientAppState, "session" | "catalog" | "adaptation" | "telemetry">;
+type SessionSignalingState = Pick<
+  ClientAppState,
+  "session" | "catalog" | "adaptation" | "telemetry"
+>;
 
 export function createSessionState(): ClientSessionState {
   return {
@@ -67,7 +66,9 @@ type SessionSignalingControllerOptions = {
   config: () => ConnectionConfig;
   currentVideoProfile: () => VideoProfile;
   applyServerVideoProfilePolicy: () => void;
-  onAdaptationRequest: (event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>) => void;
+  onAdaptationRequest: (
+    event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>,
+  ) => void;
   render: () => void;
   scheduleMetricsRender: () => void;
   log: (message: string) => void;
@@ -120,10 +121,9 @@ export class SessionSignalingController {
     this.options.render();
     let selectedTrack = role === "subscriber" ? this.selectedTrackEntry() : undefined;
     if (role === "subscriber" && targetPublisherId === undefined && !config.targetPublisherId) {
-      const snapshot = await this.options.browserClient().fetchRoomCatalog(
-        config.tenantId,
-        config.roomId,
-      );
+      const snapshot = await this.options
+        .browserClient()
+        .fetchRoomCatalog(config.tenantId, config.roomId);
       this.applyRoomSnapshot(snapshot);
       selectedTrack = this.selectedTrackEntry();
       if (!selectedTrack) {
@@ -139,20 +139,22 @@ export class SessionSignalingController {
       // media session. This avoids creating a temporary discovery session.
       target_publisher_id:
         role === "subscriber"
-          ? targetPublisherId ?? selectedTrack?.namespace.publisher_id ?? config.targetPublisherId
+          ? (targetPublisherId ?? selectedTrack?.namespace.publisher_id ?? config.targetPublisherId)
           : undefined,
       capabilities: {
         transports: ["webtransport"],
         moq_draft: MOQ_DRAFT_VERSION,
         object_formats: [OPAQUE_OBJECT_FORMAT],
         media_protocols: ["moqt"],
-        video_codecs: advertisedVideoProfiles(config, state.adaptation.profile.current).map((profile) => ({
-          codec: VIDEO_CODEC,
-          width: profile.width,
-          height: profile.height,
-          fps: profile.fps,
-          bitrate_bps: profile.bitrateBps,
-        })),
+        video_codecs: advertisedVideoProfiles(config, state.adaptation.profile.current).map(
+          (profile) => ({
+            codec: VIDEO_CODEC,
+            width: profile.width,
+            height: profile.height,
+            fps: profile.fps,
+            bitrate_bps: profile.bitrateBps,
+          }),
+        ),
         audio_codecs: [
           {
             codec: AUDIO_CODEC,
@@ -160,19 +162,14 @@ export class SessionSignalingController {
             channels: AUDIO_CHANNELS,
           },
         ],
-        tracks:
-          role === "publisher"
-            ? ["camera/main/video", "microphone/main/audio"]
-            : [],
+        tracks: role === "publisher" ? ["camera/main/video", "microphone/main/audio"] : [],
       },
     });
     this.browserSession = browserSession;
     state.session.response = browserSession.session;
     const negotiatedMediaProtocol = state.session.response.selected.media_protocol;
     if (negotiatedMediaProtocol !== "moqt") {
-      throw new Error(
-        `服务端协商了 ${negotiatedMediaProtocol}，但当前 Web 播放器只实现 MOQT。`,
-      );
+      throw new Error(`服务端协商了 ${negotiatedMediaProtocol}，但当前 Web 播放器只实现 MOQT。`);
     }
     state.session.role = role;
     if (role === "publisher") {
@@ -204,30 +201,34 @@ export class SessionSignalingController {
     }
     const signaling = new SignalingChannel<CongestionState>();
     this.signaling = signaling;
-    signaling.connect(state.session.response, (session) => this.options.browserClient().connectSignalingSocket(session), {
-      onOpen: () => {
-        if (this.signaling !== signaling) return;
-        this.options.log("WebSocket 信令已连接。");
-        if (state.session.role === "publisher") {
-          this.announcePublishedTracks();
-        } else if (state.session.role === "subscriber") {
-          this.requestKeyframe("subscriber_join");
-        }
+    signaling.connect(
+      state.session.response,
+      (session) => this.options.browserClient().connectSignalingSocket(session),
+      {
+        onOpen: () => {
+          if (this.signaling !== signaling) return;
+          this.options.log("WebSocket 信令已连接。");
+          if (state.session.role === "publisher") {
+            this.announcePublishedTracks();
+          } else if (state.session.role === "subscriber") {
+            this.requestKeyframe("subscriber_join");
+          }
+        },
+        onEvent: (event, raw) => {
+          if (this.signaling !== signaling) return;
+          // Keep diagnostics bounded; telemetry payloads can be large and are
+          // already visible through the dedicated metrics panel.
+          this.options.log(`信令事件：${event.type}`);
+          this.handleSignalingEvent(event);
+        },
+        onClose: () => {
+          if (this.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
+        },
+        onError: () => {
+          if (this.signaling === signaling) this.options.log("WebSocket 信令出错。");
+        },
       },
-      onEvent: (event, raw) => {
-        if (this.signaling !== signaling) return;
-        // Keep diagnostics bounded; telemetry payloads can be large and are
-        // already visible through the dedicated metrics panel.
-        this.options.log(`信令事件：${event.type}`);
-        this.handleSignalingEvent(event);
-      },
-      onClose: () => {
-        if (this.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
-      },
-      onError: () => {
-        if (this.signaling === signaling) this.options.log("WebSocket 信令出错。");
-      },
-    });
+    );
   }
 
   async closeSignalingSession() {
@@ -275,19 +276,24 @@ export class SessionSignalingController {
       return;
     }
     const now = performance.now();
-    if (state.telemetry.keyframe.lastRequestAt && now - state.telemetry.keyframe.lastRequestAt < this.options.keyframeRequestMinIntervalMs) {
+    if (
+      state.telemetry.keyframe.lastRequestAt &&
+      now - state.telemetry.keyframe.lastRequestAt < this.options.keyframeRequestMinIntervalMs
+    ) {
       return;
     }
     state.telemetry.keyframe.lastRequestAt = now;
     state.telemetry.keyframe.sent += 1;
     const track = this.selectedTrackEntry();
-    if (!this.sendSignalingEvent({
-      type: "video.keyframe.request",
-      track: state.catalog.selectedTrack,
-      publisher_id: track?.namespace.publisher_id,
-      reason,
-      requested_by: state.session.response?.session_id,
-    })) {
+    if (
+      !this.sendSignalingEvent({
+        type: "video.keyframe.request",
+        track: state.catalog.selectedTrack,
+        publisher_id: track?.namespace.publisher_id,
+        reason,
+        requested_by: state.session.response?.session_id,
+      })
+    ) {
       return;
     }
     this.options.log(`已请求发布端发送关键帧：${state.catalog.selectedTrack} (${reason})`);
@@ -305,10 +311,7 @@ export class SessionSignalingController {
   }
 
   private announcePublishedTracks() {
-    if (
-      !this.publisherTracksReady ||
-      !this.signaling?.isOpen
-    ) {
+    if (!this.publisherTracksReady || !this.signaling?.isOpen) {
       return;
     }
     const state = this.options.state();
@@ -354,8 +357,18 @@ export class SessionSignalingController {
       return;
     }
     const tracks: TrackCatalogEntry[] = [
-      { namespace: state.session.response.namespace, track: "camera/main/video", kind: "video", codec: VIDEO_CODEC },
-      { namespace: state.session.response.namespace, track: "microphone/main/audio", kind: "audio", codec: AUDIO_CODEC },
+      {
+        namespace: state.session.response.namespace,
+        track: "camera/main/video",
+        kind: "video",
+        codec: VIDEO_CODEC,
+      },
+      {
+        namespace: state.session.response.namespace,
+        track: "microphone/main/audio",
+        kind: "audio",
+        codec: AUDIO_CODEC,
+      },
     ];
     this.sendSignalingEvent({ type: "tracks.unpublished", tracks });
     this.options.log("已广播取消发布 track catalog。");
@@ -377,8 +390,13 @@ export class SessionSignalingController {
     if (event.type === "track.published" || event.type === "track.unpublished") {
       state.catalog.revision = event.revision;
     }
-    if ((event.type === "track.published" || event.type === "track.unpublished") && event.track.kind === "audio") {
-      state.catalog.audioTracks = state.catalog.audioTracks.filter((track) => !this.sameTrack(track, event.track));
+    if (
+      (event.type === "track.published" || event.type === "track.unpublished") &&
+      event.track.kind === "audio"
+    ) {
+      state.catalog.audioTracks = state.catalog.audioTracks.filter(
+        (track) => !this.sameTrack(track, event.track),
+      );
       if (event.type === "track.published") state.catalog.audioTracks.push(event.track);
       this.options.onAudioTracksChanged();
       return;
@@ -395,7 +413,9 @@ export class SessionSignalingController {
       return;
     }
     if (event.type === "track.unpublished" && event.track.kind === "video") {
-      state.catalog.videoTracks = state.catalog.videoTracks.filter((track) => !this.sameTrack(track, event.track));
+      state.catalog.videoTracks = state.catalog.videoTracks.filter(
+        (track) => !this.sameTrack(track, event.track),
+      );
       if (
         state.catalog.selectedTrack === event.track.track &&
         state.catalog.selectedTrackPublisherId === event.track.namespace.publisher_id
@@ -412,7 +432,10 @@ export class SessionSignalingController {
     if (event.type === "video.keyframe.request") {
       if (state.session.clientState === "publishing") {
         const now = performance.now();
-        if (state.telemetry.keyframe.lastRequestAt === undefined || now - state.telemetry.keyframe.lastRequestAt >= this.options.keyframeRequestHoldMs) {
+        if (
+          state.telemetry.keyframe.lastRequestAt === undefined ||
+          now - state.telemetry.keyframe.lastRequestAt >= this.options.keyframeRequestHoldMs
+        ) {
           state.adaptation.video.forceNextKeyframe = true;
           state.telemetry.keyframe.lastRequestAt = now;
         }
@@ -427,13 +450,17 @@ export class SessionSignalingController {
     }
   }
 
-  private applyRoomSnapshot(event: Extract<SignalingEvent<CongestionState>, { type: "room.snapshot" }>) {
+  private applyRoomSnapshot(
+    event: Extract<SignalingEvent<CongestionState>, { type: "room.snapshot" }>,
+  ) {
     const state = this.options.state();
     if (state.catalog.revision !== undefined && event.revision < state.catalog.revision) return;
     state.catalog.revision = event.revision;
     state.catalog.audioTracks = event.tracks.filter((track) => track.kind === "audio");
     this.options.onAudioTracksChanged();
-    state.catalog.videoTracks = this.sortTracks(event.tracks.filter((track) => track.kind === "video"));
+    state.catalog.videoTracks = this.sortTracks(
+      event.tracks.filter((track) => track.kind === "video"),
+    );
     this.selectPreferredSubscriberTrack();
     this.resolveSubscriberTrackCatalog?.();
     this.resolveSubscriberTrackCatalog = undefined;
@@ -445,7 +472,8 @@ export class SessionSignalingController {
     return state.catalog.videoTracks.find(
       (track) =>
         track.track === state.catalog.selectedTrack &&
-        (state.catalog.selectedTrackPublisherId === undefined || track.namespace.publisher_id === state.catalog.selectedTrackPublisherId),
+        (state.catalog.selectedTrackPublisherId === undefined ||
+          track.namespace.publisher_id === state.catalog.selectedTrackPublisherId),
     );
   }
 
@@ -473,11 +501,16 @@ export class SessionSignalingController {
   private selectPreferredSubscriberTrack() {
     const state = this.options.state();
     const targetPublisherId = this.options.config().targetPublisherId;
-    const track = state.catalog.videoTracks.find(
-      (entry) => entry.namespace.publisher_id === targetPublisherId && entry.track === state.catalog.selectedTrack,
-    ) ?? state.catalog.videoTracks.find(
-      (entry) => entry.namespace.publisher_id === targetPublisherId,
-    ) ?? state.catalog.videoTracks[0];
+    const track =
+      state.catalog.videoTracks.find(
+        (entry) =>
+          entry.namespace.publisher_id === targetPublisherId &&
+          entry.track === state.catalog.selectedTrack,
+      ) ??
+      state.catalog.videoTracks.find(
+        (entry) => entry.namespace.publisher_id === targetPublisherId,
+      ) ??
+      state.catalog.videoTracks[0];
     this.setSelectedTrack(track);
   }
 
@@ -503,6 +536,8 @@ export class SessionSignalingController {
   }
 
   private sameTrack(left: TrackCatalogEntry, right: TrackCatalogEntry) {
-    return left.namespace.publisher_id === right.namespace.publisher_id && left.track === right.track;
+    return (
+      left.namespace.publisher_id === right.namespace.publisher_id && left.track === right.track
+    );
   }
 }

@@ -38,7 +38,8 @@ export class VideoDecodingController {
       },
       // Independent reliable streams can overtake a retransmitted reference.
       // Wait briefly for that reference before abandoning an entire GOP.
-      () => this.options.state().adaptation.video.deltaTransportMode === "stream_first" ? 250 : 40,
+      () =>
+        this.options.state().adaptation.video.deltaTransportMode === "stream_first" ? 250 : 40,
     );
   }
 
@@ -52,7 +53,11 @@ export class VideoDecodingController {
   }
 
   close() {
-    try { this.videoDecoder?.close(); } catch { /* Already closed. */ }
+    try {
+      this.videoDecoder?.close();
+    } catch {
+      /* Already closed. */
+    }
     this.videoDecoder = undefined;
   }
 
@@ -89,11 +94,19 @@ export class VideoDecodingController {
         const decodedAtMs = performance.now() + performance.timeOrigin;
         const remoteFrameTiming = timing ? { ...timing, decodedAtMs } : undefined;
         if (timing) {
-          currentState.codec.latency.lastDecodeMs = latencySinceCaptureMs(timing.captureTimestampUs, decodedAtMs);
+          currentState.codec.latency.lastDecodeMs = latencySinceCaptureMs(
+            timing.captureTimestampUs,
+            decodedAtMs,
+          );
         }
         currentState.codec.video.decodedFrames += 1;
-        if (currentState.codec.video.firstFrameMs === undefined && currentState.codec.video.subscribeStartedAt !== undefined) {
-          currentState.codec.video.firstFrameMs = Math.round(performance.now() - currentState.codec.video.subscribeStartedAt);
+        if (
+          currentState.codec.video.firstFrameMs === undefined &&
+          currentState.codec.video.subscribeStartedAt !== undefined
+        ) {
+          currentState.codec.video.firstFrameMs = Math.round(
+            performance.now() - currentState.codec.video.subscribeStartedAt,
+          );
         }
         this.options.setDecodedVideoFrame(frame, remoteFrameTiming);
         this.options.scheduleMetricsRender();
@@ -103,7 +116,9 @@ export class VideoDecodingController {
         if (this.videoDecoder !== decoder) return;
         currentState.codec.video.decodeErrors += 1;
         this.resetVideoDecoderForKeyframe("decoder_error");
-        this.options.log(`VideoDecoder 错误：${error.message}；last=${currentState.codec.video.lastDebug ?? "none"}`);
+        this.options.log(
+          `VideoDecoder 错误：${error.message}；last=${currentState.codec.video.lastDebug ?? "none"}`,
+        );
       },
     });
 
@@ -114,7 +129,9 @@ export class VideoDecodingController {
       optimizeForLatency: true,
     });
     this.videoDecoder = decoder;
-    this.options.debugMedia(`VideoDecoder configured codec=${VIDEO_CODEC} ${VIDEO_WIDTH}x${VIDEO_HEIGHT}`);
+    this.options.debugMedia(
+      `VideoDecoder configured codec=${VIDEO_CODEC} ${VIDEO_WIDTH}x${VIDEO_HEIGHT}`,
+    );
     return decoder;
   }
 
@@ -131,7 +148,9 @@ export class VideoDecodingController {
     const received = this.receivedObjects++;
     state.codec.video.lastDebug = mediaObjectDebugSummary(object);
     if (this.options.shouldDebugMedia(received, this.options.videoDebugLogInterval)) {
-      this.options.debugMedia(`视频 decode input：${state.codec.video.lastDebug} waiting=${state.codec.video.waitingForKeyframe}`);
+      this.options.debugMedia(
+        `视频 decode input：${state.codec.video.lastDebug} waiting=${state.codec.video.waitingForKeyframe}`,
+      );
     }
     const receiveLatencyMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
     if (
@@ -157,8 +176,12 @@ export class VideoDecodingController {
     try {
       const decoder = this.ensureVideoDecoder();
       const decoderQueueSizeAtInput = decoder.decodeQueueSize;
-      const decoderQueueDropThreshold = this.options.videoDecoderQueueDropThresholds[state.adaptation.video.deltaTransportMode];
-      if (object.priority === "video_delta" && decoderQueueSizeAtInput >= decoderQueueDropThreshold) {
+      const decoderQueueDropThreshold =
+        this.options.videoDecoderQueueDropThresholds[state.adaptation.video.deltaTransportMode];
+      if (
+        object.priority === "video_delta" &&
+        decoderQueueSizeAtInput >= decoderQueueDropThreshold
+      ) {
         state.codec.video.lastLocation = location;
         this.options.recordDrop("video_delta", "decoder_queue");
         // VP8 delta frames may depend on the dropped frame. Reset immediately
@@ -198,7 +221,9 @@ export class VideoDecodingController {
     } catch (error) {
       state.codec.video.decodeErrors += 1;
       this.resetVideoDecoderForKeyframe("decode_exception");
-      this.options.log(`视频 object 解码失败：${String(error)}；last=${state.codec.video.lastDebug ?? "none"}`);
+      this.options.log(
+        `视频 object 解码失败：${String(error)}；last=${state.codec.video.lastDebug ?? "none"}`,
+      );
     }
   }
 

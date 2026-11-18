@@ -5,7 +5,9 @@ import { summarizeSamples } from "./latency-metrics.mjs";
 
 const input = process.argv[2];
 if (!input) {
-  process.stderr.write("usage: node test/support/analyze-latency-samples.mjs <paint-samples.jsonl>\n");
+  process.stderr.write(
+    "usage: node test/support/analyze-latency-samples.mjs <paint-samples.jsonl>\n",
+  );
   process.exit(2);
 }
 
@@ -23,10 +25,10 @@ const samples = text
 const phases = Object.groupBy
   ? Object.groupBy(samples, (sample) => sample.phase ?? "unlabeled")
   : samples.reduce((groups, sample) => {
-    const phase = sample.phase ?? "unlabeled";
-    (groups[phase] ??= []).push(sample);
-    return groups;
-  }, {});
+      const phase = sample.phase ?? "unlabeled";
+      (groups[phase] ??= []).push(sample);
+      return groups;
+    }, {});
 const report = {
   version: 2,
   protocol: "opaque",

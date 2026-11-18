@@ -40,4 +40,3 @@ export function decodeAudioPayload(payload: Uint8Array, codec = "opus") {
     chunk: payload.slice(AUDIO_PAYLOAD_CONFIG_LEN),
   };
 }
-

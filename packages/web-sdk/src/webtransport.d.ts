@@ -3,9 +3,7 @@ declare class WebTransport {
   readonly ready: Promise<void>;
   readonly protocol: string;
   readonly closed: Promise<void>;
-  readonly incomingUnidirectionalStreams: ReadableStream<
-    ReadableStream<Uint8Array>
-  >;
+  readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
   readonly datagrams: WebTransportDatagramDuplexStream;
   createUnidirectionalStream(): Promise<WritableStream<Uint8Array>>;
   close(closeInfo?: WebTransportCloseInfo): void;

@@ -119,7 +119,12 @@ export class AudioPlayback {
           return samples.buffer;
         });
         this.jitterNode.port.postMessage(
-          { type: "audio", sampleRate: audioData.sampleRate, timestampUs: captureTimestampUs, channels },
+          {
+            type: "audio",
+            sampleRate: audioData.sampleRate,
+            timestampUs: captureTimestampUs,
+            channels,
+          },
           channels,
         );
         state.audio.playedFrames += 1;
@@ -138,8 +143,15 @@ export class AudioPlayback {
         });
       }
 
-      if (this.fallbackNextTimestampUs !== undefined && captureTimestampUs < this.fallbackNextTimestampUs - 1000) return;
-      const gapSeconds = this.fallbackNextTimestampUs === undefined ? 0 : Math.max(0, (captureTimestampUs - this.fallbackNextTimestampUs) / 1_000_000);
+      if (
+        this.fallbackNextTimestampUs !== undefined &&
+        captureTimestampUs < this.fallbackNextTimestampUs - 1000
+      )
+        return;
+      const gapSeconds =
+        this.fallbackNextTimestampUs === undefined
+          ? 0
+          : Math.max(0, (captureTimestampUs - this.fallbackNextTimestampUs) / 1_000_000);
       if ((this.playheadTime ?? 0) - audioContext.currentTime > 0.16 || gapSeconds > 0.06) {
         this.resetJitterBuffer();
       }
@@ -161,7 +173,8 @@ export class AudioPlayback {
       this.fallbackNextTimestampUs = captureTimestampUs + buffer.duration * 1_000_000;
       this.playoutClock = { timestampUs: captureTimestampUs, contextTime: startAt };
       state.audio.lastPlayoutLatencyMs =
-        latencySinceCaptureMs(captureTimestampUs) + Math.round((startAt - audioContext.currentTime) * 1000);
+        latencySinceCaptureMs(captureTimestampUs) +
+        Math.round((startAt - audioContext.currentTime) * 1000);
       state.audio.playedFrames += 1;
       this.updateAvSyncSkew();
       if (this.options.shouldDebugMedia(state.audio.playedFrames, this.options.debugInterval)) {
@@ -194,7 +207,12 @@ export class AudioPlayback {
     state.audio.avSyncSkewMs = skew;
     state.audio.lastPlayoutLatencyMs = latencySinceCaptureMs(audioTimestampUs);
     const now = performance.now();
-    if (!this.jitterNode || (state.audio.lastAvSyncCorrectionAt !== undefined && now - state.audio.lastAvSyncCorrectionAt < this.options.correctionMinIntervalMs)) return;
+    if (
+      !this.jitterNode ||
+      (state.audio.lastAvSyncCorrectionAt !== undefined &&
+        now - state.audio.lastAvSyncCorrectionAt < this.options.correctionMinIntervalMs)
+    )
+      return;
     const rate = Math.abs(skew) < 40 ? 1 : skew < 0 ? 1.01 : 0.99;
     this.jitterNode.port.postMessage({ type: "playback_rate", rate });
     state.audio.lastAvSyncCorrectionAt = now;
@@ -205,11 +223,20 @@ export class AudioPlayback {
     const state = this.options.state();
     this.jitterNode?.port.postMessage({ type: "reset" });
     for (const source of this.activeSources) {
-      try { source.stop(); } catch { /* Already ended. */ }
+      try {
+        source.stop();
+      } catch {
+        /* Already ended. */
+      }
     }
     this.activeSources.clear();
     this.playheadTime = this.context ? this.context.currentTime + 0.04 : undefined;
-    state.audio.jitterStats = { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 };
+    state.audio.jitterStats = {
+      queuedFrames: 0,
+      renderedFrames: 0,
+      underflowFrames: 0,
+      droppedFrames: 0,
+    };
     state.audio.lastPlayoutLatencyMs = undefined;
     state.audio.avSyncSkewMs = undefined;
     this.playoutClock = undefined;

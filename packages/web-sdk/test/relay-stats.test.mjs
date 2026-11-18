@@ -6,8 +6,16 @@ test("Relay ingress estimates publisher goodput from monotonic track counters", 
   const namespace = { tenant_id: "demo", room_id: "room", publisher_id: "publisher" };
   const stats = {
     track_stats: [
-      { namespace: "tenant/demo/room/room/publisher/publisher", track: "camera/main/video", ingested_bytes: 8_000 },
-      { namespace: "tenant/demo/room/room/publisher/publisher", track: "microphone/main/audio", ingested_bytes: 2_000 },
+      {
+        namespace: "tenant/demo/room/room/publisher/publisher",
+        track: "camera/main/video",
+        ingested_bytes: 8_000,
+      },
+      {
+        namespace: "tenant/demo/room/room/publisher/publisher",
+        track: "microphone/main/audio",
+        ingested_bytes: 2_000,
+      },
     ],
   };
   assert.equal(relayPublisherIngestedBytes(stats, namespace), 10_000);

@@ -1,7 +1,4 @@
-import {
-  type SignalingEventHandler,
-  type SessionResponse,
-} from "../types";
+import { type SignalingEventHandler, type SessionResponse } from "../types";
 import { MoqCastClientError } from "../errors";
 import { parseServerSignalingMessage } from "../protocol/decoders";
 import { PROTOCOL_SCHEMA_VERSION } from "../generated/defaults";
@@ -120,10 +117,7 @@ export class BrowserSignalingConnection {
     if (this.socket.readyState !== WebSocket.OPEN) {
       throw new MoqCastClientError("closed", "信令 WebSocket 尚未连接");
     }
-    const record =
-      event && typeof event === "object"
-        ? (event as Record<string, unknown>)
-        : {};
+    const record = event && typeof event === "object" ? (event as Record<string, unknown>) : {};
     const { type, ...payload } = record;
     this.socket.send(
       JSON.stringify({

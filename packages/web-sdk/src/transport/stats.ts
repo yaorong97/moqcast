@@ -47,14 +47,16 @@ export type WebTransportStatsSnapshot = {
 };
 
 export function browserConnectionInfo(): BrowserConnectionInfo | undefined {
-  const connection = (navigator as Navigator & {
-    connection?: {
-      effectiveType?: string;
-      downlink?: number;
-      rtt?: number;
-      saveData?: boolean;
-    };
-  }).connection as
+  const connection = (
+    navigator as Navigator & {
+      connection?: {
+        effectiveType?: string;
+        downlink?: number;
+        rtt?: number;
+        saveData?: boolean;
+      };
+    }
+  ).connection as
     | {
         effectiveType?: string;
         downlink?: number;
@@ -80,10 +82,15 @@ export function readWebTransportStats(
   if (typeof statsGetter !== "function") {
     return undefined;
   }
-  return statsGetter.call(transport).then((report) => extractWebTransportStatsReport(report)).catch(() => undefined);
+  return statsGetter
+    .call(transport)
+    .then((report) => extractWebTransportStatsReport(report))
+    .catch(() => undefined);
 }
 
-export function extractWebTransportStatsReport(report: unknown): WebTransportStatsSnapshot | undefined {
+export function extractWebTransportStatsReport(
+  report: unknown,
+): WebTransportStatsSnapshot | undefined {
   if (!report || typeof report !== "object") return undefined;
   // WebTransport returns a connection statistics dictionary, not an RTCStatsReport.
   // RTT values are already milliseconds and estimatedSendRate is bits/second.
@@ -123,9 +130,12 @@ export function extractWebTransportStatsReport(report: unknown): WebTransportSta
     snapshot.datagramsExpiredOutgoing = number(datagrams.expiredOutgoing);
     snapshot.datagramsLostOutgoing = number(datagrams.lostOutgoing);
   }
-  if (!Object.entries(snapshot).some(
-    ([key, value]) => key !== "timestamp" && key !== "measurementSource" && value !== undefined,
-  )) return undefined;
+  if (
+    !Object.entries(snapshot).some(
+      ([key, value]) => key !== "timestamp" && key !== "measurementSource" && value !== undefined,
+    )
+  )
+    return undefined;
   return snapshot;
 }
 
@@ -144,7 +154,10 @@ export function deriveWebTransportStats(
   if (sampleDurationMs !== undefined && sampleDurationMs > 0 && sampleDurationMs <= 30_000) {
     snapshot.sampleDurationMs = sampleDurationMs;
     snapshot.bytesSentDelta = counterDelta(current.bytesSent, previous?.bytesSent);
-    snapshot.bytesAcknowledgedDelta = counterDelta(current.bytesAcknowledged, previous?.bytesAcknowledged);
+    snapshot.bytesAcknowledgedDelta = counterDelta(
+      current.bytesAcknowledged,
+      previous?.bytesAcknowledged,
+    );
     snapshot.bytesLostDelta = counterDelta(current.bytesLost, previous?.bytesLost);
     snapshot.packetsSentDelta = counterDelta(current.packetsSent, previous?.packetsSent);
     snapshot.packetsLostDelta = counterDelta(current.packetsLost, previous?.packetsLost);

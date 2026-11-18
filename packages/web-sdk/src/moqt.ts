@@ -45,7 +45,14 @@ export function compareObjectLocation(
 
 /** Business namespace mapping used by the application signaling layer. */
 export function moqtNamespaceFields(namespace: Namespace) {
-  return ["tenant", namespace.tenant_id, "room", namespace.room_id, "publisher", namespace.publisher_id];
+  return [
+    "tenant",
+    namespace.tenant_id,
+    "room",
+    namespace.room_id,
+    "publisher",
+    namespace.publisher_id,
+  ];
 }
 
 export function makeMediaTransportOptions(session?: SessionResponse) {

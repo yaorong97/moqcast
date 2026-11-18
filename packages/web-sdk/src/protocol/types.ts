@@ -13,10 +13,13 @@ import type {
 } from "../generated/relay-stats-response";
 
 /** SDK objects use undefined for absent optional values; wire DTOs may use null. */
-export type WithoutNull<T> = T extends null ? undefined
-  : T extends Array<infer Item> ? Array<WithoutNull<Item>>
-  : T extends object ? { [Key in keyof T]: WithoutNull<T[Key]> }
-  : T;
+export type WithoutNull<T> = T extends null
+  ? undefined
+  : T extends Array<infer Item>
+    ? Array<WithoutNull<Item>>
+    : T extends object
+      ? { [Key in keyof T]: WithoutNull<T[Key]> }
+      : T;
 
 type OptionalFields<T, Keys extends keyof T> = Omit<T, Keys> & Partial<Pick<T, Keys>>;
 
@@ -51,23 +54,38 @@ export type SignalingEvent<CongestionState extends string = string> =
       target_state: CongestionState;
     });
 
-export type PublisherTelemetryReport = Extract<ClientSignalingEvent, { type: "publisher.telemetry.report" }>;
+export type PublisherTelemetryReport = Extract<
+  ClientSignalingEvent,
+  { type: "publisher.telemetry.report" }
+>;
 
 // Preserve optional observation fields in the SDK view. Runtime wire validation
 // remains strict: these aliases do not make incomplete network responses valid.
 type OptionalRelayCounters =
-  | "queued_fanout_objects" | "subscriber_queue_dropped_delta" | "subscriber_queue_dropped_non_delta"
-  | "slow_subscribers" | "slow_subscriber_disconnects" | "ingested_datagram_objects"
-  | "ingested_datagram_bytes" | "fanout_datagram_objects" | "fanout_datagram_send_failures"
+  | "queued_fanout_objects"
+  | "subscriber_queue_dropped_delta"
+  | "subscriber_queue_dropped_non_delta"
+  | "slow_subscribers"
+  | "slow_subscriber_disconnects"
+  | "ingested_datagram_objects"
+  | "ingested_datagram_bytes"
+  | "fanout_datagram_objects"
+  | "fanout_datagram_send_failures"
   | "fanout_stream_objects";
 
-export type RelayTrackStats = OptionalFields<WireRelayTrackStats,
-  "ingested_datagram_objects" | "ingested_datagram_bytes" | "fanout_datagram_objects"
-  | "fanout_datagram_send_failures" | "fanout_stream_objects">;
+export type RelayTrackStats = OptionalFields<
+  WireRelayTrackStats,
+  | "ingested_datagram_objects"
+  | "ingested_datagram_bytes"
+  | "fanout_datagram_objects"
+  | "fanout_datagram_send_failures"
+  | "fanout_stream_objects"
+>;
 export type RelaySubscriberStats = WireRelaySubscriberStats;
 export type RelayReplayGroupStats = WireRelayReplayGroupStats;
 export type RelayStatsResponse = OptionalFields<
-  Omit<WireRelayStats, "track_stats" | "subscriber_stats">, OptionalRelayCounters
+  Omit<WireRelayStats, "track_stats" | "subscriber_stats">,
+  OptionalRelayCounters
 > & {
   track_stats?: RelayTrackStats[];
   subscriber_stats?: RelaySubscriberStats[];

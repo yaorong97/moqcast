@@ -56,13 +56,13 @@ function runtimeDefaults() {
     ),
   );
   const runtimeRelayStatsUrl = runtime.relayStatsUrl?.trim();
-  const relayStatsUrl = runtimeRelayStatsUrl !== undefined
-    ? runtimeRelayStatsUrl
-    : import.meta.env.VITE_RELAY_STATS_URL?.trim() || (
-      window.location.protocol === "https:"
-        ? ""
-        : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`
-    );
+  const relayStatsUrl =
+    runtimeRelayStatsUrl !== undefined
+      ? runtimeRelayStatsUrl
+      : import.meta.env.VITE_RELAY_STATS_URL?.trim() ||
+        (window.location.protocol === "https:"
+          ? ""
+          : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`);
   return {
     signalingBaseUrl,
     signalingWsUrl: firstConfiguredValue(
@@ -85,7 +85,10 @@ export function loadConnectionConfig(): ConnectionConfig {
       // Ignore an invalid saved configuration and fall back to runtime defaults.
     }
   }
-  const userId = stored.userId?.trim() || localStorage.getItem("moqcast.userId") || `web_${crypto.randomUUID().slice(0, 8)}`;
+  const userId =
+    stored.userId?.trim() ||
+    localStorage.getItem("moqcast.userId") ||
+    `web_${crypto.randomUUID().slice(0, 8)}`;
   localStorage.setItem("moqcast.userId", userId);
   return {
     ...defaults,
@@ -98,12 +101,14 @@ export function loadConnectionConfig(): ConnectionConfig {
       ? stored.videoDeltaTransportMode
       : "stream_first",
     videoProfile: VIDEO_PROFILES.some((profile) => profile.id === stored.videoProfile)
-      ? stored.videoProfile as VideoProfileId
+      ? (stored.videoProfile as VideoProfileId)
       : defaultVideoProfileId(),
     videoWidth: saneNumber(stored.videoWidth, VIDEO_WIDTH),
     videoHeight: saneNumber(stored.videoHeight, VIDEO_HEIGHT),
     videoFps: saneNumber(stored.videoFps, 30),
     videoBitrateKbps: saneNumber(stored.videoBitrateKbps, isPublicDeployment() ? 700 : 1000),
-    rateControlMode: isWebMediaRateControlMode(stored.rateControlMode) ? stored.rateControlMode : "enforced",
+    rateControlMode: isWebMediaRateControlMode(stored.rateControlMode)
+      ? stored.rateControlMode
+      : "enforced",
   };
 }

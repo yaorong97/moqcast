@@ -5,40 +5,17 @@ import { promises as fs } from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 
-const packageRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-);
+const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = path.resolve(packageRoot, "../..");
 const schemaRoot = path.join(workspaceRoot, "schemas/protocol/v1");
 const outputRoot = path.join(packageRoot, "src/generated");
 
 const contracts = [
-  [
-    "create-session-request.schema.json",
-    "CreateSessionRequest",
-    "create-session-request.ts",
-  ],
-  [
-    "create-session-response.schema.json",
-    "CreateSessionResponse",
-    "create-session-response.ts",
-  ],
-  [
-    "client-signaling-message.schema.json",
-    "ClientSignalingMessage",
-    "client-signaling-message.ts",
-  ],
-  [
-    "server-signaling-message.schema.json",
-    "ServerSignalingMessage",
-    "server-signaling-message.ts",
-  ],
-  [
-    "relay-stats-response.schema.json",
-    "RelayStatsResponse",
-    "relay-stats-response.ts",
-  ],
+  ["create-session-request.schema.json", "CreateSessionRequest", "create-session-request.ts"],
+  ["create-session-response.schema.json", "CreateSessionResponse", "create-session-response.ts"],
+  ["client-signaling-message.schema.json", "ClientSignalingMessage", "client-signaling-message.ts"],
+  ["server-signaling-message.schema.json", "ServerSignalingMessage", "server-signaling-message.ts"],
+  ["relay-stats-response.schema.json", "RelayStatsResponse", "relay-stats-response.ts"],
 ];
 
 function stripRustFormats(value) {
@@ -46,8 +23,7 @@ function stripRustFormats(value) {
   if (!value || typeof value !== "object") return value;
   const result = { ...value };
   delete result.format;
-  for (const [key, child] of Object.entries(result))
-    result[key] = stripRustFormats(child);
+  for (const [key, child] of Object.entries(result)) result[key] = stripRustFormats(child);
   return result;
 }
 
@@ -72,8 +48,7 @@ async function main() {
     schemas.push([schema, typeName]);
     const source = await compile(schema, typeName, {
       additionalProperties: false,
-      bannerComment:
-        "// Generated from Rust protocol definitions. Do not edit.\n",
+      bannerComment: "// Generated from Rust protocol definitions. Do not edit.\n",
       enableConstEnums: false,
       unknownAny: true,
     });
@@ -103,10 +78,7 @@ async function main() {
   );
 
   const congestionPolicy = JSON.parse(
-    await fs.readFile(
-      path.join(schemaRoot, "congestion-policy.default.json"),
-      "utf8",
-    ),
+    await fs.readFile(path.join(schemaRoot, "congestion-policy.default.json"), "utf8"),
   );
 
   await fs.writeFile(

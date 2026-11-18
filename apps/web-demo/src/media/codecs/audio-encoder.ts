@@ -26,10 +26,18 @@ export class AudioEncodingController {
   async stopAudioEncoder() {
     this.closeAudioCapture?.();
     this.closeAudioCapture = undefined;
-    try { await this.audioDataReader?.cancel(); } catch { /* Already stopped. */ }
+    try {
+      await this.audioDataReader?.cancel();
+    } catch {
+      /* Already stopped. */
+    }
     this.audioDataReader = undefined;
     this.audioTrackProcessor = undefined;
-    try { this.audioEncoder?.close(); } catch { /* Already closed. */ }
+    try {
+      this.audioEncoder?.close();
+    } catch {
+      /* Already closed. */
+    }
     this.audioEncoder = undefined;
   }
 
@@ -75,7 +83,12 @@ export class AudioEncodingController {
     const encoder = new AudioEncoder({
       output: (chunk) => {
         const currentState = this.options.state();
-        if (encoderClosed || this.audioEncoder !== encoder || currentState.session.clientState !== "publishing") return;
+        if (
+          encoderClosed ||
+          this.audioEncoder !== encoder ||
+          currentState.session.clientState !== "publishing"
+        )
+          return;
         const createdAt = performance.now();
         const encodeTimestampUs = BigInt(wallClockTimestampUs());
         const captureTimestampUs = BigInt(audioClock.captureTimestamp(chunk.timestamp));
@@ -93,7 +106,10 @@ export class AudioEncodingController {
         };
 
         objectId += 1n;
-        if (!audioReady) { audioReady = true; this.options.onAudioReady?.(); }
+        if (!audioReady) {
+          audioReady = true;
+          this.options.onAudioReady?.();
+        }
         currentState.counters.encodedAudioObjects += 1;
         currentState.counters.encodedAudioBytes += payload.byteLength;
         void this.options.sendObject(header, payload, "audio", createdAt);
@@ -153,14 +169,26 @@ export class AudioEncodingController {
   }
 
   async cancelInput() {
-    try { await this.audioDataReader?.cancel(); } catch { /* Reader already closed. */ }
+    try {
+      await this.audioDataReader?.cancel();
+    } catch {
+      /* Reader already closed. */
+    }
     this.audioDataReader = undefined;
     this.audioTrackProcessor = undefined;
   }
 
   async flushAndClose() {
-    try { await this.audioEncoder?.flush(); } catch { /* Realtime encoder may reject flush. */ }
-    try { this.audioEncoder?.close(); } catch { /* Already closed. */ }
+    try {
+      await this.audioEncoder?.flush();
+    } catch {
+      /* Realtime encoder may reject flush. */
+    }
+    try {
+      this.audioEncoder?.close();
+    } catch {
+      /* Already closed. */
+    }
     this.audioEncoder = undefined;
   }
 }

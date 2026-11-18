@@ -7,7 +7,9 @@ test("client lifecycle applies expected transitions and reports unexpected trans
   const warnings = [];
   const originalWarn = console.warn;
   console.warn = (message) => warnings.push(message);
-  t.after(() => { console.warn = originalWarn; });
+  t.after(() => {
+    console.warn = originalWarn;
+  });
 
   setClientState(state, "signaling");
   setClientState(state, "publishing");

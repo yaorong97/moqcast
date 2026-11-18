@@ -11,7 +11,14 @@ export type ClientState =
 const CLIENT_STATE_TRANSITIONS: Record<ClientState, readonly ClientState[]> = {
   idle: ["idle", "signaling", "connecting_media", "failed", "closed"],
   signaling: ["signaling", "connecting_media", "failed", "closed", "idle"],
-  connecting_media: ["connecting_media", "publishing", "subscribing", "reconnecting", "failed", "closed"],
+  connecting_media: [
+    "connecting_media",
+    "publishing",
+    "subscribing",
+    "reconnecting",
+    "failed",
+    "closed",
+  ],
   publishing: ["publishing", "connecting_media", "reconnecting", "failed", "closed", "idle"],
   subscribing: ["subscribing", "reconnecting", "failed", "closed", "idle"],
   reconnecting: ["reconnecting", "connecting_media", "subscribing", "failed", "closed", "idle"],

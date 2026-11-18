@@ -48,19 +48,27 @@ export type CongestionMeasurements = {
 
 export function congestionLabel(value: CongestionState) {
   switch (value) {
-    case "normal": return "Normal";
-    case "guarded": return "Guarded";
-    case "congested": return "Congested";
-    case "severe": return "Severe";
+    case "normal":
+      return "Normal";
+    case "guarded":
+      return "Guarded";
+    case "congested":
+      return "Congested";
+    case "severe":
+      return "Severe";
   }
 }
 
 export function congestionRank(value: CongestionState): CongestionRank {
   switch (value) {
-    case "normal": return 0;
-    case "guarded": return 1;
-    case "congested": return 2;
-    case "severe": return 3;
+    case "normal":
+      return 0;
+    case "guarded":
+      return 1;
+    case "congested":
+      return 2;
+    case "severe":
+      return 3;
   }
 }
 
@@ -88,10 +96,14 @@ export function congestionAction(policy: CongestionPolicy, state: CongestionStat
 
 export function pendingLimitForState(policy: CongestionPolicy, state: CongestionState) {
   switch (state) {
-    case "normal": return policy.max_pending_objects;
-    case "guarded": return policy.guarded_pending_limit;
-    case "congested": return policy.congested_pending_limit;
-    case "severe": return policy.severe_pending_limit;
+    case "normal":
+      return policy.max_pending_objects;
+    case "guarded":
+      return policy.guarded_pending_limit;
+    case "congested":
+      return policy.congested_pending_limit;
+    case "severe":
+      return policy.severe_pending_limit;
   }
 }
 
@@ -100,11 +112,14 @@ export function calculateCongestionState(
   policy: CongestionPolicy,
 ): CongestionState {
   const transport = measurements.transport;
-  const packetLossPerMille = transport?.packetLossPerMille ?? (
-    transport?.packetsSentDelta && transport.packetsLostDelta !== undefined
-      ? Math.min(1000, Math.round((transport.packetsLostDelta / Math.max(1, transport.packetsSentDelta)) * 1000))
-      : undefined
-  );
+  const packetLossPerMille =
+    transport?.packetLossPerMille ??
+    (transport?.packetsSentDelta && transport.packetsLostDelta !== undefined
+      ? Math.min(
+          1000,
+          Math.round((transport.packetsLostDelta / Math.max(1, transport.packetsSentDelta)) * 1000),
+        )
+      : undefined);
   if (
     (transport?.queueDelayMs ?? 0) >= 200 ||
     (packetLossPerMille ?? 0) >= policy.severe_loss_per_mille ||
@@ -147,13 +162,17 @@ export function desiredVideoProfile(
     nominalIndex + congestionAction(policy, congestionState).profileDownshiftSteps,
   );
   // An application-limited send rate is not a measurement of link capacity.
-  const sendRateKbps = transport?.atSendCapacity === false
-    ? undefined
-    : transport?.estimatedSendRateKbps;
+  const sendRateKbps =
+    transport?.atSendCapacity === false ? undefined : transport?.estimatedSendRateKbps;
   if (sendRateKbps !== undefined && sendRateKbps > 0) {
     const capacityKbps = sendRateKbps * (policy.send_rate_safety_margin_per_mille / 1000);
-    const capacityIndex = VIDEO_PROFILES.findIndex((profile) => profile.bitrateBps / 1000 <= capacityKbps);
-    targetIndex = Math.max(targetIndex, capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex);
+    const capacityIndex = VIDEO_PROFILES.findIndex(
+      (profile) => profile.bitrateBps / 1000 <= capacityKbps,
+    );
+    targetIndex = Math.max(
+      targetIndex,
+      capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex,
+    );
   }
   return VIDEO_PROFILES[targetIndex]?.id ?? defaultVideoProfileId();
 }
@@ -174,11 +193,15 @@ export function senderControllerDecision(
     if (maxAge !== undefined && input.objectAgeMs >= maxAge) {
       dropReason = "object_age";
     } else if (
-      state.pendingObjects >= Math.min(pendingLimitForState(policy, state.congestion), policy.max_pending_objects - 1)
+      state.pendingObjects >=
+      Math.min(pendingLimitForState(policy, state.congestion), policy.max_pending_objects - 1)
     ) {
       dropReason = "pending_limit";
     }
-  } else if (state.pendingObjects >= policy.max_pending_objects - (input.priority === "audio" ? 0 : 1)) {
+  } else if (
+    state.pendingObjects >=
+    policy.max_pending_objects - (input.priority === "audio" ? 0 : 1)
+  ) {
     dropReason = "pending_limit";
   }
   const preferDatagram =

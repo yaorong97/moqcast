@@ -52,14 +52,19 @@ export class ClientConfigStore {
   }
 
   readForm() {
-    const signalingBaseUrl = trimTrailingSlash(requiredValue("#signalingBaseUrl", "信令 HTTP 地址"));
+    const signalingBaseUrl = trimTrailingSlash(
+      requiredValue("#signalingBaseUrl", "信令 HTTP 地址"),
+    );
     const signalingWsUrl = requiredValue("#signalingWsUrl", "信令 WebSocket 地址");
-    const relayStatsUrl = document.querySelector<HTMLInputElement>("#relayStatsUrl")?.value.trim() ?? "";
+    const relayStatsUrl =
+      document.querySelector<HTMLInputElement>("#relayStatsUrl")?.value.trim() ?? "";
     new URL(signalingBaseUrl);
     new URL(signalingWsUrl);
     if (relayStatsUrl) new URL(relayStatsUrl);
     const publishSource = document.querySelector<HTMLSelectElement>("#publishSource")?.value;
-    const videoDeltaTransportMode = document.querySelector<HTMLSelectElement>("#videoDeltaTransportMode")?.value;
+    const videoDeltaTransportMode = document.querySelector<HTMLSelectElement>(
+      "#videoDeltaTransportMode",
+    )?.value;
     const rateControlMode = document.querySelector<HTMLSelectElement>("#rateControlMode")?.value;
     const videoProfile = VIDEO_PROFILES.some((profile) => profile.id === this.value.videoProfile)
       ? this.value.videoProfile

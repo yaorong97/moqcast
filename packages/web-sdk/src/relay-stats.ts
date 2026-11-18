@@ -2,7 +2,12 @@ import type { Namespace } from "./types";
 import { namespacePath } from "./media-utils";
 
 import type { RelayStatsResponse } from "./protocol/types";
-export type { RelayStatsResponse, RelayTrackStats, RelaySubscriberStats, RelayReplayGroupStats } from "./protocol/types";
+export type {
+  RelayStatsResponse,
+  RelayTrackStats,
+  RelaySubscriberStats,
+  RelayReplayGroupStats,
+} from "./protocol/types";
 
 export type RelayPressure = {
   trackDroppedDelta: number;
@@ -51,21 +56,19 @@ export function deriveRelayPublisherIngressRate(
   if (
     current.senderBytes < previous.senderBytes ||
     current.relayIngestedBytes < previous.relayIngestedBytes
-  ) return undefined;
+  )
+    return undefined;
 
   const senderBytesDelta = current.senderBytes - previous.senderBytes;
   const relayIngestedBytesDelta = current.relayIngestedBytes - previous.relayIngestedBytes;
   const seconds = sampleDurationMs / 1_000;
   const sendRateKbps = (senderBytesDelta * 8) / seconds / 1_000;
   const acknowledgedGoodputKbps = (relayIngestedBytesDelta * 8) / seconds / 1_000;
-  const deliveryRatio = senderBytesDelta > 0
-    ? Math.min(1, relayIngestedBytesDelta / senderBytesDelta)
-    : 1;
+  const deliveryRatio =
+    senderBytesDelta > 0 ? Math.min(1, relayIngestedBytesDelta / senderBytesDelta) : 1;
   const deliveryDeficitBytes = Math.max(0, senderBytesDelta - relayIngestedBytesDelta);
   const atSendCapacity =
-    senderBytesDelta >= 16 * 1_024 &&
-    deliveryDeficitBytes >= 8 * 1_024 &&
-    deliveryRatio < 0.9;
+    senderBytesDelta >= 16 * 1_024 && deliveryDeficitBytes >= 8 * 1_024 && deliveryRatio < 0.9;
 
   return {
     timestamp: current.timestamp,

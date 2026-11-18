@@ -1,16 +1,9 @@
 import type { BrowserMediaConnection } from "../transport/connection";
-import {
-  type BrowserPublisherOptions,
-  type BrowserMediaObject,
-} from "../types";
+import { type BrowserPublisherOptions, type BrowserMediaObject } from "../types";
 import { MoqCastClientError } from "../errors";
 import { nextRequestId } from "../transport/requests";
 
-import {
-  encodeStandardControl,
-  type FullTrackName,
-  type OpaqueObject,
-} from "../moqt-standard";
+import { encodeStandardControl, type FullTrackName, type OpaqueObject } from "../moqt-standard";
 import {
   standardTrack,
   readStandardResponse,
@@ -31,10 +24,7 @@ type InflightObject = {
 /** MOQT publisher API: track announcement, object transport and graceful finish. */
 export class BrowserPublisher {
   private readonly aliases = new Map<string, number>();
-  private readonly publishRequests = new Map<
-    string,
-    WritableStreamDefaultWriter<Uint8Array>
-  >();
+  private readonly publishRequests = new Map<string, WritableStreamDefaultWriter<Uint8Array>>();
   private readonly standardRequests = new Set<ReadableStream<Uint8Array>>();
   private readonly inflight = new Set<InflightObject>();
   private readonly pendingSends = new Set<{
@@ -95,10 +85,7 @@ export class BrowserPublisher {
 
   /** Publishes a binary full track name without assuming a media envelope. */
   async publishOpaqueTrack(track: FullTrackName) {
-    const key = JSON.stringify([
-      track.namespace.map((value) => [...value]),
-      [...track.name],
-    ]);
+    const key = JSON.stringify([track.namespace.map((value) => [...value]), [...track.name]]);
     const existing = this.aliases.get(key);
     if (existing !== undefined) return existing;
     const pending = this.publishing.get(key);
@@ -113,17 +100,10 @@ export class BrowserPublisher {
   }
 
   /** Opaque objects use the same bounded reliable lifecycle as media objects. */
-  async sendOpaque(
-    track: FullTrackName,
-    object: OpaqueObject,
-    datagram = false,
-  ) {
+  async sendOpaque(track: FullTrackName, object: OpaqueObject, datagram = false) {
     const alias = await this.publishOpaqueTrack(track);
     if (this.closed) throw new MoqCastClientError("closed", "publisher closed");
-    const key = JSON.stringify([
-      track.namespace.map((value) => [...value]),
-      [...track.name],
-    ]);
+    const key = JSON.stringify([track.namespace.map((value) => [...value]), [...track.name]]);
     const subgroupKey = `${alias}:${object.groupId}:${object.subgroupId ?? object.objectId}`;
     if (!datagram && this.opaqueSubgroups.has(subgroupKey))
       throw new MoqCastClientError(
@@ -136,13 +116,9 @@ export class BrowserPublisher {
     if (!datagram) this.opaqueSubgroups.add(subgroupKey);
     if (datagram) {
       if (frame.length > this.connection.transport.datagrams.maxDatagramSize)
-        throw new MoqCastClientError(
-          "protocol",
-          "opaque datagram exceeds transport limit",
-        );
+        throw new MoqCastClientError("protocol", "opaque datagram exceeds transport limit");
       await this.writeDatagram(
-        (this.datagramWriter ??=
-          this.connection.transport.datagrams.writable.getWriter()),
+        (this.datagramWriter ??= this.connection.transport.datagrams.writable.getWriter()),
         frame,
       );
     } else await this.sendReliableObject(key, frame, Date.now());
@@ -153,10 +129,7 @@ export class BrowserPublisher {
     };
   }
 
-  private async publishTrackRequest(
-    track: string,
-    opaqueTrack?: FullTrackName,
-  ) {
+  private async publishTrackRequest(track: string, opaqueTrack?: FullTrackName) {
     if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
     const existing = this.aliases.get(track);
     if (existing !== undefined) return existing;
@@ -166,24 +139,22 @@ export class BrowserPublisher {
     const request = await this.connection.transport.createBidirectionalStream();
     const writer = request.writable.getWriter();
     try {
-      if (this.closed)
-        throw new MoqCastClientError("closed", "publisher 已关闭");
+      if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
       await writer.write(
         encodeStandardControl({
-              kind: "publish",
-              requestId: BigInt(requestId),
-              track:
-                opaqueTrack ?? standardTrack(this.connection.session, track),
-              trackAlias: BigInt(alias),
-              parameters: [],
-              properties: [],
-            })
+          kind: "publish",
+          requestId: BigInt(requestId),
+          track: opaqueTrack ?? standardTrack(this.connection.session, track),
+          trackAlias: BigInt(alias),
+          parameters: [],
+          properties: [],
+        }),
       );
       this.standardRequests.add(request.readable);
       const response = await readStandardResponse(request.readable);
-      if (response.kind !== "request-ok") throw new MoqCastClientError("protocol", "Relay did not return REQUEST_OK");
-      if (this.closed)
-        throw new MoqCastClientError("closed", "publisher 已关闭");
+      if (response.kind !== "request-ok")
+        throw new MoqCastClientError("protocol", "Relay did not return REQUEST_OK");
+      if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
       this.aliases.set(track, alias);
       this.publishRequests.set(track, writer);
       return alias;
@@ -255,18 +226,15 @@ export class BrowserPublisher {
       ...object.header,
       sendTimestampUs: BigInt(Date.now()) * 1000n,
     };
-    const datagramFirst =
-      this.options.videoDeltaTransportMode === "datagram_first";
+    const datagramFirst = this.options.videoDeltaTransportMode === "datagram_first";
     const useDatagram =
       sendHeader.payloadKind === "encoded_audio_batch" ||
       (datagramFirst && sendHeader.priority === "video_delta");
     const opaque = encodeStandardMedia(sendHeader, object.payload);
-    const datagramFrame = () =>
-      encodeOpaqueDatagram(opaque, BigInt(alias));
+    const datagramFrame = () => encodeOpaqueDatagram(opaque, BigInt(alias));
     if (
       useDatagram &&
-      datagramFrame().byteLength <=
-        this.connection.transport.datagrams.maxDatagramSize
+      datagramFrame().byteLength <= this.connection.transport.datagrams.maxDatagramSize
     ) {
       const writer = (this.datagramWriter ??=
         this.connection.transport.datagrams.writable.getWriter());
@@ -291,16 +259,12 @@ export class BrowserPublisher {
       fallbackToStream: useDatagram,
       wireBytes: frame.byteLength,
     };
-    if (this.closed || cancelled())
-      throw new MoqCastClientError("closed", "media send cancelled");
+    if (this.closed || cancelled()) throw new MoqCastClientError("closed", "media send cancelled");
     this.options.onSend?.(result);
     return result;
   }
 
-  private async writeDatagram(
-    writer: WritableStreamDefaultWriter<Uint8Array>,
-    frame: Uint8Array,
-  ) {
+  private async writeDatagram(writer: WritableStreamDefaultWriter<Uint8Array>, frame: Uint8Array) {
     if (this.pendingDatagrams >= 2)
       throw new MoqCastClientError("network", "datagram queue is full");
     this.pendingDatagrams++;
@@ -319,10 +283,7 @@ export class BrowserPublisher {
         write,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () =>
-              reject(
-                new MoqCastClientError("network", "datagram writer stalled"),
-              ),
+            () => reject(new MoqCastClientError("network", "datagram writer stalled")),
             this.options.writeTimeoutMs ?? 250,
           );
         }),
@@ -335,10 +296,7 @@ export class BrowserPublisher {
   private readonly trackGenerations = new Map<string, number>();
 
   resetReliableTrackWriter(track: string, reason: string) {
-    this.trackGenerations.set(
-      track,
-      (this.trackGenerations.get(track) ?? 0) + 1,
-    );
+    this.trackGenerations.set(track, (this.trackGenerations.get(track) ?? 0) + 1);
     for (const send of this.pendingSends) {
       if (send.track === track) send.cancel(reason);
     }
@@ -347,15 +305,13 @@ export class BrowserPublisher {
     }
   }
 
-  private async sendReliableObject(
-    track: string,
-    frame: Uint8Array,
-    startedAt: number,
-  ) {
+  private async sendReliableObject(track: string, frame: Uint8Array, startedAt: number) {
     const writtenCompletion = this.options.reliableCompletion === "written";
     const generation = this.trackGenerations.get(track) ?? 0;
     let resolveWritten!: () => void;
-    const written = new Promise<void>((resolve) => { resolveWritten = resolve; });
+    const written = new Promise<void>((resolve) => {
+      resolveWritten = resolve;
+    });
     let rejectCancellation!: (error: Error) => void;
     const cancellation = new Promise<never>((_, reject) => {
       rejectCancellation = reject;
@@ -398,8 +354,7 @@ export class BrowserPublisher {
           throw new MoqCastClientError("closed", "media send cancelled");
         }
       }
-      const stream =
-        await this.connection.transport.createUnidirectionalStream();
+      const stream = await this.connection.transport.createUnidirectionalStream();
       this.streamCounts.set(track, (this.streamCounts.get(track) ?? 0) + 1);
       const writer = stream.getWriter();
       operation.writer = writer;
@@ -409,19 +364,19 @@ export class BrowserPublisher {
       }
       try {
         await writer.write(frame);
-        if (operation.cancelled || this.closed)
-          throw new Error("media send cancelled");
+        if (operation.cancelled || this.closed) throw new Error("media send cancelled");
         const closing = writer.close();
         if (writtenCompletion) {
           if (timer !== undefined) clearTimeout(timer);
-          timer = setTimeout(() => operation.cancel("reliable media FIN acknowledgement stalled"),
-            Math.max(1_000, (timeout ?? 250) * 4));
+          timer = setTimeout(
+            () => operation.cancel("reliable media FIN acknowledgement stalled"),
+            Math.max(1_000, (timeout ?? 250) * 4),
+          );
           resolveWritten();
         }
         await closing;
       } catch (error) {
-        if (!operation.cancelled)
-          this.abortWriter(writer, "media object failed");
+        if (!operation.cancelled) this.abortWriter(writer, "media object failed");
         throw error;
       } finally {
         releaseWrittenSlot?.();
@@ -463,13 +418,21 @@ export class BrowserPublisher {
     let release: (() => void) | undefined;
     let waiter!: { resolve: (release: () => void) => void };
     const promise = new Promise<() => void>((resolve) => {
-      waiter = { resolve: (granted) => { release = granted; resolve(granted); } };
+      waiter = {
+        resolve: (granted) => {
+          release = granted;
+          resolve(granted);
+        },
+      };
       this.reliableSlotWaiters.add(waiter);
     });
-    return { promise, cancel: () => {
-      this.reliableSlotWaiters.delete(waiter);
-      release?.();
-    } };
+    return {
+      promise,
+      cancel: () => {
+        this.reliableSlotWaiters.delete(waiter);
+        release?.();
+      },
+    };
   }
 
   private makeReliableWrittenSlotRelease() {
@@ -478,8 +441,7 @@ export class BrowserPublisher {
       if (released) return;
       released = true;
       const next = this.reliableSlotWaiters.values().next().value as
-        | { resolve: (release: () => void) => void }
-        | undefined;
+        { resolve: (release: () => void) => void } | undefined;
       if (next) {
         this.reliableSlotWaiters.delete(next);
         next.resolve(this.makeReliableWrittenSlotRelease());
@@ -489,10 +451,7 @@ export class BrowserPublisher {
     };
   }
 
-  private abortWriter(
-    writer: WritableStreamDefaultWriter<Uint8Array>,
-    reason: string,
-  ) {
+  private abortWriter(writer: WritableStreamDefaultWriter<Uint8Array>, reason: string) {
     void writer.abort(reason).catch(() => undefined);
     // releaseLock is synchronous even when the underlying sink is stalled.
     try {
@@ -507,8 +466,7 @@ export class BrowserPublisher {
     this.closed = true;
     for (const send of this.pendingSends) send.cancel("publisher closed");
     for (const operation of this.inflight) operation.cancel("publisher closed");
-    if (this.datagramWriter)
-      this.abortWriter(this.datagramWriter, "publisher closed");
+    if (this.datagramWriter) this.abortWriter(this.datagramWriter, "publisher closed");
     this.closePromise = this.finishPublishRequests();
     return this.closePromise;
   }
@@ -523,10 +481,7 @@ export class BrowserPublisher {
         await Promise.race([
           Promise.allSettled(this.reliableLifecycles),
           new Promise<void>((resolve) => {
-            cleanupTimer = setTimeout(
-              resolve,
-              this.options.writeTimeoutMs ?? 250,
-            );
+            cleanupTimer = setTimeout(resolve, this.options.writeTimeoutMs ?? 250);
           }),
         ]);
       } finally {
@@ -549,8 +504,7 @@ export class BrowserPublisher {
       ]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      for (const writer of writers)
-        this.abortWriter(writer, "publisher closed");
+      for (const writer of writers) this.abortWriter(writer, "publisher closed");
       this.publishRequests.clear();
       for (const stream of this.standardRequests)
         void cancelStandardResponse(stream, "publisher closed");

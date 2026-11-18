@@ -22,8 +22,7 @@ export async function configurePage(page, baseUrl, config) {
     }
   }
   throw new Error(
-    "页面测试接口 MOQCAST_TEST.setConfig 未就绪；" +
-    `原始错误：${String(lastError)}`,
+    "页面测试接口 MOQCAST_TEST.setConfig 未就绪；" + `原始错误：${String(lastError)}`,
   );
 }
 

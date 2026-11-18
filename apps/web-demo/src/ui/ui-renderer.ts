@@ -1,8 +1,5 @@
 import type { RelayStatsResponse } from "@moqcast/web-sdk";
-import {
-  connectionNamespace,
-  type ConnectionConfig,
-} from "../app/client-config";
+import { connectionNamespace, type ConnectionConfig } from "../app/client-config";
 import { formatLogEntry, type ClientLogEntry } from "./client-logs";
 import {
   VIDEO_CODEC,
@@ -12,7 +9,11 @@ import {
   type VideoProfile,
 } from "../media/video-profiles";
 import { escapeHtml, formatBytes, formatMetric, formatOptionalNumber } from "./display-format";
-import { makeMetricsSample, type DerivedMetrics, type MetricsSample } from "../observability/metrics";
+import {
+  makeMetricsSample,
+  type DerivedMetrics,
+  type MetricsSample,
+} from "../observability/metrics";
 import type { ClientAppState } from "../app/client-state";
 import type { CongestionState } from "../media/publisher-send-controller";
 
@@ -22,8 +23,21 @@ export type ClientViewState = {
   logs: ClientLogEntry[];
 };
 
-export type UiRenderState =
-  Pick<ClientAppState, "session" | "capture" | "audio" | "transport" | "counters" | "codec" | "publisherSend" | "adaptation" | "telemetry" | "view" | "catalog" | "relayStats">;
+export type UiRenderState = Pick<
+  ClientAppState,
+  | "session"
+  | "capture"
+  | "audio"
+  | "transport"
+  | "counters"
+  | "codec"
+  | "publisherSend"
+  | "adaptation"
+  | "telemetry"
+  | "view"
+  | "catalog"
+  | "relayStats"
+>;
 
 export function createViewState(): ClientViewState {
   return {
@@ -114,15 +128,24 @@ export class UiRenderer {
   updateMetrics() {
     this.options.updateDerivedMetrics();
     const state = this.options.state();
-    this.updateText("#signalHealthMs", formatOptionalNumber(state.transport.media.networkProbe?.signalingHealthMs, " ms"));
-    this.updateText("#browserNetworkType", state.transport.media.networkProbe?.browser?.effectiveType ?? "--");
+    this.updateText(
+      "#signalHealthMs",
+      formatOptionalNumber(state.transport.media.networkProbe?.signalingHealthMs, " ms"),
+    );
+    this.updateText(
+      "#browserNetworkType",
+      state.transport.media.networkProbe?.browser?.effectiveType ?? "--",
+    );
     this.updateText(
       "#browserNetworkDownlink",
       state.transport.media.networkProbe?.browser?.downlinkMbps === undefined
         ? "-- Mbps"
         : `${state.transport.media.networkProbe.browser.downlinkMbps.toFixed(1)} Mbps`,
     );
-    this.updateText("#mediaTransportRtt", formatOptionalNumber(state.transport.media.stats?.rttMs, " ms"));
+    this.updateText(
+      "#mediaTransportRtt",
+      formatOptionalNumber(state.transport.media.stats?.rttMs, " ms"),
+    );
     this.updateText("#mediaTransportStatsSupport", state.transport.media.statsSupport);
     this.updateText(
       "#mediaTransportSendRate",
@@ -148,7 +171,9 @@ export class UiRenderer {
     );
     this.updateText(
       "#mediaTransportLoss",
-      state.transport.media.stats?.packetsLost === undefined ? "--" : `${state.transport.media.stats.packetsLost} packets`,
+      state.transport.media.stats?.packetsLost === undefined
+        ? "--"
+        : `${state.transport.media.stats.packetsLost} packets`,
     );
     this.updateText("#sentObjects", String(state.publisherSend.sent.objects));
     this.updateText("#receivedObjects", String(state.counters.receivedObjects));
@@ -164,10 +189,28 @@ export class UiRenderer {
     this.updateText("#audioJitterUnderflows", String(state.audio.jitterStats.underflowFrames));
     this.updateText("#audioJitterDropped", String(state.audio.jitterStats.droppedFrames));
     this.updateText("#audioDecodeErrors", String(state.codec.audio.decodeErrors));
-    this.updateText("#firstFrameMs", state.codec.video.firstFrameMs === undefined ? "-- ms" : `${state.codec.video.firstFrameMs} ms`);
-    this.updateText("#latencyMs", state.codec.latency.lastMs === undefined ? "-- ms" : `${state.codec.latency.lastMs} ms`);
-    this.updateText("#paintLatencyMs", state.codec.latency.lastPaintMs === undefined ? "-- ms" : `${state.codec.latency.lastPaintMs} ms`);
-    this.updateText("#avSyncSkewMs", state.audio.avSyncSkewMs === undefined ? "-- ms" : `${Math.round(state.audio.avSyncSkewMs)} ms`);
+    this.updateText(
+      "#firstFrameMs",
+      state.codec.video.firstFrameMs === undefined
+        ? "-- ms"
+        : `${state.codec.video.firstFrameMs} ms`,
+    );
+    this.updateText(
+      "#latencyMs",
+      state.codec.latency.lastMs === undefined ? "-- ms" : `${state.codec.latency.lastMs} ms`,
+    );
+    this.updateText(
+      "#paintLatencyMs",
+      state.codec.latency.lastPaintMs === undefined
+        ? "-- ms"
+        : `${state.codec.latency.lastPaintMs} ms`,
+    );
+    this.updateText(
+      "#avSyncSkewMs",
+      state.audio.avSyncSkewMs === undefined
+        ? "-- ms"
+        : `${Math.round(state.audio.avSyncSkewMs)} ms`,
+    );
     this.updateText("#videoProfile", this.options.currentVideoProfile().label);
     this.updateText("#encodeFps", state.view.derived.encodeFps.toFixed(1));
     this.updateText("#paintFps", state.view.derived.paintFps.toFixed(1));
@@ -176,9 +219,20 @@ export class UiRenderer {
     this.updateText("#pendingObjects", String(state.publisherSend.pending.objects));
     this.updateText("#pendingBytes", formatBytes(state.publisherSend.pending.bytes));
     this.updateText("#writeP95Ms", `${state.publisherSend.write.p95Ms.toFixed(1)} ms`);
-    this.updateText("#lastObjectAgeMs", state.adaptation.congestion.lastObjectAgeMs === undefined ? "-- ms" : `${state.adaptation.congestion.lastObjectAgeMs.toFixed(1)} ms`);
-    this.updateText("#congestionState", this.options.congestionLabel(state.adaptation.congestion.current));
-    this.updateText("#congestionStateAge", `${((performance.now() - state.adaptation.congestion.since) / 1000).toFixed(1)}s`);
+    this.updateText(
+      "#lastObjectAgeMs",
+      state.adaptation.congestion.lastObjectAgeMs === undefined
+        ? "-- ms"
+        : `${state.adaptation.congestion.lastObjectAgeMs.toFixed(1)} ms`,
+    );
+    this.updateText(
+      "#congestionState",
+      this.options.congestionLabel(state.adaptation.congestion.current),
+    );
+    this.updateText(
+      "#congestionStateAge",
+      `${((performance.now() - state.adaptation.congestion.since) / 1000).toFixed(1)}s`,
+    );
     const rateEstimate = state.adaptation.rateControl.estimate;
     this.updateText("#rateControlModeStatus", state.adaptation.rateControl.mode);
     this.updateText(
@@ -192,9 +246,15 @@ export class UiRenderer {
         : "--",
     );
     this.updateText("#droppedObjects", String(state.publisherSend.drops.objects));
-    this.updateText("#droppedVideoDeltaObjects", String(state.publisherSend.drops.videoDeltaObjects));
+    this.updateText(
+      "#droppedVideoDeltaObjects",
+      String(state.publisherSend.drops.videoDeltaObjects),
+    );
     this.updateText("#keyframeRequestsSent", String(state.telemetry.keyframe.sent));
-    this.updateText("#qoeAdaptationRequestsReceived", String(state.telemetry.qoe.adaptationRequestsReceived));
+    this.updateText(
+      "#qoeAdaptationRequestsReceived",
+      String(state.telemetry.qoe.adaptationRequestsReceived),
+    );
     this.updateText(
       "#remoteCongestion",
       state.telemetry.remote.congestionState
@@ -209,7 +269,11 @@ export class UiRenderer {
     if (!stats) {
       this.updateText(
         "#relayStatsStatus",
-        this.options.config().relayStatsUrl ? (state.relayStats.error ? "统计不可用" : "等待统计") : "未配置",
+        this.options.config().relayStatsUrl
+          ? state.relayStats.error
+            ? "统计不可用"
+            : "等待统计"
+          : "未配置",
       );
       return;
     }
@@ -226,9 +290,15 @@ export class UiRenderer {
     this.updateText("#relayDroppedSubscribers", String(stats.dropped_subscribers));
     this.updateText("#relayQueuedFanoutObjects", String(stats.queued_fanout_objects ?? 0));
     this.updateText("#relayQueueDroppedDelta", String(stats.subscriber_queue_dropped_delta ?? 0));
-    this.updateText("#relayQueueDroppedNonDelta", String(stats.subscriber_queue_dropped_non_delta ?? 0));
+    this.updateText(
+      "#relayQueueDroppedNonDelta",
+      String(stats.subscriber_queue_dropped_non_delta ?? 0),
+    );
     this.updateText("#relaySlowSubscribers", String(stats.slow_subscribers ?? 0));
-    this.updateText("#relaySlowSubscriberDisconnects", String(stats.slow_subscriber_disconnects ?? 0));
+    this.updateText(
+      "#relaySlowSubscriberDisconnects",
+      String(stats.slow_subscriber_disconnects ?? 0),
+    );
     this.updateText(
       "#relayDatagramIngest",
       `${stats.ingested_datagram_objects ?? 0} / ${formatBytes(stats.ingested_datagram_bytes ?? 0)}`,
@@ -452,7 +522,9 @@ export class UiRenderer {
 
   private bindEvents() {
     document.querySelector("#preview")?.addEventListener("click", () => {
-      this.options.startPreview().catch((error) => this.options.log(`设备预览失败：${String(error)}`));
+      this.options
+        .startPreview()
+        .catch((error) => this.options.log(`设备预览失败：${String(error)}`));
     });
     document.querySelector("#publish")?.addEventListener("click", () => {
       this.options.publish().catch((error) => this.options.log(`发布失败：${String(error)}`));
@@ -461,10 +533,14 @@ export class UiRenderer {
       this.options.subscribe().catch((error) => this.options.log(`观看失败：${String(error)}`));
     });
     document.querySelector("#stop")?.addEventListener("click", () => {
-      this.options.stopMediaPipeline(false).catch((error) => this.options.log(`停止失败：${String(error)}`));
+      this.options
+        .stopMediaPipeline(false)
+        .catch((error) => this.options.log(`停止失败：${String(error)}`));
     });
     document.querySelector("#release")?.addEventListener("click", () => {
-      this.options.stopMediaPipeline(true).catch((error) => this.options.log(`释放设备失败：${String(error)}`));
+      this.options
+        .stopMediaPipeline(true)
+        .catch((error) => this.options.log(`释放设备失败：${String(error)}`));
     });
     document.querySelector("#trackSelect")?.addEventListener("change", (event) => {
       const select = event.currentTarget as HTMLSelectElement;
@@ -490,17 +566,23 @@ export class UiRenderer {
         this.options.log("视频 Delta 传输配置已修改；当前发布会话不会热切换，停止后重新发布生效。");
       }
     });
-    document.querySelector("#saveConfig")?.addEventListener("click", () => this.options.saveConnectionConfig());
+    document
+      .querySelector("#saveConfig")
+      ?.addEventListener("click", () => this.options.saveConnectionConfig());
     document.querySelector("#clearLogs")?.addEventListener("click", () => {
       this.options.clearLogs();
     });
-    document.querySelector("#exportLogs")?.addEventListener("click", () => this.options.exportLogs());
+    document
+      .querySelector("#exportLogs")
+      ?.addEventListener("click", () => this.options.exportLogs());
   }
 
   private updateButtonState() {
     const state = this.options.state();
-    const busy = state.session.clientState === "signaling" || state.session.clientState === "connecting_media";
-    const active = state.session.clientState === "publishing" || state.session.clientState === "subscribing";
+    const busy =
+      state.session.clientState === "signaling" || state.session.clientState === "connecting_media";
+    const active =
+      state.session.clientState === "publishing" || state.session.clientState === "subscribing";
     this.setButtonDisabled("#preview", busy || active);
     this.setButtonDisabled("#publish", busy || state.session.clientState === "publishing");
     this.setButtonDisabled("#subscribe", busy || state.session.clientState === "subscribing");
@@ -537,7 +619,8 @@ export class UiRenderer {
     const selectedOption = Array.from(select.options).find(
       (option) =>
         option.dataset.track === state.catalog.selectedTrack &&
-        option.dataset.publisherId === (state.catalog.selectedTrackPublisherId ?? config.targetPublisherId),
+        option.dataset.publisherId ===
+          (state.catalog.selectedTrackPublisherId ?? config.targetPublisherId),
     );
     if (selectedOption && select.value !== selectedOption.value) {
       select.value = selectedOption.value;
@@ -576,7 +659,9 @@ export class UiRenderer {
     const recentEvents = document.querySelector<HTMLElement>("#recentEvents");
     if (recentEvents) {
       const entries = state.view.logs.filter((entry) => entry.level !== "debug").slice(0, 5);
-      recentEvents.innerHTML = entries.map((item) => `<p>${escapeHtml(formatLogEntry(item))}</p>`).join("") || "<p>等待事件...</p>";
+      recentEvents.innerHTML =
+        entries.map((item) => `<p>${escapeHtml(formatLogEntry(item))}</p>`).join("") ||
+        "<p>等待事件...</p>";
     }
   }
 

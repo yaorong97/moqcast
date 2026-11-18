@@ -1,8 +1,4 @@
-import {
-  type BrowserMediaControl,
-  type SessionResponse,
-  type BrowserMediaRole,
-} from "../types";
+import { type BrowserMediaControl, type SessionResponse, type BrowserMediaRole } from "../types";
 import { MoqCastClientError } from "../errors";
 import { makeMediaTransportOptions } from "../moqt";
 
@@ -22,10 +18,7 @@ export class BrowserMediaConnection {
     readonly role: BrowserMediaRole,
   ) {
     if (!("WebTransport" in window)) {
-      throw new MoqCastClientError(
-        "configuration",
-        "当前浏览器缺少 WebTransport",
-      );
+      throw new MoqCastClientError("configuration", "当前浏览器缺少 WebTransport");
     }
     const endpoint = new URL(session.endpoint);
     endpoint.searchParams.set("token", session.token);
@@ -49,8 +42,7 @@ export class BrowserMediaConnection {
   private async connect() {
     try {
       await this.transport.ready;
-      if (this.closed)
-        throw new MoqCastClientError("closed", "media connection closed");
+      if (this.closed) throw new MoqCastClientError("closed", "media connection closed");
       if ((this.transport as WebTransport & { readonly protocol?: string }).protocol !== "moqt-18")
         throw new MoqCastClientError(
           "protocol",
@@ -58,13 +50,15 @@ export class BrowserMediaConnection {
         );
       this.control = await initializeStandardSession(this.transport);
       void this.monitorStandardControl(this.control);
-      void this.control.writer.closed.then(() => this.close(), () => this.close());
+      void this.control.writer.closed.then(
+        () => this.close(),
+        () => this.close(),
+      );
       return this.control;
     } catch (error) {
       this.transport.close();
       if (error instanceof MoqCastClientError) throw error;
-      const detail =
-        error instanceof Error && error.message ? `：${error.message}` : "";
+      const detail = error instanceof Error && error.message ? `：${error.message}` : "";
       throw new MoqCastClientError(
         "network",
         `建立媒体 WebTransport/MOQT 连接失败（${this.endpoint}）${detail}`,
@@ -104,9 +98,7 @@ export class BrowserMediaConnection {
   close() {
     if (this.closed) return;
     this.closed = true;
-    void this.control?.reader
-        .cancel("media connection closed")
-        .catch(() => undefined);
+    void this.control?.reader.cancel("media connection closed").catch(() => undefined);
     this.control?.writer.releaseLock();
     this.transport.close();
   }

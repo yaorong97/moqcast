@@ -79,7 +79,10 @@ function render() {
         </form>
       </header>
       ${state.error ? `<p class="error">${state.error}</p>` : ""}
-      ${!overview ? `<section class="empty">请输入管理 Token 后连接 Signaling 服务。</section>` : `
+      ${
+        !overview
+          ? `<section class="empty">请输入管理 Token 后连接 Signaling 服务。</section>`
+          : `
         <section class="cards">
           ${card("活跃发布", overview.active_publishers)}
           ${card("实时观看", overview.active_subscribers)}
@@ -97,7 +100,8 @@ function render() {
         <section class="rooms">
           ${overview.rooms.length === 0 ? `<div class="empty">当前没有已发布的流。</div>` : overview.rooms.map(roomView).join("")}
         </section>
-      `}
+      `
+      }
     </main>`;
   document.querySelector<HTMLFormElement>("#tokenForm")?.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -122,9 +126,10 @@ function roomView(room: Overview["rooms"][number]) {
 }
 
 function streamView(stream: Stream) {
-  const risk = stream.slow_viewers || stream.slow_subscribers
-    ? `<span class="risk">${stream.slow_viewers || stream.slow_subscribers} 慢观看者</span>`
-    : `<span class="healthy">正常</span>`;
+  const risk =
+    stream.slow_viewers || stream.slow_subscribers
+      ? `<span class="risk">${stream.slow_viewers || stream.slow_subscribers} 慢观看者</span>`
+      : `<span class="healthy">正常</span>`;
   const transportClass = `transport ${stream.transport_state}`;
   return `<tr>
     <td><strong>${escapeHtml(stream.publisher_id)}</strong><small>${escapeHtml(stream.track)}</small></td>
@@ -138,7 +143,12 @@ function streamView(stream: Stream) {
 }
 
 function escapeHtml(value: string) {
-  return value.replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ?? character);
+  return value.replace(
+    /[&<>'"]/g,
+    (character) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ??
+      character,
+  );
 }
 
 async function refresh() {
@@ -148,7 +158,12 @@ async function refresh() {
       headers: { authorization: `Bearer ${state.token}` },
       cache: "no-store",
     });
-    if (!response.ok) throw new Error(response.status === 401 ? "管理 Token 无效或后台接口未启用。" : `请求失败：${response.status}`);
+    if (!response.ok)
+      throw new Error(
+        response.status === 401
+          ? "管理 Token 无效或后台接口未启用。"
+          : `请求失败：${response.status}`,
+      );
     state.overview = (await response.json()) as Overview;
     state.error = undefined;
     state.updatedAt = new Date();

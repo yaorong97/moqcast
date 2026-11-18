@@ -1,4 +1,8 @@
-import { latencySinceCaptureMs, type BrowserPublisher, type BrowserSubscriber } from "@moqcast/web-sdk";
+import {
+  latencySinceCaptureMs,
+  type BrowserPublisher,
+  type BrowserSubscriber,
+} from "@moqcast/web-sdk";
 import { setClientState } from "../app/client-lifecycle";
 import { MediaWatchdog } from "./media-watchdog";
 import { AudioSubscriptionController } from "./transport/audio-subscription";
@@ -24,7 +28,10 @@ export class MediaTransportController {
 
   constructor(private readonly options: MediaTransportControllerOptions) {
     this.audio = new AudioSubscriptionController(options);
-    this.metrics = new TransportMetricsController({ ...options, connection: () => this.connection });
+    this.metrics = new TransportMetricsController({
+      ...options,
+      connection: () => this.connection,
+    });
   }
 
   probeSignalingHealth(signalingBaseUrl: string) {
@@ -74,7 +81,10 @@ export class MediaTransportController {
     if (!browserSession) throw new Error("missing browser session");
     const media = await browserSession.connectMedia("publisher");
     const transport = media.transport;
-    if (generation !== this.publisherGeneration) { transport.close(); return; }
+    if (generation !== this.publisherGeneration) {
+      transport.close();
+      return;
+    }
     this.connection = transport;
     const publisherOptions = {
       datagramMaxAgeMs: 120,
@@ -112,7 +122,10 @@ export class MediaTransportController {
       this.publisher = video;
       this.audioPublisher = audio;
       // Advertise only after both independent publications are accepted.
-      await Promise.all([video.publishTrack("camera/main/video"), audio.publishTrack("microphone/main/audio")]);
+      await Promise.all([
+        video.publishTrack("camera/main/video"),
+        audio.publishTrack("microphone/main/audio"),
+      ]);
       if (generation !== this.publisherGeneration) return;
     } catch (error) {
       await Promise.allSettled([video?.close(), audio?.close()]);
@@ -128,7 +141,9 @@ export class MediaTransportController {
 
     transport.closed
       .then(() => this.handleTransportClosed(transport, "WebTransport 已关闭。"))
-      .catch((error) => this.handleTransportClosed(transport, `WebTransport 异常关闭：${String(error)}`));
+      .catch((error) =>
+        this.handleTransportClosed(transport, `WebTransport 异常关闭：${String(error)}`),
+      );
     const audioOwner = audio;
     const onAudioClosed = () => {
       if (this.audioPublisher === audioOwner && this.connection === transport) {
@@ -182,7 +197,9 @@ export class MediaTransportController {
       onError: (error) => {
         if (generation === this.subscriberGeneration) {
           const detail = error as { source?: string; streamErrorCode?: number } | null;
-          this.options.log(`观看接收循环退出：${String(error)} source=${detail?.source ?? "unknown"} code=${detail?.streamErrorCode ?? "unknown"}`);
+          this.options.log(
+            `观看接收循环退出：${String(error)} source=${detail?.source ?? "unknown"} code=${detail?.streamErrorCode ?? "unknown"}`,
+          );
           this.scheduleSubscriberReconnect();
         }
       },
@@ -196,9 +213,12 @@ export class MediaTransportController {
     }
     this.videoWatchdog.progress(performance.now());
     this.observedPaintAt = state.video.lastPaintedFrameAt;
-    if (this.healthTimer === undefined) this.healthTimer = setInterval(() => this.checkSubscriberHealth(), 500);
+    if (this.healthTimer === undefined)
+      this.healthTimer = setInterval(() => this.checkSubscriberHealth(), 500);
     void this.updateAudioSubscription();
-    this.options.log(`WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${subscribedAlias}）。`);
+    this.options.log(
+      `WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${subscribedAlias}）。`,
+    );
     this.updateStats();
 
     void subscriber.fetchJoining(subscribeRequestId).catch((error) => {
@@ -257,12 +277,16 @@ export class MediaTransportController {
     const state = this.options.state();
     if (state.session.clientState !== "subscribing") return;
     const now = performance.now();
-    if (state.video.lastPaintedFrameAt !== this.observedPaintAt && state.video.lastPaintedFrameAt !== undefined) {
+    if (
+      state.video.lastPaintedFrameAt !== this.observedPaintAt &&
+      state.video.lastPaintedFrameAt !== undefined
+    ) {
       this.observedPaintAt = state.video.lastPaintedFrameAt;
       this.videoWatchdog.progress(now);
     }
     // RAF may be intentionally paused in background tabs; audio should keep playing.
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") this.videoWatchdog.progress(now);
+    if (typeof document !== "undefined" && document.visibilityState === "hidden")
+      this.videoWatchdog.progress(now);
     const action = this.videoWatchdog.check(now);
     if (action === "request_keyframe") this.options.requestKeyframe("no_video_progress");
     if (action === "reconnect") {
@@ -277,7 +301,10 @@ export class MediaTransportController {
     if (state.session.role !== "subscriber") {
       return;
     }
-    if (state.session.clientState !== "subscribing" && state.session.clientState !== "connecting_media") {
+    if (
+      state.session.clientState !== "subscribing" &&
+      state.session.clientState !== "connecting_media"
+    ) {
       return;
     }
     if (this.reconnectTimer !== undefined) {
@@ -292,15 +319,17 @@ export class MediaTransportController {
       }
       setClientState(state, "connecting_media");
       this.options.render();
-      void this.connectSubscriberTransport().then(() => {
-        if (state.session.clientState === "connecting_media") {
-          setClientState(state, "subscribing");
-          this.options.render();
-        }
-      }).catch((error) => {
-        this.options.log(`观看重连失败：${String(error)}`);
-        this.scheduleSubscriberReconnect();
-      });
+      void this.connectSubscriberTransport()
+        .then(() => {
+          if (state.session.clientState === "connecting_media") {
+            setClientState(state, "subscribing");
+            this.options.render();
+          }
+        })
+        .catch((error) => {
+          this.options.log(`观看重连失败：${String(error)}`);
+          this.scheduleSubscriberReconnect();
+        });
     }, this.options.subscriberReconnectDelayMs);
   }
 
@@ -316,7 +345,10 @@ export class MediaTransportController {
     if (state.session.clientState === "reconnecting") {
       return;
     }
-    if (state.session.role === "subscriber" && ["subscribing", "connecting_media"].includes(state.session.clientState)) {
+    if (
+      state.session.role === "subscriber" &&
+      ["subscribing", "connecting_media"].includes(state.session.clientState)
+    ) {
       this.scheduleSubscriberReconnect();
       return;
     }

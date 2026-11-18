@@ -40,11 +40,17 @@ export class MediaPipelineController {
     const state = this.options.state();
     const config = this.options.config();
     try {
-      if (state.session.clientState === "publishing" || state.session.clientState === "subscribing") {
+      if (
+        state.session.clientState === "publishing" ||
+        state.session.clientState === "subscribing"
+      ) {
         await this.stop(false);
       }
       this.options.saveConnectionConfig({ silent: true, forceStateSync: true });
-      if (!state.capture.hasLocalStream || state.capture.localStreamSource !== config.publishSource) {
+      if (
+        !state.capture.hasLocalStream ||
+        state.capture.localStreamSource !== config.publishSource
+      ) {
         await this.startPreview();
       }
 
@@ -64,7 +70,9 @@ export class MediaPipelineController {
         await this.options.mediaCodecs.stopAudioEncoder();
         this.options.log(`音频发布不可用，视频继续发布：${String(error)}`);
       }
-      this.options.log(`开始编码音视频并通过 WebTransport 发送 MoqCast object，视频 delta=${transportModeLabel(state.adaptation.video.deltaTransportMode)}。`);
+      this.options.log(
+        `开始编码音视频并通过 WebTransport 发送 MoqCast object，视频 delta=${transportModeLabel(state.adaptation.video.deltaTransportMode)}。`,
+      );
       this.options.render();
     } catch (error) {
       setClientState(state, "failed");
@@ -77,7 +85,10 @@ export class MediaPipelineController {
   async subscribe() {
     const state = this.options.state();
     try {
-      if (state.session.clientState === "publishing" || state.session.clientState === "subscribing") {
+      if (
+        state.session.clientState === "publishing" ||
+        state.session.clientState === "subscribing"
+      ) {
         await this.stop(false);
       }
       this.resetReceiveMetrics();
@@ -156,7 +167,12 @@ export class MediaPipelineController {
     state.counters.receivedAudioBytes = 0;
     state.codec.audio.decodedFrames = 0;
     state.audio.playedFrames = 0;
-    state.audio.jitterStats = { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 };
+    state.audio.jitterStats = {
+      queuedFrames: 0,
+      renderedFrames: 0,
+      underflowFrames: 0,
+      droppedFrames: 0,
+    };
     state.telemetry.audioJitter.lastReportedUnderflowFrames = 0;
     state.telemetry.audioJitter.lastReportedDroppedFrames = 0;
     state.codec.audio.lastConfig = undefined;
@@ -206,7 +222,8 @@ export class MediaPipelineController {
     state.adaptation.recovery.healthyScore = 0;
     state.adaptation.profile.lastChangeDrops = state.publisherSend.drops.objects;
     state.adaptation.profile.lastChangePlaybackGaps = state.adaptation.video.decodeGapCount;
-    state.adaptation.profile.lastChangeRemoteAdaptations = state.telemetry.qoe.adaptationRequestsReceived;
+    state.adaptation.profile.lastChangeRemoteAdaptations =
+      state.telemetry.qoe.adaptationRequestsReceived;
     state.adaptation.video.forceNextKeyframe = false;
     state.adaptation.video.dropDeltasUntilKeyframe = false;
     state.telemetry.keyframe.sent = 0;

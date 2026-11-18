@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 for (const targetFps of [15, 24, 30]) {
   test(`30fps capture actually submits ${targetFps}fps to the encoder`, () => {
     const pacer = new VideoFramePacer();
-    const encoded = Array.from({ length: 300 }, (_, index) => Math.round(index * 1_000_000 / 30))
-      .filter((timestamp) => pacer.shouldEncode(timestamp, targetFps));
+    const encoded = Array.from({ length: 300 }, (_, index) =>
+      Math.round((index * 1_000_000) / 30),
+    ).filter((timestamp) => pacer.shouldEncode(timestamp, targetFps));
     assert.equal(encoded.length, targetFps * 10);
   });
 }

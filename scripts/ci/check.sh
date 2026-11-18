@@ -16,5 +16,6 @@ cargo build --locked --release --bin moqcast-signaling-server --bin moqcast-rela
 npm ci
 npm run generate:protocol
 git diff --exit-code -- schemas Cargo.lock
+npm run format:check
 npm run build:web
 npm run test --workspaces --if-present
