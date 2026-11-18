@@ -3,10 +3,11 @@ import { MoqCastClientError } from "../errors";
 import { makeMediaTransportOptions } from "../moqt";
 
 import { initializeStandardSession } from "./standard-media";
+import type { BrowserWebTransport } from "./browser-webtransport";
 
 /** Owns one WebTransport + MOQT control session for an embeddable client. */
 export class BrowserMediaConnection {
-  readonly transport: WebTransport;
+  readonly transport: BrowserWebTransport;
   readonly ready: Promise<BrowserMediaControl>;
   /** Sanitized endpoint suitable for diagnostics; it deliberately excludes the session token. */
   readonly endpoint: string;
@@ -24,10 +25,11 @@ export class BrowserMediaConnection {
     endpoint.searchParams.set("token", session.token);
     if (role === "subscriber") endpoint.searchParams.set("role", "subscriber");
     this.endpoint = `${endpoint.origin}${endpoint.pathname}`;
-    this.transport = new WebTransport(endpoint.toString(), {
+    const transportOptions = {
       ...makeMediaTransportOptions(session),
       protocols: ["moqt-18"],
-    });
+    };
+    this.transport = new WebTransport(endpoint.toString(), transportOptions);
     this.ready = this.connect();
     void this.transport.closed.then(
       () => {
@@ -43,7 +45,7 @@ export class BrowserMediaConnection {
     try {
       await this.transport.ready;
       if (this.closed) throw new MoqCastClientError("closed", "media connection closed");
-      if ((this.transport as WebTransport & { readonly protocol?: string }).protocol !== "moqt-18")
+      if (this.transport.protocol !== "moqt-18")
         throw new MoqCastClientError(
           "protocol",
           "WebTransport did not select moqt-18; the client cannot fall back",

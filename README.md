@@ -34,7 +34,7 @@ Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
 
 ## 协议代码生成
 
-Rust 是 Web 协议的唯一代码源。生成过程需要 Node.js 20 或更高版本。首次生成前执行：
+Rust 是 Web 协议的唯一代码源。本地开发建议使用与 CI 一致的 Node.js 22，最低版本见[构建与检查](docs/architecture/repository.md#构建与检查)。首次生成前执行：
 
 ```bash
 npm ci

@@ -19,7 +19,7 @@ const samples = text
     try {
       return JSON.parse(line);
     } catch (error) {
-      throw new Error(`${input}:${index + 1}: JSON 解析失败：${error}`);
+      throw new Error(`${input}:${index + 1}: JSON 解析失败：${error}`, { cause: error });
     }
   });
 const phases = Object.groupBy

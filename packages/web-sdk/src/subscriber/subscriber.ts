@@ -1,4 +1,5 @@
 import type { DecodedMoqtObject } from "../moqt";
+import type { BrowserBidirectionalStream } from "../transport/browser-webtransport";
 import type { BrowserMediaConnection } from "../transport/connection";
 import { type BrowserSubscriberOptions, type BrowserSubscriberState } from "../types";
 import { mediaDeadline, nextRequestId } from "../transport/requests";
@@ -33,8 +34,8 @@ export class BrowserSubscriber {
       order?: import("../moqt-standard").GroupOrder;
     }
   >();
-  private readonly requestStreams = new Set<WebTransportBidirectionalStream>();
-  private readonly fetchStreams = new Map<bigint, WebTransportBidirectionalStream>();
+  private readonly requestStreams = new Set<BrowserBidirectionalStream>();
+  private readonly fetchStreams = new Map<bigint, BrowserBidirectionalStream>();
   private readonly onOpaqueObject?: BrowserSubscriberOptions["onOpaqueObject"];
   private subscriptionId = -1;
   private readersStarted = false;
@@ -110,7 +111,7 @@ export class BrowserSubscriber {
     this.subscriptionId = subscribeRequestId;
     this.subscribedTrack = track;
     this.startReaders();
-    return this.opaque ? this.wireAlias! : this.alias;
+    return this.opaque ? this.wireAlias : this.alias;
   }
 
   get subscribeRequestId() {
@@ -230,7 +231,7 @@ export class BrowserSubscriber {
             continue;
           }
           {
-            const wire = object as ReturnType<typeof decodeDatagram>;
+            const wire = object;
             if (this.acceptsAlias(wire.trackAlias)) {
               try {
                 this.deliverStandard(wire, wire.trackAlias);

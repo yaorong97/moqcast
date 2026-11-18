@@ -14,6 +14,7 @@ import {
 import { moqtNamespaceFields, type EncodedObjectHeader, type DecodedMoqtObject } from "../moqt";
 import { priorityToMoq, priorityFromMoq } from "../media-protocol";
 import type { SessionResponse } from "../types";
+import type { BrowserWebTransport } from "./browser-webtransport";
 
 export function standardTrack(session: SessionResponse, track: string): FullTrackName {
   const encoder = new TextEncoder();
@@ -168,7 +169,7 @@ export async function readStandardResponse(
   }
 }
 
-export async function initializeStandardSession(transport: WebTransport) {
+export async function initializeStandardSession(transport: BrowserWebTransport) {
   const writer = (await transport.createUnidirectionalStream()).getWriter();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {

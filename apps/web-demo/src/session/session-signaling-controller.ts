@@ -214,7 +214,7 @@ export class SessionSignalingController {
             this.requestKeyframe("subscriber_join");
           }
         },
-        onEvent: (event, raw) => {
+        onEvent: (event) => {
           if (this.signaling !== signaling) return;
           // Keep diagnostics bounded; telemetry payloads can be large and are
           // already visible through the dedicated metrics panel.

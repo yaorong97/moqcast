@@ -186,6 +186,7 @@ try {
         `received=${subscriberState.received_objects}, decoded=${subscriberState.decoded_frames}, ` +
         `errors=${subscriberState.decode_errors}, waiting=${subscriberState.waiting_for_keyframe}; ` +
         `详细信息见 首帧超时-diagnostics.json；原始错误：${String(error)}`,
+      { cause: error },
     );
   }
 

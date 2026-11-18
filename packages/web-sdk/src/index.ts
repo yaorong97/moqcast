@@ -1,4 +1,3 @@
-/// <reference path="./webtransport.d.ts" />
 export * from "./types";
 export * from "./defaults";
 export * from "./errors";

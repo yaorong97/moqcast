@@ -1,6 +1,19 @@
 import { latencySinceCaptureMs } from "@moqcast/web-sdk";
 import type { ClientAppState } from "../app/client-state";
 
+/** Stats sent by public/audio-jitter-worklet.js. */
+type JitterStatsPacket = {
+  type: "stats";
+  queued_frames?: number;
+  rendered_frames?: number;
+  underflow_frames?: number;
+  dropped_frames?: number;
+  rebuffer_count?: number;
+  target_ms?: number;
+  playout_timestamp_us?: number;
+  context_time: number;
+};
+
 export type AudioJitterStats = {
   queuedFrames: number;
   renderedFrames: number;
@@ -286,11 +299,12 @@ export class AudioPlayback {
       const node = new AudioWorkletNode(audioContext, "moqcast-audio-jitter", {
         outputChannelCount: [2],
       });
-      node.port.onmessage = ({ data }) => {
+      node.port.onmessage = ({ data }: MessageEvent<JitterStatsPacket>) => {
         if (data.type !== "stats" || this.jitterNode !== node) return;
-        this.playoutClock = Number.isFinite(data.playout_timestamp_us)
-          ? { timestampUs: data.playout_timestamp_us, contextTime: data.context_time }
-          : undefined;
+        this.playoutClock =
+          data.playout_timestamp_us !== undefined && Number.isFinite(data.playout_timestamp_us)
+            ? { timestampUs: data.playout_timestamp_us, contextTime: data.context_time }
+            : undefined;
         state.audio.jitterStats = {
           queuedFrames: data.queued_frames ?? 0,
           renderedFrames: data.rendered_frames ?? 0,

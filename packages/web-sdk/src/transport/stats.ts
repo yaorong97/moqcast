@@ -56,14 +56,7 @@ export function browserConnectionInfo(): BrowserConnectionInfo | undefined {
         saveData?: boolean;
       };
     }
-  ).connection as
-    | {
-        effectiveType?: string;
-        downlink?: number;
-        rtt?: number;
-        saveData?: boolean;
-      }
-    | undefined;
+  ).connection;
   if (!connection) {
     return undefined;
   }

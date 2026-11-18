@@ -1,9 +1,9 @@
-interface MediaStreamTrackProcessorInit<T extends VideoFrame | AudioData> {
+interface MediaStreamTrackProcessorInit {
   track: MediaStreamTrack;
 }
 
 declare class MediaStreamTrackProcessor<T extends VideoFrame | AudioData> {
-  constructor(init: MediaStreamTrackProcessorInit<T>);
+  constructor(init: MediaStreamTrackProcessorInit);
   readonly readable: ReadableStream<T>;
 }
 

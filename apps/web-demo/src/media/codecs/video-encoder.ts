@@ -37,6 +37,7 @@ export class VideoEncodingController {
     return true;
   }
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Startup reports errors as Promise rejections.
   async startVideoEncoder() {
     const state = this.options.state();
     const videoTrack = this.options.videoTrack();

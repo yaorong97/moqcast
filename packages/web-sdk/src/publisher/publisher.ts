@@ -440,8 +440,7 @@ export class BrowserPublisher {
     return () => {
       if (released) return;
       released = true;
-      const next = this.reliableSlotWaiters.values().next().value as
-        { resolve: (release: () => void) => void } | undefined;
+      const next = this.reliableSlotWaiters.values().next().value;
       if (next) {
         this.reliableSlotWaiters.delete(next);
         next.resolve(this.makeReliableWrittenSlotRelease());

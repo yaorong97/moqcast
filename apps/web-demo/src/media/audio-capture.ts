@@ -1,3 +1,11 @@
+/** PCM packet sent by public/audio-capture-worklet.js. */
+type CapturePacket = {
+  channels: ArrayBuffer[];
+  frames: number;
+  sampleRate: number;
+  timestampUs: number;
+};
+
 /** Probe actual audio-track support; class presence alone is insufficient. */
 export async function openAudioCapture(track: MediaStreamTrack) {
   if (typeof MediaStreamTrackProcessor !== "undefined") {
@@ -57,13 +65,11 @@ export async function openAudioCapture(track: MediaStreamTrack) {
       },
       { highWaterMark: 2 },
     );
-    node.port.onmessage = ({ data }) => {
+    node.port.onmessage = ({ data }: MessageEvent<CapturePacket>) => {
       if (closed || !controller || (controller.desiredSize ?? 0) <= 0) return;
-      const channels = data.channels.map((buffer: ArrayBuffer) => new Float32Array(buffer));
+      const channels = data.channels.map((buffer) => new Float32Array(buffer));
       const samples = new Float32Array(data.frames * channels.length);
-      channels.forEach((channel: Float32Array, index: number) =>
-        samples.set(channel, index * data.frames),
-      );
+      channels.forEach((channel, index) => samples.set(channel, index * data.frames));
       controller.enqueue(
         new AudioData({
           format: "f32-planar",

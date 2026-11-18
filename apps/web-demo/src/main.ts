@@ -104,8 +104,6 @@ const videoRenderer = new VideoRenderer({
   },
 });
 
-let mediaCodecs: MediaCodecsController;
-let mediaTransport: MediaTransportController;
 const publisherSendController = new PublisherSendController({
   state: () => state,
   congestionPolicy,
@@ -130,10 +128,7 @@ const mediaCapture = new MediaCaptureController({
   stopMediaPipeline,
 });
 
-let sessionSignaling: SessionSignalingController;
-let qoeTelemetry: QoeTelemetryController;
-
-mediaCodecs = new MediaCodecsController({
+const mediaCodecs = new MediaCodecsController({
   state: () => state,
   videoTrack: () => mediaCapture.videoTrack,
   audioTrack: () => mediaCapture.audioTrack,
@@ -164,7 +159,7 @@ const relayStats = new RelayStatsController({
   onStatsUpdated: (stats) => publisherSendController.observeRelayStats(stats),
 });
 
-sessionSignaling = new SessionSignalingController({
+const sessionSignaling = new SessionSignalingController({
   state: () => state,
   browserClient: () => configStore.browserClient,
   config: () => configStore.current,
@@ -181,7 +176,7 @@ sessionSignaling = new SessionSignalingController({
   keyframeRequestMinIntervalMs: KEYFRAME_REQUEST_MIN_INTERVAL_MS,
 });
 
-qoeTelemetry = new QoeTelemetryController({
+const qoeTelemetry = new QoeTelemetryController({
   state: () => state,
   sendSignalingEvent: (event) => sessionSignaling.sendSignalingEvent(event),
   isSignalingOpen: () => sessionSignaling.isSignalingOpen,
@@ -198,7 +193,7 @@ qoeTelemetry = new QoeTelemetryController({
   publisherTelemetryIntervalMs: 10_000,
 });
 
-mediaTransport = new MediaTransportController({
+const mediaTransport = new MediaTransportController({
   state: () => state,
   browserSession: () => sessionSignaling.session,
   writeTimeoutMs: () => congestionPolicy().severe_write_p95_ms,

@@ -1,6 +1,6 @@
 # 仓库结构与开发命令
 
-最后更新：2026-11-11。
+最后更新：2026-11-18。
 
 ## 顶层职责
 
@@ -56,7 +56,7 @@ Rust 模块统一采用同名文件组织：有子模块时使用 `media.rs + me
 
 ## 构建与检查
 
-从仓库根目录执行，需要 Node.js 20+ 和项目 Rust 工具链：
+从仓库根目录执行，需要 Node.js 20.19+（20.x）、22.13+（22.x）或 24+，以及项目 Rust 工具链。CI 使用 Node.js 22：
 
 ```bash
 npm ci
@@ -67,6 +67,20 @@ npm test
 `npm run build` 和 `npm test` 会先从 Rust 更新 Schema 并生成 Web 协议代码。
 `npm run build:web` 只检查 SDK 和构建两个 Web 应用，要求生成产物已经存在。
 各包共享根目录 `tsconfig.base.json`，所有 npm 依赖由根目录 `package-lock.json` 锁定。
+
+Web Demo、Admin Console 和 Web SDK 的手写 TypeScript 和 JavaScript 都纳入 ESLint 与 Prettier 检查，
+包括测试和 worklet；自动生成的 SDK 协议和构建产物不参与检查。
+
+```bash
+npm run generate:protocol  # 首次运行类型感知 lint 前需要生成 SDK 协议
+npm run lint
+npm run format:check
+npm run format            # 写回格式
+```
+
+共享 TypeScript 配置的 `strict` 已禁止隐式 `any`；ESLint 还检查宽松相等、数组 `for...in`、
+外部 `any` 的不安全使用以及漏处理的 Promise。时延、比例等浮点结果的比较应根据单位明确容差，
+在相应算法的测试中覆盖边界；整数计数、枚举值和哨兵值可以继续用严格相等。
 
 单独运行一个包时，先执行一次协议生成：
 
@@ -79,7 +93,7 @@ npm run dev --workspace @moqcast/admin-console
 ```
 
 `npm run check`（或 `sh scripts/ci/check.sh`）与 CI 使用同一入口，包含 Rust 格式、测试、
-检查、服务端 release 构建，以及 Python 测试基础设施回归、npm 安装、协议漂移检查、Web 构建和测试。
+检查、服务端 release 构建，以及 Python 测试基础设施回归、npm 安装、协议漂移检查、Web lint、格式检查、构建和测试。
 GStreamer CLI 单测需按平台文档手动运行，不纳入当前 CI。
 平台构建方法见 [Linux](../platforms/linux.md)和 [macOS](../platforms/macos.md)，
 通用用法见 [MoqCast CLI](../../apps/cli/README.md)。

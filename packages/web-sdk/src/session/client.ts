@@ -2,7 +2,6 @@ import {
   type BrowserClientConfig,
   type CreateSessionRequest,
   type SessionResponse,
-  type SignalingEvent,
 } from "../types";
 import { MoqCastClientError } from "../errors";
 import { MoqCastBrowserSession } from "./session";
@@ -102,7 +101,7 @@ export class MoqCastBrowserClient {
         payload: raw,
       });
       if (message.type !== "room.snapshot") throw new Error("invalid room snapshot");
-      return message as Extract<SignalingEvent, { type: "room.snapshot" }>;
+      return message;
     } catch (error) {
       throw new MoqCastClientError("protocol", "房间目录响应不是有效 JSON", { cause: error });
     }

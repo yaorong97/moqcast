@@ -237,7 +237,7 @@ Linux CI 运行完整集合，其他平台会跳过 Linux 专属调度、namespa
 ### 本机一键矩阵
 
 准备 Rust 二进制；Native 合成音视频需要 GStreamer 运行时及相应插件。
-Web 需要 Node.js 20+、已安装的 npm 依赖、Playwright 和 Chromium：
+Web 需要[受支持的 Node.js 版本](../architecture/repository.md#构建与检查)、已安装的 npm 依赖、Playwright 和 Chromium：
 
 ```bash
 cargo build --locked -p moqcast-cli -p moqcast-relay -p moqcast-signaling --bins

@@ -33,8 +33,8 @@ try {
     if (role === "publish") {
       await page.evaluate(() => window.MOQCAST_TEST.publish());
       // The driver closes stdin once the CLI has reported sustained reception.
-      for await (const _ of process.stdin) {
-        /* wait for EOF */
+      for await (const chunk of process.stdin) {
+        void chunk;
       }
     } else {
       await page.evaluate(() => window.MOQCAST_TEST.subscribe());

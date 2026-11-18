@@ -147,6 +147,7 @@ export class PublisherSendController {
     this.options.scheduleMetricsRender();
   }
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Callers expect a Promise; completion means queued, not transmitted.
   async sendObject(
     header: EncodedObjectHeader,
     payload: Uint8Array,
