@@ -18,7 +18,7 @@ import {
   type ClientSessionState,
   type ClientTrackCatalogState,
 } from "../session/session-signaling-controller";
-import { createViewState, type ClientViewState } from "../ui/ui-renderer";
+import { createViewState, type ClientViewState } from "../ui/view-state";
 import { createVideoPlaybackState, type ClientVideoPlaybackState } from "../media/video-renderer";
 
 export type { ClientState } from "./client-lifecycle";

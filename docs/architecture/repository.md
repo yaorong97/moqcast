@@ -36,6 +36,7 @@ Rust 模块统一采用同名文件组织：有子模块时使用 `media.rs + me
   `media/codecs/` 按音视频编码/解码管理资源，`media/publisher/` 管理拥塞与码率适配，
   `media/transport/` 管理独立音频订阅与连接统计；原 controller 保留协调入口。
   `observability/relay-stats.ts` 拥有 Relay 统计拉取与独立状态，track catalog 仅保存目录数据。
+  `ui/ui-renderer.ts` 协调页面状态和事件；页面模板、客户端指标和 Relay 统计各有独立视图模块。
 - Relay：`stats.rs` 记录计数并组装快照，`stats/http.rs` 提供 HTTP 接口、鉴权与服务启动。
 - Signaling：`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`runtime/`；
   `main.rs` 负责组装，`state.rs` 定义共享依赖；`relay_stats.rs` 为管理 API 与自适应控制共享的统计采集服务，
