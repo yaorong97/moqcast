@@ -19,6 +19,13 @@ license = "Apache-2.0"
 repository = "https://github.com/yaorong97/moqcast"
 rust-version = "1.88"
 
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
 [workspace.dependencies]
 anyhow = "1"
 bytes = "1"

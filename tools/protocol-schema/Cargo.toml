@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 moqcast-core = { path = "../../crates/moqcast-core" }
 schemars.workspace = true
