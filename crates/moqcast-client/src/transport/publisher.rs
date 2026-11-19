@@ -1,6 +1,7 @@
 //! MOQT publication, transport metrics, and sender policy application.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use futures_util::FutureExt;
 use moqcast_core::{
     MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
     MediaCongestionTracker, MediaRateControlMode, MediaRateController, MediaRateEstimate,
@@ -89,9 +90,7 @@ pub struct Publisher {
     /// important: a `mem::take` would drop the handles if the await is
     /// cancelled (timeout, select), and a retry would then miss the
     /// remaining FINs and let the control flow close truncate the
-    /// trailing objects. Each task writes its result into a shared cell
-    /// so the publisher can read the result both during reaping and at
-    /// shutdown without consuming the `JoinHandle`.
+    /// trailing objects.
     pending_fin_tasks: Vec<FinTask>,
     media_tasks: Vec<media_tasks::MediaTask>,
     media_groups: std::collections::HashMap<TrackName, u64>,
@@ -139,14 +138,15 @@ pub struct Publisher {
     _control_streams: MoqtControlStreams,
 }
 
-struct OpaqueWriteGuard {
-    stream: Option<wtransport::stream::SendStream>,
-    connection: Connection,
+struct OpaqueWriteGuard<'a> {
+    stream: &'a mut wtransport::stream::SendStream,
+    connection: &'a Connection,
+    armed: bool,
 }
-impl Drop for OpaqueWriteGuard {
+impl Drop for OpaqueWriteGuard<'_> {
     fn drop(&mut self) {
-        if let Some(stream) = &mut self.stream {
-            let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+        if self.armed {
+            let _ = self.stream.reset(wtransport::VarInt::from_u32(0x4d43));
             // A cancelled partial record cannot be resumed. Fail the session,
             // rather than allow an ambiguous subgroup identity to be reopened.
             self.connection.close(
@@ -493,7 +493,7 @@ impl Publisher {
             !closed.contains(&(object.group_id, subgroup)),
             "standard subgroup has already been retired"
         );
-        let (mut writer, stream, new_stream) =
+        let (mut writer, mut stream, new_stream) =
             if let Some((writer, stream)) = self.opaque_streams.remove(&stream_key) {
                 (writer, stream, false)
             } else {
@@ -522,29 +522,24 @@ impl Publisher {
                 (writer, stream, true)
             };
         let mut guard = OpaqueWriteGuard {
-            stream: Some(stream),
-            connection: self.connection.clone(),
+            stream: &mut stream,
+            connection: &self.connection,
+            armed: true,
         };
         let mut bytes = if new_stream {
             writer.header_bytes().to_vec()
         } else {
             Vec::new()
         };
-        if let Err(error) = writer.write_object(&object, &mut bytes) {
-            // No serialized bytes have been written: retain unchanged writer
-            // state (writer encoding is transactional) and its live stream.
-            let stream = guard.stream.take().expect("guarded stream");
-            self.opaque_streams.insert(stream_key, (writer, stream));
-            return Err(error.into());
+        let encoded = writer.write_object(&object, &mut bytes);
+        if encoded.is_ok() {
+            guard.stream.write_all(&bytes).await?;
         }
-        guard
-            .stream
-            .as_mut()
-            .expect("guarded stream")
-            .write_all(&bytes)
-            .await?;
-        let stream = guard.stream.take().expect("guarded stream");
+        guard.armed = false;
+        drop(guard);
+        // An encoding error wrote no bytes, so retain the writer and stream.
         self.opaque_streams.insert(stream_key, (writer, stream));
+        encoded?;
         if implicit || object.status != standard::ObjectStatus::Normal {
             self.finish_subgroup(track, object.group_id, subgroup)
                 .await?;
@@ -568,9 +563,8 @@ impl Publisher {
     /// throughput to roughly one object per RTT. The task's `JoinHandle`
     /// is recorded in `pending_fin_tasks` and awaited in `finish()` so a
     /// graceful shutdown flushes every subgroup to the peer before
-    /// PUBLISH_DONE ends the publication. FIN-ack errors are reported via
-    /// `tracing::debug!` during normal operation and via `tracing::warn!`
-    /// during shutdown; the first such error is returned by `finish()`.
+    /// PUBLISH_DONE ends the publication. FIN errors are logged and the
+    /// first such error is returned by `finish()`.
     /// Connection-level failures still surface on the next `send` or via
     /// the connection monitor in `super::transport`.
     ///
@@ -592,20 +586,13 @@ impl Publisher {
         if let Some((_, mut stream)) = self.opaque_streams.remove(&stream_key) {
             stream.quic_stream_mut().finish()?;
             let stopped = stream.quic_stream().stopped();
-            let result = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let result_for_task = result.clone();
             let handle = tokio::spawn(async move {
-                let outcome = async {
-                    let code = tokio::time::timeout(Duration::from_secs(15), stopped).await??;
-                    anyhow::ensure!(code.is_none(), "subgroup stopped by peer");
-                    Ok(())
-                }
-                .await;
-                *result_for_task.lock().unwrap() = Some(outcome);
+                let code = tokio::time::timeout(Duration::from_secs(15), stopped).await??;
+                anyhow::ensure!(code.is_none(), "subgroup stopped by peer");
+                Ok(())
             });
             self.pending_fin_tasks.push(FinTask {
                 handle,
-                result,
                 stream,
                 key: stream_key,
             });
@@ -723,32 +710,10 @@ impl Publisher {
         // (during reaping and during the await loop) so a cancellation
         // never loses the first error: a retry will see it in the field
         // and return it, instead of silently reporting Ok.
-        let i = 0;
-        while i < self.pending_fin_tasks.len() {
-            // Awaiting the handle consumes the inner future but the
-            // JoinHandle itself stays in the Vec if this await is dropped
-            // before completion. `try_collect` would consume it, so we
-            // poll in place.
-            let join_failed = {
-                let handle = &mut self.pending_fin_tasks[i].handle;
-                handle.await.is_err()
-            };
-            if join_failed {
-                tracing::warn!("subgroup FIN task join failed during shutdown");
-            }
-            // Drop the JoinHandle borrow before touching the shared result
-            // cell so the two field accesses do not overlap.
-            let task_result = self.pending_fin_tasks[i].result.lock().unwrap().take();
-            if let Some(Err(error)) = task_result {
-                tracing::warn!(%error, "subgroup stream finish failed during shutdown");
-                if self.first_fin_error.is_none() {
-                    self.first_fin_error = Some(error);
-                }
-            }
-            // swap_remove keeps the loop O(1) per element and lets the
-            // next iteration pick up the element that just moved into
-            // position i. Do not increment i here.
-            self.pending_fin_tasks.swap_remove(i);
+        while let Some(task) = self.pending_fin_tasks.first_mut() {
+            let result = (&mut task.handle).await;
+            self.pending_fin_tasks.swap_remove(0);
+            self.record_fin_result(result);
         }
         for (track, request) in &mut self.requests {
             let stream_count = self.subgroup_stream_counts.get(track).copied().unwrap_or(0);
@@ -775,19 +740,21 @@ impl Publisher {
     fn reap_fin_tasks(&mut self) {
         let mut i = 0;
         while i < self.pending_fin_tasks.len() {
-            if self.pending_fin_tasks[i].handle.is_finished() {
-                let task = self.pending_fin_tasks.swap_remove(i);
-                // Bind the take() result so the MutexGuard is dropped
-                // before `task` (and its Arc<Mutex>) goes out of scope.
-                let task_result = task.result.lock().unwrap().take();
-                if let Some(Err(error)) = task_result {
-                    tracing::warn!(%error, "subgroup stream finish failed during stream");
-                    if self.first_fin_error.is_none() {
-                        self.first_fin_error = Some(error);
-                    }
-                }
+            if let Some(result) = poll_finished_task(&mut self.pending_fin_tasks[i].handle) {
+                self.pending_fin_tasks.swap_remove(i);
+                self.record_fin_result(result);
             } else {
                 i += 1;
+            }
+        }
+    }
+
+    fn record_fin_result(&mut self, result: Result<Result<()>, tokio::task::JoinError>) {
+        let result = result.context("subgroup FIN task failed").and_then(|r| r);
+        if let Err(error) = result {
+            tracing::warn!(%error, "subgroup stream finish failed");
+            if self.first_fin_error.is_none() {
+                self.first_fin_error = Some(error);
             }
         }
     }
@@ -878,17 +845,22 @@ impl Publisher {
     }
 }
 
-/// Background FIN task launched by `Publisher::finish_subgroup`. The task
-/// owns the `SendStream` and writes its outcome to a shared cell so the
-/// publisher can read the result both during reaping and at shutdown
-/// without consuming the `JoinHandle`. Keeping the handle around is
-/// required: `Publisher::finish()` must be able to re-await the same
-/// tasks if a previous `finish()` call was cancelled.
+fn poll_finished_task<T>(
+    handle: &mut tokio::task::JoinHandle<T>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    if !handle.is_finished() {
+        return None;
+    }
+    // Reaping controls queue admission. Read an already completed result even
+    // when the caller has exhausted its Tokio task budget.
+    tokio::task::unconstrained(handle).now_or_never()
+}
+
+/// Retain the stream while the background task waits for its FIN acknowledgement.
 struct FinTask {
     stream: wtransport::stream::SendStream,
     key: (TrackName, u64, u64),
-    handle: tokio::task::JoinHandle<()>,
-    result: std::sync::Arc<std::sync::Mutex<Option<anyhow::Result<()>>>>,
+    handle: tokio::task::JoinHandle<Result<()>>,
 }
 
 impl Drop for FinTask {
@@ -930,12 +902,7 @@ impl ClosedSubgroups {
 
     fn insert(&mut self, key: (u64, u64)) {
         if self.closed.insert(key) && self.closed.len() > self.cap {
-            let keep = self
-                .closed
-                .iter()
-                .copied()
-                .max()
-                .expect("set is non-empty after insert");
+            let keep = self.closed.iter().copied().fold(key, Ord::max);
             self.closed.clear();
             self.closed.insert(keep);
         }
@@ -1033,6 +1000,65 @@ mod tests {
         let controller = NativeSenderController::new(NativeSenderControllerConfig::default());
         let publisher = connection.into_publisher(namespace(), controller).await?;
         Ok((publisher, peer))
+    }
+
+    #[tokio::test]
+    async fn completed_task_is_reaped_with_exhausted_budget() -> Result<()> {
+        tokio::spawn(async {
+            let mut handle = tokio::spawn(async { 42 });
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+            assert_eq!(poll_finished_task(&mut handle).transpose()?, Some(42));
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn cancelled_finish_preserves_fin_tasks_and_first_error() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut publisher, _peer) = publisher_with_idle_peer().await?;
+            let track = TrackName("video".into());
+            let failed = tokio::spawn(async { anyhow::bail!("FIN failed") });
+            let (complete, ready) = tokio::sync::oneshot::channel();
+            let pending = tokio::spawn(async move {
+                ready.await?;
+                Ok(())
+            });
+            for (id, handle) in [failed, pending].into_iter().enumerate() {
+                publisher.pending_fin_tasks.push(FinTask {
+                    stream: publisher.connection.open_uni().await?.await?,
+                    key: (track.clone(), 0, id as u64),
+                    handle,
+                });
+            }
+
+            // Cancel after the first error has been collected, while the
+            // second FIN is still waiting. The retry must keep both.
+            while !publisher.pending_fin_tasks[0].handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            {
+                let finish = publisher.finish();
+                tokio::pin!(finish);
+                assert!(futures_util::poll!(finish.as_mut()).is_pending());
+            }
+            assert_eq!(publisher.pending_fin_tasks.len(), 1);
+            complete
+                .send(())
+                .map_err(|_| anyhow::anyhow!("pending FIN task was lost"))?;
+            let error = publisher
+                .finish()
+                .await
+                .expect_err("first FIN error was lost");
+            assert_eq!(error.to_string(), "FIN failed");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     #[tokio::test]

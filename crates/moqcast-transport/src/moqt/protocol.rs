@@ -176,7 +176,7 @@ pub fn encode_control(kind: u64, body: &[u8]) -> Result<Vec<u8>> {
 pub fn decode_control(input: &[u8]) -> Result<(u64, &[u8])> {
     let mut c = Cursor::new(input);
     let kind = c.int()?;
-    let length = u16::from_be_bytes(c.take(2)?.try_into().unwrap()) as usize;
+    let length = usize::from(u16::from_be_bytes([c.byte()?, c.byte()?]));
     let body = c.take(length)?;
     done(&c)?;
     Ok((kind, body))

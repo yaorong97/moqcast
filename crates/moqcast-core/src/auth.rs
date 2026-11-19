@@ -56,7 +56,7 @@ pub fn sign_media_token(
 ) -> Result<String, MediaTokenError> {
     let payload = serde_json::to_vec(claims).map_err(|_| MediaTokenError::Serialization)?;
     let payload = URL_SAFE_NO_PAD.encode(payload);
-    let signature = sign_token_payload(payload.as_bytes(), secret.as_bytes());
+    let signature = token_mac(&payload, secret)?.finalize().into_bytes();
     Ok(format!(
         "mct1.{payload}.{}",
         URL_SAFE_NO_PAD.encode(signature)
@@ -101,9 +101,7 @@ fn verify_signed_media_token(
     let actual = URL_SAFE_NO_PAD
         .decode(signature.as_bytes())
         .map_err(|_| MediaTokenError::Invalid)?;
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(payload.as_bytes());
+    let mac = token_mac(payload, secret)?;
     if mac.verify_slice(&actual).is_err() {
         return Err(MediaTokenError::InvalidSignature);
     }
@@ -172,10 +170,11 @@ fn claims_have_valid_namespace(claims: &MediaTokenClaims) -> bool {
         && is_valid_namespace_component(&claims.publisher_id)
 }
 
-fn sign_token_payload(payload: &[u8], secret: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
-    mac.update(payload);
-    mac.finalize().into_bytes().to_vec()
+fn token_mac(payload: &str, secret: &str) -> Result<HmacSha256, MediaTokenError> {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .map_err(|_| MediaTokenError::InvalidSignature)?;
+    mac.update(payload.as_bytes());
+    Ok(mac)
 }
 
 fn unix_seconds() -> u64 {

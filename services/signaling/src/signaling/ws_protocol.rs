@@ -50,12 +50,13 @@ pub(crate) fn parse_client_event(text: &str) -> Option<SignalingClientEvent> {
     (message.schema_version == moqcast_core::PROTOCOL_SCHEMA_VERSION).then_some(message.event)
 }
 
-pub(crate) fn server_event_json(event: ServerSignalingEvent) -> String {
+pub(crate) fn server_event_json(event: ServerSignalingEvent) -> Option<String> {
     serde_json::to_string(&ServerSignalingMessage::new(event))
-        .expect("server signaling event must serialize")
+        .map_err(|error| tracing::error!(%error, "failed to serialize server signaling event"))
+        .ok()
 }
 
-pub(crate) fn adaptation_json(adaptation: AdaptationRequest) -> String {
+pub(crate) fn adaptation_json(adaptation: AdaptationRequest) -> Option<String> {
     server_event_json(ServerSignalingEvent::PublisherAdaptationRequest(adaptation))
 }
 

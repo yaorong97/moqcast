@@ -74,11 +74,11 @@ async fn forward_and_stop(direction: Direction) {
             StatusCode::NOT_FOUND
         );
         until(|| {
-            source.state.snapshot().active_subscribers == 0
-                && destination.state.snapshot().active_publishers == 0
+            source.state.snapshot().unwrap().active_subscribers == 0
+                && destination.state.snapshot().unwrap().active_publishers == 0
         })
         .await;
-        assert_eq!(source.state.snapshot().active_publishers, 1);
+        assert_eq!(source.state.snapshot().unwrap().active_publishers, 1);
         assert_eq!(
             client.put(&url).json(&rule).send().await.unwrap().status(),
             StatusCode::CREATED
@@ -129,7 +129,7 @@ async fn failed_forwarding_retries_and_can_be_deleted_during_backoff() {
             client.get(&url).send().await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
-        until(|| local.state.snapshot().active_subscribers == 0).await;
+        until(|| local.state.snapshot().unwrap().active_subscribers == 0).await;
     })
     .await;
 }
@@ -217,7 +217,7 @@ async fn live_subgroups_and_publication_end(direction: Direction) {
         assert!(matches!(viewer.next_event().await.unwrap(), Some(SubscriberEvent::PublishDone { .. })));
         assert!(viewer.next().await.is_none());
         assert!(tokio::time::timeout(Duration::from_millis(20), publisher.connection().closed()).await.is_err(), "publication end must be observed while source connection stays open");
-        until(|| destination.state.snapshot().active_publishers == 0).await;
+        until(|| destination.state.snapshot().unwrap().active_publishers == 0).await;
         let state = wait_for_state(&client, &url, "retrying").await;
         assert!(state["attempts"].as_u64().unwrap() >= 1);
         assert_eq!(state["forwarded_objects"].as_u64().unwrap(), 322);
@@ -288,8 +288,8 @@ async fn reconnect(direction: Direction) {
         // different properties. The unchanged rule must discover both anew.
         publisher.endpoint().close(0u32.into(), b"source failure");
         until(|| {
-            source.state.snapshot().active_publishers == 0
-                && destination.state.snapshot().active_publishers == 0
+            source.state.snapshot().unwrap().active_publishers == 0
+                && destination.state.snapshot().unwrap().active_publishers == 0
         })
         .await;
         wait_for_state(&client, &url, "retrying").await;
@@ -315,8 +315,8 @@ async fn reconnect(direction: Direction) {
             StatusCode::NO_CONTENT
         );
         until(|| {
-            source.state.snapshot().active_subscribers == 0
-                && destination.state.snapshot().active_publishers == 0
+            source.state.snapshot().unwrap().active_subscribers == 0
+                && destination.state.snapshot().unwrap().active_publishers == 0
         })
         .await;
     })

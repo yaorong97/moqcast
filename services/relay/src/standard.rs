@@ -6,14 +6,16 @@ mod storage;
 pub use storage::bench;
 
 use crate::state::RelayLimits;
-use moqcast_core::{Namespace, SessionRole};
+use moqcast_core::{protocol::RelayStatsResponse, Namespace, SessionRole};
 use moqcast_transport::moqt::{self as wire, protocol as p};
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    collections::{hash_map::Entry, HashMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use storage::{Event, Key, Publication, Stored, Subscription, TrackSnapshot};
+use storage::{
+    Event, Key, Publication, RegisterError, Registry, Stored, Subscription, TrackSnapshot,
+};
 use tokio::{
     sync::{mpsc, Notify},
     task::JoinSet,
@@ -27,12 +29,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SESSION_REQUESTS: usize = 4096;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
 const MAX_OBJECT_STREAMS: usize = 128;
+const SESSION_INTERNAL_ERROR: u32 = 1;
 
 pub struct StandardRelayState {
-    inner: Mutex<storage::Registry>,
+    inner: Mutex<Registry>,
     limits: RelayLimits,
     fetch_slots: Arc<tokio::sync::Semaphore>,
-    stats: Mutex<moqcast_core::protocol::RelayStatsResponse>,
+    stats: Mutex<RelayStatsResponse>,
     /// Global "a track was just created" notify. Publishers call
     /// `notify_waiters()` after `Publication::register` succeeds so
     /// subscribers blocked in the rendezvous loop (which can fire
@@ -47,9 +50,9 @@ pub struct StandardRelayState {
     created: Notify,
 }
 impl StandardRelayState {
-    pub fn snapshot(&self) -> moqcast_core::protocol::RelayStatsResponse {
-        let registry = self.inner.lock().unwrap();
-        let mut result = self.stats.lock().unwrap().clone();
+    pub fn snapshot(&self) -> anyhow::Result<RelayStatsResponse> {
+        let registry = lock_state(&self.inner, "track registry")?;
+        let mut result = self.counters().clone();
         result.schema_version = moqcast_core::PROTOCOL_SCHEMA_VERSION;
         result.active_publishers = registry.active_publishers();
         result.active_subscribers = registry.active_subscribers();
@@ -81,13 +84,19 @@ impl StandardRelayState {
         result.slow_subscribers = sums.slow_subscribers;
         result.slow_subscriber_disconnects = sums.slow_subscriber_disconnects;
         result.dropped_subscribers = sums.dropped_subscribers;
-        result
+        Ok(result)
+    }
+
+    fn counters(&self) -> MutexGuard<'_, RelayStatsResponse> {
+        // These counters are telemetry only. A partial update does not
+        // affect admission, publication ownership, or delivery.
+        self.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn with_limits(limits: RelayLimits) -> Self {
         Self {
-            inner: Mutex::new(storage::Registry::default()),
-            stats: Mutex::new(moqcast_core::protocol::RelayStatsResponse::default()),
+            inner: Mutex::new(Registry::default()),
+            stats: Mutex::new(RelayStatsResponse::default()),
             limits,
             fetch_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             created: Notify::new(),
@@ -98,6 +107,24 @@ impl Default for StandardRelayState {
     fn default() -> Self {
         Self::with_limits(RelayLimits::default())
     }
+}
+
+#[derive(Debug)]
+struct StateUnavailable(&'static str);
+
+impl std::fmt::Display for StateUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "relay {} lock is poisoned", self.0)
+    }
+}
+
+impl std::error::Error for StateUnavailable {}
+
+fn lock_state<'a, T>(
+    state: &'a Mutex<T>,
+    name: &'static str,
+) -> Result<MutexGuard<'a, T>, StateUnavailable> {
+    state.lock().map_err(|_| StateUnavailable(name))
 }
 
 async fn establish_control(
@@ -149,8 +176,26 @@ struct Joining {
     forward: bool,
 }
 impl Session {
+    fn lock<'a, T>(
+        &self,
+        state: &'a Mutex<T>,
+        name: &'static str,
+    ) -> Result<MutexGuard<'a, T>, StateUnavailable> {
+        lock_state(state, name).inspect_err(|error| {
+            tracing::error!(%error, session_id = %self.id, "closing relay session");
+            self.connection.close(
+                VarInt::from_u32(SESSION_INTERNAL_ERROR),
+                b"relay state unavailable",
+            );
+        })
+    }
+
+    fn registry(&self) -> Result<MutexGuard<'_, Registry>, StateUnavailable> {
+        self.lock(&self.state.inner, "track registry")
+    }
+
     fn request_id(&self, id: u64) -> anyhow::Result<()> {
-        let mut ids = self.requests.lock().unwrap();
+        let mut ids = self.lock(&self.requests, "request IDs")?;
         if id & 1 != 0 || !ids.insert(id) {
             self.connection
                 .close(VarInt::from_u32(4), b"invalid request ID");
@@ -180,7 +225,7 @@ pub async fn handle_standard_connection(
     role: SessionRole,
 ) -> anyhow::Result<()> {
     {
-        let mut stats = state.stats.lock().unwrap();
+        let mut stats = state.counters();
         match role {
             SessionRole::Publisher => stats.publisher_connections += 1,
             SessionRole::Subscriber => stats.subscriber_connections += 1,
@@ -246,7 +291,9 @@ pub async fn handle_standard_connection(
                     let session = session.clone();
                     objects.spawn(async move {
                         if let Err(error) = receive_objects(session.clone(), recv).await {
-                            if error.downcast_ref::<wtransport::error::StreamReadError>().is_none() {
+                            if !error.is::<wtransport::error::StreamReadError>()
+                                && !error.is::<StateUnavailable>()
+                            {
                                 session.close_protocol("invalid object stream");
                             }
                             tracing::debug!(%error, "standard object stream failed");
@@ -410,8 +457,11 @@ async fn publish(
         .track_alias
         .ok_or_else(|| anyhow::anyhow!("missing publish alias"))?;
     {
-        let mut aliases = session.aliases.lock().unwrap();
-        if aliases.contains_key(&alias) || session.retired_aliases.lock().unwrap().contains(&alias)
+        let mut aliases = session.lock(&session.aliases, "track aliases")?;
+        if aliases.contains_key(&alias)
+            || session
+                .lock(&session.retired_aliases, "retired aliases")?
+                .contains(&alias)
         {
             session
                 .connection
@@ -427,12 +477,19 @@ async fn publish(
         let key_arc = Arc::new(key.clone());
         aliases.insert(alias, (key_arc, generation));
     }
-    let mut publication =
+    let publication =
         match Publication::register(session.clone(), key.clone(), alias, generation, &request) {
             Ok(p) => p,
-            Err(code) => {
-                session.aliases.lock().unwrap().remove(&alias);
-                return reject(&mut send, code, "publication rejected").await;
+            Err(error) => {
+                session
+                    .lock(&session.aliases, "track aliases")?
+                    .remove(&alias);
+                return match error {
+                    RegisterError::Rejected(code) => {
+                        reject(&mut send, code, "publication rejected").await
+                    }
+                    RegisterError::State(error) => Err(error.into()),
+                };
             }
         };
     // Wake any subscribers blocked in the rendezvous loop waiting
@@ -478,7 +535,7 @@ async fn publish(
     // handle could be picked up before the `notify_waiters()` is
     // issued and the wakeup would be lost.
     {
-        let registry = session.state.inner.lock().unwrap();
+        let registry = session.registry()?;
         if let Some(track) = registry.tracks.get(&key) {
             track.notify.notify_waiters();
         }
@@ -493,11 +550,11 @@ async fn publish(
                     anyhow::bail!("unexpected publication message");
                 }
                 let done = p::decode_publish_done(&bytes)?;
-                publication.finish(done.stream_count);
+                publication.finish(done.stream_count)?;
                 let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
-                while !publication.complete() {
+                while !publication.complete()? {
                     let notify = {
-                        let registry = session.state.inner.lock().unwrap();
+                        let registry = session.registry()?;
                         registry.tracks.get(&key).map(|t| Arc::clone(&t.notify))
                     };
                     let Some(notify) = notify else { break };
@@ -646,7 +703,7 @@ async fn subscribe(
         // `state.created` notify (woken by the publisher right after
         // it inserts the entry) so the rendezvous still progresses.
         let notify = {
-            let registry = session.state.inner.lock().unwrap();
+            let registry = session.registry()?;
             registry.tracks.get(&key).map(|t| Arc::clone(&t.notify))
         };
         // Arm *both* the global and per-track notify futures before
@@ -660,7 +717,7 @@ async fn subscribe(
         created_notified.as_mut().enable();
         match Subscription::register(session.clone(), key.clone(), request.request_id) {
             Ok(result) => break result,
-            Err(0x10) if rendezvous > 0 => {
+            Err(RegisterError::Rejected(0x10)) if rendezvous > 0 => {
                 // The track entry is not yet present (or has no
                 // owner). Wait for either a "track was created"
                 // wake (publisher just registered), a per-track
@@ -711,8 +768,13 @@ async fn subscribe(
                     RendezvousOutcome::PeerClosed => return Ok(()),
                 }
             }
-            Err(0x10) => return reject(&mut send, 0x10, "track is not registered").await,
-            Err(code) => return reject(&mut send, code, "subscription rejected").await,
+            Err(RegisterError::Rejected(0x10)) => {
+                return reject(&mut send, 0x10, "track is not registered").await
+            }
+            Err(RegisterError::Rejected(code)) => {
+                return reject(&mut send, code, "subscription rejected").await
+            }
+            Err(RegisterError::State(error)) => return Err(error.into()),
         }
     };
     let mut filter = Filter::parse(&request.parameters, snapshot.largest)
@@ -720,15 +782,17 @@ async fn subscribe(
     let alias = session
         .next_alias
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    session.subscriptions.lock().unwrap().insert(
-        request.request_id,
-        Joining {
-            key: key.clone(),
-            generation: snapshot.generation,
-            location: snapshot.largest,
-            forward: filter.forward,
-        },
-    );
+    session
+        .lock(&session.subscriptions, "joining subscriptions")?
+        .insert(
+            request.request_id,
+            Joining {
+                key: key.clone(),
+                generation: snapshot.generation,
+                location: snapshot.largest,
+                forward: filter.forward,
+            },
+        );
     let params = snapshot
         .largest
         .map(|l| {
@@ -774,10 +838,7 @@ async fn subscribe(
                     break;
                 }
                 let largest = session
-                    .state
-                    .inner
-                    .lock()
-                    .unwrap()
+                    .registry()?
                     .snapshot(&key)
                     .and_then(|s| s.largest);
                 let updated = Filter::parse(&params, largest)?;
@@ -799,7 +860,10 @@ async fn subscribe(
                 } else {
                     None
                 };
-                if let Some(j) = session.subscriptions.lock().unwrap().get_mut(&request.request_id) {
+                if let Some(j) = session
+                    .lock(&session.subscriptions, "joining subscriptions")?
+                    .get_mut(&request.request_id)
+                {
                     j.forward = filter.forward;
                     if !was_forward && filter.forward {
                         j.location = largest;
@@ -944,15 +1008,11 @@ impl LiveOutput {
                 self.track_counters
                     .fanout_datagram_send_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.state
-                    .stats
-                    .lock()
-                    .unwrap()
-                    .fanout_datagram_send_failures += 1;
+                self.state.counters().fanout_datagram_send_failures += 1;
                 anyhow::bail!("datagram send failed");
             }
             {
-                let mut stats = self.state.stats.lock().unwrap();
+                let mut stats = self.state.counters();
                 stats.fanout_objects += 1;
                 stats.fanout_bytes += payload_bytes;
                 stats.fanout_datagram_objects += 1;
@@ -973,36 +1033,34 @@ impl LiveOutput {
             .subgroup_id
             .ok_or_else(|| anyhow::anyhow!("missing subgroup"))?;
         let key = (stored.object.group_id, subgroup);
-        if !self.streams.contains_key(&key) {
-            if self.streams.len() + self.pending_fin.len() >= MAX_OBJECT_STREAMS {
-                anyhow::bail!("too many outgoing subgroups")
+        let at_capacity = self.streams.len() + self.pending_fin.len() >= MAX_OBJECT_STREAMS;
+        let (send, writer) = match self.streams.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                anyhow::ensure!(!at_capacity, "too many outgoing subgroups");
+                let mut header = stored
+                    .header
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing subgroup header"))?;
+                header.priority = Some(stored.object.priority);
+                header.track_alias = self.alias;
+                header.subgroup_id = wire::SubgroupIdMode::Explicit(subgroup);
+                header.first_object = stored.first;
+                let writer = wire::SubgroupWriter::new(header, wire::Limits::default())?;
+                let send = self.connection.open_uni().await?.await?;
+                send.set_priority(
+                    255 - i32::from(self.priority) - i32::from(stored.object.priority),
+                );
+                self.stream_count += 1;
+                let stream = entry.insert((send, writer));
+                stream.0.write_all(stream.1.header_bytes()).await?;
+                stream
             }
-            let mut header = stored
-                .header
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("missing subgroup header"))?;
-            header.priority = Some(stored.object.priority);
-            header.track_alias = self.alias;
-            header.subgroup_id = wire::SubgroupIdMode::Explicit(subgroup);
-            header.first_object = stored.first;
-            let writer = wire::SubgroupWriter::new(header, wire::Limits::default())?;
-            let send = self.connection.open_uni().await?.await?;
-            send.set_priority(255 - i32::from(self.priority) - i32::from(stored.object.priority));
-            let header = writer.header_bytes().to_vec();
-            self.stream_count += 1;
-            self.streams.insert(key, (send, writer));
-            self.streams
-                .get_mut(&key)
-                .unwrap()
-                .0
-                .write_all(&header)
-                .await?;
-        }
-        let (send, writer) = self.streams.get_mut(&key).unwrap();
+        };
         let mut bytes = Vec::new();
         writer.write_object(&stored.object, &mut bytes)?;
         send.write_all(&bytes).await?;
-        let mut stats = self.state.stats.lock().unwrap();
+        let mut stats = self.state.counters();
         stats.fanout_objects += 1;
         stats.fanout_bytes += payload_bytes;
         stats.fanout_stream_objects += 1;
@@ -1036,8 +1094,9 @@ impl LiveOutput {
             .map(|(key, _)| *key)
             .collect();
         for key in ready {
-            let mut pending = self.pending_fin.remove(&key).unwrap();
-            (&mut pending.handle).await??;
+            if let Some(mut pending) = self.pending_fin.remove(&key) {
+                (&mut pending.handle).await??;
+            }
         }
         Ok(())
     }
@@ -1099,14 +1158,8 @@ impl Drop for LiveOutput {
 async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow::Result<()> {
     let mut reader = wire::SubgroupReader::new(wire::Limits::default());
     let mut buffer = vec![0; 16384];
-    let mut key = None;
+    let mut publication = None;
     let mut first = true;
-    // Flip ONLY when `reader.header()` returns Some(_),
-    // i.e. SubgroupHeader::parse has succeeded. Tracking
-    // "byte received" (the round-13 shape) let a 1-byte
-    // trickle keep the receive task alive forever; the
-    // flag must track parse completion, not wire activity.
-    let mut header_parsed = false;
     // Total budget for the SubgroupHeader to be fully
     // parsed. tokio::time::timeout_at uses a wall-clock
     // deadline; bytes arriving reset the timer, but the
@@ -1115,9 +1168,7 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
     // the header and trips the deadline after ~15s of
     // cumulative parked-and-resumed time.
     let header_deadline = tokio::time::Instant::now() + IO_TIMEOUT;
-    let mut stream_identity = None;
     let mut stream_guard: Option<IncomingStream> = None;
-    let mut stream_alias = None;
     loop {
         // Header not yet fully parsed: enforce a TOTAL
         // deadline across the cumulative active time the
@@ -1129,7 +1180,7 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
         // microseconds. After the header is parsed, idle
         // gaps are legal MOQT and the connection-level
         // liveness backstop applies.
-        let read = if !header_parsed {
+        let read = if publication.is_none() {
             match tokio::time::timeout_at(header_deadline, recv.read(&mut buffer)).await {
                 Ok(read) => read,
                 Err(_elapsed) => {
@@ -1149,55 +1200,55 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
         };
         let Some(n) = read? else { break };
         let objects = reader.push(&buffer[..n])?;
-        if key.is_none() {
-            if let Some(parsed) = reader.header() {
-                let alias = parsed.track_alias;
-                stream_alias = Some(alias);
-                if session.retired_aliases.lock().unwrap().contains(&alias) {
+        let Some(header) = reader.header() else {
+            continue;
+        };
+        let alias = header.track_alias;
+        let (k, generation) = match &mut publication {
+            Some(publication) => publication,
+            slot => {
+                if session
+                    .lock(&session.retired_aliases, "retired aliases")?
+                    .contains(&alias)
+                {
                     recv.stop(VarInt::from_u32(1));
                     return Ok(());
                 }
-                key = session.aliases.lock().unwrap().get(&alias).cloned();
-                if key.is_none() {
-                    anyhow::bail!("unknown incoming track alias")
-                }
-                // SubgroupHeader is now fully parsed —
-                // flip the flag here, not on first byte.
-                // Subsequent reads drop the timeout.
-                header_parsed = true;
+                let publication = session
+                    .lock(&session.aliases, "track aliases")?
+                    .get(&alias)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("unknown incoming track alias"))?;
+                slot.insert(publication)
             }
-        }
+        };
         for mut object in objects {
-            let header = reader.header().unwrap().clone();
-            let (k, generation) = key.as_ref().unwrap();
             // A stream can outlive its PUBLISH request. If the same session
             // replaces the publication, discard bytes from the old generation
             // without letting its cleanup path affect the replacement.
-            let alias = stream_alias.expect("stream alias established");
             let k_ref: &Key = k.as_ref();
-            if !publication_is_current(&session, alias, k_ref, *generation) {
+            if !publication_is_current(&session, alias, k_ref, *generation)? {
                 recv.stop(VarInt::from_u32(1));
                 return Ok(());
             }
             if header.priority.is_none() {
                 object.priority = publisher_priority(&session, k_ref)?;
             }
-            if stream_identity.is_none() {
-                let subgroup = object.subgroup_id.unwrap();
-                let opened = session.state.inner.lock().unwrap().open_stream(
-                    k_ref,
-                    *generation,
-                    object.group_id,
-                    subgroup,
-                );
+            if stream_guard.is_none() {
+                let subgroup = object
+                    .subgroup_id
+                    .ok_or_else(|| anyhow::anyhow!("missing incoming subgroup"))?;
+                let opened =
+                    session
+                        .registry()?
+                        .open_stream(k_ref, *generation, object.group_id, subgroup);
                 if let Err(error) = opened {
-                    if !publication_is_current(&session, alias, k_ref, *generation) {
+                    if !publication_is_current(&session, alias, k_ref, *generation)? {
                         recv.stop(VarInt::from_u32(1));
                         return Ok(());
                     }
                     return Err(error);
                 }
-                stream_identity = Some((object.group_id, subgroup));
                 stream_guard = Some(IncomingStream {
                     session: session.clone(),
                     key: k_ref.clone(),
@@ -1217,16 +1268,11 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
             storage::validate_properties(&stored.object.properties)?;
             first = false;
             let payload_len = stored.object.payload.len() as u64;
-            let ingested = session
-                .state
-                .inner
-                .lock()
-                .unwrap()
-                .ingest(k_ref, *generation, stored);
+            let ingested = session.registry()?.ingest(k_ref, *generation, stored);
             let accepted = match ingested {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    if !publication_is_current(&session, alias, k_ref, *generation) {
+                    if !publication_is_current(&session, alias, k_ref, *generation)? {
                         recv.stop(VarInt::from_u32(1));
                         return Ok(());
                     }
@@ -1236,22 +1282,20 @@ async fn receive_objects(session: Arc<Session>, mut recv: RecvStream) -> anyhow:
             if !accepted {
                 continue;
             }
-            let mut stats = session.state.stats.lock().unwrap();
+            let mut stats = session.state.counters();
             stats.ingested_objects += 1;
             stats.ingested_bytes += payload_len;
         }
     }
     reader.finish()?;
-    if let Some(guard) = stream_guard.as_mut() {
+    if let Some(mut guard) = stream_guard {
         guard.finished = true;
-    }
-    if let (Some((key, generation)), Some((group, subgroup))) = (key, stream_identity) {
-        session
-            .state
-            .inner
-            .lock()
-            .unwrap()
-            .finish_stream(&key, generation, group, subgroup);
+        session.registry()?.finish_stream(
+            &guard.key,
+            guard.generation,
+            guard.group,
+            guard.subgroup,
+        );
         // `finish_stream` wakes the per-track `Notify` itself; no
         // global notifier to invoke here.
     }
@@ -1263,15 +1307,13 @@ fn publication_is_current(
     alias: u64,
     key: &Key,
     generation: uuid::Uuid,
-) -> bool {
-    session
-        .aliases
-        .lock()
-        .unwrap()
+) -> Result<bool, StateUnavailable> {
+    Ok(session
+        .lock(&session.aliases, "track aliases")?
         .get(&alias)
         .is_some_and(|(current_key, current_generation)| {
             **current_key == *key && *current_generation == generation
-        })
+        }))
 }
 
 struct IncomingStream {
@@ -1284,31 +1326,24 @@ struct IncomingStream {
 }
 impl Drop for IncomingStream {
     fn drop(&mut self) {
-        if !self.finished {
-            // `reset_stream` wakes the per-track `Notify` itself
-            // when the stream was actually removed from the track.
-            self.session.state.inner.lock().unwrap().reset_stream(
-                &self.key,
-                self.generation,
-                self.group,
-                self.subgroup,
-            );
+        if self.finished {
+            return;
+        }
+        if let Ok(mut registry) = self.session.registry() {
+            // `reset_stream` wakes waiters when it removes the stream.
+            registry.reset_stream(&self.key, self.generation, self.group, self.subgroup);
         }
     }
 }
 fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyhow::Result<()> {
     if session
-        .retired_aliases
-        .lock()
-        .unwrap()
+        .lock(&session.retired_aliases, "retired aliases")?
         .contains(&datagram.track_alias)
     {
         return Ok(());
     }
     let (key_arc, generation) = session
-        .aliases
-        .lock()
-        .unwrap()
+        .lock(&session.aliases, "track aliases")?
         .get(&datagram.track_alias)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("unknown datagram alias"))?;
@@ -1328,17 +1363,13 @@ fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyh
         received: std::time::Instant::now(),
     });
     let payload_len = stored.object.payload.len() as u64;
-    let accepted =
-        session
-            .state
-            .inner
-            .lock()
-            .unwrap()
-            .ingest(key_arc.as_ref(), generation, stored)?;
+    let accepted = session
+        .registry()?
+        .ingest(key_arc.as_ref(), generation, stored)?;
     if !accepted {
         return Ok(());
     }
-    let mut stats = session.state.stats.lock().unwrap();
+    let mut stats = session.state.counters();
     stats.ingested_objects += 1;
     stats.ingested_bytes += payload_len;
     stats.ingested_datagram_objects += 1;
@@ -1347,7 +1378,7 @@ fn ingest_datagram(session: &Arc<Session>, mut datagram: wire::Datagram) -> anyh
 }
 
 fn publisher_priority(session: &Session, key: &Key) -> anyhow::Result<u8> {
-    let registry = session.state.inner.lock().unwrap();
+    let registry = session.registry()?;
     let snapshot = registry
         .snapshot(key)
         .ok_or_else(|| anyhow::anyhow!("unpublished priority"))?;
@@ -1393,9 +1424,7 @@ async fn fetch_request(
             ..
         } => {
             let joining = session
-                .subscriptions
-                .lock()
-                .unwrap()
+                .lock(&session.subscriptions, "joining subscriptions")?
                 .get(joining_request_id)
                 .cloned();
             let Some(joining) = joining else {
@@ -1438,7 +1467,7 @@ async fn fetch_request(
         Err(_) => return reject(&mut send, 0, "relay FETCH capacity exhausted").await,
     };
     let snapshot = {
-        let registry = session.state.inner.lock().unwrap();
+        let registry = session.registry()?;
         registry
             .fetch_snapshot(&key, start, end)
             .and_then(|snapshot| {
@@ -1480,7 +1509,7 @@ async fn fetch_request(
         })
         .unwrap_or(128);
     let response = p::encode_fetch_ok(&p::FetchOk {
-        end_of_track: snapshot.ended && snapshot.end == snapshot.largest.unwrap(),
+        end_of_track: snapshot.ended && snapshot.largest == Some(snapshot.end),
         end: snapshot.end,
         parameters: Vec::new(),
         track_properties: snapshot.properties.clone(),
@@ -1491,8 +1520,7 @@ async fn fetch_request(
     // waiting for uni-stream credit must remain cancellable and time bounded.
     let result = {
         let transfer = async {
-            output = Some(session.connection.open_uni().await?.await?);
-            let output = output.as_mut().unwrap();
+            let output = output.insert(session.connection.open_uni().await?.await?);
             output.set_priority(255 - i32::from(priority));
             send.write_all(&response).await?;
             send_fetch(
@@ -1587,7 +1615,7 @@ async fn send_fetch(
         drop(record);
         tokio::time::timeout(IO_TIMEOUT, output.write_all(&bytes)).await??;
         if let Some(bytes) = payload_bytes {
-            let mut stats = state.stats.lock().unwrap();
+            let mut stats = state.counters();
             stats.replay_objects += 1;
             stats.replay_bytes += bytes;
         }

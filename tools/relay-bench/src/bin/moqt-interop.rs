@@ -73,8 +73,8 @@ struct Request {
     recv: Option<RecvStream>,
 }
 impl Request {
-    fn recv(&mut self) -> &mut RecvStream {
-        self.recv.as_mut().expect("active request")
+    fn recv(&mut self) -> Result<&mut RecvStream> {
+        self.recv.as_mut().context("request was cancelled")
     }
     fn cancel(&mut self) {
         let _ = self.send.reset(VarInt::from_u32(1));
@@ -177,10 +177,11 @@ async fn native_client_roundtrip(args: &Args, summary: &mut Summary) -> Result<(
     let subscriber_session = native_session(args, subscriber_token);
     let mut publisher = client.connect_publisher(&publisher_session).await?;
     let track = TrackName("native-client-probe".into());
+    let subgroup_id = 7;
     let first = wire::Object {
         group_id: 1,
         object_id: 0,
-        subgroup_id: Some(7),
+        subgroup_id: Some(subgroup_id),
         priority: 32,
         status: wire::ObjectStatus::Normal,
         properties: Vec::new(),
@@ -199,7 +200,7 @@ async fn native_client_roundtrip(args: &Args, summary: &mut Summary) -> Result<(
     };
     publisher.send(&track, &second).await?;
     publisher
-        .finish_subgroup(&track, first.group_id, first.subgroup_id.unwrap())
+        .finish_subgroup(&track, first.group_id, subgroup_id)
         .await?;
     let mut received = Vec::new();
     while received.len() < 2 {
@@ -394,7 +395,7 @@ async fn fetch(
     props: &[wire::Property],
 ) -> Result<()> {
     let mut req = request(session, &p::encode_fetch(value)?).await?;
-    let ok = p::decode_fetch_ok(&read_control(req.recv()).await?)?;
+    let ok = p::decode_fetch_ok(&read_control(req.recv()?).await?)?;
     ensure!(
         ok.track_properties == props
             && ok.end == expected.last().context("empty fixture")?.location(),
@@ -463,7 +464,7 @@ async fn fetch(
     // FETCH response must terminate; leaving request send open is intentional.
     let mut byte = [0];
     ensure!(
-        timeout(DEADLINE, req.recv().read(&mut byte))
+        timeout(DEADLINE, req.recv()?.read(&mut byte))
             .await??
             .is_none(),
         "FETCH response did not FIN"
@@ -473,7 +474,7 @@ async fn fetch(
 async fn rejected(session: &Session, bytes: &[u8], code: u64) -> Result<()> {
     let mut req = request(session, bytes).await?;
     ensure!(
-        p::decode_request_error(&read_control(req.recv()).await?)?.code == code,
+        p::decode_request_error(&read_control(req.recv()?).await?)?.code == code,
         "unexpected REQUEST_ERROR code"
     );
     Ok(())
@@ -520,7 +521,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     let mut desc = descriptor(args, 0, &track, Some(19));
     desc.track_properties = props.clone();
     let mut publication = request(&publisher, &p::encode_publish(&desc)?).await?;
-    p::decode_request_ok(&read_control(publication.recv()).await?)?;
+    p::decode_request_ok(&read_control(publication.recv()?).await?)?;
     let mut live_desc = descriptor(args, 0, &track, None);
     let mut absolute_start = Vec::new();
     for value in [3, 7, 2] {
@@ -532,7 +533,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     });
     let mut subscription = request(&subscriber, &p::encode_subscribe(&live_desc)?).await?;
     let (alias, _, received_props) =
-        p::decode_subscribe_ok(&read_control(subscription.recv()).await?)?;
+        p::decode_subscribe_ok(&read_control(subscription.recv()?).await?)?;
     ensure!(received_props == props, "opaque track properties mismatch");
     let objects = fixtures();
     publish_objects(&publisher, &objects).await?;
@@ -592,7 +593,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         &p::encode_subscribe(&descriptor(args, 4, &track, None))?,
     )
     .await?;
-    p::decode_subscribe_ok(&read_control(joining.recv()).await?)?;
+    p::decode_subscribe_ok(&read_control(joining.recv()?).await?)?;
     let mut joining_expected = objects.clone();
     joining_expected.push(datagram.object.clone());
     fetch(
@@ -652,7 +653,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
             parameters: Vec::new(),
         };
         let mut req = request(&subscriber, &p::encode_fetch(&value)?).await?;
-        let response = read_control(req.recv()).await?;
+        let response = read_control(req.recv()?).await?;
         if p::decode_control_type(&response)? == p::REQUEST_ERROR {
             ensure!(
                 p::decode_request_error(&response)?.code == 0x1b,
@@ -680,7 +681,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         "subscription cancellation not observed within bound"
     );
     let mut cancel_fetch = request(&subscriber, &p::encode_fetch(&standalone(36))?).await?;
-    p::decode_fetch_ok(&read_control(cancel_fetch.recv()).await?)?;
+    p::decode_fetch_ok(&read_control(cancel_fetch.recv()?).await?)?;
     cancel_fetch.cancel();
     let recv = timeout(DEADLINE, subscriber.connection.accept_uni()).await??;
     recv.stop(VarInt::from_u32(1));
@@ -698,10 +699,10 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         });
         pending.push(request(&bounded, &p::encode_subscribe(&desc)?).await?);
     }
-    let last = pending.last_mut().unwrap();
+    let last = pending.last_mut().context("missing 129th request")?;
     let mut byte = [0];
     ensure!(
-        matches!(timeout(DEADLINE, last.recv().read(&mut byte)).await?, Err(wtransport::error::StreamReadError::Reset(code)) if code.into_inner() == 9),
+        matches!(timeout(DEADLINE, last.recv()?.read(&mut byte)).await?, Err(wtransport::error::StreamReadError::Reset(code)) if code.into_inner() == 9),
         "129th concurrent request was not reset with bounded-admission code"
     );
     for req in &mut pending {
@@ -737,7 +738,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         )
         .await?;
         let _duplicate = if let Some(id) = second_id {
-            p::decode_request_error(&read_control(req.recv()).await?)?;
+            p::decode_request_error(&read_control(req.recv()?).await?)?;
             Some(
                 request(
                     &invalid,
@@ -760,8 +761,12 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> Result<std::process::ExitCode> {
+    let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+    Ok(runtime.block_on(run()))
+}
+
+async fn run() -> std::process::ExitCode {
     let args = Args::parse();
     let mut summary = Summary {
         suite: "moqcast-local-standard-draft-18",
@@ -775,10 +780,13 @@ async fn main() -> std::process::ExitCode {
         Ok(Err(error)) => summary.failed = Some(format!("{error:#}")),
         Err(_) => summary.failed = Some("overall probe deadline exceeded".into()),
     }
-    println!(
-        "{}",
-        serde_json::to_string(&summary).expect("serialize probe summary")
-    );
+    match serde_json::to_string(&summary) {
+        Ok(json) => println!("{json}"),
+        Err(err) => {
+            eprintln!("failed to serialize probe summary: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    }
     if summary.failed.is_some() {
         std::process::ExitCode::FAILURE
     } else {

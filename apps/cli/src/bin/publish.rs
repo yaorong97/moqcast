@@ -62,8 +62,13 @@ pub(crate) mod app {
     pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 16;
     const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-    #[tokio::main]
-    pub async fn run(args: Args) -> Result<()> {
+    pub fn run(args: Args) -> Result<()> {
+        let runtime =
+            tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+        runtime.block_on(publish(args))
+    }
+
+    async fn publish(args: Args) -> Result<()> {
         moqcast_base::logging::init_logging("publish", "moqcast_cli=info,moqcast_publish=info")?;
         let config = load_publish_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
@@ -198,12 +203,7 @@ pub(crate) mod app {
         let mut audio_sequence = 0_u64;
         let video_track = config.video.track.as_str();
         let default_video_duration_us = 1_000_000 / config.video.encoding.fps as u64;
-        let audio_track = enabled_audio(config)?
-            .map(|audio| audio.track.as_str())
-            .unwrap_or("microphone/main/audio");
-        let default_audio_duration_us = enabled_audio(config)?
-            .map(|audio| audio_default_duration_us(audio.encoding.as_ref().expect("validated")))
-            .unwrap_or(20_000);
+        let audio = enabled_audio(config)?;
         let started_at = Instant::now();
         let mut metrics = NativePublisherMetrics::default();
         let mut telemetry_tick = tokio::time::interval(TELEMETRY_REPORT_INTERVAL);
@@ -318,19 +318,19 @@ pub(crate) mod app {
                                 Ordering::Relaxed,
                                 |current| Some(current.saturating_sub(packet.len())),
                             );
-                            let audio = enabled_audio(config)?
+                            let audio = audio
                                 .ok_or_else(|| anyhow!("audio frame received while audio is disabled"))?;
-                            let encoding = audio.encoding.as_ref().expect("validated");
+                            let encoding = audio.required_encoding()?;
                             let payload = encode_mca1_audio_payload(
                                 packet.as_slice(),
                                 audio_payload_config(encoding),
                             )?;
                             let object = media_object(
-                                audio_track,
+                                &audio.track,
                                 0,
                                 audio_object_id,
                                 capture_timestamp_us,
-                                duration_us.or(Some(default_audio_duration_us)),
+                                duration_us.or_else(|| Some(audio_default_duration_us(encoding))),
                                 ObjectPriority::Audio,
                                 PayloadKind::EncodedAudioBatch,
                                 payload,
@@ -563,19 +563,17 @@ pub(crate) mod app {
     }
 
     fn audio_profiles(config: &PublishConfig) -> Result<Vec<NativeAudioProfile>> {
-        Ok(enabled_audio(config)?
-            .map(|audio| {
-                let encoding = audio.encoding.as_ref().expect("validated");
-                NativeAudioProfile {
-                    track: audio.track.clone(),
-                    codec: normalized_audio_codec(encoding),
-                    sample_rate: encoding.sample_rate,
-                    channels: encoding.channels,
-                    bitrate_bps: Some(encoding.bitrate_bps),
-                }
-            })
-            .into_iter()
-            .collect())
+        let Some(audio) = enabled_audio(config)? else {
+            return Ok(Vec::new());
+        };
+        let encoding = audio.required_encoding()?;
+        Ok(vec![NativeAudioProfile {
+            track: audio.track.clone(),
+            codec: normalized_audio_codec(encoding),
+            sample_rate: encoding.sample_rate,
+            channels: encoding.channels,
+            bitrate_bps: Some(encoding.bitrate_bps),
+        }])
     }
 
     fn audio_enabled(config: &PublishConfig) -> bool {
@@ -743,14 +741,7 @@ pub(crate) mod app {
                 gst::Fraction::new(config.video.encoding.fps as i32, 1),
             )
             .build();
-        let mut caps = gst::Caps::new_empty();
-        caps.get_mut()
-            .expect("new caps is mutable")
-            .append_structure(raw);
-        caps.get_mut()
-            .expect("new caps is mutable")
-            .append_structure(jpeg);
-        caps
+        [raw, jpeg].into_iter().collect()
     }
 
     pub(crate) fn link_decodebin_to(

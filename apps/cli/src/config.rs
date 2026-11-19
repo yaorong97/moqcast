@@ -121,6 +121,14 @@ pub struct AudioPublishConfig {
     pub encoding: Option<AudioEncodingConfig>,
 }
 
+impl AudioPublishConfig {
+    pub fn required_encoding(&self) -> Result<&AudioEncodingConfig> {
+        self.encoding
+            .as_ref()
+            .ok_or_else(|| anyhow!("audio.encoding is required when audio.enabled=true"))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct VideoEncodingConfig {
     pub codec: String,
@@ -172,10 +180,7 @@ fn validate_publish_config(config: &PublishConfig) -> Result<()> {
         if audio.track.trim().is_empty() {
             bail!("audio.track must not be empty");
         }
-        let encoding = audio
-            .encoding
-            .as_ref()
-            .ok_or_else(|| anyhow!("audio.encoding is required when audio is enabled"))?;
+        let encoding = audio.required_encoding()?;
         if encoding.sample_rate == 0 {
             bail!("audio.encoding.sample_rate must be greater than zero");
         }
@@ -199,9 +204,7 @@ pub fn enabled_audio(config: &PublishConfig) -> Result<Option<&AudioPublishConfi
             if audio.source.is_none() {
                 bail!("audio.source is required when audio.enabled=true");
             }
-            if audio.encoding.is_none() {
-                bail!("audio.encoding is required when audio.enabled=true");
-            }
+            audio.required_encoding()?;
             Ok(Some(audio))
         }
         _ => Ok(None),

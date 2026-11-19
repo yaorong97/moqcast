@@ -113,8 +113,7 @@ async fn handle_socket(
     // `last_seen_at` fresh on a working connection.
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let snapshot = room_snapshot_for(&state, &connection.room);
-    if !send_message(&mut socket, Message::Text(snapshot)).await {
+    if !send_room_snapshot(&mut socket, &state, &connection.room).await {
         drop(receiver);
         events.remove_if_idle(&connection.room);
         cleanup_socket_session(&state, &connection);
@@ -201,8 +200,7 @@ async fn handle_socket(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "signaling websocket receiver lagged");
-                        let snapshot = room_snapshot_for(&state, &connection.room);
-                        if !send_message(&mut socket, Message::Text(snapshot)).await {
+                        if !send_room_snapshot(&mut socket, &state, &connection.room).await {
                             break;
                         }
                     }
@@ -245,15 +243,18 @@ async fn send_message(socket: &mut WebSocket, message: Message) -> bool {
     )
 }
 
-fn room_snapshot_for(state: &AppState, room: &RoomKey) -> String {
+async fn send_room_snapshot(socket: &mut WebSocket, state: &AppState, room: &RoomKey) -> bool {
     let (revision, tracks) = state
         .catalog
         .snapshot_with_revision(room)
         .unwrap_or_default();
-    server_event_json(ServerSignalingEvent::RoomSnapshot(RoomSnapshot {
+    let Some(text) = server_event_json(ServerSignalingEvent::RoomSnapshot(RoomSnapshot {
         revision,
         tracks,
-    }))
+    })) else {
+        return false;
+    };
+    send_message(socket, Message::Text(text)).await
 }
 
 fn connection_is_current(state: &AppState, connection: &AuthenticatedConnection) -> bool {

@@ -68,8 +68,12 @@ async fn consume(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let args = Args::parse();
     ensure!(args.subscribers > 0, "subscribers must be positive");
     ensure!(

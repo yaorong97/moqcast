@@ -176,11 +176,12 @@ pub(crate) async fn delete_session(
         .ok()
         .and_then(|sessions| sessions.get_raw(&session_id))
     {
-        if !admin_override {
-            let claims = claims.expect("non-admin path always has claims");
-            if !claims_match_session_record(&claims, &record) {
-                return Err(StatusCode::UNAUTHORIZED);
-            }
+        if !admin_override
+            && !claims
+                .as_ref()
+                .is_some_and(|claims| claims_match_session_record(claims, &record))
+        {
+            return Err(StatusCode::UNAUTHORIZED);
         }
         cleanup_session_record(&state, &record);
     }

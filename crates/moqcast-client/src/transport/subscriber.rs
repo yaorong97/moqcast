@@ -5,7 +5,7 @@ use moqcast_core::Namespace;
 use moqcast_transport::moqt;
 use moqt as standard;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::{
     sync::mpsc,
@@ -15,7 +15,13 @@ use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, 
 
 use super::{MoqtControlStreams, NativeConnection};
 
-type FetchContexts = Arc<Mutex<std::collections::HashMap<u64, (standard::GroupOrder, u64)>>>;
+type FetchContexts = Arc<Mutex<HashMap<u64, (standard::GroupOrder, u64)>>>;
+
+fn lock_routing<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
+    state
+        .lock()
+        .map_err(|_| anyhow::anyhow!("subscriber {name} lock is poisoned"))
+}
 
 const RECEIVE_CHANNEL_CAPACITY: usize = 128;
 const MAX_RECEIVE_STREAMS: usize = 32;
@@ -134,14 +140,12 @@ impl NativeConnection {
         let aliases = Arc::new(Mutex::new(HashSet::from([alias])));
         let connection = self.connection.clone();
         let stream_sender = sender.clone();
-        let fetch_contexts = FetchContexts::default();
         let stream_aliases = aliases.clone();
+        let mut contexts = HashMap::new();
         if joining_fetch {
-            fetch_contexts
-                .lock()
-                .unwrap()
-                .insert(fetch_id, (standard::GroupOrder::Ascending, alias));
+            contexts.insert(fetch_id, (standard::GroupOrder::Ascending, alias));
         }
+        let fetch_contexts = Arc::new(Mutex::new(contexts));
         let stream_contexts = fetch_contexts.clone();
         let media_task = tokio::spawn(async move {
             receive_standard_media(connection, stream_aliases, stream_contexts, stream_sender)
@@ -152,7 +156,12 @@ impl NativeConnection {
         let datagram_sender = sender.clone();
         let response_task = receive_subscription(response, alias, sender.clone());
         let datagram_task = tokio::spawn(async move {
-            receive_standard_datagrams(connection, datagram_aliases, datagram_sender).await;
+            if let Err(error) =
+                receive_standard_datagrams(connection, datagram_aliases, datagram_sender.clone())
+                    .await
+            {
+                let _ = datagram_sender.send(Received::Error(error)).await;
+            }
         });
         let mut tasks = vec![media_task, datagram_task, response_task];
         let mut pending_fetches = HashMap::new();
@@ -180,9 +189,15 @@ impl NativeConnection {
                 }
                 .await;
                 if let Err(error) = result {
-                    fetch_contexts_for_request.lock().unwrap().remove(&fetch_id);
                     tracing::debug!(%error, "standard MOQT joining FETCH failed");
-                    let _ = fetch_sender.send(Received::FetchFinished(fetch_id)).await;
+                    let event = match lock_routing(&fetch_contexts_for_request, "FETCH routing") {
+                        Ok(mut contexts) => {
+                            contexts.remove(&fetch_id);
+                            Received::FetchFinished(fetch_id)
+                        }
+                        Err(error) => Received::Error(error),
+                    };
+                    let _ = fetch_sender.send(event).await;
                 }
             });
             tasks.push(fetch_task);
@@ -388,7 +403,7 @@ impl Subscriber {
         let (alias, _, properties) = standard::protocol::decode_subscribe_ok(
             &super::read_control_message(&mut response).await?,
         )?;
-        self.aliases.lock().unwrap().insert(alias);
+        lock_routing(&self.aliases, "track alias")?.insert(alias);
         self.tasks
             .push(receive_subscription(response, alias, self.sender.clone()));
         self.subscriptions.insert(
@@ -416,7 +431,7 @@ impl Subscriber {
     ) -> Result<u64> {
         use standard::protocol::{Fetch, Parameter, ParameterValue};
         anyhow::ensure!(
-            self.fetch_contexts.lock().unwrap().len() < MAX_RECEIVE_STREAMS,
+            lock_routing(&self.fetch_contexts, "FETCH routing")?.len() < MAX_RECEIVE_STREAMS,
             "too many outstanding FETCH requests"
         );
         let id = self.request_ids.next()?;
@@ -464,10 +479,7 @@ impl Subscriber {
                 .ok_or_else(|| anyhow::anyhow!("unknown joining subscription"))?,
             Fetch::Standalone { .. } => 0,
         };
-        self.fetch_contexts
-            .lock()
-            .unwrap()
-            .insert(id, (order, alias));
+        lock_routing(&self.fetch_contexts, "FETCH routing")?.insert(id, (order, alias));
         self.pending_fetches.insert(id, alias);
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let (mut request, mut response) = self.connection.open_bi().await?.await?;
@@ -483,8 +495,8 @@ impl Subscriber {
         .map_err(anyhow::Error::from)
         .and_then(|result| result);
         if let Err(error) = result {
-            self.fetch_contexts.lock().unwrap().remove(&id);
             self.pending_fetches.remove(&id);
+            lock_routing(&self.fetch_contexts, "FETCH routing")?.remove(&id);
             return Err(error);
         }
         Ok(id)
@@ -611,9 +623,7 @@ async fn receive_standard_stream(
                     Err(standard::Error::Incomplete) if prefix.len() <= 10 => continue,
                     Err(error) => return Err(error.into()),
                 };
-                let (order, alias) = fetch_contexts
-                    .lock()
-                    .unwrap()
+                let (order, alias) = lock_routing(&fetch_contexts, "FETCH routing")?
                     .get(&id)
                     .copied()
                     .ok_or_else(|| anyhow::anyhow!("unknown FETCH request"))?;
@@ -636,7 +646,7 @@ async fn receive_standard_stream(
             let objects = subgroup.push(&buffer[..count])?;
             if let Some(header) = subgroup.header() {
                 anyhow::ensure!(
-                    aliases.lock().unwrap().contains(&header.track_alias),
+                    lock_routing(&aliases, "track alias")?.contains(&header.track_alias),
                     "unknown track alias"
                 );
                 if let Some(object) = objects.first() {
@@ -677,7 +687,11 @@ struct FetchContextCleanup {
 impl Drop for FetchContextCleanup {
     fn drop(&mut self) {
         if let Some(id) = self.request_id {
-            self.contexts.lock().unwrap().remove(&id);
+            // Cleanup can run during unwinding. Leave poisoned routing
+            // state alone; the next lookup will report the failure.
+            if let Ok(mut contexts) = self.contexts.lock() {
+                contexts.remove(&id);
+            }
         }
     }
 }
@@ -686,30 +700,32 @@ async fn receive_standard_datagrams(
     connection: Connection,
     aliases: Arc<Mutex<HashSet<u64>>>,
     sender: mpsc::Sender<Received>,
-) {
+) -> Result<()> {
     loop {
         let received = tokio::select! {
-            _ = connection.closed() => return,
-            _ = sender.closed() => return,
+            _ = connection.closed() => return Ok(()),
+            _ = sender.closed() => return Ok(()),
             received = connection.receive_datagram() => received,
         };
-        let Ok(received) = received else { return };
+        let Ok(received) = received else {
+            return Ok(());
+        };
         let Ok(datagram) =
             standard::Datagram::decode(&received.payload(), standard::Limits::default())
         else {
             continue;
         };
-        if !aliases.lock().unwrap().contains(&datagram.track_alias) {
+        if !lock_routing(&aliases, "track alias")?.contains(&datagram.track_alias) {
             continue;
         }
         tokio::select! {
-            _ = connection.closed() => return,
+            _ = connection.closed() => return Ok(()),
             sent = sender.send(Received::Event(SubscriberEvent::Object {
                 track_alias: datagram.track_alias,
                 object: datagram.object,
             })) => {
                 if sent.is_err() {
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -811,6 +827,40 @@ mod tests {
         let mut bytes = writer.header_bytes().to_vec();
         writer.write_object(&object, &mut bytes).unwrap();
         (object, bytes)
+    }
+
+    #[tokio::test]
+    async fn poisoned_alias_routing_reaches_subscriber() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut peer = peer().await;
+            let aliases = peer.subscriber.aliases.clone();
+            assert!(std::thread::spawn(move || {
+                let _guard = aliases.lock().unwrap();
+                panic!("inject poisoned alias lock");
+            })
+            .join()
+            .is_err());
+
+            let (_, bytes) = bytes();
+            let mut stream = peer
+                .transport
+                .connection
+                .open_uni()
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            let error = peer
+                .subscriber
+                .next_event()
+                .await
+                .expect_err("poisoned route");
+            assert_eq!(error.to_string(), "subscriber track alias lock is poisoned");
+            assert!(peer.subscriber.next_event().await.unwrap().is_none());
+        })
+        .await
+        .unwrap();
     }
 
     async fn done(peer: &mut Peer) {

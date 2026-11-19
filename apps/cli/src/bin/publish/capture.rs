@@ -364,12 +364,9 @@ impl VideoCapture {
                 true
             }
             _ => live_bitrate_property(&self.encoder, &self.encoder_factory).is_some_and(
-                |(property, divisor)| {
+                |(spec, divisor)| {
                     let value = (target_bitrate_bps / divisor).max(1);
-                    let spec = self
-                        .encoder
-                        .find_property(property)
-                        .expect("validated property");
+                    let property = spec.name();
                     if let Some(spec) = spec.downcast_ref::<gst::glib::ParamSpecUInt>() {
                         self.encoder
                             .set_property(property, value.clamp(spec.minimum(), spec.maximum()));
@@ -599,7 +596,7 @@ impl AudioCapture {
             .source
             .as_ref()
             .ok_or_else(|| anyhow!("audio.source is required when audio is enabled"))?;
-        let encoding = audio.encoding.as_ref().expect("validated");
+        let encoding = audio.required_encoding()?;
         let pipeline = gst::Pipeline::new();
         let source = build_node_element(source_cfg, "moqcast_audio_source")?;
         let convert = element("audioconvert", "moqcast_audio_convert")?;
@@ -711,7 +708,10 @@ fn raw_video_size((width, height): (u32, u32)) -> gst::Caps {
 
 /// Only known units and properties explicitly mutable in PLAYING are eligible.
 /// Unknown hardware still gets the independent pre-encoder FPS limiter.
-fn live_bitrate_property(encoder: &gst::Element, factory: &str) -> Option<(&'static str, u32)> {
+fn live_bitrate_property(
+    encoder: &gst::Element,
+    factory: &str,
+) -> Option<(gst::glib::ParamSpec, u32)> {
     let (property, divisor) = match factory {
         "mpph264enc" => ("bps", 1),
         "vtenc_h264" | "vtenc_h264_hw" => ("bitrate", 1_000),
@@ -720,7 +720,7 @@ fn live_bitrate_property(encoder: &gst::Element, factory: &str) -> Option<(&'sta
     let spec = encoder.find_property(property)?;
     (spec.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING)
         && (spec.is::<gst::glib::ParamSpecInt>() || spec.is::<gst::glib::ParamSpecUInt>()))
-    .then_some((property, divisor))
+    .then_some((spec, divisor))
 }
 
 #[cfg(test)]

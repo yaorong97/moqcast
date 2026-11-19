@@ -62,8 +62,13 @@ mod app {
         packet: &'a [u8],
     }
 
-    #[tokio::main]
-    pub async fn run(args: Args) -> Result<()> {
+    pub fn run(args: Args) -> Result<()> {
+        let runtime =
+            tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+        runtime.block_on(watch(args))
+    }
+
+    async fn watch(args: Args) -> Result<()> {
         moqcast_base::logging::init_logging("watch", "moqcast_cli=info,moqcast_watch=info")?;
         let config = load_watch_config(&args.config)?;
         let ctrl_c = CtrlCSignal::listen();
@@ -456,31 +461,27 @@ mod app {
                 packet_prefix = %hex_prefix(audio.packet),
                 "audio object received"
             );
-            let needs_reconfigure = match self.audio.as_ref() {
-                Some((configured, _)) => *configured != audio.config,
-                None => true,
-            };
-            if needs_reconfigure {
-                let sink = self
-                    .audio_sink
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("audio sink config is missing"))?;
-                self.audio = Some((
-                    audio.config,
-                    AppSrcPipeline::audio(
+            let pipeline = match self.audio.as_mut() {
+                Some((configured, pipeline)) if *configured == audio.config => pipeline,
+                _ => {
+                    let sink = self
+                        .audio_sink
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("audio sink config is missing"))?;
+                    let pipeline = AppSrcPipeline::audio(
                         audio.config,
                         sink,
                         self.audio_decoder_factory.as_deref(),
                         &self.audio_decoder_properties,
-                    )?,
-                ));
-                debug!(
-                    "configured audio playout: {} Hz / {} channels",
-                    audio.config.sample_rate, audio.config.channels
-                );
-            }
+                    )?;
+                    debug!(
+                        "configured audio playout: {} Hz / {} channels",
+                        audio.config.sample_rate, audio.config.channels
+                    );
+                    &mut self.audio.insert((audio.config, pipeline)).1
+                }
+            };
             self.last_audio_timestamp_us = Some(header.timing.capture_timestamp_us);
-            let (_, pipeline) = self.audio.as_mut().expect("audio pipeline is initialized");
             let origin = *self
                 .timeline_origin_us
                 .get_or_insert(header.timing.capture_timestamp_us);

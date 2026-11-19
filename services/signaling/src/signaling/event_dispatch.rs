@@ -52,11 +52,13 @@ pub(crate) fn handle_client_event(
     if let (Some(target_publisher_id), Some(event)) =
         (target_publisher_id, outcome.forwarding_event)
     {
-        let _ = state.events.send(SignalingEnvelope {
-            room: connection.room.clone(),
-            target_publisher_id,
-            text: server_event_json(event),
-        });
+        if let Some(text) = server_event_json(event) {
+            let _ = state.events.send(SignalingEnvelope {
+                room: connection.room.clone(),
+                target_publisher_id,
+                text,
+            });
+        }
     }
     if let Some(suggestion) = outcome.adaptation_suggestion {
         publish_adaptation_request(&state.events, suggestion);

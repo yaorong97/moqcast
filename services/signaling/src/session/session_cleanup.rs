@@ -38,10 +38,12 @@ pub(crate) fn cleanup_removed_session(state: &AppState, record: &SessionRecord) 
         .catalog
         .remove_session_tracks(&record.room, &record.publisher_id, record.session_id);
 
-    let text = server_event_json(ServerSignalingEvent::SessionClosed(SessionClosed {
+    let Some(text) = server_event_json(ServerSignalingEvent::SessionClosed(SessionClosed {
         session_id: record.session_id.to_string(),
         role: SessionRole::Publisher,
-    }));
+    })) else {
+        return;
+    };
     let _ = state.events.send(SignalingEnvelope {
         room: record.room.clone(),
         target_publisher_id: None,

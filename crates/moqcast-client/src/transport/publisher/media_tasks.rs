@@ -3,8 +3,9 @@
 use super::*;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc,
 };
+use tokio::task::{JoinError, JoinHandle};
 
 pub(super) struct MediaTask {
     track: TrackName,
@@ -16,8 +17,8 @@ pub(super) struct MediaTask {
     opened: Arc<AtomicBool>,
     written: Arc<AtomicBool>,
     write_ms: Arc<AtomicU64>,
-    result: Arc<Mutex<Option<Result<bool>>>>,
-    handle: tokio::task::JoinHandle<()>,
+    handle: JoinHandle<Result<bool>>,
+    outcome: Option<Result<Result<bool>, JoinError>>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl Drop for MediaTask {
@@ -38,10 +39,15 @@ impl Publisher {
         let mut failed = Vec::new();
         let mut write_samples = Vec::new();
         while i < self.media_tasks.len() {
-            if !self.media_tasks[i].handle.is_finished() {
+            let task = &mut self.media_tasks[i];
+            let outcome = task
+                .outcome
+                .take()
+                .or_else(|| poll_finished_task(&mut task.handle));
+            let Some(outcome) = outcome else {
                 i += 1;
                 continue;
-            }
+            };
             let task = self.media_tasks.swap_remove(i);
             if task.opened.load(Ordering::Relaxed) {
                 *self
@@ -55,24 +61,21 @@ impl Publisher {
             } else if task.opened.load(Ordering::Relaxed) {
                 write_samples.push(task.started.elapsed().as_millis() as u64);
             }
-            let result = task.result.lock().unwrap().take();
-            match result {
-                Some(Ok(true)) => self.media_acked_bytes += task.bytes as u64,
-                Some(Ok(false)) => {
+            match outcome
+                .context("live media task failed")
+                .and_then(|result| result)
+            {
+                Ok(true) => self.media_acked_bytes += task.bytes as u64,
+                Ok(false) => {
                     if task.video {
                         failed.push((task.track.clone(), task.group));
                     }
                 }
-                Some(Err(error)) => {
+                Err(error) => {
                     if task.video {
                         failed.push((task.track.clone(), task.group));
                     }
                     tracing::debug!(%error, "live media stream retired");
-                }
-                None => {
-                    if task.video {
-                        failed.push((task.track.clone(), task.group));
-                    }
                 }
             }
         }
@@ -171,8 +174,6 @@ impl Publisher {
             object.header.timing.capture_timestamp_us,
         )));
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        let result = Arc::new(Mutex::new(None));
-        let completed = result.clone();
         let opened = Arc::new(AtomicBool::new(false));
         let opened_task = opened.clone();
         let write_ms = Arc::new(AtomicU64::new(u64::MAX));
@@ -192,11 +193,10 @@ impl Publisher {
                 stream.0.finish().await?;
                 Ok::<bool, anyhow::Error>(true)
             };
-            let outcome = tokio::select! {
+            tokio::select! {
                 result = tokio::time::timeout(remaining, transfer) => result.unwrap_or(Ok(false)),
                 _ = cancelled => Ok(false),
-            };
-            *completed.lock().unwrap() = Some(outcome);
+            }
         });
         self.media_tasks.push(MediaTask {
             track: object.header.track.clone(),
@@ -208,16 +208,78 @@ impl Publisher {
             opened,
             written,
             write_ms,
-            result,
             handle,
+            outcome: None,
             cancel: Some(cancel),
         });
         Ok(())
     }
     pub(super) async fn finish_media(&mut self) {
         for task in &mut self.media_tasks {
-            let _ = (&mut task.handle).await;
+            // Keep completed results in place so cancelling shutdown cannot
+            // lose accounting or leave a consumed handle to be polled again.
+            if task.outcome.is_none() {
+                task.outcome = Some((&mut task.handle).await);
+            }
         }
         self.reap_media();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::test_support::{connected_pair, namespace};
+
+    #[tokio::test]
+    async fn cancelled_finish_keeps_completed_media_accounting() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (connection, _peer) = connected_pair().await?;
+            let mut publisher = connection
+                .into_publisher(namespace(), NativeSenderController::new(Default::default()))
+                .await?;
+            let track = TrackName("video".into());
+            let (complete, pending) = tokio::sync::oneshot::channel();
+            let first = tokio::spawn(async { Ok(true) });
+            let second = tokio::spawn(async move {
+                pending.await?;
+                Ok(true)
+            });
+            while !first.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            for (subgroup, handle) in [first, second].into_iter().enumerate() {
+                publisher.media_tasks.push(MediaTask {
+                    track: track.clone(),
+                    group: 0,
+                    subgroup: subgroup as u64,
+                    bytes: 10,
+                    started: Instant::now(),
+                    video: true,
+                    opened: Arc::new(AtomicBool::new(true)),
+                    written: Arc::new(AtomicBool::new(true)),
+                    write_ms: Arc::new(AtomicU64::new(0)),
+                    handle,
+                    outcome: None,
+                    cancel: None,
+                });
+            }
+
+            {
+                let finish = publisher.finish_media();
+                tokio::pin!(finish);
+                assert!(futures_util::poll!(finish.as_mut()).is_pending());
+            }
+            assert_eq!(publisher.media_tasks.len(), 2);
+            assert!(publisher.media_tasks[0].outcome.is_some());
+            complete
+                .send(())
+                .map_err(|_| anyhow::anyhow!("pending media task was lost"))?;
+            publisher.finish_media().await;
+            assert!(publisher.media_tasks.is_empty());
+            assert_eq!(publisher.subgroup_stream_counts.get(&track), Some(&2));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 }

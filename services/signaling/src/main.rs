@@ -1,3 +1,4 @@
+use anyhow::Context;
 use axum::{
     http::{HeaderValue, Method},
     routing::{delete, get, post},
@@ -41,8 +42,12 @@ use signaling::event_hub::RoomEventHub;
 use signaling::ws_connection::ws_handler;
 use state::AppState;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+    runtime.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     init_logging(
         "signaling",
         "moqcast_signaling=info,moqcast_signaling_server=info,tower_http=info",

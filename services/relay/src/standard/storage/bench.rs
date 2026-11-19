@@ -60,12 +60,16 @@ impl QueueBench {
         })
     }
 
+    fn registry(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Registry>> {
+        self.registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("benchmark registry lock poisoned"))
+    }
+
     pub fn subscribe(self: &Arc<Self>) -> anyhow::Result<Subscriber> {
         let session = uuid::Uuid::new_v4();
         let (receiver, _, _) = self
-            .registry
-            .lock()
-            .unwrap()
+            .registry()?
             .subscribe(&self.key, session, 0, self.max_subscribers)
             .map_err(|code| anyhow::anyhow!("subscription rejected: {code}"))?;
         Ok(Subscriber {
@@ -98,14 +102,17 @@ impl QueueBench {
     /// Includes lock wait, fanout, queue protection and bounded cache maintenance.
     /// Returns listeners offered this object, including any disconnected by it.
     pub fn push(&self, object: PreparedObject) -> anyhow::Result<usize> {
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.registry()?;
         let offered = registry.tracks[self.key.as_ref()].listeners.len();
         registry.ingest(&self.key, self.owner, object.0)?;
         Ok(offered)
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let registry = self.registry.lock().unwrap();
+        let registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let track = &registry.tracks[self.key.as_ref()];
         let totals = registry.aggregate_sums();
         Snapshot {
@@ -149,11 +156,9 @@ impl Subscriber {
 
 impl Drop for Subscriber {
     fn drop(&mut self) {
-        self.queue
-            .registry
-            .lock()
-            .unwrap()
-            .unsubscribe(&self.queue.key, self.session, 0);
+        if let Ok(mut registry) = self.queue.registry() {
+            registry.unsubscribe(&self.queue.key, self.session, 0);
+        }
     }
 }
 

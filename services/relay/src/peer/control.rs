@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::task::JoinHandle;
 
@@ -95,6 +95,12 @@ impl Default for Progress {
     }
 }
 
+pub(super) fn lock_progress(progress: &Mutex<Progress>) -> MutexGuard<'_, Progress> {
+    // Progress is only for reporting. A partial update does not affect
+    // rule ownership or the forwarding task's retry decisions.
+    progress.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct RuleStatus {
     id: String,
@@ -114,7 +120,7 @@ impl Entry {
         RuleStatus {
             id: id.into(),
             spec: self.spec.clone(),
-            progress: self.progress.lock().unwrap().clone(),
+            progress: lock_progress(&self.progress).clone(),
         }
     }
 }

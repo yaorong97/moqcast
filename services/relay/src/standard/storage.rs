@@ -1,4 +1,4 @@
-use super::Session;
+use super::{Session, StateUnavailable};
 use moqcast_core::protocol::{RelayReplayGroupStats, RelaySubscriberStats, RelayTrackStats};
 use moqcast_transport::moqt::{self as wire, protocol as p};
 use std::{
@@ -553,9 +553,9 @@ impl Registry {
             }
             t.closed_streams.insert((group, subgroup));
             if t.closed_streams.len() > 4096 {
-                let keep = t.closed_streams.iter().copied().max().unwrap();
+                let keep = t.closed_streams.iter().copied().max();
                 t.closed_streams.clear();
-                t.closed_streams.insert(keep);
+                t.closed_streams.extend(keep);
             }
             broadcast(t, &mut self.cumulative, || Event::Fin { group, subgroup });
             let done = t
@@ -985,9 +985,21 @@ pub(super) struct Publication {
     session: Arc<Session>,
     key: Key,
     alias: u64,
-    graceful: bool,
     generation: uuid::Uuid,
 }
+
+#[derive(Debug)]
+pub(super) enum RegisterError {
+    Rejected(u64),
+    State(StateUnavailable),
+}
+
+impl From<StateUnavailable> for RegisterError {
+    fn from(error: StateUnavailable) -> Self {
+        Self::State(error)
+    }
+}
+
 impl Publication {
     pub fn register(
         session: Arc<Session>,
@@ -995,13 +1007,13 @@ impl Publication {
         alias: u64,
         generation: uuid::Uuid,
         request: &p::Request,
-    ) -> Result<Self, u64> {
+    ) -> Result<Self, RegisterError> {
         let max_tracks = session.state.limits.max_tracks;
         {
-            let mut registry = session.state.inner.lock().unwrap();
+            let mut registry = session.registry()?;
             if let Some(t) = registry.tracks.get(&key) {
                 if t.owner.is_some() {
-                    return Err(0x19);
+                    return Err(RegisterError::Rejected(0x19));
                 }
             }
             let namespace_tracks = registry
@@ -1012,7 +1024,7 @@ impl Publication {
             if !registry.tracks.contains_key(&key)
                 && namespace_tracks >= session.state.limits.max_tracks_per_namespace
             {
-                return Err(0);
+                return Err(RegisterError::Rejected(0));
             }
             if !registry.tracks.contains_key(&key) && registry.tracks.len() >= max_tracks {
                 let unused = registry
@@ -1026,7 +1038,7 @@ impl Publication {
                         registry.eviction_order.retain(|k| k != &unused);
                     }
                 } else {
-                    return Err(0);
+                    return Err(RegisterError::Rejected(0));
                 }
             }
             if let Some(previous) = registry.tracks.get_mut(&key) {
@@ -1064,13 +1076,11 @@ impl Publication {
             session,
             key,
             alias,
-            graceful: false,
             generation,
         })
     }
-    pub fn finish(&mut self, stream_count: u64) {
-        self.graceful = true;
-        let mut registry = self.session.state.inner.lock().unwrap();
+    pub fn finish(&self, stream_count: u64) -> Result<(), StateUnavailable> {
+        let mut registry = self.session.registry()?;
         let Registry {
             tracks, cumulative, ..
         } = &mut *registry;
@@ -1080,30 +1090,34 @@ impl Publication {
                 broadcast(t, cumulative, || Event::Done);
             }
         }
+        Ok(())
     }
-    pub fn complete(&self) -> bool {
-        self.session
-            .state
-            .inner
-            .lock()
-            .unwrap()
+    pub fn complete(&self) -> Result<bool, StateUnavailable> {
+        Ok(self
+            .session
+            .registry()?
             .tracks
             .get(&self.key)
             .is_none_or(|t| {
                 t.expected
                     .is_some_and(|count| t.streams.is_empty() && t.completed_streams >= count)
-            })
+            }))
     }
 }
 impl Drop for Publication {
     fn drop(&mut self) {
-        self.session.aliases.lock().unwrap().remove(&self.alias);
-        self.session
-            .retired_aliases
-            .lock()
-            .unwrap()
-            .insert(self.alias);
-        let mut registry = self.session.state.inner.lock().unwrap();
+        if let Ok(mut aliases) = self.session.lock(&self.session.aliases, "track aliases") {
+            aliases.remove(&self.alias);
+        }
+        if let Ok(mut aliases) = self
+            .session
+            .lock(&self.session.retired_aliases, "retired aliases")
+        {
+            aliases.insert(self.alias);
+        }
+        let Ok(mut registry) = self.session.registry() else {
+            return;
+        };
         let Registry {
             tracks, cumulative, ..
         } = &mut *registry;
@@ -1135,14 +1149,17 @@ impl Subscription {
             TrackSnapshot,
             Arc<TrackCounters>,
         ),
-        u64,
+        RegisterError,
     > {
-        let (receiver, snapshot, track_counters) = session.state.inner.lock().unwrap().subscribe(
-            &key,
-            session.id,
-            request,
-            session.state.limits.max_subscribers,
-        )?;
+        let (receiver, snapshot, track_counters) = session
+            .registry()?
+            .subscribe(
+                &key,
+                session.id,
+                request,
+                session.state.limits.max_subscribers,
+            )
+            .map_err(RegisterError::Rejected)?;
         Ok((
             Self {
                 session,
@@ -1157,16 +1174,15 @@ impl Subscription {
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.session
-            .subscriptions
-            .lock()
-            .unwrap()
-            .remove(&self.request);
-        self.session.state.inner.lock().unwrap().unsubscribe(
-            &self.key,
-            self.session.id,
-            self.request,
-        );
+        if let Ok(mut subscriptions) = self
+            .session
+            .lock(&self.session.subscriptions, "joining subscriptions")
+        {
+            subscriptions.remove(&self.request);
+        }
+        if let Ok(mut registry) = self.session.registry() {
+            registry.unsubscribe(&self.key, self.session.id, self.request);
+        }
     }
 }
 
@@ -1181,9 +1197,9 @@ fn track_string(track: &wire::TrackName) -> String {
     String::from_utf8_lossy(track).into_owned()
 }
 fn subscriber_id(session: uuid::Uuid, request: u64) -> u64 {
-    let bytes = session.as_bytes();
-    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    let id = session.to_u128_le();
+    let lo = id as u64;
+    let hi = (id >> 64) as u64;
     lo.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(hi)
         .wrapping_add(request)

@@ -1,4 +1,4 @@
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=resources/macos/Info.plist");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
@@ -13,15 +13,20 @@ fn main() {
         let output = std::process::Command::new(pkg_config)
             .args(["--variable=libdir", "gstreamer-1.0"])
             .output()
-            .expect("run pkg-config to locate the GStreamer runtime");
-        assert!(
-            output.status.success(),
-            "GStreamer was not found; set PKG_CONFIG_PATH to its lib/pkgconfig directory: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let libdir = String::from_utf8(output.stdout).expect("GStreamer library path is UTF-8");
+            .map_err(|err| format!("could not run pkg-config to locate GStreamer: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "GStreamer was not found; set PKG_CONFIG_PATH to its lib/pkgconfig directory: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        let libdir = String::from_utf8(output.stdout)
+            .map_err(|err| format!("GStreamer library path is not UTF-8: {err}"))?;
         let libdir = libdir.trim();
-        assert!(!libdir.is_empty(), "GStreamer library directory is empty");
+        if libdir.is_empty() {
+            return Err("GStreamer library directory is empty".into());
+        }
         println!("cargo:rustc-link-arg=-Wl,-rpath,{libdir}");
 
         // Standalone command-line executables need usage descriptions too.
@@ -35,4 +40,5 @@ fn main() {
             );
         }
     }
+    Ok(())
 }

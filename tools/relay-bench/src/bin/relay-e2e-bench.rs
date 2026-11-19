@@ -222,18 +222,24 @@ impl Metrics {
     }
 }
 
+fn lock_metrics(metrics: &Mutex<Metrics>) -> Result<std::sync::MutexGuard<'_, Metrics>> {
+    metrics
+        .lock()
+        .map_err(|_| anyhow::anyhow!("subscriber metrics lock poisoned"))
+}
+
 async fn receive(
     session: Arc<Session>,
     metrics: Arc<Mutex<Metrics>>,
     clock: Instant,
     delay: Duration,
     keyframe_interval: u64,
-) {
+) -> Result<()> {
     loop {
         let Ok(mut stream) = session.connection.accept_uni().await else {
             break;
         };
-        metrics.lock().unwrap().streams_opened += 1;
+        lock_metrics(&metrics)?.streams_opened += 1;
         let mut decoder = moqt::SubgroupReader::new(moqt::Limits::default());
         let mut buffer = [0; 16384];
         loop {
@@ -241,19 +247,19 @@ async fn receive(
                 Ok(Some(n)) => n,
                 Ok(None) => {
                     if decoder.finish().is_err() {
-                        metrics.lock().unwrap().invalid_objects += 1;
+                        lock_metrics(&metrics)?.invalid_objects += 1;
                     }
                     break;
                 }
                 Err(_) => {
-                    metrics.lock().unwrap().stream_errors += 1;
+                    lock_metrics(&metrics)?.stream_errors += 1;
                     break;
                 }
             };
             let objects = match decoder.push(&buffer[..read]) {
                 Ok(objects) => objects,
                 Err(_) => {
-                    metrics.lock().unwrap().invalid_objects += 1;
+                    lock_metrics(&metrics)?.invalid_objects += 1;
                     break;
                 }
             };
@@ -262,13 +268,14 @@ async fn receive(
             }
             for object in objects {
                 let object = MediaObject::from_object(TrackName("bench/video".into()), object);
-                record_received(&metrics, &object, clock, keyframe_interval);
+                record_received(&metrics, &object, clock, keyframe_interval)?;
                 if !delay.is_zero() {
                     sleep(delay).await;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn record_received(
@@ -276,7 +283,7 @@ fn record_received(
     object: &MediaObject,
     clock: Instant,
     keyframe_interval: u64,
-) {
+) -> Result<()> {
     let now_us = clock.elapsed().as_micros() as u64;
     // The sender derives each Location from its send counter; invert that
     // mapping, since MOQT carries no track-wide sequence number.
@@ -285,10 +292,10 @@ fn record_received(
         .group_id
         .saturating_mul(keyframe_interval)
         .saturating_add(object.header.object_id);
-    let mut m = metrics.lock().unwrap();
+    let mut m = lock_metrics(metrics)?;
     if m.last_sequence.is_some_and(|last| sequence <= last) {
         m.duplicates_or_reordered += 1;
-        return;
+        return Ok(());
     }
     let expected = m.last_sequence.map_or(0, |last| last.saturating_add(1));
     m.sequence_gap_objects += sequence.saturating_sub(expected);
@@ -301,10 +308,15 @@ fn record_received(
         let latency_ms = now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
         m.latency[latency_ms.min(60000) as usize] += 1;
     }
+    Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let args = Args::parse();
     ensure!(
         args.subscribers > 0 && args.slow_subscribers <= args.subscribers,
@@ -474,7 +486,16 @@ async fn main() -> Result<()> {
     // Keep publisher ownership alive while subscribers drain.
     sleep(Duration::from_secs(args.drain_seconds)).await;
     tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    let mut receive_error = None;
+    while let Some(result) = tasks.join_next().await {
+        let error = match result {
+            Ok(Ok(())) => continue,
+            Ok(Err(error)) => error,
+            Err(error) if error.is_cancelled() => continue,
+            Err(error) => error.into(),
+        };
+        receive_error.get_or_insert(error);
+    }
     let profiling_report: Vec<_> = recordings.into_iter().map(|r| r.finish()).collect();
     let close_code = wtransport::VarInt::from_u32(0);
     let close_reason = b"benchmark complete";
@@ -502,6 +523,9 @@ async fn main() -> Result<()> {
     .is_ok();
     shutdown_tasks.abort_all();
     while shutdown_tasks.join_next().await.is_some() {}
+    if let Some(error) = receive_error {
+        return Err(error.context("subscriber receive task failed"));
+    }
     let shutdown_report = serde_json::json!({
         "connections_closed": sessions.len() + 1,
         "endpoints_closed": endpoints.len() + 1,
@@ -516,7 +540,7 @@ async fn main() -> Result<()> {
     };
     let mut subscribers = Vec::new();
     for (index, metrics) in reports.iter().enumerate() {
-        let m = metrics.lock().unwrap();
+        let m = lock_metrics(metrics)?;
         received += m.received;
         for (a, b) in aggregate.latency.iter_mut().zip(&m.latency) {
             *a += *b;

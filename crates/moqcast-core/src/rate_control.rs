@@ -296,8 +296,10 @@ impl MediaRateController {
             }
         } else {
             self.healthy_samples = self.healthy_samples.saturating_add(1);
-            if capacity_budget.is_some_and(|budget| observation.current_bitrate_bps > budget) {
-                target = capacity_budget.expect("checked above") as f64;
+            if let Some(budget) =
+                capacity_budget.filter(|&budget| observation.current_bitrate_bps > budget)
+            {
+                target = f64::from(budget);
                 reasons.push("quic_capacity_below_current_profile".to_string());
             } else if self.healthy_samples >= self.policy.healthy_samples_before_increase {
                 let probe = target.max(observation.current_bitrate_bps as f64)

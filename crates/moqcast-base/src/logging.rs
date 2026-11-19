@@ -47,15 +47,16 @@ impl<'a> MakeWriter<'a> for DailyLogMakeWriter {
 
 impl DailyLogWriter {
     fn file(&mut self) -> io::Result<&mut fs::File> {
-        if self.file.is_none() {
-            self.file = Some(
-                fs::OpenOptions::new()
+        match &mut self.file {
+            Some(file) => Ok(file),
+            slot @ None => {
+                let file = fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&self.path)?,
-            );
+                    .open(&self.path)?;
+                Ok(slot.insert(file))
+            }
         }
-        Ok(self.file.as_mut().expect("daily log file is initialized"))
     }
 }
 

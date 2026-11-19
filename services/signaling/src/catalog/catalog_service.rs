@@ -284,10 +284,13 @@ impl CatalogService {
     }
 
     fn broadcast(&self, room: &RoomKey, event: ServerSignalingEvent) {
+        let Some(text) = server_event_json(event) else {
+            return;
+        };
         let _ = self.events.send(SignalingEnvelope {
             room: room.clone(),
             target_publisher_id: None,
-            text: server_event_json(event),
+            text,
         });
     }
 

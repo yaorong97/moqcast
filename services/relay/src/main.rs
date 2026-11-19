@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
@@ -14,8 +15,12 @@ use moqcast_base::logging::init_logging;
 use moqcast_relay::{handle_standard_connection, RelayLimits, StandardRelayState};
 use stats::start_stats_server;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+    runtime.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     init_logging("relay", "moqcast_relay=info")?;
 
     let args = Args::parse();

@@ -111,7 +111,10 @@ async fn stats_handler(
             return Err(StatusCode::UNAUTHORIZED);
         }
     }
-    Ok(Json(super::snapshot(&server.relay).await))
+    server.relay.snapshot().map(Json).map_err(|error| {
+        error!(%error, "relay stats unavailable");
+        StatusCode::SERVICE_UNAVAILABLE
+    })
 }
 
 #[cfg(test)]

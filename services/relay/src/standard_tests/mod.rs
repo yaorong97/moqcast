@@ -471,7 +471,7 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
         }
         reader.finish().unwrap();
         assert_eq!(received, (0..3).map(|id| object(3, id)).collect::<Vec<_>>());
-        let stats = state.snapshot();
+        let stats = state.snapshot().unwrap();
         assert_eq!(stats.replay_objects, 3);
         assert_eq!(
             stats.replay_bytes,
@@ -1267,7 +1267,7 @@ async fn stats_snapshot_populates_per_track_and_per_subscriber_arrays() {
         // Stats must reflect the traffic — both arrays populated, and
         // counters must be non-zero so downstream consumers have real
         // numbers to operate on.
-        let snapshot = state.snapshot();
+        let snapshot = state.snapshot().unwrap();
         assert_eq!(snapshot.active_subscribers, 1);
         assert!(
             !snapshot.track_stats.is_empty(),
@@ -1418,6 +1418,66 @@ fn test_session(connection: Connection, state: Arc<StandardRelayState>) -> Arc<S
     })
 }
 
+fn poison<T>(mutex: &Mutex<T>) {
+    let result = std::panic::catch_unwind(|| {
+        let _guard = mutex.lock().unwrap();
+        panic!("inject poisoned relay lock");
+    });
+    assert!(result.is_err());
+    assert!(mutex.is_poisoned());
+}
+
+#[test]
+fn poisoned_counters_remain_available() {
+    let state = StandardRelayState::default();
+    state.counters().ingested_objects = 3;
+    poison(&state.stats);
+    state.counters().ingested_objects += 1;
+    assert_eq!(state.snapshot().unwrap().ingested_objects, 4);
+}
+
+#[test]
+fn poisoned_registry_rejects_stats_snapshot() {
+    let state = StandardRelayState::default();
+    poison(&state.inner);
+    let error = state.snapshot().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(StateUnavailable("track registry"))
+    ));
+}
+
+#[tokio::test]
+async fn poisoned_alias_lock_closes_session_and_releases_publication() {
+    let (server, client, _se, _ce) = loopback().await;
+    let state = Arc::new(StandardRelayState::default());
+    let session = test_session(server, state.clone());
+    let key = key();
+    let request = p::Request {
+        request_id: 0,
+        namespace: key.namespace.clone(),
+        track: key.track.clone(),
+        track_alias: Some(0),
+        parameters: vec![],
+        track_properties: vec![],
+    };
+    let generation = uuid::Uuid::new_v4();
+    let publication = Publication::register(session.clone(), key, 0, generation, &request).unwrap();
+    assert_eq!(state.snapshot().unwrap().active_publishers, 1);
+
+    poison(&session.aliases);
+    drop(publication);
+
+    let error = tokio::time::timeout(Duration::from_secs(5), client.closed())
+        .await
+        .expect("poisoned session state must close the connection");
+    let wtransport::error::ConnectionError::ApplicationClosed(close) = error else {
+        panic!("expected application close, got {error:?}");
+    };
+    assert_eq!(close.code(), VarInt::from_u32(1));
+    assert_eq!(state.snapshot().unwrap().active_publishers, 0);
+}
+
 #[tokio::test]
 async fn republish_resets_cache_location_and_properties_as_one_generation() {
     let (server, _client, _se, _ce) = loopback().await;
@@ -1471,7 +1531,7 @@ async fn republish_resets_cache_location_and_properties_as_one_generation() {
         state.inner.lock().unwrap().snapshot(&key).unwrap().largest,
         None
     );
-    assert!(state.snapshot().replay_groups.is_empty());
+    assert!(state.snapshot().unwrap().replay_groups.is_empty());
     let mut replacement_object = (*stored(1, 0)).clone();
     replacement_object.object.payload = b"new-camera-frame".to_vec();
     assert!(state
@@ -1550,7 +1610,7 @@ async fn duplicate_datagrams_preserve_global_and_track_ingress_totals() {
     };
     ingest_datagram(&session, datagram.clone()).unwrap();
     ingest_datagram(&session, datagram).unwrap();
-    let snapshot = state.snapshot();
+    let snapshot = state.snapshot().unwrap();
     assert_eq!(snapshot.ingested_objects, 1);
     assert_eq!(snapshot.track_stats[0].ingested_objects, 1);
 }

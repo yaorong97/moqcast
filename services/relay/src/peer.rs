@@ -1,7 +1,7 @@
 //! Relay-to-relay bridges controlled by runtime HTTP rules.
 mod control;
+use control::{lock_progress, Direction, PeerSpec, Phase, Progress};
 pub(crate) use control::{router, PeerManager};
-use control::{Direction, PeerSpec, Phase, Progress};
 
 use anyhow::{Context, Result};
 use moqcast_client::{NativeClient, NativeClientConfig, Publisher, Subscriber, SubscriberEvent};
@@ -48,7 +48,7 @@ async fn run(
     let mut backoff = RETRY_MIN;
     loop {
         {
-            let mut status = progress.lock().unwrap();
+            let mut status = lock_progress(&progress);
             status.state = Phase::Connecting;
             status.attempts += 1;
         }
@@ -68,7 +68,7 @@ async fn run(
             warn!(track = %spec.track, %error, "relay forwarding attempt failed");
         }
         {
-            let mut status = progress.lock().unwrap();
+            let mut status = lock_progress(&progress);
             status.state = Phase::Retrying;
             status.last_error = error;
         }
@@ -120,7 +120,7 @@ async fn bridge_once(
     .await
     .context("forwarding publish timed out")??;
     {
-        let mut status = progress.lock().unwrap();
+        let mut status = lock_progress(progress);
         status.state = Phase::Forwarding;
         status.last_error = None;
     }
@@ -136,7 +136,7 @@ async fn bridge_once(
                 tokio::time::timeout(Duration::from_secs(15), publisher.0.send(&track, &object))
                     .await
                     .context("forwarding send timed out")??;
-                progress.lock().unwrap().forwarded_objects += 1;
+                lock_progress(progress).forwarded_objects += 1;
             }
             SubscriberEvent::SubgroupFin {
                 group_id,

@@ -8,10 +8,13 @@ pub(crate) fn publish_adaptation_request(events: &RoomEventHub, suggestion: QoeS
     let room = suggestion.room.clone();
     let target_publisher_id = suggestion.publisher_id.clone();
     let request = adaptation_request(suggestion);
+    let Some(text) = adaptation_json(request) else {
+        return;
+    };
     let _ = events.send(SignalingEnvelope {
         room,
         target_publisher_id: Some(target_publisher_id),
-        text: adaptation_json(request),
+        text,
     });
 }
 

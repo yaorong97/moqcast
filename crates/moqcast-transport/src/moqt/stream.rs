@@ -130,7 +130,7 @@ impl SubgroupReader {
         let mut used = 0;
         loop {
             let mut c = Cursor::new(&self.buffer[used..]);
-            if self.header.is_none() {
+            let Some(header) = self.header.as_ref() else {
                 match SubgroupHeader::parse(&mut c) {
                     Ok(header) => {
                         self.subgroup = match header.subgroup_id {
@@ -145,7 +145,7 @@ impl SubgroupReader {
                     Err(Error::Incomplete) => break,
                     Err(e) => return Err(e),
                 }
-            }
+            };
             if c.rest().is_empty() {
                 break;
             }
@@ -155,7 +155,6 @@ impl SubgroupReader {
             if out.len() >= self.limits.max_items {
                 return Err(Error::Limit("objects per push"));
             }
-            let header = self.header.as_ref().unwrap();
             let parsed = (|| {
                 let delta = c.int()?;
                 let object_id = match self.previous {
@@ -565,31 +564,29 @@ impl FetchWriter {
         if object.status != ObjectStatus::Normal {
             return Err(Error::Protocol("fetch cannot carry status"));
         }
-        let group_delta = match self.state.location {
-            None => Some(object.group_id),
-            Some(p) if p.group_id == object.group_id => None,
-            Some(p) => Some(
-                match self.order {
+        let (group_delta, object_delta) = match self.state.location {
+            None => (Some(object.group_id), Some(object.object_id)),
+            Some(p) if p.group_id == object.group_id => {
+                let delta = if p.object_id.checked_add(1) == Some(object.object_id) {
+                    None
+                } else {
+                    Some(
+                        object
+                            .object_id
+                            .checked_sub(p.object_id)
+                            .ok_or(Error::Protocol("fetch objects out of order"))?,
+                    )
+                };
+                (None, delta)
+            }
+            Some(p) => {
+                let delta = match self.order {
                     GroupOrder::Ascending => object.group_id.checked_sub(p.group_id),
                     GroupOrder::Descending => p.group_id.checked_sub(object.group_id),
                 }
                 .and_then(|n| n.checked_sub(1))
-                .ok_or(Error::Protocol("fetch groups out of order"))?,
-            ),
-        };
-        let object_delta = if group_delta.is_some() {
-            Some(object.object_id)
-        } else {
-            let p = self.state.location.unwrap().object_id;
-            if p.checked_add(1) == Some(object.object_id) {
-                None
-            } else {
-                Some(
-                    object
-                        .object_id
-                        .checked_sub(p)
-                        .ok_or(Error::Protocol("fetch objects out of order"))?,
-                )
+                .ok_or(Error::Protocol("fetch groups out of order"))?;
+                (Some(delta), Some(object.object_id))
             }
         };
         let (mode, subgroup) = match object.subgroup_id {
