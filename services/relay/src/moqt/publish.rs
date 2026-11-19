@@ -1,6 +1,6 @@
 use super::{
     control::{reject, ControlReader},
-    storage::{self, Key, Stored},
+    storage::{self, Key, Registry, Stored},
     RegisterError, Session, StateUnavailable, IO_TIMEOUT,
 };
 use moqcast_transport::moqt::{self as wire, protocol as p};
@@ -9,6 +9,15 @@ use wtransport::{
     stream::{RecvStream, SendStream},
     VarInt,
 };
+
+#[derive(Clone)]
+pub(super) enum TrackAlias {
+    Active {
+        key: Arc<Key>,
+        generation: uuid::Uuid,
+    },
+    Retired,
+}
 
 pub(super) struct Publication {
     session: Arc<Session>,
@@ -57,21 +66,20 @@ impl Publication {
         Ok(())
     }
 
-    fn complete(&self) -> Result<bool, StateUnavailable> {
-        Ok(self.session.registry()?.publication_complete(&self.key))
+    fn completion_waiter(
+        &self,
+    ) -> Result<Option<tokio::sync::futures::OwnedNotified>, StateUnavailable> {
+        Ok(self
+            .session
+            .registry()?
+            .publication_waiter(&self.key, self.generation))
     }
 }
 
 impl Drop for Publication {
     fn drop(&mut self) {
         if let Ok(mut aliases) = self.session.lock(&self.session.aliases, "track aliases") {
-            aliases.remove(&self.alias);
-        }
-        if let Ok(mut aliases) = self
-            .session
-            .lock(&self.session.retired_aliases, "retired aliases")
-        {
-            aliases.insert(self.alias);
+            aliases.insert(self.alias, TrackAlias::Retired);
         }
         if let Ok(mut registry) = self.session.registry() {
             registry.unregister_publication(&self.key, self.generation);
@@ -93,13 +101,9 @@ pub(super) async fn publish(
     let alias = request
         .track_alias
         .ok_or_else(|| anyhow::anyhow!("missing publish alias"))?;
-    {
+    let registered = {
         let mut aliases = session.lock(&session.aliases, "track aliases")?;
-        if aliases.contains_key(&alias)
-            || session
-                .lock(&session.retired_aliases, "retired aliases")?
-                .contains(&alias)
-        {
+        if aliases.contains_key(&alias) {
             session
                 .connection
                 .close(VarInt::from_u32(5), b"duplicate track alias");
@@ -110,24 +114,26 @@ pub(super) async fn publish(
         // traffic used to allocate a fresh `Key` copy per packet here —
         // rewriting the entry as `Arc<Key>` bounds the namespace+track
         // memory to a single allocation per (session, alias) lifetime.
-        let key_arc = Arc::new(key.clone());
-        aliases.insert(alias, (key_arc, generation));
-    }
-    let publication =
-        match Publication::register(session.clone(), key.clone(), alias, generation, &request) {
-            Ok(p) => p,
-            Err(error) => {
-                session
-                    .lock(&session.aliases, "track aliases")?
-                    .remove(&alias);
-                return match error {
-                    RegisterError::Rejected(code) => {
-                        reject(&mut send, code, "publication rejected").await
-                    }
-                    RegisterError::State(error) => Err(error.into()),
-                };
-            }
-        };
+        let result =
+            Publication::register(session.clone(), key.clone(), alias, generation, &request);
+        if result.is_ok() {
+            aliases.insert(
+                alias,
+                TrackAlias::Active {
+                    key: Arc::new(key.clone()),
+                    generation,
+                },
+            );
+        }
+        result
+    };
+    let publication = match registered {
+        Ok(publication) => publication,
+        Err(RegisterError::Rejected(code)) => {
+            return reject(&mut send, code, "publication rejected").await;
+        }
+        Err(RegisterError::State(error)) => return Err(error.into()),
+    };
     // Wake any subscribers blocked in the rendezvous loop waiting
     // for this track entry to exist. The per-track `Notify` cannot
     // do this job because it lives on the `Track` entry which
@@ -183,12 +189,7 @@ pub(super) async fn publish(
                 let done = p::decode_publish_done(&bytes)?;
                 publication.finish(done.stream_count)?;
                 let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
-                while !publication.complete()? {
-                    let notify = session.registry()?.track_notify(&key);
-                    let Some(notify) = notify else { break };
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
+                while let Some(notified) = publication.completion_waiter()? {
                     tokio::select! {
                         _ = notified => {},
                         _ = tokio::time::sleep_until(deadline) => break,
@@ -257,21 +258,14 @@ pub(super) async fn receive_objects(
         let alias = header.track_alias;
         let (k, generation) = match &mut publication {
             Some(publication) => publication,
-            slot => {
-                if session
-                    .lock(&session.retired_aliases, "retired aliases")?
-                    .contains(&alias)
-                {
+            slot => match resolve_alias(&session, alias)? {
+                Some(TrackAlias::Active { key, generation }) => slot.insert((key, generation)),
+                Some(TrackAlias::Retired) => {
                     recv.stop(VarInt::from_u32(1));
                     return Ok(());
                 }
-                let publication = session
-                    .lock(&session.aliases, "track aliases")?
-                    .get(&alias)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("unknown incoming track alias"))?;
-                slot.insert(publication)
-            }
+                None => anyhow::bail!("unknown incoming track alias"),
+            },
         };
         for mut object in objects {
             // A stream can outlive its PUBLISH request. If the same session
@@ -283,7 +277,7 @@ pub(super) async fn receive_objects(
                 return Ok(());
             }
             if header.priority.is_none() {
-                object.priority = publisher_priority(&session, k_ref)?;
+                object.priority = publisher_priority(&*session.registry()?, k_ref)?;
             }
             if stream_guard.is_none() {
                 let subgroup = object
@@ -359,12 +353,18 @@ fn publication_is_current(
     key: &Key,
     generation: uuid::Uuid,
 ) -> Result<bool, StateUnavailable> {
+    Ok(matches!(
+        session.lock(&session.aliases, "track aliases")?.get(&alias),
+        Some(TrackAlias::Active { key: current_key, generation: current_generation })
+            if **current_key == *key && *current_generation == generation
+    ))
+}
+
+fn resolve_alias(session: &Session, alias: u64) -> Result<Option<TrackAlias>, StateUnavailable> {
     Ok(session
         .lock(&session.aliases, "track aliases")?
         .get(&alias)
-        .is_some_and(|(current_key, current_generation)| {
-            **current_key == *key && *current_generation == generation
-        }))
+        .cloned())
 }
 
 struct IncomingStream {
@@ -387,20 +387,29 @@ impl Drop for IncomingStream {
     }
 }
 pub(super) fn receive_datagram(session: &Session, bytes: &[u8]) -> anyhow::Result<()> {
-    let mut datagram = wire::Datagram::decode(bytes, wire::Limits::default())?;
-    if session
-        .lock(&session.retired_aliases, "retired aliases")?
-        .contains(&datagram.track_alias)
-    {
-        return Ok(());
+    let datagram = wire::Datagram::decode(bytes, wire::Limits::default())?;
+    match resolve_alias(session, datagram.track_alias)? {
+        Some(TrackAlias::Active { key, generation }) => {
+            ingest_datagram(session, &key, generation, datagram)
+        }
+        Some(TrackAlias::Retired) => Ok(()),
+        None => anyhow::bail!("unknown datagram alias"),
     }
-    let (key_arc, generation) = session
-        .lock(&session.aliases, "track aliases")?
-        .get(&datagram.track_alias)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("unknown datagram alias"))?;
+}
+
+fn ingest_datagram(
+    session: &Session,
+    key: &Key,
+    generation: uuid::Uuid,
+    mut datagram: wire::Datagram,
+) -> anyhow::Result<()> {
+    let mut registry = session.registry()?;
     if datagram.priority.is_none() {
-        datagram.object.priority = publisher_priority(session, key_arc.as_ref())?;
+        datagram.object.priority = match publisher_priority(&registry, key) {
+            Ok(priority) => priority,
+            Err(_) if !registry.owns_publication(key, generation) => return Ok(()),
+            Err(error) => return Err(error),
+        };
     }
     // Reuse the per-publish `Arc<Key>` from `session.aliases` rather
     // than allocating a fresh `Key` copy per datagram. Hot tracks can
@@ -415,9 +424,13 @@ pub(super) fn receive_datagram(session: &Session, bytes: &[u8]) -> anyhow::Resul
         received: std::time::Instant::now(),
     });
     let payload_len = stored.object.payload.len() as u64;
-    let accepted = session
-        .registry()?
-        .ingest(key_arc.as_ref(), generation, stored)?;
+    let accepted = match registry.ingest(key, generation, stored) {
+        Ok(accepted) => accepted,
+        // The publication can retire after we resolve its alias.
+        Err(_) if !registry.owns_publication(key, generation) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    drop(registry);
     if !accepted {
         return Ok(());
     }
@@ -429,8 +442,7 @@ pub(super) fn receive_datagram(session: &Session, bytes: &[u8]) -> anyhow::Resul
     Ok(())
 }
 
-fn publisher_priority(session: &Session, key: &Key) -> anyhow::Result<u8> {
-    let registry = session.registry()?;
+fn publisher_priority(registry: &Registry, key: &Key) -> anyhow::Result<u8> {
     let metadata = registry
         .track_metadata(key)
         .ok_or_else(|| anyhow::anyhow!("unpublished priority"))?;

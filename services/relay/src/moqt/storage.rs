@@ -9,7 +9,7 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{futures::OwnedNotified, mpsc, Notify};
 
 #[cfg(feature = "bench")]
 pub mod bench;
@@ -400,12 +400,28 @@ impl Registry {
         }
     }
 
-    pub(super) fn publication_complete(&self, key: &Key) -> bool {
-        self.tracks.get(key).is_none_or(|track| {
-            track
+    pub(super) fn publication_waiter(
+        &self,
+        key: &Key,
+        generation: uuid::Uuid,
+    ) -> Option<OwnedNotified> {
+        let track = self.tracks.get(key)?;
+        if track.owner != Some(generation)
+            || track
                 .expected
                 .is_some_and(|count| track.streams.is_empty() && track.completed_streams >= count)
-        })
+        {
+            return None;
+        }
+        // Stream completion takes the same registry lock. Capture notify_waiters
+        // before releasing it so a FIN before the first poll is still observed.
+        Some(Arc::clone(&track.notify).notified_owned())
+    }
+
+    pub(super) fn owns_publication(&self, key: &Key, generation: uuid::Uuid) -> bool {
+        self.tracks
+            .get(key)
+            .is_some_and(|track| track.owner == Some(generation))
     }
 
     pub(super) fn unregister_publication(&mut self, key: &Key, generation: uuid::Uuid) {

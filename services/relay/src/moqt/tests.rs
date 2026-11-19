@@ -2,7 +2,7 @@
 // Kept as a child module of `moqt` so private protocol state remains testable.
 use super::{
     fetch::fetch_request,
-    publish::{receive_datagram, Publication},
+    publish::{receive_datagram, Publication, TrackAlias},
     storage::{Event, Stored},
     *,
 };
@@ -1570,11 +1570,13 @@ async fn duplicate_datagrams_preserve_global_and_track_ingress_totals() {
     let key = key();
     let owner = uuid::Uuid::new_v4();
     state.inner.lock().unwrap().test_publish(key.clone(), owner);
-    session
-        .aliases
-        .lock()
-        .unwrap()
-        .insert(1, (Arc::new(key), owner));
+    session.aliases.lock().unwrap().insert(
+        1,
+        TrackAlias::Active {
+            key: Arc::new(key),
+            generation: owner,
+        },
+    );
     let mut object = object(1, 0);
     object.subgroup_id = None;
     let datagram = wire::Datagram {
@@ -1592,6 +1594,100 @@ async fn duplicate_datagrams_preserve_global_and_track_ingress_totals() {
     let snapshot = state.snapshot().unwrap();
     assert_eq!(snapshot.ingested_objects, 1);
     assert_eq!(snapshot.track_stats[0].ingested_objects, 1);
+}
+
+#[tokio::test]
+async fn late_datagrams_do_not_interrupt_another_track_on_the_same_connection() {
+    let (server, _client, _se, _ce) = loopback().await;
+    let state = Arc::new(MoqtRelayState::default());
+    let session = test_session(server, state.clone());
+    let retired_key = key();
+    let live_key = Key {
+        track: b"live".to_vec(),
+        ..retired_key.clone()
+    };
+    let register = |alias, key: &Key| {
+        let generation = uuid::Uuid::new_v4();
+        let request = p::Request {
+            request_id: alias * 2,
+            namespace: key.namespace.clone(),
+            track: key.track.clone(),
+            track_alias: Some(alias),
+            parameters: vec![],
+            track_properties: vec![],
+        };
+        let publication =
+            Publication::register(session.clone(), key.clone(), alias, generation, &request)
+                .unwrap();
+        session.aliases.lock().unwrap().insert(
+            alias,
+            TrackAlias::Active {
+                key: Arc::new(key.clone()),
+                generation,
+            },
+        );
+        (publication, generation)
+    };
+    let (retiring, retired_generation) = register(1, &retired_key);
+    let (_live, _) = register(2, &live_key);
+    let encode = |track_alias| {
+        let mut object = object(1, 0);
+        object.subgroup_id = None;
+        wire::Datagram {
+            track_alias,
+            priority: None,
+            object,
+            zero_object_id: false,
+            end_of_group: false,
+            status_present: false,
+        }
+        .encode(wire::Limits::default())
+        .unwrap()
+    };
+    let late = encode(1);
+
+    // Model a receiver that resolved the old alias before the registry
+    // released that generation. Its lookup still returns the old binding.
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .unregister_publication(&retired_key, retired_generation);
+    receive_datagram(&session, &late).unwrap();
+
+    drop(retiring);
+    receive_datagram(&session, &late).unwrap();
+    receive_datagram(&session, &encode(2)).unwrap();
+    assert!(receive_datagram(&session, &encode(3)).is_err());
+
+    let snapshot = state.snapshot().unwrap();
+    assert_eq!(snapshot.active_publishers, 1);
+    assert_eq!(snapshot.ingested_datagram_objects, 1);
+    let registry = state.inner.lock().unwrap();
+    assert_eq!(registry.track_metadata(&retired_key).unwrap().largest, None);
+    assert_eq!(
+        registry.track_metadata(&live_key).unwrap().largest,
+        Some(Location {
+            group_id: 1,
+            object_id: 0
+        })
+    );
+}
+
+#[tokio::test]
+async fn publish_done_observes_last_fin_before_waiter_is_polled() {
+    let (mut registry, owner, key) = registry();
+    registry.open_stream(&key, owner, 1, 7).unwrap();
+    registry.finish_publication(&key, 1);
+    let notified = registry
+        .publication_waiter(&key, owner)
+        .expect("PUBLISH_DONE must wait for the open stream");
+
+    registry.finish_stream(&key, owner, 1, 7);
+    tokio::time::timeout(Duration::from_secs(1), notified)
+        .await
+        .expect("the final FIN must wake a waiter even before its first poll");
+    assert!(registry.publication_waiter(&key, owner).is_none());
 }
 
 #[tokio::test]
