@@ -1,9 +1,9 @@
 //! Shared Relay implementation used by the server and its load tools.
-mod standard;
+mod moqt;
 mod state;
 
-pub use standard::{handle_standard_connection, StandardRelayState};
+pub use moqt::{handle_moqt_connection, MoqtRelayState};
 pub use state::RelayLimits;
 
 #[cfg(feature = "bench")]
-pub use standard::bench;
+pub use moqt::bench;

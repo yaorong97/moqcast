@@ -1,6 +1,6 @@
 use crate::peer::{router, Direction, PeerManager, PeerSpec};
 use moqcast_core::{Namespace, RoomId, UserId};
-use moqcast_relay::StandardRelayState;
+use moqcast_relay::MoqtRelayState;
 use serde_json::Value;
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -18,7 +18,7 @@ impl Drop for Task {
 
 pub(super) struct Relay {
     pub(super) address: SocketAddr,
-    pub(super) state: Arc<StandardRelayState>,
+    pub(super) state: Arc<MoqtRelayState>,
     _task: Task,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -36,7 +36,7 @@ impl Relay {
         )
         .unwrap();
         let address = endpoint.local_addr().unwrap();
-        let state = Arc::new(StandardRelayState::default());
+        let state = Arc::new(MoqtRelayState::default());
         let shared = state.clone();
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -56,7 +56,7 @@ impl Relay {
                                 crate::accept_media_session(incoming, None, Duration::from_secs(5))
                                     .await
                                     .unwrap();
-                            let _ = moqcast_relay::handle_standard_connection(
+                            let _ = moqcast_relay::handle_moqt_connection(
                                 connection,
                                 state,
                                 session.token.namespace,

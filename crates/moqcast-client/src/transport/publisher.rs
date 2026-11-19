@@ -871,7 +871,7 @@ impl Drop for FinTask {
 }
 
 /// Per-track upper bound on closed-subgroup records. Matches the relay's
-/// `track.closed_streams` cap in `services/relay/src/standard/storage.rs`.
+/// `track.closed_streams` cap in `services/relay/src/moqt/storage.rs`.
 const CLOSED_SUBGROUPS_CAP: usize = 4096;
 
 /// Per-track bounded set of closed subgroup `(group_id, subgroup_id)` tuples.

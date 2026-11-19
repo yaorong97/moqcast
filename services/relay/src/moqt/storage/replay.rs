@@ -1,0 +1,166 @@
+//! Cache snapshots for FETCH and the records needed to describe a requested range.
+use super::{expired, Key, Registry, Stored, TrackMetadata};
+use moqcast_transport::moqt as wire;
+use std::{collections::BTreeMap, sync::Arc};
+
+impl Registry {
+    pub(in crate::moqt) fn fetch_snapshot(
+        &self,
+        key: &Key,
+        start: wire::Location,
+        end: wire::Location,
+    ) -> Result<FetchSnapshot, u64> {
+        let t = self.tracks.get(key).ok_or(0x10u64)?;
+        let largest = t.largest.ok_or(0x11u64)?;
+        if start > largest
+            || end.group_id < start.group_id
+            || end.group_id == start.group_id
+                && end.object_id != 0
+                && end.object_id <= start.object_id
+        {
+            return Err(0x11);
+        }
+        let requested_end = wire::Location {
+            group_id: end.group_id,
+            object_id: if end.object_id == 0 {
+                u64::MAX
+            } else {
+                end.object_id - 1
+            },
+        };
+        let actual = requested_end.min(largest);
+        let objects = t
+            .objects
+            .range(start..=actual)
+            .filter(|(_, object)| !expired(object, &t.properties))
+            .map(|(_, object)| object.clone())
+            .collect();
+        Ok(FetchSnapshot {
+            track: t.metadata(),
+            end: actual,
+            objects,
+            start,
+        })
+    }
+}
+
+pub(in crate::moqt) struct FetchSnapshot {
+    pub track: TrackMetadata,
+    pub end: wire::Location,
+    pub objects: Vec<Arc<Stored>>,
+    start: wire::Location,
+}
+pub(in crate::moqt) enum PlannedRecord {
+    Object(usize),
+    Range {
+        kind: wire::RangeKind,
+        location: wire::Location,
+    },
+}
+impl FetchSnapshot {
+    /// Every hole in a relay cache has unknown status, never asserted nonexistent.
+    /// This remains correct after eviction or loss of the original publisher.
+    #[cfg(test)]
+    pub(in crate::moqt) fn records(&self, descending: bool) -> Vec<wire::FetchRecord> {
+        self.plan(descending)
+            .into_iter()
+            .map(|p| match p {
+                PlannedRecord::Object(i) => {
+                    wire::FetchRecord::Object(self.objects[i].object.clone())
+                }
+                PlannedRecord::Range { kind, location } => {
+                    wire::FetchRecord::EndOfRange { kind, location }
+                }
+            })
+            .collect()
+    }
+    pub(in crate::moqt) fn plan(&self, descending: bool) -> Vec<PlannedRecord> {
+        let mut groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (index, object) in self.objects.iter().enumerate() {
+            groups
+                .entry(object.object.group_id)
+                .or_default()
+                .push(index);
+        }
+        groups.entry(self.start.group_id).or_default();
+        groups.entry(self.end.group_id).or_default();
+        let mut groups = groups.into_iter().collect::<Vec<_>>();
+        if descending {
+            groups.reverse()
+        }
+        let mut records = Vec::new();
+        let mut previous_group: Option<u64> = None;
+        for (group, objects) in groups {
+            if let Some(previous) = previous_group {
+                if !descending && group > previous.saturating_add(1) {
+                    records.push(PlannedRecord::Range {
+                        kind: wire::RangeKind::Unknown,
+                        location: wire::Location {
+                            group_id: group - 1,
+                            object_id: u64::MAX,
+                        },
+                    })
+                }
+                if descending && previous > group.saturating_add(1) {
+                    records.push(PlannedRecord::Range {
+                        kind: wire::RangeKind::Unknown,
+                        location: wire::Location {
+                            group_id: group + 1,
+                            object_id: u64::MAX,
+                        },
+                    })
+                }
+            }
+            let mut terminal = false;
+            let mut next = if group == self.start.group_id {
+                self.start.object_id
+            } else {
+                0
+            };
+            let end = if group == self.end.group_id {
+                self.end.object_id
+            } else {
+                u64::MAX
+            };
+            for index in objects {
+                let stored = &self.objects[index];
+                let location = stored.object.location();
+                if location.object_id > next {
+                    records.push(PlannedRecord::Range {
+                        kind: wire::RangeKind::Unknown,
+                        location: wire::Location {
+                            group_id: group,
+                            object_id: location.object_id - 1,
+                        },
+                    })
+                }
+                if stored.object.status == wire::ObjectStatus::Normal {
+                    records.push(PlannedRecord::Object(index));
+                    next = location.object_id.saturating_add(1);
+                } else {
+                    records.push(PlannedRecord::Range {
+                        kind: wire::RangeKind::NonExistent,
+                        location: wire::Location {
+                            group_id: group,
+                            object_id: end,
+                        },
+                    });
+                    next = end.saturating_add(1);
+                    terminal = true;
+                    break;
+                }
+            }
+            if !terminal && next <= end {
+                records.push(PlannedRecord::Range {
+                    kind: wire::RangeKind::Unknown,
+                    location: wire::Location {
+                        group_id: group,
+                        object_id: end,
+                    },
+                })
+            }
+            previous_group = Some(group);
+        }
+        records
+    }
+}

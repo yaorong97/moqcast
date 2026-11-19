@@ -1,7 +1,11 @@
 // White-box Relay tests: storage/unit coverage and real loopback QUIC integration.
-// Kept as a child module of `standard` so private protocol state remains testable.
-use super::*;
-use storage::Event;
+// Kept as a child module of `moqt` so private protocol state remains testable.
+use super::{
+    fetch::fetch_request,
+    publish::{receive_datagram, Publication},
+    storage::{Event, Stored},
+    *,
+};
 use tokio::sync::mpsc;
 use wire::{Location, Object, ObjectStatus, Property, PropertyValue};
 
@@ -276,7 +280,7 @@ async fn connect_loopback(
     .expect("loopback connection did not complete within 5s")
 }
 
-async fn loopback() -> (Connection, Connection, ServerEndpoint, ClientEndpoint) {
+pub(super) async fn loopback() -> (Connection, Connection, ServerEndpoint, ClientEndpoint) {
     let (server, config) = loopback_endpoints();
     let client = wtransport::Endpoint::client(config).unwrap();
     let (server_conn, client_conn) = connect_loopback(&server, &client).await;
@@ -287,11 +291,11 @@ fn start_relay(
     connection: Connection,
     role: SessionRole,
 ) -> (
-    Arc<StandardRelayState>,
+    Arc<MoqtRelayState>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
-    let state = Arc::new(StandardRelayState::default());
-    let handler = tokio::spawn(handle_standard_connection(
+    let state = Arc::new(MoqtRelayState::default());
+    let handler = tokio::spawn(handle_moqt_connection(
         connection,
         state.clone(),
         namespace(),
@@ -299,47 +303,6 @@ fn start_relay(
     ));
     (state, handler)
 }
-#[tokio::test]
-async fn fin_enqueue_never_waits_for_ack_and_reset_retains_ownership() {
-    let (server, _client, _server_endpoint, _client_endpoint) = loopback().await;
-    let mut output = LiveOutput::new(
-        server.clone(),
-        0,
-        0,
-        Arc::new(StandardRelayState::default()),
-        Arc::new(storage::TrackCounters::default()),
-    );
-    let mut send = server.open_uni().await.unwrap().await.unwrap();
-    send.write_all(&[1, 2, 3]).await.unwrap();
-    let writer = wire::SubgroupWriter::new(
-        wire::SubgroupHeader {
-            track_alias: 0,
-            group_id: 1,
-            subgroup_id: wire::SubgroupIdMode::Explicit(0),
-            priority: Some(128),
-            properties: false,
-            end_of_group: false,
-            first_object: false,
-        },
-        wire::Limits::default(),
-    )
-    .unwrap();
-    output.streams.insert((1, 0), (send, writer));
-    // Poll once without yielding to the peer's ACK processing. The old
-    // implementation necessarily returned Pending here.
-    {
-        use std::future::Future;
-        let mut finishing = std::pin::pin!(output.finish(1, 0));
-        let ready =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(finishing.as_mut().poll(cx))).await;
-        assert!(matches!(ready, std::task::Poll::Ready(Ok(()))));
-    }
-    assert_eq!(output.pending_fin.len(), 1);
-    output.reset(1, 0);
-    assert!(output.pending_fin.is_empty());
-    assert!(server.quic_connection().close_reason().is_none());
-}
-
 #[tokio::test]
 async fn incomplete_moqt_setup_times_out_and_closes_the_connection() {
     for partial in [false, true] {
@@ -418,7 +381,7 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
                 .inner
                 .lock()
                 .unwrap()
-                .snapshot(&key)
+                .track_metadata(&key)
                 .and_then(|s| s.largest)
                 == Some(Location {
                     group_id: 3,
@@ -659,14 +622,14 @@ async fn subscriber_rendezvouses_when_publisher_late_to_register() {
     tokio::time::timeout(Duration::from_secs(15), async {
         // One relay server, two clients (subscriber first,
         // publisher second). They share the same
-        // `StandardRelayState` so the publisher's
+        // `MoqtRelayState` so the publisher's
         // `state.created.notify_waiters()` lands on the
         // subscriber's rendezvous loop.
-        let state = Arc::new(StandardRelayState::default());
+        let state = Arc::new(MoqtRelayState::default());
         let (server, config) = loopback_endpoints();
         let client = wtransport::Endpoint::client(config).unwrap();
         let (sub_server, sub_client) = connect_loopback(&server, &client).await;
-        let sub_handler = tokio::spawn(handle_standard_connection(
+        let sub_handler = tokio::spawn(handle_moqt_connection(
             sub_server,
             state.clone(),
             namespace(),
@@ -704,7 +667,7 @@ async fn subscriber_rendezvouses_when_publisher_late_to_register() {
         // `Subscription::register`, and get a SUBSCRIBE_OK
         // back.
         let (pub_server, pub_client) = connect_loopback(&server, &client).await;
-        let pub_handler = tokio::spawn(handle_standard_connection(
+        let pub_handler = tokio::spawn(handle_moqt_connection(
             pub_server,
             state.clone(),
             namespace(),
@@ -758,7 +721,7 @@ async fn subscriber_rendezvouses_when_publisher_late_to_register() {
 /// Writing to the already-stopped stream fails, so `reject`
 /// returned `Err`, `handle_request` propagated it, and the
 /// request task logged
-/// `tracing::debug!(%error,"standard request ended")` on every
+/// `tracing::debug!(%error,"MOQT request ended")` on every
 /// normal client unsubscribe.
 ///
 /// Asserting that the parent connection task exits is *not*
@@ -791,23 +754,13 @@ async fn subscriber_disconnect_during_rendezvous_is_clean_exit() {
         output.lock().unwrap().clear();
         tokio::time::timeout(Duration::from_secs(15), async {
                 let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
-                // Build the `Session` by hand so `handle_request`
-                // can be driven directly and its `Result` asserted,
-                // instead of being swallowed by the spawn in
-                // `handle_standard_connection`.
-                let session = Arc::new(Session {
-                    connection: server.clone(),
-                    state: Arc::new(StandardRelayState::default()),
-                    namespace: p::business_namespace(&namespace()),
-                    role: SessionRole::Subscriber,
-                    id: uuid::Uuid::new_v4(),
-                    requests: Mutex::new(HashSet::new()),
-                    aliases: Mutex::new(HashMap::new()),
-                    retired_aliases: Mutex::new(HashSet::new()),
-                    subscriptions: Mutex::new(HashMap::new()),
-                    next_alias: std::sync::atomic::AtomicU64::new(0),
-                    fetches: std::sync::atomic::AtomicUsize::new(0),
-                });
+                // Drive `handle_request` directly to assert its result.
+                let session = Arc::new(Session::new(
+                    server.clone(),
+                    Arc::new(MoqtRelayState::default()),
+                    &namespace(),
+                    SessionRole::Subscriber,
+                ));
                 let relay = tokio::spawn(async move {
                     let (send, recv) = server.accept_bi().await.unwrap();
                     handle_request(session, send, recv).await
@@ -857,8 +810,8 @@ async fn subscriber_disconnect_during_rendezvous_is_clean_exit() {
         // Independent check: the misleading debug log is gone.
         let logs = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
         assert!(
-            !logs.contains("standard request ended"),
-            "must not log 'standard request ended' for a normal subscriber disconnect \
+            !logs.contains("MOQT request ended"),
+            "must not log 'MOQT request ended' for a normal subscriber disconnect \
                  (stop_recv={stop_recv}); captured: {logs:?}"
         );
         assert!(
@@ -867,6 +820,31 @@ async fn subscriber_disconnect_during_rendezvous_is_clean_exit() {
                  (stop_recv={stop_recv}); captured: {logs:?}"
         );
     }
+}
+
+#[test]
+fn rejected_terminal_object_leaves_track_open() {
+    let (mut registry, owner, key) = registry();
+    let initial = stored(8, 0);
+    let initial_location = initial.object.location();
+    registry.ingest(&key, owner, initial).unwrap();
+
+    let mut terminal = (*stored(8, 1)).clone();
+    terminal.object.status = ObjectStatus::EndOfTrack;
+    terminal.object.payload.clear();
+    terminal.object.properties = vec![Property {
+        kind: 0x4000,
+        value: PropertyValue::VarInt(0),
+    }];
+    let error = registry
+        .ingest(&key, owner, Arc::new(terminal))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "mandatory track property in object");
+
+    let metadata = registry.track_metadata(&key).unwrap();
+    assert_eq!(metadata.largest, Some(initial_location));
+    assert!(!metadata.ended);
+    assert!(registry.ingest(&key, owner, stored(8, 2)).unwrap());
 }
 
 #[test]
@@ -973,7 +951,7 @@ fn stale_publication_generation_cannot_ingest_fin_or_reset_new_publication() {
     assert!(registry.test_stream_active(&key, 2, 7));
     registry.ingest(&key, new, stored(2, 0)).unwrap();
     assert_eq!(
-        registry.snapshot(&key).unwrap().largest,
+        registry.track_metadata(&key).unwrap().largest,
         Some(Location {
             group_id: 2,
             object_id: 0
@@ -982,7 +960,7 @@ fn stale_publication_generation_cannot_ingest_fin_or_reset_new_publication() {
 }
 #[test]
 fn fetch_global_slots_bound_pinned_snapshots_and_recover_on_cancel() {
-    let state = StandardRelayState::default();
+    let state = MoqtRelayState::default();
     let slots = (0..8)
         .map(|_| state.fetch_slots.clone().try_acquire_owned().unwrap())
         .collect::<Vec<_>>();
@@ -1402,20 +1380,13 @@ fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
     assert_eq!(registry.subscriber_stats()[0].queued_bytes, 0);
 }
 
-fn test_session(connection: Connection, state: Arc<StandardRelayState>) -> Arc<Session> {
-    Arc::new(Session {
+fn test_session(connection: Connection, state: Arc<MoqtRelayState>) -> Arc<Session> {
+    Arc::new(Session::new(
         connection,
         state,
-        namespace: p::business_namespace(&namespace()),
-        role: SessionRole::Publisher,
-        id: uuid::Uuid::new_v4(),
-        requests: Mutex::new(HashSet::new()),
-        aliases: Mutex::new(HashMap::new()),
-        retired_aliases: Mutex::new(HashSet::new()),
-        subscriptions: Mutex::new(HashMap::new()),
-        next_alias: std::sync::atomic::AtomicU64::new(0),
-        fetches: std::sync::atomic::AtomicUsize::new(0),
-    })
+        &namespace(),
+        SessionRole::Publisher,
+    ))
 }
 
 fn poison<T>(mutex: &Mutex<T>) {
@@ -1429,7 +1400,7 @@ fn poison<T>(mutex: &Mutex<T>) {
 
 #[test]
 fn poisoned_counters_remain_available() {
-    let state = StandardRelayState::default();
+    let state = MoqtRelayState::default();
     state.counters().ingested_objects = 3;
     poison(&state.stats);
     state.counters().ingested_objects += 1;
@@ -1438,7 +1409,7 @@ fn poisoned_counters_remain_available() {
 
 #[test]
 fn poisoned_registry_rejects_stats_snapshot() {
-    let state = StandardRelayState::default();
+    let state = MoqtRelayState::default();
     poison(&state.inner);
     let error = state.snapshot().unwrap_err();
     assert!(matches!(
@@ -1450,7 +1421,7 @@ fn poisoned_registry_rejects_stats_snapshot() {
 #[tokio::test]
 async fn poisoned_alias_lock_closes_session_and_releases_publication() {
     let (server, client, _se, _ce) = loopback().await;
-    let state = Arc::new(StandardRelayState::default());
+    let state = Arc::new(MoqtRelayState::default());
     let session = test_session(server, state.clone());
     let key = key();
     let request = p::Request {
@@ -1481,7 +1452,7 @@ async fn poisoned_alias_lock_closes_session_and_releases_publication() {
 #[tokio::test]
 async fn republish_resets_cache_location_and_properties_as_one_generation() {
     let (server, _client, _se, _ce) = loopback().await;
-    let state = Arc::new(StandardRelayState::default());
+    let state = Arc::new(MoqtRelayState::default());
     let session = test_session(server, state.clone());
     let key = key();
     let mut request = p::Request {
@@ -1528,7 +1499,13 @@ async fn republish_resets_cache_location_and_properties_as_one_generation() {
     let second = uuid::Uuid::new_v4();
     let _replacement = Publication::register(session, key.clone(), 1, second, &request).unwrap();
     assert_eq!(
-        state.inner.lock().unwrap().snapshot(&key).unwrap().largest,
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .track_metadata(&key)
+            .unwrap()
+            .largest,
         None
     );
     assert!(state.snapshot().unwrap().replay_groups.is_empty());
@@ -1556,15 +1533,15 @@ async fn republish_resets_cache_location_and_properties_as_one_generation() {
             },
         )
         .unwrap();
-    assert_eq!(snapshot.generation, second);
-    assert_eq!(snapshot.properties, request.track_properties);
+    assert_eq!(snapshot.track.generation, second);
+    assert_eq!(snapshot.track.properties, request.track_properties);
     assert_eq!(snapshot.objects[0].object.payload, b"new-camera-frame");
-    assert_eq!(old_snapshot.generation, first);
+    assert_eq!(old_snapshot.track.generation, first);
     assert_eq!(
         old_snapshot.objects[0].object.payload,
         stored(1, 0).object.payload
     );
-    assert_ne!(old_snapshot.properties, snapshot.properties);
+    assert_ne!(old_snapshot.track.properties, snapshot.track.properties);
 }
 
 #[test]
@@ -1588,7 +1565,7 @@ fn full_fin_queue_records_forced_disconnect() {
 #[tokio::test]
 async fn duplicate_datagrams_preserve_global_and_track_ingress_totals() {
     let (server, _client, _se, _ce) = loopback().await;
-    let state = Arc::new(StandardRelayState::default());
+    let state = Arc::new(MoqtRelayState::default());
     let session = test_session(server, state.clone());
     let key = key();
     let owner = uuid::Uuid::new_v4();
@@ -1607,9 +1584,11 @@ async fn duplicate_datagrams_preserve_global_and_track_ingress_totals() {
         zero_object_id: false,
         end_of_group: false,
         status_present: false,
-    };
-    ingest_datagram(&session, datagram.clone()).unwrap();
-    ingest_datagram(&session, datagram).unwrap();
+    }
+    .encode(wire::Limits::default())
+    .unwrap();
+    receive_datagram(&session, &datagram).unwrap();
+    receive_datagram(&session, &datagram).unwrap();
     let snapshot = state.snapshot().unwrap();
     assert_eq!(snapshot.ingested_objects, 1);
     assert_eq!(snapshot.track_stats[0].ingested_objects, 1);
@@ -1631,7 +1610,7 @@ async fn fetch_cancel_during_open_uni_releases_global_slot() {
         occupied.write_all(b"hold").await.unwrap();
         occupied_streams.push(occupied);
     }
-    let state = Arc::new(StandardRelayState::default());
+    let state = Arc::new(MoqtRelayState::default());
     let key = key();
     let owner = uuid::Uuid::new_v4();
     {
@@ -1681,11 +1660,11 @@ async fn fetch_cancel_during_open_uni_releases_global_slot() {
 async fn joining_fetch_rejects_replaced_publication_generation() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (server, client, _se, _ce) = loopback().await;
-        let state = Arc::new(StandardRelayState::default());
+        let state = Arc::new(MoqtRelayState::default());
         let session = test_session(server.clone(), state.clone());
         let key = key();
         let old_generation = uuid::Uuid::new_v4();
-        session.subscriptions.lock().unwrap().insert(
+        session.joining_subscriptions().unwrap().insert(
             0,
             Joining {
                 key: key.clone(),

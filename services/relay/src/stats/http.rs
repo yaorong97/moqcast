@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
 };
 use moqcast_core::protocol::RelayStatsResponse;
-use moqcast_relay::StandardRelayState;
+use moqcast_relay::MoqtRelayState;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
@@ -17,7 +17,7 @@ use tracing::error;
 
 #[derive(Clone)]
 struct StatsServerState {
-    relay: Arc<StandardRelayState>,
+    relay: Arc<MoqtRelayState>,
     access_token: Option<Arc<str>>,
 }
 
@@ -25,7 +25,7 @@ pub(crate) async fn start_stats_server(
     addr: SocketAddr,
     web_origin: String,
     access_token: Option<String>,
-    state: Arc<StandardRelayState>,
+    state: Arc<MoqtRelayState>,
     peers: Arc<crate::peer::PeerManager>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let cors = match web_origin.parse::<HeaderValue>() {
@@ -125,7 +125,7 @@ mod tests {
 
     #[tokio::test]
     async fn stats_endpoint_keeps_its_flat_wire_contract() {
-        let state = Arc::new(StandardRelayState::default());
+        let state = Arc::new(MoqtRelayState::default());
         let Json(response) = stats_handler(
             State(StatsServerState {
                 relay: state,
@@ -144,7 +144,7 @@ mod tests {
     #[tokio::test]
     async fn stats_endpoint_requires_configured_access_token() {
         let server = StatsServerState {
-            relay: Arc::new(StandardRelayState::default()),
+            relay: Arc::new(MoqtRelayState::default()),
             access_token: Some(Arc::from("relay-secret")),
         };
 

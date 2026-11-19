@@ -84,7 +84,7 @@ Web 接收端对可靠流乱序等待最多 250ms，对 Datagram 仍为 40ms；�
 
 ## Relay 队列与回放
 
-Relay 在 `standard/storage.rs` 中按 `(namespace, track)` 保存有界对象缓存，
+Relay 在 `moqt/storage.rs` 中按 `(namespace, track)` 保存有界对象缓存，
 每个订阅者拥有独立的有界事件队列。媒体对象通过 `Arc` 共享，ingest 使用非阻塞
 `try_send` 分发；订阅者超过队列字节预算或无法接收时，Relay 移除该 listener，
 由订阅任务完成退出，不阻塞其他订阅者。
@@ -128,7 +128,7 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 | Web 速率统计适配 | [`quic-media-rate-controller.ts`](../../packages/web-sdk/src/quic-media-rate-controller.ts) |
 | Web 发送与档位执行 | [`publisher-send-controller.ts`](../../apps/web-demo/src/media/publisher-send-controller.ts) |
 | Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../apps/web-demo/src/observability/qoe-telemetry.ts) |
-| Relay 队列 | [`standard/storage.rs`](../../services/relay/src/standard/storage.rs) |
+| Relay 队列 | [`moqt/storage.rs`](../../services/relay/src/moqt/storage.rs) |
 | Relay 统计投影 | [`stats.rs`](../../services/relay/src/stats.rs) |
 | Signaling QoE 聚合 | [`qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) |
 | Relay 统计轮询 | [`relay_stats.rs`](../../services/signaling/src/relay_stats.rs) |

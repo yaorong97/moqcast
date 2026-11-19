@@ -769,7 +769,7 @@ fn main() -> Result<std::process::ExitCode> {
 async fn run() -> std::process::ExitCode {
     let args = Args::parse();
     let mut summary = Summary {
-        suite: "moqcast-local-standard-draft-18",
+        suite: "moqcast-local-moqt-draft-18",
         independent_interoperability: false,
         external_end_to_end: "deferred_not_executed",
         passed: Vec::new(),

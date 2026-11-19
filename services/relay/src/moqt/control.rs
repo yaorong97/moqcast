@@ -1,0 +1,106 @@
+use super::IO_TIMEOUT;
+use moqcast_transport::moqt::{self as wire, protocol as p};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use wtransport::{
+    stream::{RecvStream, SendStream},
+    Connection, VarInt,
+};
+
+pub(super) async fn establish_control(
+    connection: &Connection,
+    timeout: Duration,
+) -> anyhow::Result<(SendStream, RecvStream)> {
+    let setup = tokio::time::timeout(timeout, async {
+        let mut control_send = connection.open_uni().await?.await?;
+        control_send
+            .write_all(&p::encode_setup("moqcast-relay/moqt-draft-18")?)
+            .await?;
+        let mut control_recv = connection.accept_uni().await?;
+        let setup = read_control(&mut control_recv).await?;
+        p::decode_setup(&setup)?;
+        Ok::<_, anyhow::Error>((control_send, control_recv))
+    })
+    .await;
+    match setup {
+        Ok(Ok(streams)) => Ok(streams),
+        Ok(Err(error)) => {
+            connection.close(VarInt::from_u32(3), b"MOQT setup failed");
+            Err(error)
+        }
+        Err(error) => {
+            connection.close(VarInt::from_u32(3), b"MOQT setup timed out");
+            Err(error.into())
+        }
+    }
+}
+
+// Each framing reader owns its stream in one persistent task. Cancelling a
+// select branch never discards a partially-read type, length or message body.
+pub(super) struct ControlReader {
+    messages: mpsc::Receiver<anyhow::Result<Vec<u8>>>,
+    task: tokio::task::AbortHandle,
+}
+impl ControlReader {
+    pub(super) fn spawn(mut stream: RecvStream) -> Self {
+        let (tx, messages) = mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            loop {
+                let result = read_control(&mut stream).await;
+                let failed = result.is_err();
+                if tx.send(result).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            messages,
+            task: task.abort_handle(),
+        }
+    }
+    pub(super) async fn next(&mut self) -> anyhow::Result<Vec<u8>> {
+        self.messages
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(anyhow::anyhow!("control reader ended")))
+    }
+}
+impl Drop for ControlReader {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_int(stream: &mut RecvStream) -> anyhow::Result<(u64, Vec<u8>)> {
+    let mut first = [0];
+    stream.read_exact(&mut first).await?;
+    let len = first[0].leading_ones() as usize + 1;
+    let mut bytes = vec![first[0]];
+    if len > 1 {
+        let mut rest = vec![0; len - 1];
+        stream.read_exact(&mut rest).await?;
+        bytes.extend(rest)
+    }
+    Ok((wire::decode_varint(&bytes)?.0, bytes))
+}
+pub(super) async fn read_control(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
+    let (_, mut out) = read_int(stream).await?;
+    let mut length = [0; 2];
+    stream.read_exact(&mut length).await?;
+    let n = u16::from_be_bytes(length) as usize;
+    out.extend(length);
+    let mut body = vec![0; n];
+    stream.read_exact(&mut body).await?;
+    out.extend(body);
+    Ok(out)
+}
+pub(super) async fn reject(send: &mut SendStream, code: u64, reason: &str) -> anyhow::Result<()> {
+    send.write_all(&p::encode_request_error(&p::RequestError {
+        code,
+        retry_interval: 0,
+        reason: reason.into(),
+    })?)
+    .await?;
+    tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
+    Ok(())
+}

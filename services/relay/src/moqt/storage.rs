@@ -1,6 +1,5 @@
-use super::{Session, StateUnavailable};
-use moqcast_core::protocol::{RelayReplayGroupStats, RelaySubscriberStats, RelayTrackStats};
-use moqcast_transport::moqt::{self as wire, protocol as p};
+use crate::state::RelayLimits;
+use moqcast_transport::moqt as wire;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Deref,
@@ -14,6 +13,10 @@ use tokio::sync::{mpsc, Notify};
 
 #[cfg(feature = "bench")]
 pub mod bench;
+mod replay;
+mod stats;
+
+pub(super) use replay::{FetchSnapshot, PlannedRecord};
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const TRACK_BYTES: usize = 8 * 1024 * 1024;
@@ -206,58 +209,14 @@ impl Default for TrackCounters {
     }
 }
 
-impl TrackCounters {
-    /// Snapshot every counter into the wire-shaped struct. Reads use
-    /// `Relaxed` because the values are monotonic and the consumer
-    /// (`RelayTrackStats` projection in `Registry::track_stats`)
-    /// treats them as a point-in-time observation, not a
-    /// synchronising publish.
-    pub(super) fn snapshot(&self) -> RelayTrackCountersSnapshot {
-        RelayTrackCountersSnapshot {
-            ingested_objects: self.ingested_objects.load(Ordering::Relaxed),
-            ingested_bytes: self.ingested_bytes.load(Ordering::Relaxed),
-            fanout_objects: self.fanout_objects.load(Ordering::Relaxed),
-            fanout_bytes: self.fanout_bytes.load(Ordering::Relaxed),
-            ingested_datagram_objects: self.ingested_datagram_objects.load(Ordering::Relaxed),
-            ingested_datagram_bytes: self.ingested_datagram_bytes.load(Ordering::Relaxed),
-            fanout_datagram_objects: self.fanout_datagram_objects.load(Ordering::Relaxed),
-            fanout_datagram_send_failures: self
-                .fanout_datagram_send_failures
-                .load(Ordering::Relaxed),
-            fanout_stream_objects: self.fanout_stream_objects.load(Ordering::Relaxed),
-            queued_fanout_objects: self.queued_fanout_objects.load(Ordering::Relaxed),
-            subscriber_queue_dropped_delta: self
-                .subscriber_queue_dropped_delta
-                .load(Ordering::Relaxed),
-            subscriber_queue_dropped_non_delta: self
-                .subscriber_queue_dropped_non_delta
-                .load(Ordering::Relaxed),
-            slow_subscribers: self.slow_subscribers.load(Ordering::Relaxed),
-        }
-    }
+pub(super) struct TrackMetadata {
+    pub generation: uuid::Uuid,
+    pub properties: Vec<wire::Property>,
+    pub largest: Option<wire::Location>,
+    pub ended: bool,
 }
 
-/// Plain (non-atomic) snapshot of `TrackCounters`. Mirrors the wire
-/// fields used by `Registry::track_stats`. Cheap to clone and free of
-/// atomics, so a caller holding a snapshot doesn't keep the backing
-/// `Arc<TrackCounters>` alive.
-#[derive(Default, Clone, Copy)]
-pub(super) struct RelayTrackCountersSnapshot {
-    pub(super) ingested_objects: u64,
-    pub(super) ingested_bytes: u64,
-    pub(super) fanout_objects: u64,
-    pub(super) fanout_bytes: u64,
-    pub(super) ingested_datagram_objects: u64,
-    pub(super) ingested_datagram_bytes: u64,
-    pub(super) fanout_datagram_objects: u64,
-    pub(super) fanout_datagram_send_failures: u64,
-    pub(super) fanout_stream_objects: u64,
-    pub(super) queued_fanout_objects: u64,
-    pub(super) subscriber_queue_dropped_delta: u64,
-    pub(super) subscriber_queue_dropped_non_delta: u64,
-    pub(super) slow_subscribers: u64,
-}
-pub(super) struct Track {
+struct Track {
     owner: Option<uuid::Uuid>,
     generation: uuid::Uuid,
     properties: Vec<wire::Property>,
@@ -282,7 +241,7 @@ pub(super) struct Track {
     /// a single global `Notify` and woke every waiter on every
     /// track change, which produced O(publishers × subscribers)
     /// wasted wakeups under load.
-    pub(super) notify: Arc<Notify>,
+    notify: Arc<Notify>,
     /// Shared with every `Listener` of this track. The publisher-side
     /// ingest path bumps `ingested_*` while holding the registry
     /// lock, the subscriber-side fanout path bumps `fanout_*` and
@@ -302,9 +261,18 @@ impl Default for Track {
 }
 
 impl Track {
+    fn metadata(&self) -> TrackMetadata {
+        TrackMetadata {
+            generation: self.generation,
+            properties: self.properties.clone(),
+            largest: self.largest,
+            ended: self.ended,
+        }
+    }
+
     /// Construct an empty track with a fresh per-track `Notify` and
     /// `TrackCounters`. Used by the test-only publisher
-    /// helper (`test_publish`) and by `Publication::register` when
+    /// helper (`test_publish`) and by `Registry::register_publication` when
     /// it has to allocate a `Track` entry. Avoids `#[derive(Default)]`
     /// because `Notify` is not `Default` in older `tokio` versions
     /// and we need a distinct `Arc<Notify>` per track.
@@ -331,7 +299,7 @@ impl Track {
 }
 #[derive(Default)]
 pub(super) struct Registry {
-    pub(super) tracks: HashMap<Key, Track>,
+    tracks: HashMap<Key, Track>,
     bytes: usize,
     subscribers: usize,
     /// Round-robin eviction queue. Holds the keys of every track that
@@ -363,13 +331,110 @@ pub(super) struct Registry {
     cumulative: CumulativeCounters,
 }
 impl Registry {
-    fn subscribe(
+    pub(super) fn register_publication(
+        &mut self,
+        key: &Key,
+        generation: uuid::Uuid,
+        properties: &[wire::Property],
+        largest: Option<wire::Location>,
+        limits: &RelayLimits,
+    ) -> Result<(), u64> {
+        if let Some(t) = self.tracks.get(key) {
+            if t.owner.is_some() {
+                return Err(0x19);
+            }
+        }
+        let namespace_tracks = self
+            .tracks
+            .keys()
+            .filter(|k| k.namespace == key.namespace)
+            .count();
+        if !self.tracks.contains_key(key) && namespace_tracks >= limits.max_tracks_per_namespace {
+            return Err(0);
+        }
+        if !self.tracks.contains_key(key) && self.tracks.len() >= limits.max_tracks {
+            let unused = self
+                .tracks
+                .iter()
+                .find(|(_, t)| t.owner.is_none() && t.listeners.is_empty())
+                .map(|(key, _)| key.clone());
+            if let Some(unused) = unused {
+                if let Some(track) = self.tracks.remove(&unused) {
+                    self.bytes -= track.bytes;
+                    self.eviction_order.retain(|k| k != &unused);
+                }
+            } else {
+                return Err(0);
+            }
+        }
+        if let Some(previous) = self.tracks.get_mut(key) {
+            let bytes = previous.bytes;
+            previous.objects.clear();
+            previous.order.clear();
+            previous.bytes = 0;
+            // Old subscription guards still release their own admission slots.
+            previous.listeners.clear();
+            self.bytes -= bytes;
+            self.eviction_order.retain(|entry| entry != key);
+        }
+        let track = self.tracks.entry(key.clone()).or_insert_with(Track::empty);
+        track.owner = Some(generation);
+        track.generation = generation;
+        track.properties = properties.to_vec();
+        track.largest = largest;
+        track.ended = false;
+        track.terminal = None;
+        track.streams.clear();
+        track.closed_streams.clear();
+        track.expected = None;
+        track.completed_streams = 0;
+        Ok(())
+    }
+
+    pub(super) fn finish_publication(&mut self, key: &Key, stream_count: u64) {
+        if let Some(track) = self.tracks.get_mut(key) {
+            track.expected = Some(stream_count);
+            if track.streams.is_empty() && track.completed_streams >= stream_count {
+                broadcast(track, &mut self.cumulative, || Event::Done);
+            }
+        }
+    }
+
+    pub(super) fn publication_complete(&self, key: &Key) -> bool {
+        self.tracks.get(key).is_none_or(|track| {
+            track
+                .expected
+                .is_some_and(|count| track.streams.is_empty() && track.completed_streams >= count)
+        })
+    }
+
+    pub(super) fn unregister_publication(&mut self, key: &Key, generation: uuid::Uuid) {
+        if let Some(track) = self.tracks.get_mut(key) {
+            if track.owner == Some(generation) {
+                track.owner = None;
+                broadcast(track, &mut self.cumulative, || Event::Done);
+            }
+            track.notify.notify_waiters();
+        }
+    }
+
+    pub(super) fn track_notify(&self, key: &Key) -> Option<Arc<Notify>> {
+        self.tracks.get(key).map(|track| Arc::clone(&track.notify))
+    }
+
+    pub(super) fn notify_track(&self, key: &Key) {
+        if let Some(track) = self.tracks.get(key) {
+            track.notify.notify_waiters();
+        }
+    }
+
+    pub(super) fn subscribe(
         &mut self,
         key: &Key,
         session_id: uuid::Uuid,
         request: u64,
         max_subscribers: usize,
-    ) -> Result<(mpsc::Receiver<Event>, TrackSnapshot, Arc<TrackCounters>), u64> {
+    ) -> Result<(mpsc::Receiver<Event>, TrackMetadata, Arc<TrackCounters>), u64> {
         if self.subscribers >= max_subscribers {
             return Err(0);
         }
@@ -380,15 +445,7 @@ impl Registry {
         if track.listeners.iter().any(|l| l.session == session_id) {
             return Err(0x19);
         }
-        let snapshot = TrackSnapshot {
-            generation: track.generation,
-            properties: track.properties.clone(),
-            largest: track.largest,
-            end: track.largest.unwrap_or_default(),
-            ended: track.ended,
-            objects: Vec::new(),
-            start: wire::Location::default(),
-        };
+        let metadata = track.metadata();
         let (sender, receiver) = mpsc::channel(QUEUE_OBJECTS);
         let track_counters = Arc::clone(&track.counters);
         track.listeners.push(Listener {
@@ -409,10 +466,10 @@ impl Registry {
         });
         self.subscribers += 1;
         let counters = Arc::clone(&track.counters);
-        Ok((receiver, snapshot, counters))
+        Ok((receiver, metadata, counters))
     }
 
-    fn unsubscribe(&mut self, key: &Key, session_id: uuid::Uuid, request: u64) {
+    pub(super) fn unsubscribe(&mut self, key: &Key, session_id: uuid::Uuid, request: u64) {
         if let Some(track) = self.tracks.get_mut(key) {
             track
                 .listeners
@@ -431,13 +488,6 @@ impl Registry {
         if !self.eviction_order.iter().any(|k| k == key) {
             self.eviction_order.push_back(key.clone());
         }
-    }
-
-    pub fn active_publishers(&self) -> u64 {
-        self.tracks.values().filter(|t| t.owner.is_some()).count() as u64
-    }
-    pub fn active_subscribers(&self) -> u64 {
-        self.subscribers as u64
     }
 
     #[cfg(test)]
@@ -500,23 +550,8 @@ impl Registry {
             self.eviction_order.retain(|k| k != key);
         }
     }
-    /// Process-wide cumulative queue / drop / slow counters. Test-only
-    /// because the production path goes through `aggregate_sums`, which
-    /// returns the same fields in the wire-facing `AggregateSums` shape.
-    #[cfg(test)]
-    pub fn test_cumulative(&self) -> AggregateSums {
-        self.aggregate_sums()
-    }
-    pub fn snapshot(&self, key: &Key) -> Option<TrackSnapshot> {
-        self.tracks.get(key).map(|t| TrackSnapshot {
-            generation: t.generation,
-            properties: t.properties.clone(),
-            largest: t.largest,
-            end: t.largest.unwrap_or_default(),
-            ended: t.ended,
-            objects: Vec::new(),
-            start: wire::Location::default(),
-        })
+    pub(super) fn track_metadata(&self, key: &Key) -> Option<TrackMetadata> {
+        self.tracks.get(key).map(Track::metadata)
     }
     pub fn open_stream(
         &mut self,
@@ -603,6 +638,15 @@ impl Registry {
         if t.terminal.is_some_and(|end| location >= end) {
             anyhow::bail!("object at or after end of track")
         }
+        if stored
+            .object
+            .properties
+            .iter()
+            .any(|p| (0x4000..=0x7fff).contains(&p.kind))
+        {
+            anyhow::bail!("mandatory track property in object")
+        }
+
         t.largest = Some(t.largest.map(|l| l.max(location)).unwrap_or(location));
         if stored.object.status == wire::ObjectStatus::EndOfTrack {
             t.ended = true;
@@ -619,15 +663,6 @@ impl Registry {
         // overhead (properties, datagram doubling) that fanout bytes on
         // either side does not include.
         let payload_bytes = stored.object.payload.len() as u64;
-
-        if stored
-            .object
-            .properties
-            .iter()
-            .any(|p| (0x4000..=0x7fff).contains(&p.kind))
-        {
-            anyhow::bail!("mandatory track property in object")
-        }
 
         // Bump per-track ingest counters using the same byte basis as the
         // top-level aggregate. `t.counters` is shared with every
@@ -856,47 +891,6 @@ impl Registry {
         }
         Ok(true)
     }
-    pub fn fetch_snapshot(
-        &self,
-        key: &Key,
-        start: wire::Location,
-        end: wire::Location,
-    ) -> Result<TrackSnapshot, u64> {
-        let t = self.tracks.get(key).ok_or(0x10u64)?;
-        let largest = t.largest.ok_or(0x11u64)?;
-        if start > largest
-            || end.group_id < start.group_id
-            || end.group_id == start.group_id
-                && end.object_id != 0
-                && end.object_id <= start.object_id
-        {
-            return Err(0x11);
-        }
-        let requested_end = wire::Location {
-            group_id: end.group_id,
-            object_id: if end.object_id == 0 {
-                u64::MAX
-            } else {
-                end.object_id - 1
-            },
-        };
-        let actual = requested_end.min(largest);
-        let objects = t
-            .objects
-            .range(start..=actual)
-            .filter(|(_, object)| !expired(object, &t.properties))
-            .map(|(_, object)| object.clone())
-            .collect();
-        Ok(TrackSnapshot {
-            generation: t.generation,
-            properties: t.properties.clone(),
-            largest: Some(largest),
-            end: actual,
-            ended: t.ended,
-            objects,
-            start,
-        })
-    }
 }
 pub(super) fn property_value(properties: &[wire::Property], kind: u64) -> Option<u64> {
     for property in properties {
@@ -981,375 +975,6 @@ fn broadcast(
     });
 }
 
-pub(super) struct Publication {
-    session: Arc<Session>,
-    key: Key,
-    alias: u64,
-    generation: uuid::Uuid,
-}
-
-#[derive(Debug)]
-pub(super) enum RegisterError {
-    Rejected(u64),
-    State(StateUnavailable),
-}
-
-impl From<StateUnavailable> for RegisterError {
-    fn from(error: StateUnavailable) -> Self {
-        Self::State(error)
-    }
-}
-
-impl Publication {
-    pub fn register(
-        session: Arc<Session>,
-        key: Key,
-        alias: u64,
-        generation: uuid::Uuid,
-        request: &p::Request,
-    ) -> Result<Self, RegisterError> {
-        let max_tracks = session.state.limits.max_tracks;
-        {
-            let mut registry = session.registry()?;
-            if let Some(t) = registry.tracks.get(&key) {
-                if t.owner.is_some() {
-                    return Err(RegisterError::Rejected(0x19));
-                }
-            }
-            let namespace_tracks = registry
-                .tracks
-                .keys()
-                .filter(|k| k.namespace == key.namespace)
-                .count();
-            if !registry.tracks.contains_key(&key)
-                && namespace_tracks >= session.state.limits.max_tracks_per_namespace
-            {
-                return Err(RegisterError::Rejected(0));
-            }
-            if !registry.tracks.contains_key(&key) && registry.tracks.len() >= max_tracks {
-                let unused = registry
-                    .tracks
-                    .iter()
-                    .find(|(_, t)| t.owner.is_none() && t.listeners.is_empty())
-                    .map(|(key, _)| key.clone());
-                if let Some(unused) = unused {
-                    if let Some(track) = registry.tracks.remove(&unused) {
-                        registry.bytes -= track.bytes;
-                        registry.eviction_order.retain(|k| k != &unused);
-                    }
-                } else {
-                    return Err(RegisterError::Rejected(0));
-                }
-            }
-            if let Some(previous) = registry.tracks.get_mut(&key) {
-                let bytes = previous.bytes;
-                previous.objects.clear();
-                previous.order.clear();
-                previous.bytes = 0;
-                // Old subscription guards still release their own admission slots.
-                previous.listeners.clear();
-                registry.bytes -= bytes;
-                registry.eviction_order.retain(|entry| entry != &key);
-            }
-            let track = registry
-                .tracks
-                .entry(key.clone())
-                .or_insert_with(Track::empty);
-            track.owner = Some(generation);
-            track.generation = generation;
-            track.properties = request.track_properties.clone();
-            track.largest = request.parameters.iter().find_map(|p| {
-                if let (9, p::ParameterValue::Location(l)) = (p.kind, &p.value) {
-                    Some(*l)
-                } else {
-                    None
-                }
-            });
-            track.ended = false;
-            track.terminal = None;
-            track.streams.clear();
-            track.closed_streams.clear();
-            track.expected = None;
-            track.completed_streams = 0;
-        }
-        Ok(Self {
-            session,
-            key,
-            alias,
-            generation,
-        })
-    }
-    pub fn finish(&self, stream_count: u64) -> Result<(), StateUnavailable> {
-        let mut registry = self.session.registry()?;
-        let Registry {
-            tracks, cumulative, ..
-        } = &mut *registry;
-        if let Some(t) = tracks.get_mut(&self.key) {
-            t.expected = Some(stream_count);
-            if t.streams.is_empty() && t.completed_streams >= stream_count {
-                broadcast(t, cumulative, || Event::Done);
-            }
-        }
-        Ok(())
-    }
-    pub fn complete(&self) -> Result<bool, StateUnavailable> {
-        Ok(self
-            .session
-            .registry()?
-            .tracks
-            .get(&self.key)
-            .is_none_or(|t| {
-                t.expected
-                    .is_some_and(|count| t.streams.is_empty() && t.completed_streams >= count)
-            }))
-    }
-}
-impl Drop for Publication {
-    fn drop(&mut self) {
-        if let Ok(mut aliases) = self.session.lock(&self.session.aliases, "track aliases") {
-            aliases.remove(&self.alias);
-        }
-        if let Ok(mut aliases) = self
-            .session
-            .lock(&self.session.retired_aliases, "retired aliases")
-        {
-            aliases.insert(self.alias);
-        }
-        let Ok(mut registry) = self.session.registry() else {
-            return;
-        };
-        let Registry {
-            tracks, cumulative, ..
-        } = &mut *registry;
-        if let Some(track) = tracks.get_mut(&self.key) {
-            if track.owner == Some(self.generation) {
-                track.owner = None;
-                broadcast(track, cumulative, || Event::Done);
-            }
-            // Wake only the waiters for this track (any subscriber
-            // rendezvousing on `Track::notify` for this `key`).
-            track.notify.notify_waiters();
-        }
-    }
-}
-pub(super) struct Subscription {
-    session: Arc<Session>,
-    key: Key,
-    request: u64,
-}
-impl Subscription {
-    pub fn register(
-        session: Arc<Session>,
-        key: Key,
-        request: u64,
-    ) -> Result<
-        (
-            Self,
-            mpsc::Receiver<Event>,
-            TrackSnapshot,
-            Arc<TrackCounters>,
-        ),
-        RegisterError,
-    > {
-        let (receiver, snapshot, track_counters) = session
-            .registry()?
-            .subscribe(
-                &key,
-                session.id,
-                request,
-                session.state.limits.max_subscribers,
-            )
-            .map_err(RegisterError::Rejected)?;
-        Ok((
-            Self {
-                session,
-                key,
-                request,
-            },
-            receiver,
-            snapshot,
-            track_counters,
-        ))
-    }
-}
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        if let Ok(mut subscriptions) = self
-            .session
-            .lock(&self.session.subscriptions, "joining subscriptions")
-        {
-            subscriptions.remove(&self.request);
-        }
-        if let Ok(mut registry) = self.session.registry() {
-            registry.unsubscribe(&self.key, self.session.id, self.request);
-        }
-    }
-}
-
-fn namespace_string(namespace: &wire::Namespace) -> String {
-    namespace
-        .iter()
-        .map(|segment| String::from_utf8_lossy(segment).into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-fn track_string(track: &wire::TrackName) -> String {
-    String::from_utf8_lossy(track).into_owned()
-}
-fn subscriber_id(session: uuid::Uuid, request: u64) -> u64 {
-    let id = session.to_u128_le();
-    let lo = id as u64;
-    let hi = (id >> 64) as u64;
-    lo.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(hi)
-        .wrapping_add(request)
-}
-
-impl Registry {
-    /// Per-track counters as exposed to the signaling/admin consumers.
-    /// Includes any track that has been registered (currently publishing or
-    /// being subscribed to), even if it has not yet produced traffic.
-    pub(super) fn replay_groups(&self) -> Vec<RelayReplayGroupStats> {
-        let mut result = Vec::new();
-        for (key, track) in &self.tracks {
-            let mut groups = BTreeMap::<u64, (u64, u64)>::new();
-            for stored in track
-                .objects
-                .values()
-                .filter(|s| !expired(s, &track.properties))
-            {
-                let group = groups.entry(stored.object.group_id).or_default();
-                group.0 += 1;
-                group.1 += stored.object.payload.len() as u64;
-            }
-            for (group_id, (objects, payload_bytes)) in groups {
-                result.push(RelayReplayGroupStats {
-                    namespace: namespace_string(&key.namespace),
-                    track: track_string(&key.track),
-                    group_id,
-                    objects,
-                    payload_bytes,
-                });
-            }
-        }
-        result
-    }
-
-    pub(super) fn track_stats(&self) -> Vec<RelayTrackStats> {
-        self.tracks
-            .iter()
-            .map(|(key, track)| {
-                let snap = track.counters.snapshot();
-                RelayTrackStats {
-                    namespace: namespace_string(&key.namespace),
-                    track: track_string(&key.track),
-                    ingested_objects: snap.ingested_objects,
-                    ingested_bytes: snap.ingested_bytes,
-                    fanout_objects: snap.fanout_objects,
-                    fanout_bytes: snap.fanout_bytes,
-                    queued_fanout_objects: snap.queued_fanout_objects,
-                    subscriber_queue_dropped_delta: snap.subscriber_queue_dropped_delta,
-                    subscriber_queue_dropped_non_delta: snap.subscriber_queue_dropped_non_delta,
-                    // Cumulative on the track itself, NOT a sum of live
-                    // `listener.slow_events`. The signaling
-                    // `RelayStatsWindow` treats this as monotonic and
-                    // computes deltas against the previous snapshot, so a
-                    // value that drops when subscriptions disconnect
-                    // would be mis-read as a counter reset and break the
-                    // pressure window.
-                    slow_subscribers: snap.slow_subscribers,
-                    ingested_datagram_objects: snap.ingested_datagram_objects,
-                    ingested_datagram_bytes: snap.ingested_datagram_bytes,
-                    fanout_datagram_objects: snap.fanout_datagram_objects,
-                    fanout_datagram_send_failures: snap.fanout_datagram_send_failures,
-                    fanout_stream_objects: snap.fanout_stream_objects,
-                }
-            })
-            .collect()
-    }
-    /// Per-subscriber counters as exposed to the signaling/admin consumers.
-    /// Includes every listener still attached to a track — both the open
-    /// ones and the recently-closed ones (whose budget overflowed or whose
-    /// channel died during broadcast). The latter are kept around for one
-    /// or more snapshot cycles so the slow-strike / dropped accounting
-    /// actually reaches the consumer.
-    pub(super) fn subscriber_stats(&self) -> Vec<RelaySubscriberStats> {
-        let now = Instant::now();
-        let mut out = Vec::new();
-        for (key, track) in &self.tracks {
-            let namespace = namespace_string(&key.namespace);
-            let track_name = track_string(&key.track);
-            for listener in &track.listeners {
-                let connected_seconds = now
-                    .saturating_duration_since(listener.connected_at)
-                    .as_secs();
-                out.push(RelaySubscriberStats {
-                    subscriber_id: subscriber_id(listener.session, listener.request),
-                    namespace: namespace.clone(),
-                    track: track_name.clone(),
-                    connected_seconds,
-                    queued_objects: listener.queued_objects.load(Ordering::Relaxed),
-                    // Payload-only basis — the signaling
-                    // `relay_track_pressure` compares this against
-                    // 262_144 / 786_432 byte thresholds. Reporting the
-                    // cache-budget basis (`queued_bytes`) here would
-                    // mis-state every payload by the properties +
-                    // 256-byte overhead + datagram 2× multiplier, tripping
-                    // the Congested threshold prematurely.
-                    queued_bytes: listener.queued_payload_bytes.load(Ordering::Relaxed),
-                    slow_strikes: listener.slow_strikes.load(Ordering::Relaxed),
-                    total_queued_objects: listener.total_queued_objects.load(Ordering::Relaxed),
-                    dropped_delta: listener.dropped_delta.load(Ordering::Relaxed),
-                    dropped_non_delta: listener.dropped_non_delta.load(Ordering::Relaxed),
-                    slow_events: listener.slow_events.load(Ordering::Relaxed),
-                    closed: listener.closed,
-                });
-            }
-        }
-        out
-    }
-
-    /// Process-wide cumulative sums of the per-track queue / slow
-    /// counters. The wire contract documents these as relay-level
-    /// counters — monotonic, from relay start, never reset.
-    ///
-    /// The accounting is duplicated on each `Track` (for the per-track
-    /// /stats breakdown) and on the `Registry` (so the totals survive
-    /// when a track is evicted under the `MAX_TRACKS` cap). Reads from
-    /// `self.cumulative` directly so the values never decrease just
-    /// because a track was reaped, and so the slow / drop / disconnect
-    /// deltas that the signaling `RelayStatsWindow` consumes stay
-    /// non-decreasing across evictions.
-    pub(super) fn aggregate_sums(&self) -> AggregateSums {
-        AggregateSums {
-            queued_fanout_objects: self.cumulative.queued_fanout_objects,
-            subscriber_queue_dropped_delta: self.cumulative.subscriber_queue_dropped_delta,
-            subscriber_queue_dropped_non_delta: self.cumulative.subscriber_queue_dropped_non_delta,
-            slow_subscribers: self.cumulative.slow_subscribers,
-            slow_subscriber_disconnects: self.cumulative.slow_subscriber_disconnects,
-            dropped_subscribers: self.cumulative.dropped_subscribers,
-        }
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-pub(super) struct AggregateSums {
-    pub(super) queued_fanout_objects: u64,
-    pub(super) subscriber_queue_dropped_delta: u64,
-    pub(super) subscriber_queue_dropped_non_delta: u64,
-    pub(super) slow_subscribers: u64,
-    pub(super) slow_subscriber_disconnects: u64,
-    /// Subscribers forcibly removed by the relay — currently the
-    /// union of the byte-budget overflow and the delivery-channel
-    /// closed paths in `Registry::ingest`. Distinct from
-    /// `slow_subscriber_disconnects` in intent: the latter is the
-    /// narrow "transition triggered by a slow event" count, while
-    /// this is the broad "relay initiated the close" total that the
-    /// web demo's `断开的观看者` column reads from
-    /// `RelayStatsResponse.dropped_subscribers`.
-    pub(super) dropped_subscribers: u64,
-}
-
 /// Process-wide cumulative counter snapshot. The relay bumps these
 /// in `Registry::ingest` in lockstep with the per-track `TrackCounters`
 /// fields so the top-level `RelayStatsResponse` fields never have to
@@ -1363,128 +988,4 @@ struct CumulativeCounters {
     slow_subscribers: u64,
     slow_subscriber_disconnects: u64,
     dropped_subscribers: u64,
-}
-
-pub(super) struct TrackSnapshot {
-    pub generation: uuid::Uuid,
-    pub properties: Vec<wire::Property>,
-    pub largest: Option<wire::Location>,
-    pub end: wire::Location,
-    pub ended: bool,
-    pub objects: Vec<Arc<Stored>>,
-    pub start: wire::Location,
-}
-pub(super) enum PlannedRecord {
-    Object(usize),
-    Range {
-        kind: wire::RangeKind,
-        location: wire::Location,
-    },
-}
-impl TrackSnapshot {
-    /// Every hole in a relay cache has unknown status, never asserted nonexistent.
-    /// This remains correct after eviction or loss of the original publisher.
-    #[cfg(test)]
-    pub fn records(&self, descending: bool) -> Vec<wire::FetchRecord> {
-        self.plan(descending)
-            .into_iter()
-            .map(|p| match p {
-                PlannedRecord::Object(i) => {
-                    wire::FetchRecord::Object(self.objects[i].object.clone())
-                }
-                PlannedRecord::Range { kind, location } => {
-                    wire::FetchRecord::EndOfRange { kind, location }
-                }
-            })
-            .collect()
-    }
-    pub fn plan(&self, descending: bool) -> Vec<PlannedRecord> {
-        let mut groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (index, object) in self.objects.iter().enumerate() {
-            groups
-                .entry(object.object.group_id)
-                .or_default()
-                .push(index);
-        }
-        groups.entry(self.start.group_id).or_default();
-        groups.entry(self.end.group_id).or_default();
-        let mut groups = groups.into_iter().collect::<Vec<_>>();
-        if descending {
-            groups.reverse()
-        }
-        let mut records = Vec::new();
-        let mut previous_group: Option<u64> = None;
-        for (group, objects) in groups {
-            if let Some(previous) = previous_group {
-                if !descending && group > previous.saturating_add(1) {
-                    records.push(PlannedRecord::Range {
-                        kind: wire::RangeKind::Unknown,
-                        location: wire::Location {
-                            group_id: group - 1,
-                            object_id: u64::MAX,
-                        },
-                    })
-                }
-                if descending && previous > group.saturating_add(1) {
-                    records.push(PlannedRecord::Range {
-                        kind: wire::RangeKind::Unknown,
-                        location: wire::Location {
-                            group_id: group + 1,
-                            object_id: u64::MAX,
-                        },
-                    })
-                }
-            }
-            let mut terminal = false;
-            let mut next = if group == self.start.group_id {
-                self.start.object_id
-            } else {
-                0
-            };
-            let end = if group == self.end.group_id {
-                self.end.object_id
-            } else {
-                u64::MAX
-            };
-            for index in objects {
-                let stored = &self.objects[index];
-                let location = stored.object.location();
-                if location.object_id > next {
-                    records.push(PlannedRecord::Range {
-                        kind: wire::RangeKind::Unknown,
-                        location: wire::Location {
-                            group_id: group,
-                            object_id: location.object_id - 1,
-                        },
-                    })
-                }
-                if stored.object.status == wire::ObjectStatus::Normal {
-                    records.push(PlannedRecord::Object(index));
-                    next = location.object_id.saturating_add(1);
-                } else {
-                    records.push(PlannedRecord::Range {
-                        kind: wire::RangeKind::NonExistent,
-                        location: wire::Location {
-                            group_id: group,
-                            object_id: end,
-                        },
-                    });
-                    next = end.saturating_add(1);
-                    terminal = true;
-                    break;
-                }
-            }
-            if !terminal && next <= end {
-                records.push(PlannedRecord::Range {
-                    kind: wire::RangeKind::Unknown,
-                    location: wire::Location {
-                        group_id: group,
-                        object_id: end,
-                    },
-                })
-            }
-            previous_group = Some(group);
-        }
-        records
-    }
 }

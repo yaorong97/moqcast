@@ -172,7 +172,7 @@ async fn run() -> Result<()> {
         (subscribers > 0).then(|| count as f64 / publish_elapsed / subscribers as f64)
     };
     let report = json!({
-        "implementation": "moqcast-relay/standard/storage",
+        "implementation": "moqcast-relay/moqt/storage",
         "scope": "single-track registry ingest, bounded cache and subscriber event queues",
         "duration_seconds": publish_elapsed,
         "target_fps": args.fps,

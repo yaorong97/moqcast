@@ -12,7 +12,7 @@ mod stats;
 use config::{load_or_generate_identity, Args};
 use connection::AuthenticatedSession;
 use moqcast_base::logging::init_logging;
-use moqcast_relay::{handle_standard_connection, RelayLimits, StandardRelayState};
+use moqcast_relay::{handle_moqt_connection, MoqtRelayState, RelayLimits};
 use stats::start_stats_server;
 
 fn main() -> anyhow::Result<()> {
@@ -48,7 +48,7 @@ async fn run() -> anyhow::Result<()> {
         .with_custom_transport(identity, transport_config)
         .build();
     let endpoint = Endpoint::server(config)?;
-    let state = Arc::new(StandardRelayState::with_limits(RelayLimits {
+    let state = Arc::new(MoqtRelayState::with_limits(RelayLimits {
         max_subscribers: args.max_subscribers,
         max_tracks_per_namespace: args.max_tracks_per_namespace,
         max_fetch_requests_per_subscriber: args.max_fetch_requests_per_subscriber,
@@ -116,7 +116,7 @@ async fn run() -> anyhow::Result<()> {
             match established {
                 Ok((connection, session)) => {
                     info!(remote=%connection.remote_address(), ?session, "accepted draft-18 WebTransport session");
-                    if let Err(error) = handle_standard_connection(
+                    if let Err(error) = handle_moqt_connection(
                         connection,
                         state,
                         session.token.namespace,
@@ -183,8 +183,8 @@ fn log_rejected_session(path: &str, error: &anyhow::Error) {
 fn is_expected_connection_shutdown(error: &anyhow::Error) -> bool {
     let message = format!("{error:#}").to_ascii_lowercase();
     [
-        "standard control send stopped: stream stopped (code: 0)",
-        "standard control send stopped: not connected",
+        "moqt control send stopped: stream stopped (code: 0)",
+        "moqt control send stopped: not connected",
         "connection closed by peer",
         "connection locally closed",
         "connection timed out",
@@ -296,14 +296,14 @@ mod tests {
     #[test]
     fn normal_connection_shutdown_is_not_logged_as_error() {
         for message in [
-            "standard control send stopped: stream stopped (code: 0)",
-            "standard control send stopped: not connected",
+            "MOQT control send stopped: stream stopped (code: 0)",
+            "MOQT control send stopped: not connected",
             "connection closed by peer: application close",
         ] {
             assert!(is_expected_connection_shutdown(&anyhow::anyhow!(message)));
         }
         assert!(!is_expected_connection_shutdown(&anyhow::anyhow!(
-            "unexpected standard control message"
+            "unexpected MOQT control message"
         )));
     }
 }
