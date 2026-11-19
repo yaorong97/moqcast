@@ -169,10 +169,9 @@ async fn connect(
     } else {
         moqt::encode_publish(&descriptor)?
     };
+    // Keep the request stream open for the session. The relay treats a
+    // SUBSCRIBE request stream FIN as the end of the live subscription.
     request.write_all(&bytes).await?;
-    if subscriber {
-        request.finish().await?;
-    }
     let reply = control(&mut response).await?;
     let alias = if subscriber {
         moqt::decode_subscribe_ok(&reply)?.0
