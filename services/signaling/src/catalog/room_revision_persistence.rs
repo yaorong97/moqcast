@@ -194,13 +194,25 @@ impl RoomRevisionPersistence {
             loop {
                 tokio::select! {
                     result = shutdown_receiver.changed() => {
-                        if result.is_err() || *shutdown_receiver.borrow() { break; }
+                        if result.is_err() || *shutdown_receiver.borrow() {
+                            break;
+                        }
                     }
                     result = receiver.changed() => {
-                        if result.is_err() { break; }
-                        let Some(snapshot) = receiver.borrow_and_update().clone() else { continue; };
-                        if let Err(error) = persist_with_retry(Arc::clone(&worker_store), snapshot).await {
-                            warn!(path = %worker_store.path.display(), %error, "could not persist room registry snapshot");
+                        if result.is_err() {
+                            break;
+                        }
+                        let Some(snapshot) = receiver.borrow_and_update().clone() else {
+                            continue;
+                        };
+                        if let Err(error) =
+                            persist_with_retry(Arc::clone(&worker_store), snapshot).await
+                        {
+                            warn!(
+                                path = %worker_store.path.display(),
+                                %error,
+                                "could not persist room registry snapshot"
+                            );
                         }
                     }
                 }

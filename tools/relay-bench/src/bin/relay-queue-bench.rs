@@ -47,7 +47,9 @@ async fn consume(
             biased;
             _ = stop.changed() => break,
             object = subscriber.recv() => {
-                if object.is_none() { break; }
+                if object.is_none() {
+                    break;
+                }
                 delivered += 1;
             }
         }

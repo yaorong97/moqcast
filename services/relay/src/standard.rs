@@ -203,18 +203,68 @@ pub async fn handle_standard_connection(
     });
     let mut requests = JoinSet::new();
     let mut objects = JoinSet::new();
-    let result=async {loop {
-        tokio::select! {
-            _=connection.closed()=>break Ok(()),
-            stopped=control_send.stopped()=>break Err(anyhow::anyhow!("standard control send stopped: {stopped}")),
-            extra=control_messages.next()=>{match extra {Ok(bytes)=>{if p::decode_control_type(&bytes)?==0x132b3e28 {continue}session.close_protocol("unsupported control stream message");break Err(anyhow::anyhow!("unexpected standard control message"))},Err(error)=>break Err(error)}},
-            stream=connection.accept_bi()=>{let(send,recv)=stream?;if requests.len()>=MAX_CONCURRENT_REQUESTS {let mut send=send;let _=send.reset(VarInt::from_u32(9));recv.stop(VarInt::from_u32(9));continue}let session=session.clone();requests.spawn(async move {if let Err(error)=handle_request(session.clone(),send,recv).await {tracing::debug!(%error,"standard request ended");}});},
-            stream=connection.accept_uni()=>{let recv=stream?;if objects.len()>=MAX_OBJECT_STREAMS {recv.stop(VarInt::from_u32(9));continue}let session=session.clone();objects.spawn(async move {if let Err(error)=receive_objects(session.clone(),recv).await {if error.downcast_ref::<wtransport::error::StreamReadError>().is_none(){session.close_protocol("invalid object stream");}tracing::debug!(%error,"standard object stream failed");}});},
-            datagram=connection.receive_datagram()=>{let datagram=datagram?;let decoded=wire::Datagram::decode(datagram.as_ref(),wire::Limits::default())?;ingest_datagram(&session,decoded)?;},
-            Some(_)=requests.join_next(),if !requests.is_empty()=>{},
-            Some(_)=objects.join_next(),if !objects.is_empty()=>{},
+    let result = async {
+        loop {
+            tokio::select! {
+                _ = connection.closed() => break Ok(()),
+                stopped = control_send.stopped() => {
+                    break Err(anyhow::anyhow!("standard control send stopped: {stopped}"));
+                }
+                extra = control_messages.next() => {
+                    match extra {
+                        Ok(bytes) => {
+                            if p::decode_control_type(&bytes)? == 0x132b3e28 {
+                                continue;
+                            }
+                            session.close_protocol("unsupported control stream message");
+                            break Err(anyhow::anyhow!("unexpected standard control message"));
+                        }
+                        Err(error) => break Err(error),
+                    }
+                }
+                stream = connection.accept_bi() => {
+                    let (send, recv) = stream?;
+                    if requests.len() >= MAX_CONCURRENT_REQUESTS {
+                        let mut send = send;
+                        let _ = send.reset(VarInt::from_u32(9));
+                        recv.stop(VarInt::from_u32(9));
+                        continue;
+                    }
+                    let session = session.clone();
+                    requests.spawn(async move {
+                        if let Err(error) = handle_request(session.clone(), send, recv).await {
+                            tracing::debug!(%error, "standard request ended");
+                        }
+                    });
+                }
+                stream = connection.accept_uni() => {
+                    let recv = stream?;
+                    if objects.len() >= MAX_OBJECT_STREAMS {
+                        recv.stop(VarInt::from_u32(9));
+                        continue;
+                    }
+                    let session = session.clone();
+                    objects.spawn(async move {
+                        if let Err(error) = receive_objects(session.clone(), recv).await {
+                            if error.downcast_ref::<wtransport::error::StreamReadError>().is_none() {
+                                session.close_protocol("invalid object stream");
+                            }
+                            tracing::debug!(%error, "standard object stream failed");
+                        }
+                    });
+                }
+                datagram = connection.receive_datagram() => {
+                    let datagram = datagram?;
+                    let decoded =
+                        wire::Datagram::decode(datagram.as_ref(), wire::Limits::default())?;
+                    ingest_datagram(&session, decoded)?;
+                }
+                Some(_) = requests.join_next(), if !requests.is_empty() => {},
+                Some(_) = objects.join_next(), if !objects.is_empty() => {},
+            }
         }
-    }}.await;
+    }
+    .await;
     requests.abort_all();
     objects.abort_all();
     while requests.join_next().await.is_some() {}
@@ -435,9 +485,34 @@ async fn publish(
     }
     let mut messages = ControlReader::spawn(recv);
     tokio::select! {
-        _=send.stopped()=>{},
-        next=messages.next()=>{if let Ok(bytes)=next {if p::decode_control_type(&bytes)?!=p::PUBLISH_DONE {session.close_protocol("unexpected publication message");anyhow::bail!("unexpected publication message")}let done=p::decode_publish_done(&bytes)?;publication.finish(done.stream_count);let deadline=tokio::time::Instant::now()+IO_TIMEOUT;while !publication.complete(){let notify={let registry=session.state.inner.lock().unwrap();registry.tracks.get(&key).map(|t|Arc::clone(&t.notify))};let Some(notify)=notify else {break};let notified=notify.notified();tokio::pin!(notified);notified.as_mut().enable();tokio::select!{_=notified=>{},_=tokio::time::sleep_until(deadline)=>break,_=session.connection.closed()=>break}}}},
-        _=session.connection.closed()=>{},
+        _ = send.stopped() => {}
+        next = messages.next() => {
+            if let Ok(bytes) = next {
+                if p::decode_control_type(&bytes)? != p::PUBLISH_DONE {
+                    session.close_protocol("unexpected publication message");
+                    anyhow::bail!("unexpected publication message");
+                }
+                let done = p::decode_publish_done(&bytes)?;
+                publication.finish(done.stream_count);
+                let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+                while !publication.complete() {
+                    let notify = {
+                        let registry = session.state.inner.lock().unwrap();
+                        registry.tracks.get(&key).map(|t| Arc::clone(&t.notify))
+                    };
+                    let Some(notify) = notify else { break };
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = session.connection.closed() => break,
+                    }
+                }
+            }
+        }
+        _ = session.connection.closed() => {}
     }
     drop(publication);
     Ok(())
@@ -680,16 +755,91 @@ async fn subscribe(
     let mut maintenance = tokio::time::interval(Duration::from_millis(25));
     loop {
         tokio::select! {
-            _=maintenance.tick()=>output.reap_finished().await?,
-            _=send.stopped()=>break,
-            _=session.connection.closed()=>break,
-            next=messages.next()=>{let bytes=match next {Ok(b)=>b,Err(_)=>break};if p::decode_control_type(&bytes)?!=p::REQUEST_UPDATE{session.close_protocol("unexpected subscription message");anyhow::bail!("unexpected subscription message")}let(id,params)=p::decode_request_update(&bytes)?;session.request_id(id)?;if validate_auth_parameters(&params).is_err(){reject(&mut send,1,"authorization update not supported").await?;break}let largest=session.state.inner.lock().unwrap().snapshot(&key).and_then(|s|s.largest);let updated=Filter::parse(&params,largest)?;let was_forward=filter.forward;for p in &params {match p.kind {16=>filter.forward=updated.forward,32=>filter.priority=updated.priority,33=>{filter.start=updated.start;filter.end_group=updated.end_group},_=>{}}}output.priority=filter.priority;let joining=if !was_forward&&filter.forward{largest}else{None};if let Some(j)=session.subscriptions.lock().unwrap().get_mut(&request.request_id){j.forward=filter.forward;if !was_forward&&filter.forward{j.location=largest}}let ack=joining.map(|l|vec![p::Parameter{kind:9,value:p::ParameterValue::Location(l)}]).unwrap_or_default();send.write_all(&p::encode_request_ok(&ack,&[])?).await?;},
-            event=events.recv()=>match event {
-                Some(Event::Object(stored))=>if filter.accepts(&stored.object)&&!storage::expired(&stored,&snapshot.properties){output.send_fresh(&stored, &snapshot.properties).await?;},
-                Some(Event::Fin{group,subgroup})=>output.finish(group,subgroup).await?,
-            Some(Event::Reset{group,subgroup})=>output.reset(group,subgroup),
-                Some(Event::Done)=>{output.finish_all().await?;send.write_all(&p::encode_publish_done(&p::PublishDone{status_code:2,stream_count:output.stream_count,reason:"upstream publication ended".into()})?).await?;tokio::time::timeout(IO_TIMEOUT,send.finish()).await??;break},
-                None=>{let _=send.reset(VarInt::from_u32(9));break},
+            _ = maintenance.tick() => output.reap_finished().await?,
+            _ = send.stopped() => break,
+            _ = session.connection.closed() => break,
+            next = messages.next() => {
+                let bytes = match next {
+                    Ok(b) => b,
+                    Err(_) => break,
+                };
+                if p::decode_control_type(&bytes)? != p::REQUEST_UPDATE {
+                    session.close_protocol("unexpected subscription message");
+                    anyhow::bail!("unexpected subscription message");
+                }
+                let (id, params) = p::decode_request_update(&bytes)?;
+                session.request_id(id)?;
+                if validate_auth_parameters(&params).is_err() {
+                    reject(&mut send, 1, "authorization update not supported").await?;
+                    break;
+                }
+                let largest = session
+                    .state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .snapshot(&key)
+                    .and_then(|s| s.largest);
+                let updated = Filter::parse(&params, largest)?;
+                let was_forward = filter.forward;
+                for p in &params {
+                    match p.kind {
+                        16 => filter.forward = updated.forward,
+                        32 => filter.priority = updated.priority,
+                        33 => {
+                            filter.start = updated.start;
+                            filter.end_group = updated.end_group;
+                        }
+                        _ => {}
+                    }
+                }
+                output.priority = filter.priority;
+                let joining = if !was_forward && filter.forward {
+                    largest
+                } else {
+                    None
+                };
+                if let Some(j) = session.subscriptions.lock().unwrap().get_mut(&request.request_id) {
+                    j.forward = filter.forward;
+                    if !was_forward && filter.forward {
+                        j.location = largest;
+                    }
+                }
+                let ack = joining
+                    .map(|l| {
+                        vec![p::Parameter {
+                            kind: 9,
+                            value: p::ParameterValue::Location(l),
+                        }]
+                    })
+                    .unwrap_or_default();
+                send.write_all(&p::encode_request_ok(&ack, &[])?).await?;
+            }
+            event = events.recv() => match event {
+                Some(Event::Object(stored)) => {
+                    if filter.accepts(&stored.object)
+                        && !storage::expired(&stored, &snapshot.properties)
+                    {
+                        output.send_fresh(&stored, &snapshot.properties).await?;
+                    }
+                }
+                Some(Event::Fin { group, subgroup }) => output.finish(group, subgroup).await?,
+                Some(Event::Reset { group, subgroup }) => output.reset(group, subgroup),
+                Some(Event::Done) => {
+                    output.finish_all().await?;
+                    send.write_all(&p::encode_publish_done(&p::PublishDone {
+                        status_code: 2,
+                        stream_count: output.stream_count,
+                        reason: "upstream publication ended".into(),
+                    })?)
+                    .await?;
+                    tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
+                    break;
+                }
+                None => {
+                    let _ = send.reset(VarInt::from_u32(9));
+                    break;
+                }
             }
         }
     }

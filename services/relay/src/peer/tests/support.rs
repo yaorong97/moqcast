@@ -52,8 +52,17 @@ impl Relay {
                     incoming = endpoint.accept() => {
                         let state = shared.clone();
                         sessions.spawn(async move {
-                            let (connection, session) = crate::accept_media_session(incoming, None, Duration::from_secs(5)).await.unwrap();
-                            let _ = moqcast_relay::handle_standard_connection(connection, state, session.token.namespace, session.token.role).await;
+                            let (connection, session) =
+                                crate::accept_media_session(incoming, None, Duration::from_secs(5))
+                                    .await
+                                    .unwrap();
+                            let _ = moqcast_relay::handle_standard_connection(
+                                connection,
+                                state,
+                                session.token.namespace,
+                                session.token.role,
+                            )
+                            .await;
                         });
                     }
                     _ = sessions.join_next(), if !sessions.is_empty() => {}

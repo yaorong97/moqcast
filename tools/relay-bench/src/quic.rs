@@ -54,7 +54,13 @@ impl Counters {
         )
     }
     fn delta(&self, start: &Self) -> Self {
-        macro_rules! subtract { ($($field:ident),*) => { Self { $($field: self.$field.saturating_sub(start.$field)),* } }; }
+        macro_rules! subtract {
+            ($($field:ident),*) => {
+                Self {
+                    $($field: self.$field.saturating_sub(start.$field)),*
+                }
+            };
+        }
         subtract!(
             tx_datagrams,
             tx_bytes,
@@ -75,7 +81,11 @@ impl Counters {
         )
     }
     fn add(&mut self, other: &Self) {
-        macro_rules! sum { ($($field:ident),*) => { $(self.$field = self.$field.saturating_add(other.$field);)* }; }
+        macro_rules! sum {
+            ($($field:ident),*) => {
+                $(self.$field = self.$field.saturating_add(other.$field);)*
+            };
+        }
         sum!(
             tx_datagrams,
             tx_bytes,

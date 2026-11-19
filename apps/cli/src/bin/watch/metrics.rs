@@ -58,26 +58,37 @@ impl MetricsSink {
     fn start_writer(&mut self, file: std::fs::File) -> io::Result<()> {
         let (sender, receiver) = mpsc::sync_channel::<serde_json::Value>(4096);
         let dropped = Arc::clone(&self.dropped);
-        self.worker = Some(std::thread::Builder::new().name("watch-metrics".into()).spawn(move || {
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
-            let mut flushed = Instant::now();
-            loop {
-                match receiver.recv_timeout(Duration::from_millis(250)) {
-                    Ok(record) => { serde_json::to_writer(&mut writer, &record)?; writer.write_all(b"\n")?; }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                if flushed.elapsed() >= Duration::from_millis(250) {
-                    writer.flush()?;
-                    flushed = Instant::now();
-                }
-            }
-            serde_json::to_writer(&mut writer, &serde_json::json!({
-                "type": "metrics_status", "dropped_records": dropped.load(Ordering::Relaxed),
-            }))?;
-            writer.write_all(b"\n")?;
-            writer.flush()
-        })?);
+        self.worker = Some(
+            std::thread::Builder::new()
+                .name("watch-metrics".into())
+                .spawn(move || {
+                    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                    let mut flushed = Instant::now();
+                    loop {
+                        match receiver.recv_timeout(Duration::from_millis(250)) {
+                            Ok(record) => {
+                                serde_json::to_writer(&mut writer, &record)?;
+                                writer.write_all(b"\n")?;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                        if flushed.elapsed() >= Duration::from_millis(250) {
+                            writer.flush()?;
+                            flushed = Instant::now();
+                        }
+                    }
+                    serde_json::to_writer(
+                        &mut writer,
+                        &serde_json::json!({
+                            "type": "metrics_status",
+                            "dropped_records": dropped.load(Ordering::Relaxed),
+                        }),
+                    )?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()
+                })?,
+        );
         self.sender = Some(sender);
         Ok(())
     }

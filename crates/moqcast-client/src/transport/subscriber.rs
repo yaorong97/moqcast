@@ -325,7 +325,9 @@ impl Subscriber {
             let received = async {
                 tokio::select! {
                     biased;
-                    message = self.opaque_receiver.recv() => message.ok_or_else(|| anyhow::anyhow!("subscriber receiver closed")),
+                    message = self.opaque_receiver.recv() => {
+                        message.ok_or_else(|| anyhow::anyhow!("subscriber receiver closed"))
+                    }
                     _ = self.connection.closed() => anyhow::bail!("subscriber disconnected"),
                 }
             };
@@ -514,7 +516,9 @@ async fn receive_standard_media(
                 let aliases = aliases.clone();
                 let contexts = fetch_contexts.clone();
                 readers.spawn(async move {
-                    if let Err(error) = receive_standard_stream(stream, aliases, contexts, sender.clone()).await {
+                    if let Err(error) =
+                        receive_standard_stream(stream, aliases, contexts, sender.clone()).await
+                    {
                         let _ = sender.send(Received::Error(error)).await;
                     }
                 });
@@ -700,7 +704,14 @@ async fn receive_standard_datagrams(
         }
         tokio::select! {
             _ = connection.closed() => return,
-            sent = sender.send(Received::Event(SubscriberEvent::Object { track_alias: datagram.track_alias, object: datagram.object })) => { if sent.is_err() { return; } },
+            sent = sender.send(Received::Event(SubscriberEvent::Object {
+                track_alias: datagram.track_alias,
+                object: datagram.object,
+            })) => {
+                if sent.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
