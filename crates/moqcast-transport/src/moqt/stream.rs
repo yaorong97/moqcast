@@ -1,4 +1,57 @@
 use super::wire::*;
+use super::StreamPayload;
+use bytes::{Buf, Bytes, BytesMut};
+
+// Only framing fields use this cursor. The payload itself never passes through it.
+struct Fields<B>(B);
+impl<B: Buf> Fields<B> {
+    fn int(&mut self) -> Result<u64> {
+        let contiguous = self.0.chunk();
+        let first = *contiguous.first().ok_or(Error::Incomplete)?;
+        let size = first.leading_ones() as usize + 1;
+        if size <= contiguous.len() {
+            let (value, _) = decode_varint(contiguous)?;
+            self.0.advance(size);
+            Ok(value)
+        } else if size <= self.0.remaining() {
+            let mut scratch = [0; 9];
+            self.0.copy_to_slice(&mut scratch[..size]);
+            Ok(decode_varint(&scratch[..size])?.0)
+        } else {
+            Err(Error::Incomplete)
+        }
+    }
+    fn byte(&mut self) -> Result<u8> {
+        if !self.0.has_remaining() {
+            return Err(Error::Incomplete);
+        }
+        Ok(self.0.get_u8())
+    }
+    fn size(&mut self, max: usize) -> Result<usize> {
+        let n = self.int()?;
+        if n > max as u64 {
+            return Err(Error::Limit("declared length"));
+        }
+        Ok(n as usize)
+    }
+    fn properties(&mut self, limits: Limits) -> Result<Vec<Property>> {
+        let n = self.size(limits.max_properties)?;
+        if self.0.remaining() < n {
+            return Err(Error::Incomplete);
+        }
+        let result = if let Some(bytes) = self.0.chunk().get(..n) {
+            let result = decode_properties(bytes, limits);
+            self.0.advance(n);
+            result
+        } else {
+            decode_properties(&self.0.copy_to_bytes(n), limits)
+        };
+        result.map_err(|e| match e {
+            Error::Incomplete => Error::Protocol("truncated property block"),
+            e => e,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubgroupIdMode {
@@ -41,7 +94,7 @@ impl SubgroupHeader {
         }
         out
     }
-    fn parse(c: &mut Cursor<'_>) -> Result<Self> {
+    fn parse(c: &mut Fields<impl Buf>) -> Result<Self> {
         let kind = c.int()?;
         if kind & !0x7f != 0 || kind & 0x10 == 0 || kind & 6 == 6 {
             return Err(Error::Protocol("invalid subgroup type"));
@@ -70,16 +123,76 @@ impl SubgroupHeader {
         })
     }
 }
+
+#[derive(Default)]
+struct SubgroupState {
+    header: Option<SubgroupHeader>,
+    previous: Option<u64>,
+    subgroup: Option<u64>,
+    terminal: bool,
+}
+impl SubgroupState {
+    fn set_header(&mut self, header: SubgroupHeader) {
+        self.subgroup = match header.subgroup_id {
+            SubgroupIdMode::Zero => Some(0),
+            SubgroupIdMode::Explicit(id) => Some(id),
+            SubgroupIdMode::FirstObject => None,
+        };
+        self.header = Some(header);
+    }
+    fn parse_object(
+        &self,
+        header: &SubgroupHeader,
+        c: &mut Fields<impl Buf>,
+        limits: Limits,
+        default_priority: u8,
+    ) -> Result<(Object<()>, usize)> {
+        let delta = c.int()?;
+        let object_id = match self.previous {
+            None => delta,
+            Some(p) => p
+                .checked_add(delta)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(Error::Protocol("object id overflow"))?,
+        };
+        let properties = if header.properties {
+            c.properties(limits)?
+        } else {
+            Vec::new()
+        };
+        let len = c.size(limits.max_payload)?;
+        let status = if len == 0 {
+            ObjectStatus::from_value(c.int()?)?
+        } else {
+            ObjectStatus::Normal
+        };
+        let object = Object {
+            group_id: header.group_id,
+            object_id,
+            subgroup_id: Some(self.subgroup.unwrap_or(object_id)),
+            priority: header.priority.unwrap_or(default_priority),
+            status,
+            properties,
+            payload: (),
+        };
+        validate_object_len(&object, len, limits)?;
+        Ok((object, len))
+    }
+    fn commit<P>(&mut self, object: &Object<P>) {
+        self.previous = Some(object.object_id);
+        self.subgroup = object.subgroup_id;
+        self.terminal = object.status != ObjectStatus::Normal;
+    }
+}
 /// A bounded transactional parser. A partially received object never advances
 /// delta state. Errors poison the reader, so callers cannot resume malformed input.
 pub struct SubgroupReader {
     limits: Limits,
-    buffer: Vec<u8>,
-    header: Option<SubgroupHeader>,
-    previous: Option<u64>,
-    subgroup: Option<u64>,
+    buffer: BytesMut,
+    backing_capacity: usize,
+    share_payload: bool,
+    state: SubgroupState,
     default_priority: u8,
-    terminal: bool,
     closed: bool,
     failed: bool,
 }
@@ -87,18 +200,25 @@ impl SubgroupReader {
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
-            buffer: Vec::new(),
-            header: None,
-            previous: None,
-            subgroup: None,
+            buffer: BytesMut::new(),
+            backing_capacity: 0,
+            share_payload: false,
+            state: SubgroupState::default(),
             default_priority: 128,
-            terminal: false,
             closed: false,
             failed: false,
         }
     }
+    /// Share the receive allocation with large payloads that are kept as `Bytes`.
+    /// Use `new` if the consumer needs to convert each payload into an owned vector.
+    pub fn new_shared(limits: Limits) -> Self {
+        Self {
+            share_payload: true,
+            ..Self::new(limits)
+        }
+    }
     pub fn header(&self) -> Option<&SubgroupHeader> {
-        self.header.as_ref()
+        self.state.header.as_ref()
     }
     /// Resolve a DEFAULT_PRIORITY header using the establishing control message.
     /// Set before decoding objects (the header may already have been parsed).
@@ -116,91 +236,81 @@ impl SubgroupReader {
         result
     }
     fn push_inner(&mut self, input: &[u8]) -> Result<Vec<Object>> {
-        if self
+        let Some(needed) = self
             .buffer
             .len()
             .checked_add(input.len())
             .filter(|n| *n <= self.limits.max_buffer)
-            .is_none()
-        {
+        else {
             return Err(Error::Limit("stream buffer"));
+        };
+        // Track the full allocation: advancing or splitting reduces the capacity
+        // reported by BytesMut without shrinking the backing allocation.
+        if !self.buffer.try_reclaim(input.len()) {
+            let capacity = needed.max(
+                self.buffer
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(self.limits.max_buffer),
+            );
+            let mut buffer = BytesMut::with_capacity(capacity);
+            buffer.extend_from_slice(&self.buffer);
+            self.backing_capacity = buffer.capacity();
+            self.buffer = buffer;
         }
         self.buffer.extend_from_slice(input);
         let mut out = Vec::new();
-        let mut used = 0;
         loop {
-            let mut c = Cursor::new(&self.buffer[used..]);
-            let Some(header) = self.header.as_ref() else {
+            let mut c = Fields(&self.buffer[..]);
+            let Some(header) = self.state.header.as_ref() else {
                 match SubgroupHeader::parse(&mut c) {
                     Ok(header) => {
-                        self.subgroup = match header.subgroup_id {
-                            SubgroupIdMode::Zero => Some(0),
-                            SubgroupIdMode::Explicit(id) => Some(id),
-                            SubgroupIdMode::FirstObject => None,
-                        };
-                        self.header = Some(header);
-                        used += c.pos;
+                        self.state.set_header(header);
+                        let consumed = self.buffer.len() - c.0.len();
+                        self.buffer.advance(consumed);
                         continue;
                     }
                     Err(Error::Incomplete) => break,
                     Err(e) => return Err(e),
                 }
             };
-            if c.rest().is_empty() {
+            if c.0.is_empty() {
                 break;
             }
-            if self.terminal {
+            if self.state.terminal {
                 return Err(Error::Protocol("object after terminal status"));
             }
             if out.len() >= self.limits.max_items {
                 return Err(Error::Limit("objects per push"));
             }
-            let parsed = (|| {
-                let delta = c.int()?;
-                let object_id = match self.previous {
-                    None => delta,
-                    Some(p) => p
-                        .checked_add(delta)
-                        .and_then(|n| n.checked_add(1))
-                        .ok_or(Error::Protocol("object id overflow"))?,
-                };
-                let properties = if header.properties {
-                    c.properties(self.limits)?
-                } else {
-                    Vec::new()
-                };
-                let n = c.size(self.limits.max_payload)?;
-                let status = if n == 0 {
-                    ObjectStatus::from_value(c.int()?)?
-                } else {
-                    ObjectStatus::Normal
-                };
-                let payload = c.take(n)?.to_vec();
-                let object = Object {
-                    group_id: header.group_id,
-                    object_id,
-                    subgroup_id: Some(self.subgroup.unwrap_or(object_id)),
-                    priority: header.priority.unwrap_or(self.default_priority),
-                    status,
-                    properties,
-                    payload,
-                };
-                validate_object(&object, self.limits)?;
-                Ok(object)
-            })();
-            match parsed {
-                Ok(object) => {
-                    used += c.pos;
-                    self.previous = Some(object.object_id);
-                    self.subgroup = object.subgroup_id;
-                    self.terminal = object.status != ObjectStatus::Normal;
-                    out.push(object)
+            match self
+                .state
+                .parse_object(header, &mut c, self.limits, self.default_priority)
+            {
+                Ok((object, len)) if len <= c.0.len() => {
+                    let start = self.buffer.len() - c.0.len();
+                    let payload = start..start + len;
+                    let bytes = if payload.is_empty() {
+                        self.buffer.advance(payload.end);
+                        Bytes::new()
+                    } else if self.share_payload
+                        && self.backing_capacity <= payload.len().saturating_mul(2)
+                    {
+                        self.buffer.split_to(payload.end).freeze().slice(payload)
+                    } else {
+                        // A small cached slice would otherwise retain the entire allocation.
+                        let end = payload.end;
+                        let bytes = Bytes::copy_from_slice(&self.buffer[payload]);
+                        self.buffer.advance(end);
+                        bytes
+                    };
+                    self.state.commit(&object);
+                    out.push(object.map_payload(|()| bytes));
                 }
-                Err(Error::Incomplete) => break,
+                Ok(_) | Err(Error::Incomplete) => break,
                 Err(e) => return Err(e),
             }
         }
-        self.buffer.drain(..used);
         Ok(out)
     }
     pub fn finish(&mut self) -> Result<()> {
@@ -208,15 +318,177 @@ impl SubgroupReader {
             return Err(Error::Protocol("reader closed"));
         }
         self.closed = true;
-        if self.header.is_none() || !self.buffer.is_empty() {
+        if self.state.header.is_none() || !self.buffer.is_empty() {
             return Err(Error::Protocol("FIN in serialized subgroup"));
         }
-        if self.previous.is_none() {
+        if self.state.previous.is_none() {
             return Err(Error::Protocol("empty subgroup FIN"));
         }
         Ok(())
     }
 }
+
+/// Parses ordered transport chunks into independently owned payload blocks.
+pub struct ChunkedSubgroupReader {
+    limits: Limits,
+    state: SubgroupState,
+    prefix: Vec<u8>,
+    pending: Option<PendingObject>,
+    closed: bool,
+}
+
+struct PendingObject {
+    object: Object<()>,
+    prefix_len: usize,
+    remaining: usize,
+    payload: StreamPayload,
+    block: BytesMut,
+}
+
+const PAYLOAD_BLOCK_BYTES: usize = 16 * 1024;
+
+impl PendingObject {
+    fn push(&mut self, mut chunk: &[u8]) {
+        // Bytes does not expose the size of a shared transport allocation.
+        // Pack into our own blocks to bound retained memory without reallocating
+        // earlier payload or reserving the full declared length up front.
+        while !chunk.is_empty() {
+            if self.block.is_empty() {
+                self.block = BytesMut::with_capacity(self.remaining.min(PAYLOAD_BLOCK_BYTES));
+            }
+            let room = self.block.capacity() - self.block.len();
+            let n = chunk.len().min(room);
+            let (part, rest) = chunk.split_at(n);
+            self.block.extend_from_slice(part);
+            self.remaining -= n;
+            chunk = rest;
+            if n == room || self.remaining == 0 {
+                self.payload
+                    .push_owned_block(std::mem::take(&mut self.block));
+            }
+        }
+    }
+
+    fn received(&self) -> usize {
+        self.prefix_len + self.payload.len() + self.block.len()
+    }
+
+    fn complete(self) -> Object<StreamPayload> {
+        self.object.map_payload(|()| self.payload)
+    }
+}
+
+impl ChunkedSubgroupReader {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            state: SubgroupState::default(),
+            prefix: Vec::new(),
+            pending: None,
+            closed: false,
+        }
+    }
+    pub fn header(&self) -> Option<&SubgroupHeader> {
+        self.state.header.as_ref()
+    }
+    pub fn push(&mut self, input: Bytes) -> Result<Vec<Object<StreamPayload>>> {
+        if self.closed {
+            return Err(Error::Protocol("reader closed"));
+        }
+        let result = self.push_inner(input);
+        if result.is_err() {
+            self.closed = true;
+        }
+        result
+    }
+    fn push_inner(&mut self, mut input: Bytes) -> Result<Vec<Object<StreamPayload>>> {
+        let buffered = self
+            .pending
+            .as_ref()
+            .map_or(self.prefix.len(), PendingObject::received);
+        if buffered.saturating_add(input.len()) > self.limits.max_buffer {
+            return Err(Error::Limit("stream buffer"));
+        }
+        let mut out = Vec::new();
+        while !input.is_empty() {
+            if self.state.header.is_some() && out.len() >= self.limits.max_items {
+                return Err(Error::Limit("objects per push"));
+            }
+            if let Some(pending) = self.pending.as_mut() {
+                let n = pending.remaining.min(input.len());
+                pending.push(&input[..n]);
+                input.advance(n);
+                if let Some(pending) = self.pending.take_if(|pending| pending.remaining == 0) {
+                    let object = pending.complete();
+                    self.state.commit(&object);
+                    out.push(object);
+                }
+                continue;
+            }
+
+            let mut fields = Fields(self.prefix.as_slice().chain(input.as_ref()));
+            if let Some(header) = self.state.header.as_ref() {
+                if self.state.terminal {
+                    return Err(Error::Protocol("object after terminal status"));
+                }
+                match self
+                    .state
+                    .parse_object(header, &mut fields, self.limits, 128)
+                {
+                    Ok((object, n)) => {
+                        let prefix_len = self.prefix.len() + input.len() - fields.0.remaining();
+                        input.advance(prefix_len - self.prefix.len());
+                        self.prefix.clear();
+                        if n == 0 {
+                            self.state.commit(&object);
+                            out.push(object.map_payload(|()| StreamPayload::default()));
+                        } else {
+                            self.pending = Some(PendingObject {
+                                object,
+                                prefix_len,
+                                remaining: n,
+                                payload: StreamPayload::default(),
+                                block: BytesMut::new(),
+                            });
+                        }
+                    }
+                    Err(Error::Incomplete) => {
+                        self.prefix.extend_from_slice(&input);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                match SubgroupHeader::parse(&mut fields) {
+                    Ok(header) => {
+                        input.advance(input.len() - fields.0.remaining());
+                        self.prefix.clear();
+                        self.state.set_header(header);
+                    }
+                    Err(Error::Incomplete) => {
+                        self.prefix.extend_from_slice(&input);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        if std::mem::replace(&mut self.closed, true) {
+            return Err(Error::Protocol("reader closed"));
+        }
+        if self.state.header.is_none() || !self.prefix.is_empty() || self.pending.is_some() {
+            return Err(Error::Protocol("FIN in serialized subgroup"));
+        }
+        if self.state.previous.is_none() {
+            return Err(Error::Protocol("empty subgroup FIN"));
+        }
+        Ok(())
+    }
+}
+
 pub struct SubgroupWriter {
     header: SubgroupHeader,
     bytes: Vec<u8>,
@@ -246,7 +518,24 @@ impl SubgroupWriter {
         &self.bytes
     }
     pub fn write_object(&mut self, object: &Object, out: &mut Vec<u8>) -> Result<()> {
-        validate_object(object, self.limits)?;
+        self.write_object_header(object, object.payload.len(), out)?;
+        out.extend_from_slice(&object.payload);
+        Ok(())
+    }
+    /// Encode an object as its wire fields followed by its shared payload.
+    /// The subgroup header is separate and must already have been sent.
+    pub fn write_object_chunks(&mut self, object: &Object<StreamPayload>) -> Result<Vec<Bytes>> {
+        let mut header = Vec::new();
+        self.write_object_header(object, object.payload.len(), &mut header)?;
+        Ok(object.payload.with_header(header.into()))
+    }
+    fn write_object_header<P>(
+        &mut self,
+        object: &Object<P>,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        validate_object_len(object, len, self.limits)?;
         if self.terminal {
             return Err(Error::Protocol("object after terminal status"));
         }
@@ -269,17 +558,18 @@ impl SubgroupWriter {
                 .and_then(|n| n.checked_sub(1))
                 .ok_or(Error::Protocol("object ids not increasing"))?,
         };
-        let mut bytes = Vec::new();
-        encode_varint(delta, &mut bytes);
+        let start = out.len();
+        encode_varint(delta, out);
         if self.header.properties {
-            write_properties(&object.properties, self.limits, &mut bytes)?
+            if let Err(error) = write_properties(&object.properties, self.limits, out) {
+                out.truncate(start);
+                return Err(error);
+            }
         }
-        encode_varint(object.payload.len() as u64, &mut bytes);
-        if object.payload.is_empty() {
-            encode_varint(object.status.value(), &mut bytes)
+        encode_varint(len as u64, out);
+        if len == 0 {
+            encode_varint(object.status.value(), out);
         }
-        bytes.extend_from_slice(&object.payload);
-        out.extend(bytes);
         self.previous = Some(object.object_id);
         self.subgroup = object.subgroup_id;
         self.terminal = object.status != ObjectStatus::Normal;
@@ -408,7 +698,7 @@ fn fetch_record(
         Vec::new()
     };
     let n = c.size(limits.max_payload)?;
-    let payload = c.take(n)?.to_vec();
+    let payload = Bytes::copy_from_slice(c.take(n)?);
     let object = Object {
         group_id,
         object_id,
@@ -560,7 +850,23 @@ impl FetchWriter {
         let FetchRecord::Object(object) = record else {
             unreachable!()
         };
-        validate_object(object, self.limits)?;
+        self.write_object_header(object, object.payload.len(), out)?;
+        out.extend_from_slice(&object.payload);
+        Ok(())
+    }
+    /// Encode a FETCH object's fields and borrow its media bytes by reference.
+    pub fn write_object_chunks(&mut self, object: &Object<StreamPayload>) -> Result<Vec<Bytes>> {
+        let mut header = Vec::new();
+        self.write_object_header(object, object.payload.len(), &mut header)?;
+        Ok(object.payload.with_header(header.into()))
+    }
+    fn write_object_header<P>(
+        &mut self,
+        object: &Object<P>,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        validate_object_len(object, len, self.limits)?;
         if object.status != ObjectStatus::Normal {
             return Err(Error::Protocol("fetch cannot carry status"));
         }
@@ -606,26 +912,27 @@ impl FetchWriter {
             } else {
                 0
             };
-        let mut bytes = Vec::new();
-        encode_varint(flags, &mut bytes);
+        let start = out.len();
+        encode_varint(flags, out);
         if let Some(delta) = group_delta {
-            encode_varint(delta, &mut bytes)
+            encode_varint(delta, out);
         }
         if let Some(id) = subgroup {
-            encode_varint(id, &mut bytes)
+            encode_varint(id, out);
         }
         if let Some(delta) = object_delta {
-            encode_varint(delta, &mut bytes)
+            encode_varint(delta, out);
         }
         if priority {
-            bytes.push(object.priority)
+            out.push(object.priority);
         }
         if flags & 0x20 != 0 {
-            write_properties(&object.properties, self.limits, &mut bytes)?
+            if let Err(error) = write_properties(&object.properties, self.limits, out) {
+                out.truncate(start);
+                return Err(error);
+            }
         }
-        encode_varint(object.payload.len() as u64, &mut bytes);
-        bytes.extend_from_slice(&object.payload);
-        out.extend(bytes);
+        encode_varint(len as u64, out);
         self.state = FetchState {
             location: Some(object.location()),
             subgroup: object.subgroup_id,

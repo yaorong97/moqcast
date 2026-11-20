@@ -29,39 +29,46 @@ pub(super) struct Key {
     pub namespace: wire::Namespace,
     pub track: wire::TrackName,
 }
+#[derive(Clone, Copy)]
+pub(super) struct DatagramFlags {
+    pub zero_object_id: bool,
+    pub end_of_group: bool,
+    pub status_present: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct Stored {
-    pub object: wire::Object,
+    pub object: wire::Object<wire::StreamPayload>,
     pub header: Option<wire::SubgroupHeader>,
-    pub datagram: Option<wire::Datagram>,
+    pub datagram: Option<DatagramFlags>,
     pub first: bool,
     pub received: std::time::Instant,
 }
 impl Stored {
-    fn bytes(&self) -> usize {
-        (self.object.payload.len()
-            + self
-                .object
-                .properties
-                .iter()
-                .map(|p| match &p.value {
-                    wire::PropertyValue::Bytes(v) => v.len() + 32,
-                    _ => 32,
-                })
-                .sum::<usize>()
-            + 256)
-            * if self.datagram.is_some() { 2 } else { 1 }
+    fn object_overhead(&self) -> usize {
+        self.object
+            .properties
+            .iter()
+            .map(|p| match &p.value {
+                wire::PropertyValue::Bytes(v) => v.len() + 32,
+                _ => 32,
+            })
+            .sum::<usize>()
+            + 256
+    }
+    fn queue_bytes(&self) -> usize {
+        self.object.payload.len() + self.object_overhead()
+    }
+    fn cache_bytes(&self) -> usize {
+        self.object.payload.estimated_storage_bytes() + self.object_overhead()
     }
 }
 pub(super) struct Queued {
     stored: Arc<Stored>,
     // Two parallel depth atomics so the per-listener accounting can be
     // reported on the basis the consumer expects:
-    // - `queued_bytes` uses `Stored::bytes()` (cache budget basis) and
-    //   gates the relay's QUEUE_BYTES overflow check. Folds in
-    //   properties, the 256-byte fixed overhead, and the datagram
-    //   2× multiplier — never compared against the signaling pressure
-    //   controller's payload thresholds.
+    // - `queued_bytes` includes payload, properties, and fixed object overhead,
+    //   independent of the storage layout. It gates QUEUE_BYTES.
     // - `queued_payload_bytes` uses only `object.payload.len()` and is
     //   what `subscriber_stats.queued_bytes` exposes. The signaling
     //   `relay_pressure_policy` reads this field and compares it
@@ -102,10 +109,8 @@ struct Listener {
     request: u64,
     sender: mpsc::Sender<Event>,
     // Per-subscriber queue depth — decremented when the consumer drops the Queued.
-    // `queued_bytes` uses the cache-budget basis (Stored::bytes(), which
-    // folds in properties, the 256-byte overhead, and the datagram 2×
-    // multiplier) and gates the QUEUE_BYTES overflow check. It is
-    // **internal-only** — `subscriber_stats.queued_bytes` exposes the
+    // `queued_bytes` uses the logical object size and gates the
+    // QUEUE_BYTES overflow check. `subscriber_stats.queued_bytes` exposes the
     // payload-only basis via `queued_payload_bytes` so the signaling
     // pressure controller compares a sensible number against
     // 262_144 / 786_432 byte thresholds.
@@ -668,15 +673,16 @@ impl Registry {
             t.ended = true;
             t.terminal = Some(location)
         }
-        let size = stored.bytes();
+        let queue_bytes = stored.queue_bytes();
+        let cache_bytes = stored.cache_bytes();
         let is_datagram = stored.datagram.is_some();
         let is_delta = stored.object.priority >= 128;
         // Per-track ingest counters and aggregate top-level counters
         // (`stats.ingested_*`) MUST agree on the byte basis; otherwise the
         // admin sharding overview totals would not match the per-track
         // breakdown. Payload bytes are the only honest choice — the
-        // `Stored::bytes()` helper used for cache accounting folds in
-        // overhead (properties, datagram doubling) that fanout bytes on
+        // `Stored::cache_bytes()` helper used for cache accounting folds in
+        // overhead (properties and retained fragments) that fanout bytes on
         // either side does not include.
         let payload_bytes = stored.object.payload.len() as u64;
 
@@ -729,19 +735,15 @@ impl Registry {
                 keep.push(listener);
                 continue;
             }
-            // Cache-budget basis is the gate for overflow: includes
-            // properties, the 256-byte fixed overhead, and the datagram
-            // 2× multiplier. We compare against `QUEUE_BYTES` so the
-            // budget is consistent with the cache accounting the
-            // listener's queued_bytes is also tracking.
+            // Apply the same queue policy regardless of payload fragmentation.
             let queued = listener
                 .queued_bytes
-                .fetch_add(size as u64, Ordering::Relaxed)
-                + size as u64;
+                .fetch_add(queue_bytes as u64, Ordering::Relaxed)
+                + queue_bytes as u64;
             if queued > QUEUE_BYTES as u64 {
                 listener
                     .queued_bytes
-                    .fetch_sub(size as u64, Ordering::Relaxed);
+                    .fetch_sub(queue_bytes as u64, Ordering::Relaxed);
                 if is_delta {
                     listener.dropped_delta.fetch_add(1, Ordering::Relaxed);
                     t.counters
@@ -798,7 +800,7 @@ impl Registry {
                 queued_bytes: listener.queued_bytes.clone(),
                 queued_payload_bytes: listener.queued_payload_bytes.clone(),
                 queued_objects: listener.queued_objects.clone(),
-                bytes: size,
+                bytes: queue_bytes,
                 payload_bytes,
             };
             match listener.sender.try_send(Event::Object(queued)) {
@@ -860,18 +862,18 @@ impl Registry {
         t.listeners = keep;
         // Oversized objects may be forwarded if within queue policy, but never
         // consume more than the fixed per-track cache allowance.
-        if size <= TRACK_BYTES {
+        if cache_bytes <= TRACK_BYTES {
             let was_empty = t.objects.is_empty();
             t.objects.insert(location, stored);
             t.order.push_back(location);
-            t.bytes += size;
-            self.bytes += size;
+            t.bytes += cache_bytes;
+            self.bytes += cache_bytes;
             while t.bytes > TRACK_BYTES || t.objects.len() > TRACK_OBJECTS {
                 let Some(old) = t.order.pop_front() else {
                     break;
                 };
                 if let Some(object) = t.objects.remove(&old) {
-                    let size = object.bytes();
+                    let size = object.cache_bytes();
                     t.bytes -= size;
                     self.bytes -= size;
                 }
@@ -897,7 +899,7 @@ impl Registry {
                 continue;
             };
             if let Some(object) = t.objects.remove(&location) {
-                let size = object.bytes();
+                let size = object.cache_bytes();
                 t.bytes -= size;
                 self.bytes -= size;
             }

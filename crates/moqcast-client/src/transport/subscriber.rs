@@ -809,7 +809,7 @@ mod tests {
             priority: 17,
             status: standard::ObjectStatus::Normal,
             properties: vec![],
-            payload: vec![8; 1024],
+            payload: vec![8; 1024].into(),
         };
         let mut writer = standard::SubgroupWriter::new(
             standard::SubgroupHeader {

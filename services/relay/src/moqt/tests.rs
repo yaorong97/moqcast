@@ -46,12 +46,13 @@ fn object(group: u64, id: u64) -> Object {
             kind: 0x39,
             value: PropertyValue::Bytes(vec![0xff, 0, 0x80]),
         }],
-        payload: vec![0xde, 0xad, 0, 0xff, id as u8],
+        payload: vec![0xde, 0xad, 0, 0xff, id as u8].into(),
     }
 }
 fn stored(group: u64, id: u64) -> Arc<Stored> {
     Arc::new(Stored {
-        object: object(group, id),
+        object: object(group, id)
+            .map_payload(|payload| wire::StreamPayload::copy_from_slice(&payload)),
         header: Some(wire::SubgroupHeader {
             track_alias: 2,
             group_id: group,
@@ -94,7 +95,9 @@ fn opaque_cache_is_immutable_and_retains_non_v3_payload_and_properties() {
         .unwrap();
     assert_eq!(snapshot.objects[0].object, object.object);
     let mut conflicting = (*object).clone();
-    conflicting.object.payload[0] ^= 1;
+    let mut payload = conflicting.object.payload.to_bytes().to_vec();
+    payload[0] ^= 1;
+    conflicting.object.payload = payload.into();
     assert!(registry.ingest(&key, owner, Arc::new(conflicting)).is_err());
 }
 #[test]
@@ -367,13 +370,19 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
         };
         let mut writer = wire::SubgroupWriter::new(header, wire::Limits::default()).unwrap();
         let mut bytes = writer.header_bytes().to_vec();
-        for id in 0..3 {
-            writer.write_object(&object(3, id), &mut bytes).unwrap();
+        let mut expected = [object(3, 0), object(3, 1), object(3, 2)];
+        expected[2].payload = (0..120_000)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>()
+            .into();
+        for object in &expected {
+            writer.write_object(object, &mut bytes).unwrap();
         }
         let mut objects = client.open_uni().await.unwrap().await.unwrap();
-        for chunk in bytes.chunks(3) {
+        for chunk in bytes[..18].chunks(3) {
             objects.write_all(chunk).await.unwrap();
         }
+        objects.write_all(&bytes[18..]).await.unwrap();
         objects.finish().await.unwrap();
         // Wait on the actual ingest boundary, not an arbitrary sleep.
         loop {
@@ -433,7 +442,7 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
             }
         }
         reader.finish().unwrap();
-        assert_eq!(received, (0..3).map(|id| object(3, id)).collect::<Vec<_>>());
+        assert_eq!(received, expected);
         let stats = state.snapshot().unwrap();
         assert_eq!(stats.replay_objects, 3);
         assert_eq!(
@@ -1365,7 +1374,7 @@ fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
     const PAYLOAD_LEN: usize = 1024;
     let mut stored = (*stored(4, 0)).clone();
     stored.object.priority = 200;
-    stored.object.payload = vec![0xAB; PAYLOAD_LEN];
+    stored.object.payload = vec![0xAB; PAYLOAD_LEN].into();
     stored.object.properties.push(Property {
         kind: 0x0E,
         value: PropertyValue::VarInt(60),
@@ -1378,6 +1387,43 @@ fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
     assert_eq!(stats[0].queued_bytes, PAYLOAD_LEN as u64);
     drop(receiver.try_recv().expect("event enqueued"));
     assert_eq!(registry.subscriber_stats()[0].queued_bytes, 0);
+}
+
+#[test]
+fn large_chunked_object_fits_empty_queue_but_backlog_still_disconnects() {
+    let (mut registry, owner, key) = registry();
+    let (sender, mut receiver) = mpsc::channel::<Event>(4);
+    registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 5);
+
+    const LIMIT: usize = 1024 * 1024;
+    let mut large = (*stored(4, 0)).clone();
+    let object = large
+        .object
+        .clone()
+        .map_payload(|_| bytes::Bytes::from(vec![0xAB; LIMIT - 1024]));
+    let mut writer =
+        wire::SubgroupWriter::new(large.header.clone().unwrap(), wire::Limits::default()).unwrap();
+    let mut wire_bytes = writer.header_bytes().to_vec();
+    writer.write_object(&object, &mut wire_bytes).unwrap();
+    let mut reader = wire::ChunkedSubgroupReader::new(wire::Limits::default());
+    let mut decoded = reader.push(wire_bytes.into()).unwrap();
+    reader.finish().unwrap();
+    large.object = decoded.pop().unwrap();
+    assert!(large.object.payload.estimated_storage_bytes() > LIMIT);
+    registry.ingest(&key, owner, Arc::new(large)).unwrap();
+
+    let Event::Object(queued) = receiver.try_recv().expect("large frame enqueued") else {
+        panic!("expected object");
+    };
+    assert_eq!(queued.object.payload.len(), LIMIT - 1024);
+    assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 0);
+
+    let mut next = (*stored(4, 1)).clone();
+    next.object.payload = vec![0xCD; 2048].into();
+    registry.ingest(&key, owner, Arc::new(next)).unwrap();
+    assert_eq!(registry.test_listener_count(&key), 0);
+    assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
+    drop(queued);
 }
 
 fn test_session(connection: Connection, state: Arc<MoqtRelayState>) -> Arc<Session> {
@@ -1510,7 +1556,7 @@ async fn republish_resets_cache_location_and_properties_as_one_generation() {
     );
     assert!(state.snapshot().unwrap().replay_groups.is_empty());
     let mut replacement_object = (*stored(1, 0)).clone();
-    replacement_object.object.payload = b"new-camera-frame".to_vec();
+    replacement_object.object.payload = wire::StreamPayload::copy_from_slice(b"new-camera-frame");
     assert!(state
         .inner
         .lock()
@@ -1535,7 +1581,10 @@ async fn republish_resets_cache_location_and_properties_as_one_generation() {
         .unwrap();
     assert_eq!(snapshot.track.generation, second);
     assert_eq!(snapshot.track.properties, request.track_properties);
-    assert_eq!(snapshot.objects[0].object.payload, b"new-camera-frame");
+    assert_eq!(
+        snapshot.objects[0].object.payload.to_bytes().as_ref(),
+        b"new-camera-frame"
+    );
     assert_eq!(old_snapshot.track.generation, first);
     assert_eq!(
         old_snapshot.objects[0].object.payload,

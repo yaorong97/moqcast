@@ -1209,6 +1209,7 @@ version = "0.2.16"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "clap",
  "moqcast-base",
  "moqcast-client",
@@ -1272,6 +1273,7 @@ dependencies = [
 name = "moqcast-transport"
 version = "0.2.16"
 dependencies = [
+ "bytes",
  "moqcast-core",
  "thiserror 1.0.69",
 ]

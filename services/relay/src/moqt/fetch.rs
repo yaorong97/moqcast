@@ -217,26 +217,25 @@ async fn send_fetch(
     let mut writer = wire::FetchWriter::new(id, order, wire::Limits::default());
     output.write_all(writer.header_bytes()).await?;
     for plan in snapshot.plan(descending) {
-        let record = match plan {
+        match plan {
             PlannedRecord::Object(index) => {
-                wire::FetchRecord::Object(snapshot.objects[index].object.clone())
+                let object = &snapshot.objects[index].object;
+                let mut chunks = writer.write_object_chunks(object)?;
+                tokio::time::timeout(
+                    IO_TIMEOUT,
+                    output.quic_stream_mut().write_all_chunks(&mut chunks),
+                )
+                .await??;
+                let mut stats = state.counters();
+                stats.replay_objects += 1;
+                stats.replay_bytes += object.payload.len() as u64;
             }
             PlannedRecord::Range { kind, location } => {
-                wire::FetchRecord::EndOfRange { kind, location }
+                let record = wire::FetchRecord::EndOfRange { kind, location };
+                let mut bytes = Vec::new();
+                writer.write_record(&record, &mut bytes)?;
+                tokio::time::timeout(IO_TIMEOUT, output.write_all(&bytes)).await??;
             }
-        };
-        let payload_bytes = match &record {
-            wire::FetchRecord::Object(object) => Some(object.payload.len() as u64),
-            _ => None,
-        };
-        let mut bytes = Vec::new();
-        writer.write_record(&record, &mut bytes)?;
-        drop(record);
-        tokio::time::timeout(IO_TIMEOUT, output.write_all(&bytes)).await??;
-        if let Some(bytes) = payload_bytes {
-            let mut stats = state.counters();
-            stats.replay_objects += 1;
-            stats.replay_bytes += bytes;
         }
     }
     tokio::time::timeout(IO_TIMEOUT, output.finish()).await??;

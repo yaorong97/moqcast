@@ -185,7 +185,7 @@ async fn native_client_roundtrip(args: &Args, summary: &mut Summary) -> Result<(
         priority: 32,
         status: wire::ObjectStatus::Normal,
         properties: Vec::new(),
-        payload: vec![0xa1; 2048],
+        payload: vec![0xa1; 2048].into(),
     };
     publisher.send(&track, &first).await?;
     let mut subscriber = client
@@ -195,7 +195,7 @@ async fn native_client_roundtrip(args: &Args, summary: &mut Summary) -> Result<(
     // ACK: this second object must reach the same native subscriber.
     let second = wire::Object {
         object_id: 1,
-        payload: vec![0xb2; 2048],
+        payload: vec![0xb2; 2048].into(),
         ..first.clone()
     };
     publisher.send(&track, &second).await?;
@@ -315,7 +315,7 @@ fn fixtures() -> Vec<wire::Object> {
             priority: 37,
             status: wire::ObjectStatus::Normal,
             properties: properties(),
-            payload: vec![0, 255, 128, 1, 0, 254],
+            payload: vec![0, 255, 128, 1, 0, 254].into(),
         },
         wire::Object {
             group_id: 7,
@@ -324,7 +324,7 @@ fn fixtures() -> Vec<wire::Object> {
             priority: 37,
             status: wire::ObjectStatus::Normal,
             properties: Vec::new(),
-            payload: Vec::new(),
+            payload: Default::default(),
         },
         wire::Object {
             group_id: 7,
@@ -333,7 +333,7 @@ fn fixtures() -> Vec<wire::Object> {
             priority: 37,
             status: wire::ObjectStatus::EndOfGroup,
             properties: Vec::new(),
-            payload: Vec::new(),
+            payload: Default::default(),
         },
     ]
 }
@@ -551,7 +551,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
             priority: 61,
             status: wire::ObjectStatus::Normal,
             properties: properties(),
-            payload: vec![255, 0, 128, 254],
+            payload: vec![255, 0, 128, 254].into(),
         },
         priority: Some(61),
         zero_object_id: true,

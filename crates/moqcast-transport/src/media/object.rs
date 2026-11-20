@@ -31,7 +31,7 @@ impl MediaObject {
             priority: priority_to_moq(self.header.priority),
             status: moqt::ObjectStatus::Normal,
             properties: media_properties(&self.header),
-            payload: self.payload.clone(),
+            payload: self.payload.clone().into(),
         }
     }
     /// Local application projection. Relay timing is not carried on the wire
@@ -59,7 +59,7 @@ impl MediaObject {
                     PayloadKind::EncodedVideoChunk
                 },
             },
-            payload: object.payload,
+            payload: object.payload.into(),
         }
     }
     pub fn encode_subgroup(&self, alias: u64) -> Result<Vec<u8>, TransportError> {

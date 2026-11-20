@@ -80,7 +80,7 @@ impl QueueBench {
     }
 
     /// Construct outside the timed push, including payload allocation by the caller.
-    pub fn prepare(&self, object: wire::Object) -> PreparedObject {
+    pub fn prepare(&self, object: wire::Object<wire::StreamPayload>) -> PreparedObject {
         let header = wire::SubgroupHeader {
             track_alias: 0,
             group_id: object.group_id,
@@ -166,7 +166,7 @@ impl Drop for Subscriber {
 mod tests {
     use super::*;
 
-    fn object(id: u64, payload_len: usize) -> wire::Object {
+    fn object(id: u64, payload_len: usize) -> wire::Object<wire::StreamPayload> {
         wire::Object {
             group_id: 0,
             object_id: id,
@@ -174,7 +174,7 @@ mod tests {
             priority: 128,
             status: wire::ObjectStatus::Normal,
             properties: Vec::new(),
-            payload: vec![0; payload_len],
+            payload: vec![0; payload_len].into(),
         }
     }
 

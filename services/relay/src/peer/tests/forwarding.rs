@@ -44,7 +44,7 @@ async fn forward_and_stop(direction: Direction) {
             priority: 32,
             status: ObjectStatus::Normal,
             properties: vec![],
-            payload: b"relay-forward-test".to_vec(),
+            payload: b"relay-forward-test".as_slice().into(),
         };
         publisher.publish(&track, &[]).await.unwrap();
 
@@ -155,7 +155,9 @@ fn object(group_id: u64, subgroup_id: u64, object_id: u64) -> Object {
             kind: 100,
             value: moqcast_transport::moqt::PropertyValue::VarInt(7),
         }],
-        payload: format!("{group_id}/{subgroup_id}/{object_id}").into_bytes(),
+        payload: format!("{group_id}/{subgroup_id}/{object_id}")
+            .into_bytes()
+            .into(),
     }
 }
 
@@ -209,7 +211,7 @@ async fn live_subgroups_and_publication_end(direction: Direction) {
         // End immediately after writing a large tail. PUBLISH_DONE must wait
         // for objects/FIN even when the subscription control stream wins.
         let mut tail = object(82, 0, 0);
-        tail.payload = vec![0x5a; 256 * 1024];
+        tail.payload = vec![0x5a; 256 * 1024].into();
         publisher.send(&track, &tail).await.unwrap();
         publisher.finish().await.unwrap();
         assert_eq!(viewer.next().await.unwrap(), tail);

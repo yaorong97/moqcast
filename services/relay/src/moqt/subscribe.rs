@@ -132,7 +132,7 @@ impl Filter {
         }
         Ok(filter)
     }
-    fn accepts(&self, obj: &wire::Object) -> bool {
+    fn accepts<P>(&self, obj: &wire::Object<P>) -> bool {
         self.forward
             && obj.location() >= self.start
             && self.end_group.is_none_or(|end| obj.group_id <= end)

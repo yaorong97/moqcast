@@ -1,3 +1,5 @@
+use super::StreamPayload;
+use bytes::Bytes;
 use thiserror::Error;
 
 pub type Namespace = Vec<Vec<u8>>;
@@ -69,20 +71,31 @@ impl ObjectStatus {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Object {
+pub struct Object<P = Bytes> {
     pub group_id: u64,
     pub object_id: u64,
     pub subgroup_id: Option<u64>,
     pub priority: u8,
     pub status: ObjectStatus,
     pub properties: Vec<Property>,
-    pub payload: Vec<u8>,
+    pub payload: P,
 }
-impl Object {
+impl<P> Object<P> {
     pub fn location(&self) -> Location {
         Location {
             group_id: self.group_id,
             object_id: self.object_id,
+        }
+    }
+    pub fn map_payload<T>(self, map: impl FnOnce(P) -> T) -> Object<T> {
+        Object {
+            group_id: self.group_id,
+            object_id: self.object_id,
+            subgroup_id: self.subgroup_id,
+            priority: self.priority,
+            status: self.status,
+            properties: self.properties,
+            payload: map(self.payload),
         }
     }
 }
@@ -237,20 +250,21 @@ pub(crate) fn write_properties(
     Ok(())
 }
 pub(crate) fn validate_object(object: &Object, limits: Limits) -> Result<()> {
-    if object.payload.len() > limits.max_payload {
+    validate_object_len(object, object.payload.len(), limits)
+}
+pub(crate) fn validate_object_len<P>(object: &Object<P>, len: usize, limits: Limits) -> Result<()> {
+    if len > limits.max_payload {
         return Err(Error::Limit("payload"));
     }
-    if object.status != ObjectStatus::Normal
-        && (!object.payload.is_empty() || !object.properties.is_empty())
-    {
+    if object.status != ObjectStatus::Normal && (len != 0 || !object.properties.is_empty()) {
         return Err(Error::Protocol("non-normal object has payload/properties"));
     }
     Ok(())
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Datagram {
+pub struct Datagram<P = Bytes> {
     pub track_alias: u64,
-    pub object: Object,
+    pub object: Object<P>,
     pub priority: Option<u8>,
     pub zero_object_id: bool,
     pub end_of_group: bool,
@@ -312,6 +326,20 @@ impl Datagram {
         limits: Limits,
         default_priority: u8,
     ) -> Result<Self> {
+        Self::decode_payload(input, limits, default_priority, Bytes::copy_from_slice)
+    }
+
+    /// Decode a datagram for caching, with the default publisher priority of 128.
+    pub fn decode_for_storage(input: &[u8], limits: Limits) -> Result<Datagram<StreamPayload>> {
+        Self::decode_payload(input, limits, 128, StreamPayload::copy_from_slice)
+    }
+
+    fn decode_payload<P>(
+        input: &[u8],
+        limits: Limits,
+        default_priority: u8,
+        copy_payload: impl FnOnce(&[u8]) -> P,
+    ) -> Result<Datagram<P>> {
         if input.len() > limits.max_buffer {
             return Err(Error::Limit("datagram"));
         }
@@ -338,16 +366,13 @@ impl Datagram {
         } else {
             ObjectStatus::Normal
         };
-        let payload = if kind & 0x20 != 0 {
+        let payload: &[u8] = if kind & 0x20 != 0 {
             if !c.rest().is_empty() {
                 return Err(Error::Protocol("trailing status datagram bytes"));
             }
-            Vec::new()
+            &[]
         } else {
-            if c.rest().len() > limits.max_payload {
-                return Err(Error::Limit("payload"));
-            }
-            c.rest().to_vec()
+            c.rest()
         };
         let object = Object {
             group_id,
@@ -358,10 +383,10 @@ impl Datagram {
             properties,
             payload,
         };
-        validate_object(&object, limits)?;
-        Ok(Self {
+        validate_object_len(&object, payload.len(), limits)?;
+        Ok(Datagram {
             track_alias,
-            object,
+            object: object.map_payload(copy_payload),
             priority,
             zero_object_id: kind & 4 != 0,
             end_of_group: kind & 2 != 0,

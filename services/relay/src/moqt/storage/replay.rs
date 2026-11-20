@@ -65,9 +65,9 @@ impl FetchSnapshot {
         self.plan(descending)
             .into_iter()
             .map(|p| match p {
-                PlannedRecord::Object(i) => {
-                    wire::FetchRecord::Object(self.objects[i].object.clone())
-                }
+                PlannedRecord::Object(i) => wire::FetchRecord::Object(
+                    self.objects[i].object.clone().map_payload(|p| p.to_bytes()),
+                ),
                 PlannedRecord::Range { kind, location } => {
                     wire::FetchRecord::EndOfRange { kind, location }
                 }

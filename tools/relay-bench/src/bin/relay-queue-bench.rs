@@ -124,7 +124,7 @@ async fn run() -> Result<()> {
             },
             status: ObjectStatus::Normal,
             properties: Vec::new(),
-            payload: vec![0x5a; args.payload_bytes],
+            payload: vec![0x5a; args.payload_bytes].into(),
         });
         let push_started = Instant::now();
         let offered = queue.push(object)?;

@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+bytes.workspace = true
 moqcast-core = { path = "../moqcast-core" }
 thiserror.workspace = true
 

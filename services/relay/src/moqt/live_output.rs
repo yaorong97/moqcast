@@ -96,10 +96,15 @@ impl LiveOutput {
     async fn send(&mut self, stored: &Stored) -> anyhow::Result<()> {
         self.reap_finished().await?;
         let payload_bytes = stored.object.payload.len() as u64;
-        if let Some(datagram) = &stored.datagram {
-            let mut d = datagram.clone();
-            d.priority = Some(stored.object.priority);
-            d.track_alias = self.alias;
+        if let Some(flags) = stored.datagram {
+            let d = wire::Datagram {
+                track_alias: self.alias,
+                object: stored.object.clone().map_payload(|p| p.to_bytes()),
+                priority: Some(stored.object.priority),
+                zero_object_id: flags.zero_object_id,
+                end_of_group: flags.end_of_group,
+                status_present: flags.status_present,
+            };
             // Attribute the send failure to the source track before
             // short-circuiting, so the per-track counter reflects the
             // attempt even when the wire call fails. Lock-free
@@ -163,9 +168,10 @@ impl LiveOutput {
                 stream
             }
         };
-        let mut bytes = Vec::new();
-        writer.write_object(&stored.object, &mut bytes)?;
-        send.write_all(&bytes).await?;
+        let mut chunks = writer.write_object_chunks(&stored.object)?;
+        // Send the cached payload by reference. The timeout path resets the
+        // stream if a partial write is cancelled, just as for write_all.
+        send.quic_stream_mut().write_all_chunks(&mut chunks).await?;
         let mut stats = self.state.counters();
         stats.fanout_objects += 1;
         stats.fanout_bytes += payload_bytes;
@@ -265,6 +271,85 @@ impl Drop for LiveOutput {
 mod tests {
     use super::*;
     use crate::moqt::tests::loopback;
+
+    #[tokio::test]
+    async fn chunked_output_preserves_payload_terminal_status_and_fin() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let mut output = LiveOutput::new(
+                server,
+                42,
+                0,
+                Arc::new(MoqtRelayState::default()),
+                Arc::new(TrackCounters::default()),
+            );
+            let header = wire::SubgroupHeader {
+                track_alias: 1,
+                group_id: 3,
+                subgroup_id: wire::SubgroupIdMode::Explicit(4),
+                priority: Some(32),
+                properties: true,
+                end_of_group: false,
+                first_object: true,
+            };
+            let first: wire::Object<wire::StreamPayload> = wire::Object {
+                group_id: 3,
+                object_id: 4,
+                subgroup_id: Some(4),
+                priority: 32,
+                status: wire::ObjectStatus::Normal,
+                properties: vec![wire::Property {
+                    kind: 2,
+                    value: wire::PropertyValue::VarInt(7),
+                }],
+                payload: (0..120_000)
+                    .map(|i| (i % 251) as u8)
+                    .collect::<Vec<_>>()
+                    .into(),
+            };
+            let terminal = wire::Object {
+                object_id: 7,
+                status: wire::ObjectStatus::EndOfGroup,
+                properties: Vec::new(),
+                payload: Default::default(),
+                ..first.clone()
+            };
+            let send = async {
+                for object in [&first, &terminal] {
+                    output
+                        .send(&Stored {
+                            object: object.clone(),
+                            header: Some(header.clone()),
+                            datagram: None,
+                            first: object.object_id == first.object_id,
+                            received: std::time::Instant::now(),
+                        })
+                        .await
+                        .unwrap();
+                }
+                output.finish(3, 4).await.unwrap();
+            };
+            let receive = async {
+                let mut stream = client.accept_uni().await.unwrap();
+                let mut reader = wire::SubgroupReader::new(wire::Limits::default());
+                let mut actual = Vec::new();
+                let mut buf = [0; 8192];
+                while let Some(n) = stream.read(&mut buf).await.unwrap() {
+                    actual.extend(reader.push(&buf[..n]).unwrap());
+                }
+                reader.finish().unwrap();
+                assert_eq!(reader.header().unwrap().track_alias, 42);
+                actual
+            };
+            let ((), actual) = tokio::join!(send, receive);
+            assert_eq!(
+                actual,
+                [first, terminal].map(|object| object.map_payload(|payload| payload.to_bytes()))
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn fin_enqueue_never_waits_for_ack_and_reset_retains_ownership() {

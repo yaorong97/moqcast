@@ -1,8 +1,9 @@
 use super::{
     control::{reject, ControlReader},
-    storage::{self, Key, Registry, Stored},
+    storage::{self, DatagramFlags, Key, Registry, Stored},
     RegisterError, Session, StateUnavailable, IO_TIMEOUT,
 };
+use bytes::Bytes;
 use moqcast_transport::moqt::{self as wire, protocol as p};
 use std::sync::Arc;
 use wtransport::{
@@ -208,8 +209,8 @@ pub(super) async fn receive_objects(
     session: Arc<Session>,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {
-    let mut reader = wire::SubgroupReader::new(wire::Limits::default());
-    let mut buffer = vec![0; 16384];
+    let mut reader = wire::ChunkedSubgroupReader::new(wire::Limits::default());
+    let mut chunks: [Bytes; 16] = Default::default();
     let mut publication = None;
     let mut first = true;
     // Total budget for the SubgroupHeader to be fully
@@ -233,7 +234,12 @@ pub(super) async fn receive_objects(
         // gaps are legal MOQT and the connection-level
         // liveness backstop applies.
         let read = if publication.is_none() {
-            match tokio::time::timeout_at(header_deadline, recv.read(&mut buffer)).await {
+            match tokio::time::timeout_at(
+                header_deadline,
+                recv.quic_stream_mut().read_chunks(&mut chunks),
+            )
+            .await
+            {
                 Ok(read) => read,
                 Err(_elapsed) => {
                     // Publisher opened a unidirectional
@@ -248,88 +254,95 @@ pub(super) async fn receive_objects(
                 }
             }
         } else {
-            recv.read(&mut buffer).await
+            recv.quic_stream_mut().read_chunks(&mut chunks).await
         };
-        let Some(n) = read? else { break };
-        let objects = reader.push(&buffer[..n])?;
-        let Some(header) = reader.header() else {
-            continue;
+        // Keep stream resets distinct from MOQT errors at the session boundary.
+        let Some(n) = read.map_err(wtransport::error::StreamReadError::from)? else {
+            break;
         };
-        let alias = header.track_alias;
-        let (k, generation) = match &mut publication {
-            Some(publication) => publication,
-            slot => match resolve_alias(&session, alias)? {
-                Some(TrackAlias::Active { key, generation }) => slot.insert((key, generation)),
-                Some(TrackAlias::Retired) => {
+        for chunk in &mut chunks[..n] {
+            let objects = reader.push(std::mem::take(chunk))?;
+            let Some(header) = reader.header() else {
+                continue;
+            };
+            let alias = header.track_alias;
+            let (k, generation) = match &mut publication {
+                Some(publication) => publication,
+                slot => match resolve_alias(&session, alias)? {
+                    Some(TrackAlias::Active { key, generation }) => slot.insert((key, generation)),
+                    Some(TrackAlias::Retired) => {
+                        recv.stop(VarInt::from_u32(1));
+                        return Ok(());
+                    }
+                    None => anyhow::bail!("unknown incoming track alias"),
+                },
+            };
+            for mut object in objects {
+                // A stream can outlive its PUBLISH request. If the same session
+                // replaces the publication, discard bytes from the old generation
+                // without letting its cleanup path affect the replacement.
+                let k_ref: &Key = k.as_ref();
+                if !publication_is_current(&session, alias, k_ref, *generation)? {
                     recv.stop(VarInt::from_u32(1));
                     return Ok(());
                 }
-                None => anyhow::bail!("unknown incoming track alias"),
-            },
-        };
-        for mut object in objects {
-            // A stream can outlive its PUBLISH request. If the same session
-            // replaces the publication, discard bytes from the old generation
-            // without letting its cleanup path affect the replacement.
-            let k_ref: &Key = k.as_ref();
-            if !publication_is_current(&session, alias, k_ref, *generation)? {
-                recv.stop(VarInt::from_u32(1));
-                return Ok(());
-            }
-            if header.priority.is_none() {
-                object.priority = publisher_priority(&*session.registry()?, k_ref)?;
-            }
-            if stream_guard.is_none() {
-                let subgroup = object
-                    .subgroup_id
-                    .ok_or_else(|| anyhow::anyhow!("missing incoming subgroup"))?;
-                let opened =
-                    session
-                        .registry()?
-                        .open_stream(k_ref, *generation, object.group_id, subgroup);
-                if let Err(error) = opened {
-                    if !publication_is_current(&session, alias, k_ref, *generation)? {
-                        recv.stop(VarInt::from_u32(1));
-                        return Ok(());
-                    }
-                    return Err(error);
+                if header.priority.is_none() {
+                    object.priority = publisher_priority(&*session.registry()?, k_ref)?;
                 }
-                stream_guard = Some(IncomingStream {
-                    session: session.clone(),
-                    key: k_ref.clone(),
-                    generation: *generation,
-                    group: object.group_id,
-                    subgroup,
-                    finished: false,
+                if stream_guard.is_none() {
+                    let subgroup = object
+                        .subgroup_id
+                        .ok_or_else(|| anyhow::anyhow!("missing incoming subgroup"))?;
+                    let opened = session.registry()?.open_stream(
+                        k_ref,
+                        *generation,
+                        object.group_id,
+                        subgroup,
+                    );
+                    if let Err(error) = opened {
+                        if !publication_is_current(&session, alias, k_ref, *generation)? {
+                            recv.stop(VarInt::from_u32(1));
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                    stream_guard = Some(IncomingStream {
+                        session: session.clone(),
+                        key: k_ref.clone(),
+                        generation: *generation,
+                        group: object.group_id,
+                        subgroup,
+                        finished: false,
+                    });
+                }
+                let stored = Arc::new(Stored {
+                    object,
+                    header: Some(header.clone()),
+                    datagram: None,
+                    first: first && header.first_object,
+                    received: std::time::Instant::now(),
                 });
-            }
-            let stored = Arc::new(Stored {
-                object,
-                header: Some(header.clone()),
-                datagram: None,
-                first: first && header.first_object,
-                received: std::time::Instant::now(),
-            });
-            storage::validate_properties(&stored.object.properties)?;
-            first = false;
-            let payload_len = stored.object.payload.len() as u64;
-            let ingested = session.registry()?.ingest(k_ref, *generation, stored);
-            let accepted = match ingested {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    if !publication_is_current(&session, alias, k_ref, *generation)? {
-                        recv.stop(VarInt::from_u32(1));
-                        return Ok(());
+                storage::validate_properties(&stored.object.properties)?;
+                first = false;
+                let payload_len = stored.object.payload.len() as u64;
+                let ingested = session.registry()?.ingest(k_ref, *generation, stored);
+                let accepted = match ingested {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        if !publication_is_current(&session, alias, k_ref, *generation)? {
+                            recv.stop(VarInt::from_u32(1));
+                            return Ok(());
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                };
+                if !accepted {
+                    continue;
                 }
-            };
-            if !accepted {
-                continue;
+                let mut stats = session.state.counters();
+                stats.ingested_objects += 1;
+                stats.ingested_bytes += payload_len;
             }
-            let mut stats = session.state.counters();
-            stats.ingested_objects += 1;
-            stats.ingested_bytes += payload_len;
         }
     }
     reader.finish()?;
@@ -387,7 +400,7 @@ impl Drop for IncomingStream {
     }
 }
 pub(super) fn receive_datagram(session: &Session, bytes: &[u8]) -> anyhow::Result<()> {
-    let datagram = wire::Datagram::decode(bytes, wire::Limits::default())?;
+    let datagram = wire::Datagram::decode_for_storage(bytes, wire::Limits::default())?;
     match resolve_alias(session, datagram.track_alias)? {
         Some(TrackAlias::Active { key, generation }) => {
             ingest_datagram(session, &key, generation, datagram)
@@ -401,7 +414,7 @@ fn ingest_datagram(
     session: &Session,
     key: &Key,
     generation: uuid::Uuid,
-    mut datagram: wire::Datagram,
+    mut datagram: wire::Datagram<wire::StreamPayload>,
 ) -> anyhow::Result<()> {
     let mut registry = session.registry()?;
     if datagram.priority.is_none() {
@@ -417,9 +430,13 @@ fn ingest_datagram(
     // namespace + track bytes on each one put the cache budget outside
     // what `Stored::bytes()` actually accounts for.
     let stored = Arc::new(Stored {
-        object: datagram.object.clone(),
+        object: datagram.object,
         header: None,
-        datagram: Some(datagram),
+        datagram: Some(DatagramFlags {
+            zero_object_id: datagram.zero_object_id,
+            end_of_group: datagram.end_of_group,
+            status_present: datagram.status_present,
+        }),
         first: true,
         received: std::time::Instant::now(),
     });

@@ -4,12 +4,14 @@
 mod control;
 mod discovery;
 mod negotiation;
+mod payload;
 pub mod protocol;
 mod stream;
 mod wire;
 pub use control::*;
 pub use discovery::*;
 pub use negotiation::*;
+pub use payload::StreamPayload;
 pub use protocol::*;
 pub use stream::*;
 pub use wire::*;
@@ -26,8 +28,70 @@ mod tests {
             priority: 128,
             status: ObjectStatus::Normal,
             properties: vec![],
-            payload: vec![0xaa],
+            payload: bytes::Bytes::from_static(&[0xaa]),
         }
+    }
+
+    fn copy_stream_payload(payload: bytes::Bytes) -> StreamPayload {
+        StreamPayload::copy_from_slice(&payload)
+    }
+
+    #[test]
+    fn stream_payload_counts_owned_vec_capacity_without_copying() {
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.extend_from_slice(b"payload");
+        let capacity = bytes.capacity();
+        let pointer = bytes.as_ptr();
+        let payload = StreamPayload::from(bytes);
+
+        assert_eq!(payload.len(), 7);
+        assert_eq!(payload.estimated_storage_bytes(), capacity);
+        assert_eq!(payload.chunks().next().unwrap().as_ptr(), pointer);
+        assert_eq!(
+            StreamPayload::from(Vec::with_capacity(4096)).estimated_storage_bytes(),
+            0
+        );
+    }
+
+    #[test]
+    fn datagram_storage_decode_keeps_an_independent_payload() {
+        let limits = Limits::default();
+        let mut object = object(4);
+        object.subgroup_id = None;
+        let datagram = Datagram {
+            track_alias: 42,
+            object,
+            priority: None,
+            zero_object_id: false,
+            end_of_group: true,
+            status_present: false,
+        };
+        let bytes = datagram.encode(limits).unwrap();
+        let mut input = vec![0; 4096];
+        input.extend_from_slice(&bytes);
+        let stored = Datagram::decode_for_storage(&input[4096..], limits).unwrap();
+        assert_eq!(stored.object.payload.estimated_storage_bytes(), 1);
+        assert_ne!(
+            stored.object.payload.chunks().next().unwrap().as_ptr(),
+            input.last().unwrap()
+        );
+        assert_eq!(stored.track_alias, datagram.track_alias);
+        assert_eq!(stored.priority, datagram.priority);
+        assert_eq!(stored.end_of_group, datagram.end_of_group);
+        assert_eq!(
+            stored.object.map_payload(|payload| payload.to_bytes()),
+            datagram.object
+        );
+        assert_eq!(
+            Datagram::decode_for_storage(
+                &bytes,
+                Limits {
+                    max_payload: 0,
+                    ..limits
+                }
+            ),
+            Err(Error::Limit("payload"))
+        );
     }
     fn header() -> SubgroupHeader {
         SubgroupHeader {
@@ -157,6 +221,21 @@ mod tests {
             assert_eq!(records, vec![first.clone(), second.clone()]);
             assert_eq!(reader.header(), Some(&header()))
         }
+        for split in 0..=bytes.len() {
+            let mut reader = ChunkedSubgroupReader::new(Limits::default());
+            let input = bytes::Bytes::copy_from_slice(&bytes);
+            let mut records = reader.push(input.slice(..split)).unwrap();
+            records.extend(reader.push(input.slice(split..)).unwrap());
+            assert_eq!(
+                records,
+                [
+                    first.clone().map_payload(copy_stream_payload),
+                    second.clone().map_payload(copy_stream_payload)
+                ]
+            );
+            assert_eq!(reader.header(), Some(&header()));
+            reader.finish().unwrap();
+        }
         let mut reader = SubgroupReader::new(Limits::default());
         let mut objects = vec![];
         for byte in &bytes {
@@ -164,6 +243,148 @@ mod tests {
         }
         reader.finish().unwrap();
         assert_eq!(objects.len(), 2);
+    }
+    #[test]
+    fn chunked_subgroup_releases_input_and_replays_owned_blocks() {
+        use bytes::Bytes;
+        let mut first = object(66_000);
+        first.properties = vec![Property {
+            kind: 3,
+            value: PropertyValue::Bytes(vec![0xf1; 259]),
+        }];
+        first.payload = (0..40_000)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>()
+            .into();
+        let mut writer = SubgroupWriter::new(header(), Limits::default()).unwrap();
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&first, &mut encoded).unwrap();
+        let prefix_len = encoded.len() - first.payload.len();
+        let mut reader = ChunkedSubgroupReader::new(Limits::default());
+        for byte in &encoded[..prefix_len] {
+            assert!(reader
+                .push(Bytes::copy_from_slice(&[*byte]))
+                .unwrap()
+                .is_empty());
+        }
+        let input = Bytes::from(encoded.clone());
+        let mut actual = Vec::new();
+        for start in (prefix_len..encoded.len()).step_by(1200) {
+            let end = (start + 1200).min(encoded.len());
+            actual.extend(reader.push(input.slice(start..end)).unwrap());
+            assert!(input.is_unique(), "no input allocation retained");
+        }
+        reader.finish().unwrap();
+        let [record] = actual.as_slice() else {
+            panic!("expected one complete object")
+        };
+        assert_eq!(*record, first.clone().map_payload(copy_stream_payload));
+        assert_eq!(
+            record.payload.chunks().map(Bytes::len).collect::<Vec<_>>(),
+            [16_384, 16_384, 7_232],
+        );
+        let pointers = record
+            .payload
+            .chunks()
+            .map(|chunk| chunk.as_ptr())
+            .collect::<Vec<_>>();
+
+        let live = SubgroupWriter::new(header(), Limits::default())
+            .unwrap()
+            .write_object_chunks(record)
+            .unwrap();
+        assert_eq!(
+            live[1..]
+                .iter()
+                .map(|chunk| chunk.as_ptr())
+                .collect::<Vec<_>>(),
+            pointers
+        );
+        assert_eq!(live.concat(), encoded[header().encode().len()..]);
+        let mut writer = FetchWriter::new(9, GroupOrder::Ascending, Limits::default());
+        let mut fetch = writer.header_bytes().to_vec();
+        let chunks = writer.write_object_chunks(record).unwrap();
+        assert_eq!(
+            chunks[1..]
+                .iter()
+                .map(|chunk| chunk.as_ptr())
+                .collect::<Vec<_>>(),
+            pointers
+        );
+        for chunk in chunks {
+            fetch.extend_from_slice(&chunk);
+        }
+        let mut reader = FetchReader::new(GroupOrder::Ascending, Limits::default());
+        assert_eq!(reader.push(&fetch).unwrap(), [FetchRecord::Object(first)]);
+        reader.finish().unwrap();
+    }
+    #[test]
+    fn chunked_subgroup_compacts_tiny_fragments_and_requires_complete_payload() {
+        use bytes::Bytes;
+        let mut first = object(4);
+        first.payload = vec![0xab; 96].into();
+        let mut writer = SubgroupWriter::new(header(), Limits::default()).unwrap();
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&first, &mut encoded).unwrap();
+        let mut reader = ChunkedSubgroupReader::new(Limits::default());
+        let mut truncated = ChunkedSubgroupReader::new(Limits::default());
+        for byte in &encoded[..encoded.len() - 1] {
+            let chunk = Bytes::copy_from_slice(&[*byte]);
+            assert!(reader.push(chunk.clone()).unwrap().is_empty());
+            assert!(truncated.push(chunk).unwrap().is_empty());
+        }
+        assert!(truncated.finish().is_err());
+        let result = reader.push(Bytes::from_static(&[0xab])).unwrap();
+        assert_eq!(result[0].payload.chunks().count(), 1);
+        assert_eq!(result, [first.map_payload(copy_stream_payload)]);
+        reader.finish().unwrap();
+    }
+    #[test]
+    fn shared_subgroup_payload_survives_later_pushes_and_reader_drop() {
+        let mut writer = SubgroupWriter::new(header(), Limits::default()).unwrap();
+        let mut first = object(4);
+        first.payload = vec![0xa5; 120_000].into();
+        let mut second = object(5);
+        second.payload = vec![0x5a; 120_000].into();
+
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&first, &mut encoded).unwrap();
+        let mut reader = SubgroupReader::new_shared(Limits::default());
+        let mut decoded = Vec::new();
+        for chunk in encoded.chunks(16_384) {
+            decoded.extend(reader.push(chunk).unwrap());
+        }
+        assert_eq!(decoded.len(), 1);
+        let cached = decoded.pop().unwrap();
+
+        encoded.clear();
+        writer.write_object(&second, &mut encoded).unwrap();
+        for chunk in encoded.chunks(16_384) {
+            decoded.extend(reader.push(chunk).unwrap());
+        }
+        reader.finish().unwrap();
+        drop(reader);
+        assert_eq!(cached, first);
+        assert_eq!(decoded, vec![second]);
+    }
+    #[test]
+    fn subgroup_property_error_preserves_output_and_delta_state() {
+        let mut writer = SubgroupWriter::new(header(), Limits::default()).unwrap();
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&object(4), &mut encoded).unwrap();
+        let valid_prefix = encoded.clone();
+        let mut invalid = object(5);
+        invalid.properties.push(Property {
+            kind: 1,
+            value: PropertyValue::VarInt(3),
+        });
+        assert!(writer.write_object(&invalid, &mut encoded).is_err());
+        assert_eq!(encoded, valid_prefix);
+        let retry = object(5);
+        writer.write_object(&retry, &mut encoded).unwrap();
+        let mut reader = SubgroupReader::new(Limits::default());
+        assert_eq!(reader.push(&encoded).unwrap(), vec![object(4), retry]);
+        reader.finish().unwrap();
     }
     #[test]
     fn every_subgroup_header_variant() {
@@ -504,6 +725,15 @@ mod tests {
         assert_eq!(out, vec![99]);
         let mut o = object(1);
         o.subgroup_id = Some(0);
+        let mut invalid = o.clone();
+        invalid.properties.push(Property {
+            kind: 1,
+            value: PropertyValue::VarInt(3),
+        });
+        assert!(w
+            .write_record(&FetchRecord::Object(invalid), &mut out)
+            .is_err());
+        assert_eq!(out, vec![99]);
         w.write_record(&FetchRecord::Object(o), &mut out).unwrap();
         assert_eq!(out[1], 0x1c);
     }

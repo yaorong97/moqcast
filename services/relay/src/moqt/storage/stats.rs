@@ -115,11 +115,8 @@ impl Registry {
                     queued_objects: listener.queued_objects.load(Ordering::Relaxed),
                     // Payload-only basis — the signaling
                     // `relay_track_pressure` compares this against
-                    // 262_144 / 786_432 byte thresholds. Reporting the
-                    // cache-budget basis (`queued_bytes`) here would
-                    // mis-state every payload by the properties +
-                    // 256-byte overhead + datagram 2× multiplier, tripping
-                    // the Congested threshold prematurely.
+                    // 262_144 / 786_432 byte thresholds. Exclude the
+                    // properties and fixed object overhead used for admission.
                     queued_bytes: listener.queued_payload_bytes.load(Ordering::Relaxed),
                     slow_strikes: listener.slow_strikes.load(Ordering::Relaxed),
                     total_queued_objects: listener.total_queued_objects.load(Ordering::Relaxed),
