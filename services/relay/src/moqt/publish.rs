@@ -468,3 +468,260 @@ fn publisher_priority(registry: &Registry, key: &Key) -> anyhow::Result<u8> {
     }
     Ok(128)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{receive_datagram, Publication, TrackAlias};
+    use crate::moqt::{
+        storage::Key,
+        tests::support::{key, loopback, object, poison, stored, test_session},
+        MoqtRelayState,
+    };
+    use moqcast_transport::moqt::{self as wire, protocol as p, Location, Property, PropertyValue};
+    use std::{sync::Arc, time::Duration};
+    use wtransport::VarInt;
+
+    #[tokio::test]
+    async fn poisoned_alias_lock_closes_session_and_releases_publication() {
+        let (server, client, _se, _ce) = loopback().await;
+        let state = Arc::new(MoqtRelayState::default());
+        let session = test_session(server, state.clone());
+        let key = key();
+        let request = p::Request {
+            request_id: 0,
+            namespace: key.namespace.clone(),
+            track: key.track.clone(),
+            track_alias: Some(0),
+            parameters: vec![],
+            track_properties: vec![],
+        };
+        let generation = uuid::Uuid::new_v4();
+        let publication =
+            Publication::register(session.clone(), key, 0, generation, &request).unwrap();
+        assert_eq!(state.snapshot().unwrap().active_publishers, 1);
+
+        poison(&session.aliases);
+        drop(publication);
+
+        let error = tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("poisoned session state must close the connection");
+        let wtransport::error::ConnectionError::ApplicationClosed(close) = error else {
+            panic!("expected application close, got {error:?}");
+        };
+        assert_eq!(close.code(), VarInt::from_u32(1));
+        assert_eq!(state.snapshot().unwrap().active_publishers, 0);
+    }
+
+    #[tokio::test]
+    async fn republish_resets_cache_location_and_properties_as_one_generation() {
+        let (server, _client, _se, _ce) = loopback().await;
+        let state = Arc::new(MoqtRelayState::default());
+        let session = test_session(server, state.clone());
+        let key = key();
+        let mut request = p::Request {
+            request_id: 0,
+            namespace: key.namespace.clone(),
+            track: key.track.clone(),
+            track_alias: Some(0),
+            parameters: vec![],
+            track_properties: vec![Property {
+                kind: 101,
+                value: PropertyValue::Bytes(b"old-codec".to_vec()),
+            }],
+        };
+        let first = uuid::Uuid::new_v4();
+        let publication =
+            Publication::register(session.clone(), key.clone(), 0, first, &request).unwrap();
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .ingest(&key, first, stored(1, 0))
+            .unwrap();
+        let old_snapshot = state
+            .inner
+            .lock()
+            .unwrap()
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        drop(publication);
+        request.track_properties = vec![Property {
+            kind: 101,
+            value: PropertyValue::Bytes(b"new-codec".to_vec()),
+        }];
+        let second = uuid::Uuid::new_v4();
+        let _replacement =
+            Publication::register(session, key.clone(), 1, second, &request).unwrap();
+        assert_eq!(
+            state
+                .inner
+                .lock()
+                .unwrap()
+                .track_metadata(&key)
+                .unwrap()
+                .largest,
+            None
+        );
+        assert!(state.snapshot().unwrap().replay_groups.is_empty());
+        let mut replacement_object = (*stored(1, 0)).clone();
+        replacement_object.object.payload =
+            wire::StreamPayload::copy_from_slice(b"new-camera-frame");
+        assert!(state
+            .inner
+            .lock()
+            .unwrap()
+            .ingest(&key, second, Arc::new(replacement_object))
+            .unwrap());
+        let snapshot = state
+            .inner
+            .lock()
+            .unwrap()
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.track.generation, second);
+        assert_eq!(snapshot.track.properties, request.track_properties);
+        assert_eq!(
+            snapshot.objects[0].object.payload.to_bytes().as_ref(),
+            b"new-camera-frame"
+        );
+        assert_eq!(old_snapshot.track.generation, first);
+        assert_eq!(
+            old_snapshot.objects[0].object.payload,
+            stored(1, 0).object.payload
+        );
+        assert_ne!(old_snapshot.track.properties, snapshot.track.properties);
+    }
+
+    #[tokio::test]
+    async fn duplicate_datagrams_preserve_global_and_track_ingress_totals() {
+        let (server, _client, _se, _ce) = loopback().await;
+        let state = Arc::new(MoqtRelayState::default());
+        let session = test_session(server, state.clone());
+        let key = key();
+        let owner = uuid::Uuid::new_v4();
+        state.inner.lock().unwrap().test_publish(key.clone(), owner);
+        session.aliases.lock().unwrap().insert(
+            1,
+            TrackAlias::Active {
+                key: Arc::new(key),
+                generation: owner,
+            },
+        );
+        let mut object = object(1, 0);
+        object.subgroup_id = None;
+        let datagram = wire::Datagram {
+            track_alias: 1,
+            priority: Some(37),
+            object,
+            zero_object_id: false,
+            end_of_group: false,
+            status_present: false,
+        }
+        .encode(wire::Limits::default())
+        .unwrap();
+        receive_datagram(&session, &datagram).unwrap();
+        receive_datagram(&session, &datagram).unwrap();
+        let snapshot = state.snapshot().unwrap();
+        assert_eq!(snapshot.ingested_objects, 1);
+        assert_eq!(snapshot.track_stats[0].ingested_objects, 1);
+    }
+
+    #[tokio::test]
+    async fn late_datagrams_do_not_interrupt_another_track_on_the_same_connection() {
+        let (server, _client, _se, _ce) = loopback().await;
+        let state = Arc::new(MoqtRelayState::default());
+        let session = test_session(server, state.clone());
+        let retired_key = key();
+        let live_key = Key {
+            track: b"live".to_vec(),
+            ..retired_key.clone()
+        };
+        let register = |alias, key: &Key| {
+            let generation = uuid::Uuid::new_v4();
+            let request = p::Request {
+                request_id: alias * 2,
+                namespace: key.namespace.clone(),
+                track: key.track.clone(),
+                track_alias: Some(alias),
+                parameters: vec![],
+                track_properties: vec![],
+            };
+            let publication =
+                Publication::register(session.clone(), key.clone(), alias, generation, &request)
+                    .unwrap();
+            session.aliases.lock().unwrap().insert(
+                alias,
+                TrackAlias::Active {
+                    key: Arc::new(key.clone()),
+                    generation,
+                },
+            );
+            (publication, generation)
+        };
+        let (retiring, retired_generation) = register(1, &retired_key);
+        let (_live, _) = register(2, &live_key);
+        let encode = |track_alias| {
+            let mut object = object(1, 0);
+            object.subgroup_id = None;
+            wire::Datagram {
+                track_alias,
+                priority: None,
+                object,
+                zero_object_id: false,
+                end_of_group: false,
+                status_present: false,
+            }
+            .encode(wire::Limits::default())
+            .unwrap()
+        };
+        let late = encode(1);
+
+        // Model a receiver that resolved the old alias before the registry
+        // released that generation. Its lookup still returns the old binding.
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .unregister_publication(&retired_key, retired_generation);
+        receive_datagram(&session, &late).unwrap();
+
+        drop(retiring);
+        receive_datagram(&session, &late).unwrap();
+        receive_datagram(&session, &encode(2)).unwrap();
+        assert!(receive_datagram(&session, &encode(3)).is_err());
+
+        let snapshot = state.snapshot().unwrap();
+        assert_eq!(snapshot.active_publishers, 1);
+        assert_eq!(snapshot.ingested_datagram_objects, 1);
+        let registry = state.inner.lock().unwrap();
+        assert_eq!(registry.track_metadata(&retired_key).unwrap().largest, None);
+        assert_eq!(
+            registry.track_metadata(&live_key).unwrap().largest,
+            Some(Location {
+                group_id: 1,
+                object_id: 0
+            })
+        );
+    }
+}

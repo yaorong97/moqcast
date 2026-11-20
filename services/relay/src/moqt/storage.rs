@@ -1007,3 +1007,463 @@ struct CumulativeCounters {
     slow_subscriber_disconnects: u64,
     dropped_subscribers: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{property_value, validate_properties, Event, Key, Registry};
+    use crate::moqt::tests::support::{key, object, stored};
+    use moqcast_transport::moqt::{self as wire, Location, ObjectStatus, Property, PropertyValue};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
+
+    fn registry() -> (Registry, uuid::Uuid, Key) {
+        let mut registry = Registry::default();
+        let owner = uuid::Uuid::new_v4();
+        let key = key();
+        registry.test_publish(key.clone(), owner);
+        (registry, owner, key)
+    }
+
+    #[test]
+    fn opaque_cache_is_immutable_and_retains_non_v3_payload_and_properties() {
+        let (mut registry, owner, key) = registry();
+        let object = stored(9, 2);
+        registry.ingest(&key, owner, object.clone()).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 9,
+                    object_id: 2,
+                },
+                Location {
+                    group_id: 9,
+                    object_id: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.objects[0].object, object.object);
+        let mut conflicting = (*object).clone();
+        let mut payload = conflicting.object.payload.to_bytes().to_vec();
+        payload[0] ^= 1;
+        conflicting.object.payload = payload.into();
+        assert!(registry.ingest(&key, owner, Arc::new(conflicting)).is_err());
+    }
+    #[test]
+    fn fetch_end_zero_includes_whole_group_and_nonzero_is_exclusive() {
+        let (mut registry, owner, key) = registry();
+        for id in 0..4 {
+            registry.ingest(&key, owner, stored(8, id)).unwrap();
+        }
+        registry.ingest(&key, owner, stored(9, 0)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 1,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .objects
+                .iter()
+                .map(|o| o.object.object_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.objects.len(), 4);
+    }
+    #[test]
+    fn sparse_cache_never_asserts_holes_do_not_exist() {
+        let (mut registry, owner, key) = registry();
+        registry.ingest(&key, owner, stored(8, 2)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        let records = snapshot.records(false);
+        assert!(matches!(
+            records[0],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::Unknown,
+                location: Location {
+                    group_id: 8,
+                    object_id: 1
+                }
+            }
+        ));
+        assert!(
+            matches!(&records[1],wire::FetchRecord::Object(o) if o.payload==object(8,2).payload)
+        );
+    }
+    #[test]
+    fn ascending_and_descending_fetch_keep_properties_and_subgroups() {
+        let (mut registry, owner, key) = registry();
+        for (group, id) in [(2, 0), (2, 2), (4, 0)] {
+            registry.ingest(&key, owner, stored(group, id)).unwrap();
+        }
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 2,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 4,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        for descending in [false, true] {
+            let order = if descending {
+                wire::GroupOrder::Descending
+            } else {
+                wire::GroupOrder::Ascending
+            };
+            let mut writer = wire::FetchWriter::new(0, order, wire::Limits::default());
+            let mut bytes = writer.header_bytes().to_vec();
+            for record in snapshot.records(descending) {
+                writer.write_record(&record, &mut bytes).unwrap();
+            }
+            let mut reader = wire::FetchReader::new(order, wire::Limits::default());
+            let records = reader.push(&bytes).unwrap();
+            reader.finish().unwrap();
+            let objects = records
+                .into_iter()
+                .filter_map(|r| {
+                    if let wire::FetchRecord::Object(o) = r {
+                        Some(o)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expected = if descending {
+                vec![object(4, 0), object(2, 0), object(2, 2)]
+            } else {
+                vec![object(2, 0), object(2, 2), object(4, 0)]
+            };
+            assert_eq!(objects, expected);
+        }
+    }
+    #[test]
+    fn per_track_cache_is_bounded() {
+        let (mut registry, owner, key) = registry();
+        for id in 0..5000 {
+            registry.ingest(&key, owner, stored(1, id)).unwrap();
+        }
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert!(snapshot.objects.len() <= 4096);
+        assert!(snapshot.objects.first().unwrap().object.object_id > 0);
+    }
+
+    #[test]
+    fn rejected_terminal_object_leaves_track_open() {
+        let (mut registry, owner, key) = registry();
+        let initial = stored(8, 0);
+        let initial_location = initial.object.location();
+        registry.ingest(&key, owner, initial).unwrap();
+
+        let mut terminal = (*stored(8, 1)).clone();
+        terminal.object.status = ObjectStatus::EndOfTrack;
+        terminal.object.payload.clear();
+        terminal.object.properties = vec![Property {
+            kind: 0x4000,
+            value: PropertyValue::VarInt(0),
+        }];
+        let error = registry
+            .ingest(&key, owner, Arc::new(terminal))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "mandatory track property in object");
+
+        let metadata = registry.track_metadata(&key).unwrap();
+        assert_eq!(metadata.largest, Some(initial_location));
+        assert!(!metadata.ended);
+        assert!(registry.ingest(&key, owner, stored(8, 2)).unwrap());
+    }
+
+    #[test]
+    fn fetch_terminal_status_becomes_nonexistent_range_not_empty_payload() {
+        let (mut registry, owner, key) = registry();
+        registry.ingest(&key, owner, stored(8, 0)).unwrap();
+        let mut terminal = (*stored(8, 1)).clone();
+        terminal.object.status = ObjectStatus::EndOfGroup;
+        terminal.object.payload.clear();
+        terminal.object.properties.clear();
+        registry.ingest(&key, owner, Arc::new(terminal)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        let records = snapshot.records(false);
+        assert!(matches!(records[0], wire::FetchRecord::Object(_)));
+        assert!(matches!(
+            records[1],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::NonExistent,
+                location: Location {
+                    group_id: 8,
+                    object_id: 1
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn cache_expiry_removes_payload_and_reports_unknown() {
+        let (mut registry, owner, key) = registry();
+        let mut object = (*stored(8, 0)).clone();
+        object.received = std::time::Instant::now() - Duration::from_secs(1);
+        registry.ingest(&key, owner, Arc::new(object)).unwrap();
+        registry.test_properties(
+            &key,
+            vec![Property {
+                kind: 4,
+                value: PropertyValue::VarInt(10),
+            }],
+        );
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert!(snapshot.objects.is_empty());
+        assert!(matches!(
+            snapshot.records(false)[0],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::Unknown,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn inherited_priority_inside_immutable_properties_and_invalid_values() {
+        let nested = wire::encode_properties(&[Property {
+            kind: 14,
+            value: PropertyValue::VarInt(17),
+        }])
+        .unwrap();
+        let properties = vec![Property {
+            kind: 11,
+            value: PropertyValue::Bytes(nested),
+        }];
+        validate_properties(&properties).unwrap();
+        assert_eq!(property_value(&properties, 14), Some(17));
+        assert!(validate_properties(&[Property {
+            kind: 14,
+            value: PropertyValue::VarInt(256)
+        }])
+        .is_err());
+    }
+
+    #[test]
+    fn stale_publication_generation_cannot_ingest_fin_or_reset_new_publication() {
+        let (mut registry, old, key) = registry();
+        registry.open_stream(&key, old, 1, 7).unwrap();
+        let new = uuid::Uuid::new_v4();
+        registry.test_publish(key.clone(), new);
+        registry.open_stream(&key, new, 2, 7).unwrap();
+        assert!(registry.ingest(&key, old, stored(1, 0)).is_err());
+        registry.finish_stream(&key, old, 2, 7);
+        registry.reset_stream(&key, old, 2, 7);
+        assert!(registry.test_stream_active(&key, 2, 7));
+        registry.ingest(&key, new, stored(2, 0)).unwrap();
+        assert_eq!(
+            registry.track_metadata(&key).unwrap().largest,
+            Some(Location {
+                group_id: 2,
+                object_id: 0
+            })
+        );
+    }
+
+    // Removing a closed listener must release its subscription while retaining
+    // process counters, including after the originating track is evicted.
+    #[test]
+    fn slow_subscriber_counters_survive_listener_removal_and_track_eviction() {
+        let (mut registry, owner, key) = registry();
+        let (sender, receiver) = mpsc::channel::<Event>(8);
+        drop(receiver);
+        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 7);
+        let mut stored = (*stored(3, 1)).clone();
+        stored.object.priority = 200;
+        stored.header.as_mut().unwrap().priority = Some(200);
+        registry.ingest(&key, owner, Arc::new(stored)).unwrap();
+
+        assert_eq!(registry.test_listener_count(&key), 0);
+        assert!(registry.subscriber_stats().is_empty());
+        let tracks = registry.track_stats();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].slow_subscribers, 1);
+        assert_eq!(tracks[0].subscriber_queue_dropped_delta, 1);
+        let sums = registry.test_cumulative();
+        assert_eq!(sums.slow_subscribers, 1);
+        assert_eq!(sums.slow_subscriber_disconnects, 1);
+        assert_eq!(sums.dropped_subscribers, 1);
+        assert_eq!(sums.queued_fanout_objects, 0);
+        assert_eq!(sums.subscriber_queue_dropped_delta, 1);
+
+        registry.test_remove_track(&key);
+        assert!(registry.track_stats().is_empty());
+        let after = registry.test_cumulative();
+        assert_eq!(after.slow_subscribers, 1);
+        assert_eq!(after.slow_subscriber_disconnects, 1);
+        assert_eq!(after.dropped_subscribers, 1);
+        assert_eq!(after.subscriber_queue_dropped_delta, 1);
+    }
+
+    // Signaling queue thresholds use payload bytes; cache accounting also includes
+    // properties and overhead. Consuming the queued event must release both counts.
+    #[test]
+    fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
+        let (mut registry, owner, key) = registry();
+        let (sender, mut receiver) = mpsc::channel::<Event>(64);
+        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 5);
+        const PAYLOAD_LEN: usize = 1024;
+        let mut stored = (*stored(4, 0)).clone();
+        stored.object.priority = 200;
+        stored.object.payload = vec![0xAB; PAYLOAD_LEN].into();
+        stored.object.properties.push(Property {
+            kind: 0x0E,
+            value: PropertyValue::VarInt(60),
+        });
+        stored.header.as_mut().unwrap().priority = Some(200);
+        registry.ingest(&key, owner, Arc::new(stored)).unwrap();
+
+        let stats = registry.subscriber_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].queued_bytes, PAYLOAD_LEN as u64);
+        drop(receiver.try_recv().expect("event enqueued"));
+        assert_eq!(registry.subscriber_stats()[0].queued_bytes, 0);
+    }
+
+    #[test]
+    fn large_chunked_object_fits_empty_queue_but_backlog_still_disconnects() {
+        let (mut registry, owner, key) = registry();
+        let (sender, mut receiver) = mpsc::channel::<Event>(4);
+        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 5);
+
+        const LIMIT: usize = 1024 * 1024;
+        let mut large = (*stored(4, 0)).clone();
+        let object = large
+            .object
+            .clone()
+            .map_payload(|_| bytes::Bytes::from(vec![0xAB; LIMIT - 1024]));
+        let mut writer =
+            wire::SubgroupWriter::new(large.header.clone().unwrap(), wire::Limits::default())
+                .unwrap();
+        let mut wire_bytes = writer.header_bytes().to_vec();
+        writer.write_object(&object, &mut wire_bytes).unwrap();
+        let mut reader = wire::ChunkedSubgroupReader::new(wire::Limits::default());
+        let mut decoded = reader.push(wire_bytes.into()).unwrap();
+        reader.finish().unwrap();
+        large.object = decoded.pop().unwrap();
+        assert!(large.object.payload.estimated_storage_bytes() > LIMIT);
+        registry.ingest(&key, owner, Arc::new(large)).unwrap();
+
+        let Event::Object(queued) = receiver.try_recv().expect("large frame enqueued") else {
+            panic!("expected object");
+        };
+        assert_eq!(queued.object.payload.len(), LIMIT - 1024);
+        assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 0);
+
+        let mut next = (*stored(4, 1)).clone();
+        next.object.payload = vec![0xCD; 2048].into();
+        registry.ingest(&key, owner, Arc::new(next)).unwrap();
+        assert_eq!(registry.test_listener_count(&key), 0);
+        assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
+        drop(queued);
+    }
+
+    #[test]
+    fn full_fin_queue_records_forced_disconnect() {
+        let (mut registry, owner, key) = registry();
+        let (sender, mut receiver) = mpsc::channel(1);
+        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 0);
+        registry.open_stream(&key, owner, 1, 7).unwrap();
+        registry.ingest(&key, owner, stored(1, 0)).unwrap();
+        registry.finish_stream(&key, owner, 1, 7);
+        assert_eq!(registry.test_listener_count(&key), 0);
+        assert_eq!(registry.test_cumulative().dropped_subscribers, 1);
+        assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
+        assert!(receiver.try_recv().is_ok());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn publish_done_observes_last_fin_before_waiter_is_polled() {
+        let (mut registry, owner, key) = registry();
+        registry.open_stream(&key, owner, 1, 7).unwrap();
+        registry.finish_publication(&key, 1);
+        let notified = registry
+            .publication_waiter(&key, owner)
+            .expect("PUBLISH_DONE must wait for the open stream");
+
+        registry.finish_stream(&key, owner, 1, 7);
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("the final FIN must wake a waiter even before its first poll");
+        assert!(registry.publication_waiter(&key, owner).is_none());
+    }
+}

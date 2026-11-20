@@ -270,7 +270,7 @@ impl Drop for LiveOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::moqt::tests::loopback;
+    use crate::moqt::tests::support::loopback;
 
     #[tokio::test]
     async fn chunked_output_preserves_payload_terminal_status_and_fin() {

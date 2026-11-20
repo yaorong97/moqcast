@@ -104,3 +104,30 @@ pub(super) async fn reject(send: &mut SendStream, code: u64, reason: &str) -> an
     tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::establish_control;
+    use crate::moqt::tests::support::loopback;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn incomplete_moqt_setup_times_out_and_closes_the_connection() {
+        for partial in [false, true] {
+            let (server, client, _server_endpoint, _client_endpoint) = loopback().await;
+            let mut held_stream = None;
+            if partial {
+                let mut stream = client.open_uni().await.unwrap().await.unwrap();
+                stream.write_all(&[0]).await.unwrap();
+                held_stream = Some(stream);
+            }
+            assert!(establish_control(&server, Duration::from_millis(50))
+                .await
+                .is_err());
+            tokio::time::timeout(Duration::from_secs(2), client.closed())
+                .await
+                .unwrap();
+            drop(held_stream);
+        }
+    }
+}
