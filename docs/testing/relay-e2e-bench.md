@@ -50,8 +50,11 @@ MOQCAST_BENCH_TOKEN_SECRET 为相同密钥。否则使用开发 token。
 
 JSON 报告包括每个订阅者的接收量、首次收到帧的时间、延迟分位数、
 重复/乱序计数、协议错误、stream 错误及 stream 数量。
-每个订阅者的 `first_sequence` / `last_sequence` 显示接收范围；
-`sequence_gap_objects` 统计首帧前及接收范围内的序号缺口，不含末帧之后尚未收到的对象。
+`first_sequence` 是第一个完成的对象序号，`last_sequence` 是收到的最大序号。
+`sequence_gap_objects` 统计从序号 0 到最大已收序号之间尚未填补的缺口；
+迟到的有效对象会计入接收数并填补缺口，重复对象不会再次计入。
+`delivery` 汇总截至排空期限仍缺失的对象、乱序、重复、协议解析错误和流读取错误，
+并按照错误码细分对端发送的 RESET_STREAM。
 发布端与接收端在同一测试进程，延迟使用该进程单调时钟，不使用 Relay 时钟。
 延迟包含发布端对象构造、编码、网络、Relay 和接收解析，不包含真实视频编解码。
 分位数是 1ms 桶的下界，60000ms 桶含所有更大的延迟；没有样本时为 null。
@@ -63,6 +66,15 @@ missing_at_deadline 包含 Relay 淘汰、网络故障和截止时仍在途的�
 
 当前只测视频可靠 stream，不覆盖音频 datagram、joining FETCH、
 真实解码恢复；请结合 Relay stats 与系统监控。
+
+每个订阅者串行读流。接收延迟在完整对象的 FIN 通过校验后采样，
+乱序按完成读取的顺序计算。
+
+默认保留媒体的交付时限（普通帧 350 ms、关键帧 1000 ms）。
+发生拥塞时，Relay 可能在超过时限后重置流。可在相同负载下追加
+`--delivery-timeout-ms 0` 做传输对照，观察不使用媒体时限时能否在排空窗口内交付；
+此对照不用于评估默认实时媒体策略。进程退出码只检查发布成功且收到媒体，
+验收完整交付时应检查 `delivery.missing_at_deadline` 和 `delivery.stream_errors`。
 
 ## 订阅端 endpoint 池
 
@@ -93,6 +105,8 @@ done
 
 比较发送目标完成率、接收缺口、P99 延迟，以及发生器/Relay CPU。
 若发生器 CPU 明显降低、发送更稳定，才说明复用对这组负载有帮助。
+若 UDP `RcvbufErrors` 随共享连接数明显上升，用 `ss -unapm` 的 `skmem` 中
+`d` 字段检查哪个进程的 socket 在丢包，再比较更大的池（如 32）和每订阅者独立 socket。
 
 ## 发布端与系统资源指标
 

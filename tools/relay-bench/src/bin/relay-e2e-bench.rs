@@ -10,8 +10,12 @@ use moqcast_relay_bench::{
     profiling,
     quic::QuicMonitor,
 };
-use moqcast_transport::{media::MediaObject, moqt};
+use moqcast_transport::{
+    media::{MediaObject, LOC_TIMESTAMP_PROPERTY},
+    moqt,
+};
 use std::{
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +25,7 @@ use tokio::{
 };
 use wtransport::{
     endpoint::endpoint_side::Client,
+    error::StreamReadError,
     stream::{RecvStream, SendStream},
     ClientConfig, Connection, Endpoint,
 };
@@ -50,6 +55,9 @@ struct Args {
     payload_bytes: usize,
     #[arg(long, default_value_t = 30)]
     keyframe_interval: u64,
+    /// Override the media delivery timeout in ms; zero omits it for transport-only tests.
+    #[arg(long)]
+    delivery_timeout_ms: Option<u64>,
     #[arg(long, default_value_t = 3)]
     drain_seconds: u64,
     #[arg(long)]
@@ -195,18 +203,65 @@ struct Metrics {
     received: u64,
     payload_bytes: u64,
     duplicates_or_reordered: u64,
+    duplicate_objects: u64,
+    reordered_objects: u64,
     invalid_objects: u64,
     stream_errors: u64,
+    stream_resets_by_code: BTreeMap<u64, u64>,
+    stream_connection_errors: u64,
+    stream_protocol_errors: u64,
     streams_opened: u64,
     first_frame_ms: Option<f64>,
     first_sequence: Option<u64>,
     last_sequence: Option<u64>,
     sequence_gap_objects: u64,
+    #[serde(skip)]
+    seen_sequences: HashSet<u64>,
     // Fixed-size millisecond histogram, final bucket includes >= 60 seconds.
     #[serde(skip)]
     latency: Vec<u64>,
 }
 impl Metrics {
+    fn record(&mut self, sequence: u64, object: ReceivedObject, received_at_us: u64) {
+        if !self.seen_sequences.insert(sequence) {
+            self.duplicate_objects += 1;
+            self.duplicates_or_reordered += 1;
+            return;
+        }
+        if self.last_sequence.is_some_and(|last| sequence < last) {
+            self.reordered_objects += 1;
+            self.duplicates_or_reordered += 1;
+        }
+        self.first_sequence.get_or_insert(sequence);
+        let largest = self
+            .last_sequence
+            .map_or(sequence, |last| last.max(sequence));
+        self.last_sequence = Some(largest);
+        self.received += 1;
+        self.sequence_gap_objects = largest + 1 - self.received;
+        self.payload_bytes += object.payload_bytes;
+        self.first_frame_ms
+            .get_or_insert(received_at_us as f64 / 1000.0);
+        if let Some(sent_at_us) = object.sent_at_us {
+            let latency_ms = received_at_us.saturating_sub(sent_at_us) / 1000;
+            self.latency[latency_ms.min(60000) as usize] += 1;
+        }
+    }
+
+    fn record_stream_error(&mut self, error: StreamReadError) {
+        self.stream_errors += 1;
+        match error {
+            StreamReadError::Reset(code) => {
+                *self
+                    .stream_resets_by_code
+                    .entry(code.into_inner())
+                    .or_default() += 1;
+            }
+            StreamReadError::NotConnected => self.stream_connection_errors += 1,
+            StreamReadError::QuicProto => self.stream_protocol_errors += 1,
+        }
+    }
+
     fn percentile_ms(&self, percent: u64) -> Option<usize> {
         let count: u64 = self.latency.iter().sum();
         if count == 0 {
@@ -227,87 +282,135 @@ fn lock_metrics(metrics: &Mutex<Metrics>) -> Result<std::sync::MutexGuard<'_, Me
         .map_err(|_| anyhow::anyhow!("subscriber metrics lock poisoned"))
 }
 
+#[derive(Clone, Copy)]
+struct ReceiveConfig {
+    clock: Instant,
+    keyframe_interval: u64,
+    target_objects: u64,
+}
+
+struct ReceivedObject {
+    group: u64,
+    object: u64,
+    payload_bytes: u64,
+    sent_at_us: Option<u64>,
+}
+
+enum ObjectReadError {
+    Invalid,
+    Stream(StreamReadError),
+}
+
+async fn read_object(
+    mut stream: RecvStream,
+    alias: u64,
+) -> std::result::Result<ReceivedObject, ObjectReadError> {
+    let mut decoder = moqt::SubgroupReader::new_shared(moqt::Limits::default());
+    let mut buffer = [0; 16384];
+    let mut result = None;
+    while let Some(n) = stream
+        .read(&mut buffer)
+        .await
+        .map_err(ObjectReadError::Stream)?
+    {
+        for object in decoder
+            .push(&buffer[..n])
+            .map_err(|_| ObjectReadError::Invalid)?
+        {
+            if result.is_some()
+                || decoder.header().map(|h| h.track_alias) != Some(alias)
+                || object.status != moqt::ObjectStatus::Normal
+            {
+                return Err(ObjectReadError::Invalid);
+            }
+            result = Some(ReceivedObject {
+                group: object.group_id,
+                object: object.object_id,
+                payload_bytes: object.payload.len() as u64,
+                sent_at_us: object.properties.iter().find_map(|property| {
+                    match (property.kind, &property.value) {
+                        (LOC_TIMESTAMP_PROPERTY, moqt::PropertyValue::VarInt(value)) => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    }
+                }),
+            });
+        }
+    }
+    decoder.finish().map_err(|_| ObjectReadError::Invalid)?;
+    result.ok_or(ObjectReadError::Invalid)
+}
+
+async fn receive_object(
+    stream: RecvStream,
+    alias: u64,
+    metrics: &Mutex<Metrics>,
+    config: ReceiveConfig,
+) -> Result<()> {
+    let result = read_object(stream, alias).await;
+    let mut metrics = lock_metrics(metrics)?;
+    match result {
+        Ok(object) => {
+            let sequence = object
+                .group
+                .checked_mul(config.keyframe_interval)
+                .and_then(|base| base.checked_add(object.object));
+            if let Some(sequence) = sequence.filter(|&seq| {
+                object.object < config.keyframe_interval && seq < config.target_objects
+            }) {
+                metrics.record(sequence, object, config.clock.elapsed().as_micros() as u64);
+            } else {
+                metrics.invalid_objects += 1;
+            }
+        }
+        Err(ObjectReadError::Invalid) => metrics.invalid_objects += 1,
+        Err(ObjectReadError::Stream(error)) => metrics.record_stream_error(error),
+    }
+    Ok(())
+}
+
 async fn receive(
     session: Arc<Session>,
     metrics: Arc<Mutex<Metrics>>,
-    clock: Instant,
+    config: ReceiveConfig,
     delay: Duration,
-    keyframe_interval: u64,
 ) -> Result<()> {
-    loop {
-        let Ok(mut stream) = session.connection.accept_uni().await else {
-            break;
-        };
+    while let Ok(stream) = session.connection.accept_uni().await {
         lock_metrics(&metrics)?.streams_opened += 1;
-        let mut decoder = moqt::SubgroupReader::new(moqt::Limits::default());
-        let mut buffer = [0; 16384];
-        loop {
-            let read = match stream.read(&mut buffer).await {
-                Ok(Some(n)) => n,
-                Ok(None) => {
-                    if decoder.finish().is_err() {
-                        lock_metrics(&metrics)?.invalid_objects += 1;
-                    }
-                    break;
-                }
-                Err(_) => {
-                    lock_metrics(&metrics)?.stream_errors += 1;
-                    break;
-                }
-            };
-            let objects = match decoder.push(&buffer[..read]) {
-                Ok(objects) => objects,
-                Err(_) => {
-                    lock_metrics(&metrics)?.invalid_objects += 1;
-                    break;
-                }
-            };
-            if decoder.header().map(|h| h.track_alias) != Some(session.alias) {
-                continue;
-            }
-            for object in objects {
-                let object = MediaObject::from_object(TrackName("bench/video".into()), object);
-                record_received(&metrics, &object, clock, keyframe_interval)?;
-                if !delay.is_zero() {
-                    sleep(delay).await;
-                }
-            }
+        receive_object(stream, session.alias, &metrics, config).await?;
+        if !delay.is_zero() {
+            sleep(delay).await;
         }
     }
     Ok(())
 }
 
-fn record_received(
-    metrics: &Mutex<Metrics>,
-    object: &MediaObject,
-    clock: Instant,
-    keyframe_interval: u64,
-) -> Result<()> {
-    let now_us = clock.elapsed().as_micros() as u64;
-    // The sender derives each Location from its send counter; invert that
-    // mapping, since MOQT carries no track-wide sequence number.
-    let sequence = object
-        .header
-        .group_id
-        .saturating_mul(keyframe_interval)
-        .saturating_add(object.header.object_id);
-    let mut m = lock_metrics(metrics)?;
-    if m.last_sequence.is_some_and(|last| sequence <= last) {
-        m.duplicates_or_reordered += 1;
-        return Ok(());
+fn encode_object(object: &MediaObject, delivery_timeout_ms: Option<u64>) -> Result<Vec<u8>> {
+    let Some(timeout_ms) = delivery_timeout_ms else {
+        return Ok(object.encode_subgroup(0)?);
+    };
+    let mut object = object.to_object();
+    if timeout_ms == 0 {
+        object.properties.retain(|property| property.kind != 4);
+    } else if let Some(property) = object.properties.iter_mut().find(|p| p.kind == 4) {
+        property.value = moqt::PropertyValue::VarInt(timeout_ms);
     }
-    let expected = m.last_sequence.map_or(0, |last| last.saturating_add(1));
-    m.sequence_gap_objects += sequence.saturating_sub(expected);
-    m.first_sequence.get_or_insert(sequence);
-    m.last_sequence = Some(sequence);
-    m.received += 1;
-    m.payload_bytes += object.payload.len() as u64;
-    m.first_frame_ms.get_or_insert(now_us as f64 / 1000.0);
-    if object.header.timing.capture_timestamp_us > 0 {
-        let latency_ms = now_us.saturating_sub(object.header.timing.capture_timestamp_us) / 1000;
-        m.latency[latency_ms.min(60000) as usize] += 1;
-    }
-    Ok(())
+    let mut writer = moqt::SubgroupWriter::new(
+        moqt::SubgroupHeader {
+            track_alias: 0,
+            group_id: object.group_id,
+            subgroup_id: moqt::SubgroupIdMode::Explicit(object.object_id),
+            priority: Some(object.priority),
+            properties: !object.properties.is_empty(),
+            end_of_group: false,
+            first_object: false,
+        },
+        moqt::Limits::default(),
+    )?;
+    let mut bytes = writer.header_bytes().to_vec();
+    writer.write_object(&object, &mut bytes)?;
+    Ok(bytes)
 }
 
 fn main() -> Result<()> {
@@ -332,6 +435,10 @@ async fn run() -> Result<()> {
         (1..=1024 * 1024).contains(&args.payload_bytes),
         "payload must be 1..1048576 bytes"
     );
+    let target_objects = args
+        .fps
+        .checked_mul(args.duration_seconds)
+        .context("target object count is too large")?;
     let namespace = Namespace {
         tenant_id: "bench".into(),
         room_id: RoomId(uuid::Uuid::new_v4().to_string()),
@@ -423,9 +530,12 @@ async fn run() -> Result<()> {
         tasks.spawn(receive(
             session,
             metrics,
-            clock,
+            ReceiveConfig {
+                clock,
+                keyframe_interval: args.keyframe_interval,
+                target_objects,
+            },
             Duration::from_millis(delay),
-            args.keyframe_interval,
         ));
     }
     let mut sent = 0u64;
@@ -455,7 +565,7 @@ async fn run() -> Result<()> {
             payload: vec![0x5a; args.payload_bytes],
         };
         let encode_started = Instant::now();
-        let bytes = object.encode_subgroup(0)?;
+        let bytes = encode_object(&object, args.delivery_timeout_ms)?;
         encode_latency.record(encode_started.elapsed());
         let write_started = Instant::now();
         let write_result = timeout(Duration::from_secs(5), async {
@@ -541,6 +651,15 @@ async fn run() -> Result<()> {
     for (index, metrics) in reports.iter().enumerate() {
         let m = lock_metrics(metrics)?;
         received += m.received;
+        aggregate.duplicate_objects += m.duplicate_objects;
+        aggregate.reordered_objects += m.reordered_objects;
+        aggregate.invalid_objects += m.invalid_objects;
+        aggregate.stream_errors += m.stream_errors;
+        aggregate.stream_connection_errors += m.stream_connection_errors;
+        aggregate.stream_protocol_errors += m.stream_protocol_errors;
+        for (&code, &count) in &m.stream_resets_by_code {
+            *aggregate.stream_resets_by_code.entry(code).or_default() += count;
+        }
         for (a, b) in aggregate.latency.iter_mut().zip(&m.latency) {
             *a += *b;
         }
@@ -551,13 +670,25 @@ async fn run() -> Result<()> {
             "latency_p99_ms": m.percentile_ms(99),
         }));
     }
+    let expected_deliveries = sent as u128 * args.subscribers as u128;
+    let delivery = serde_json::json!({
+        "missing_at_deadline": expected_deliveries.saturating_sub(received.into()),
+        "duplicate_objects": aggregate.duplicate_objects,
+        "reordered_objects": aggregate.reordered_objects,
+        "invalid_objects": aggregate.invalid_objects,
+        "stream_errors": aggregate.stream_errors,
+        "stream_resets_by_code": aggregate.stream_resets_by_code,
+        "stream_connection_errors": aggregate.stream_connection_errors,
+        "stream_protocol_errors": aggregate.stream_protocol_errors,
+    });
     let report = serde_json::json!({
         "target_fps": args.fps,
         "target_duration_seconds": args.duration_seconds,
-        "target_objects": args.fps as u128 * args.duration_seconds as u128,
+        "target_objects": target_objects,
         "target_fps_achievement_percent": sent as f64 / publish_seconds / args.fps as f64 * 100.0,
         "payload_bytes_per_object": args.payload_bytes,
         "keyframe_interval": args.keyframe_interval,
+        "delivery_timeout_ms_override": args.delivery_timeout_ms,
         "slow_subscribers": args.slow_subscribers,
         "subscriber_delay_ms": args.subscriber_delay_ms,
         "publisher_write_latency": write_latency.report(),
@@ -573,7 +704,8 @@ async fn run() -> Result<()> {
         "publisher_connected": true, "subscribers_connected": reports.len(),
         "publish_seconds": publish_seconds, "drain_seconds": args.drain_seconds,
         "objects_sent": sent, "objects_received": received,
-        "expected_deliveries": sent as u128 * args.subscribers as u128,
+        "expected_deliveries": expected_deliveries,
+        "delivery": delivery,
         "publisher_fps": sent as f64 / publish_seconds,
         "publisher_wire_mbps": wire_bytes as f64 * 8.0 / publish_seconds / 1000000.0,
         "latency_p50_ms": aggregate.percentile_ms(50),
@@ -592,4 +724,70 @@ async fn run() -> Result<()> {
     );
     ensure!(received > 0, "no media received");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_objects_fill_gaps_and_duplicates_do_not_count_twice() {
+        let mut metrics = Metrics {
+            latency: vec![0; 60001],
+            ..Metrics::default()
+        };
+        let object = || ReceivedObject {
+            group: 0,
+            object: 0,
+            payload_bytes: 120,
+            sent_at_us: Some(1000),
+        };
+        for sequence in [0, 3, 1, 1] {
+            metrics.record(sequence, object(), 3000);
+        }
+        assert_eq!(metrics.received, 3);
+        assert_eq!(metrics.payload_bytes, 360);
+        assert_eq!(metrics.sequence_gap_objects, 1);
+        assert_eq!(metrics.last_sequence, Some(3));
+        assert_eq!(metrics.reordered_objects, 1);
+        assert_eq!(metrics.duplicate_objects, 1);
+        assert_eq!(metrics.latency[2], 3);
+    }
+
+    #[test]
+    fn delivery_timeout_override_keeps_the_other_wire_fields() -> Result<()> {
+        let object = MediaObject {
+            header: MediaObjectHeader {
+                track: TrackName("bench/video".into()),
+                group_id: 7,
+                object_id: 1,
+                timing: MediaObjectTiming::legacy(42),
+                duration_us: Some(1000),
+                priority: ObjectPriority::VideoDelta,
+                payload_kind: PayloadKind::EncodedVideoChunk,
+            },
+            payload: vec![42; 8],
+        };
+        for (override_ms, expected) in [(None, Some(350)), (Some(0), None), (Some(500), Some(500))]
+        {
+            let mut reader = moqt::SubgroupReader::new(moqt::Limits::default());
+            let objects = reader.push(&encode_object(&object, override_ms)?)?;
+            reader.finish()?;
+            let [decoded] = objects.as_slice() else {
+                anyhow::bail!("expected one object");
+            };
+            let ttl = decoded.properties.iter().find_map(|property| {
+                match (property.kind, &property.value) {
+                    (4, moqt::PropertyValue::VarInt(value)) => Some(*value),
+                    _ => None,
+                }
+            });
+            assert_eq!(ttl, expected);
+            assert_eq!(
+                MediaObject::from_object(object.header.track.clone(), decoded.clone()),
+                object
+            );
+        }
+        Ok(())
+    }
 }
