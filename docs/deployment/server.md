@@ -69,6 +69,8 @@ Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不�
 [公网 Compose](../../deploy/docker-compose.public.yml)。测试参数见
 [延迟自动化](../testing/latency-automation.md)。
 
+Relay 使用专用线程接收 UDP 包并按 QUIC 连接分发，连接处理和媒体转发由业务线程池执行。
+
 #### 资源准入与限流
 
 连接配额在接受连接、创建处理任务之前执行，HTTP 配额也覆盖升级后的 WebSocket。

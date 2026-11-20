@@ -1,12 +1,13 @@
 use anyhow::Context;
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
-use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, Endpoint, ServerConfig};
+use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, ServerConfig};
 
 mod config;
 mod connection;
 mod peer;
+mod quic_listener;
 mod stats;
 
 use config::{load_or_generate_identity, Args};
@@ -47,7 +48,7 @@ async fn run() -> anyhow::Result<()> {
         .with_bind_address(args.addr)
         .with_custom_transport(identity, transport_config)
         .build();
-    let endpoint = Endpoint::server(config)?;
+    let (endpoint, _listener_thread) = quic_listener::QuicListenerThread::start(config).await?;
     let state = Arc::new(MoqtRelayState::with_limits(RelayLimits {
         max_subscribers: args.max_subscribers,
         max_tracks_per_namespace: args.max_tracks_per_namespace,
@@ -76,7 +77,7 @@ async fn run() -> anyhow::Result<()> {
 
     info!(
         "MoqCast relay WebTransport server listening on https://{}",
-        args.addr
+        endpoint.local_addr()?
     );
     info!(
         "MoqCast relay stats server listening on http://{}",
@@ -86,8 +87,14 @@ async fn run() -> anyhow::Result<()> {
     let connections = Arc::new(Semaphore::new(args.max_connections as usize));
     let handshakes = Arc::new(Semaphore::new(args.max_handshakes as usize));
     let handshake_timeout = Duration::from_secs(args.handshake_timeout_seconds.into());
-    loop {
-        let incoming_session = endpoint.accept().await;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let signal_result = loop {
+        let incoming_session = tokio::select! {
+            biased;
+            result = &mut shutdown => break result,
+            incoming = endpoint.accept() => incoming,
+        };
         // Also count transport connections whose driver is still tearing down
         // after an application handshake timeout.
         if endpoint.open_connections() >= args.max_connections as usize {
@@ -134,6 +141,31 @@ async fn run() -> anyhow::Result<()> {
                 Err(error) => warn!(%error, "WebTransport handshake failed"),
             }
         });
+    };
+
+    endpoint.close(0u32.into(), b"Relay shutting down");
+    if tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle())
+        .await
+        .is_err()
+    {
+        warn!("timed out waiting for Relay QUIC connections to close");
+    }
+    signal_result.context("failed to listen for the Relay shutdown signal")
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
     }
 }
 
@@ -199,6 +231,7 @@ mod tests {
     use super::*;
     use std::io::{self, Write};
     use std::sync::Mutex;
+    use wtransport::Endpoint;
 
     #[tokio::test]
     async fn webtransport_handshake_without_http3_settings_expires() {
