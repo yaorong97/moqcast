@@ -18,7 +18,7 @@ export type VideoProfile = {
   bitrateBps: number;
 };
 
-export const VIDEO_CODEC = "vp8";
+export const VIDEO_CODEC = "h264";
 export const VIDEO_WIDTH = 1280;
 export const VIDEO_HEIGHT = 720;
 export const AUDIO_CODEC = "opus";
@@ -171,8 +171,20 @@ export function videoProfileIndex(id: VideoProfileId) {
 }
 
 export function videoEncoderConfig(profile: VideoProfile): VideoEncoderConfig {
+  const macroblocksPerFrame = Math.ceil(profile.width / 16) * Math.ceil(profile.height / 16);
+  const macroblocksPerSecond = macroblocksPerFrame * profile.fps;
+  // Constrained Baseline levels covering the configured sizes, frame rates and bitrates.
+  const level =
+    macroblocksPerFrame <= 3600 &&
+    macroblocksPerSecond <= 108000 &&
+    profile.bitrateBps <= 14_000_000
+      ? "1f"
+      : macroblocksPerFrame <= 8704 && macroblocksPerSecond <= 522240
+        ? "2a"
+        : "34";
   return {
-    codec: VIDEO_CODEC,
+    codec: `avc1.42e0${level}`,
+    avc: { format: "annexb" },
     width: profile.width,
     height: profile.height,
     bitrate: profile.bitrateBps,

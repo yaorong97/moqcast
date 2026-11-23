@@ -71,7 +71,7 @@ publisher_id = "publisher"
     assert_eq!(watch.session.common.room_id, "room");
     assert!(!watch.session.common.insecure);
     assert_eq!(watch.video.track, "camera/main/video");
-    assert_eq!(watch.video.codec, "vp8");
+    assert_eq!(watch.video.codec, "h264");
     assert!(watch.video.enabled);
     assert!(watch.audio.is_none());
     let insecure = minimal.replace("publisher_id =", "insecure = true\npublisher_id =");

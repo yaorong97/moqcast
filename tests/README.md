@@ -38,7 +38,7 @@ python3 tests/runtest.py check
 | `rust` | workspace 中除 CLI 外的 Rust 测试，包括 HTTP/WS/QUIC 回环集成 | Rust；允许本机监听端口 |
 | `web` | 协议生成、SDK 类型检查、两个 Web 应用构建及 SDK/Demo 测试 | Rust、Node.js 20+、npm |
 | `cli` | CLI 单元和配置测试 | GStreamer 开发库；macOS 必要时自动加载 `macos-env.sh` |
-| `interop` | 启动本地服务，用 VP8 + Opus 跑 Web → CLI 和 CLI → Web，每个方向覆盖首次发布和同房间重发 | Linux、Rust、Node.js 20+、npm、Chromium、GStreamer 开发库和媒体插件 |
+| `interop` | 启动本地服务，用 H.264 + Opus 跑 Web → CLI 和 CLI → Web，每个方向覆盖首次发布和同房间重发 | Linux、Rust、Node.js 20+、npm、支持 H.264 的 Chromium、GStreamer 开发库和媒体插件 |
 | `e2e` / `e2e-web` / `e2e-native` | 自动构建并启动本机服务，运行 `clear` 健康网络场景 | 默认 Web；Native 需要 Linux 和 GStreamer 媒体插件 |
 | `weak` / `weak-web` / `weak-native` | 自动构建并启动本机服务，运行现有弱网矩阵 | 默认 Web、UDP 后端、每场景一次；可选 netem 和重复次数 |
 | `relay` | 自动启动独立回环 Relay，执行 MOQT 内部探针和两种小规模压测 | Rust；使用 release 构建，默认每种压测 10 秒 |
@@ -61,7 +61,7 @@ netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/n
 本机媒体测试共用固定服务端口，应串行运行；运行器自身也按集合顺序执行。
 
 `interop` 使用模拟摄像头和麦克风，无需真实采集设备。GStreamer 需提供
-`videotestsrc`、`audiotestsrc`、`vp8enc`、`vp8dec`、`opusenc` 和 `opusdec` 等元素。
+`videotestsrc`、`audiotestsrc`、`x264enc`、`h264parse`、`avdec_h264`、`opusenc` 和 `opusdec` 等元素。
 重发时会启动新的观看端，验证同一房间可重新订阅，不覆盖原观看端的自动恢复。
 CLI 观看端验证媒体持续进入 GStreamer 播放管线，使用 `fakesink`，不验证实际音画输出。
 四个场景的结果和日志保存在报告目录的 `interop/` 下。

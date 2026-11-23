@@ -4,9 +4,25 @@ import {
   mediaObjectDebugSummary,
   type DecodedMoqtObject,
 } from "@moqcast/web-sdk";
-import { VIDEO_CODEC, VIDEO_HEIGHT, VIDEO_WIDTH } from "../video-profiles";
 import { VideoReceiveBuffer } from "../video-receive-buffer";
 import type { MediaCodecsOptions, VideoPresentationTiming } from "./types";
+
+function annexBAvcCodec(payload: Uint8Array): string {
+  for (let i = 0; i + 6 < payload.length; i++) {
+    // The three-byte prefix also matches the last three bytes of a four-byte start code.
+    if (
+      payload[i] === 0 &&
+      payload[i + 1] === 0 &&
+      payload[i + 2] === 1 &&
+      (payload[i + 3] & 0x1f) === 7
+    ) {
+      // The SPS begins with profile_idc, constraints and level_idc.
+      const profile = payload.subarray(i + 4, i + 7);
+      return `avc1.${Array.from(profile, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    }
+  }
+  throw new Error("H.264 Annex-B 关键帧缺少 SPS");
+}
 
 type VideoDecodingOptions = Pick<
   MediaCodecsOptions,
@@ -25,6 +41,7 @@ type VideoDecodingOptions = Pick<
 
 export class VideoDecodingController {
   private videoDecoder?: VideoDecoder;
+  private configuredCodec?: string;
   private readonly timingsByPresentationTimestamp = new Map<number, VideoPresentationTiming>();
   private readonly videoReceiveBuffer: VideoReceiveBuffer;
   private receivedObjects = 0;
@@ -59,28 +76,24 @@ export class VideoDecodingController {
       /* Already closed. */
     }
     this.videoDecoder = undefined;
+    this.configuredCodec = undefined;
   }
 
   resetVideoDecoderForKeyframe(reason: string) {
     const state = this.options.state();
     state.codec.video.waitingForKeyframe = true;
     this.timingsByPresentationTimestamp.clear();
-    try {
-      this.videoDecoder?.close();
-    } catch {
-      // Decoder may already be closed.
-    }
-    this.videoDecoder = undefined;
+    this.close();
     this.options.requestKeyframe(reason);
   }
 
-  private ensureVideoDecoder() {
-    if (this.videoDecoder) {
-      return this.videoDecoder;
-    }
+  private configureVideoDecoder(codec: string) {
+    if (this.videoDecoder && this.configuredCodec === codec) return;
     if (!("VideoDecoder" in window)) {
       throw new Error("当前浏览器缺少 VideoDecoder");
     }
+    this.close();
+    this.timingsByPresentationTimestamp.clear();
 
     const decoder = new VideoDecoder({
       output: (frame) => {
@@ -122,17 +135,11 @@ export class VideoDecodingController {
       },
     });
 
-    decoder.configure({
-      codec: VIDEO_CODEC,
-      codedWidth: VIDEO_WIDTH,
-      codedHeight: VIDEO_HEIGHT,
-      optimizeForLatency: true,
-    });
     this.videoDecoder = decoder;
-    this.options.debugMedia(
-      `VideoDecoder configured codec=${VIDEO_CODEC} ${VIDEO_WIDTH}x${VIDEO_HEIGHT}`,
-    );
-    return decoder;
+    this.configuredCodec = codec;
+    // Omitting description tells WebCodecs that AVC chunks use Annex-B.
+    decoder.configure({ codec, optimizeForLatency: true });
+    this.options.debugMedia(`VideoDecoder configured codec=${codec}`);
   }
 
   private decodeVideoObject(object: DecodedMoqtObject, receivedAtMs: number) {
@@ -174,7 +181,18 @@ export class VideoDecodingController {
     }
 
     try {
-      const decoder = this.ensureVideoDecoder();
+      if (object.priority === "video_keyframe") {
+        const { catalog } = state;
+        const track = catalog.videoTracks.find(
+          (entry) =>
+            entry.track === catalog.selectedTrack &&
+            entry.namespace.publisher_id === catalog.selectedTrackPublisherId,
+        );
+        const codec = track?.codec.toLowerCase() === "vp8" ? "vp8" : annexBAvcCodec(object.payload);
+        this.configureVideoDecoder(codec);
+      }
+      const decoder = this.videoDecoder;
+      if (!decoder) return;
       const decoderQueueSizeAtInput = decoder.decodeQueueSize;
       const decoderQueueDropThreshold =
         this.options.videoDecoderQueueDropThresholds[state.adaptation.video.deltaTransportMode];
@@ -184,7 +202,7 @@ export class VideoDecodingController {
       ) {
         state.codec.video.lastLocation = location;
         this.options.recordDrop("video_delta", "decoder_queue");
-        // VP8 delta frames may depend on the dropped frame. Reset immediately
+        // Delta frames may depend on the dropped frame. Reset immediately
         // instead of feeding later deltas into a broken reference chain.
         this.resetVideoDecoderForKeyframe("decoder_queue");
         return;

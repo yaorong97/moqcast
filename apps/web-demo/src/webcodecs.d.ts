@@ -27,6 +27,7 @@ declare class EncodedVideoChunk {
 
 interface VideoEncoderConfig {
   codec: string;
+  avc?: { format: "avc" | "annexb" };
   width: number;
   height: number;
   bitrate?: number;

@@ -6,20 +6,27 @@ import { VideoEncodingController } from "../../src/media/codecs/video-encoder.ts
 import { encodeAudioPayload } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 
-const object = (objectId, keyframe = false, groupId = 1n) => ({
-  trackAlias: 0,
-  groupId,
-  objectId: BigInt(objectId),
-  priority: keyframe ? "video_keyframe" : "video_delta",
-  payloadKind: "encoded_video_chunk",
-  payload: new Uint8Array([objectId, 2, 3]),
-  payloadLen: 3,
-  captureTimestampUs: Date.now() * 1000,
-  encodeTimestampUs: 0,
-  sendTimestampUs: 0,
-  relayIngestTimestampUs: 0,
-  relayFanoutTimestampUs: 0,
-});
+const object = (objectId, keyframe = false, groupId = 1n, spsProfile = [0x42, 0xe0, 0x1f]) => {
+  const payload = new Uint8Array(
+    keyframe
+      ? [0, 0, 0, 1, 0x67, ...spsProfile, 0x80, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, objectId]
+      : [0, 0, 1, 0x41, objectId],
+  );
+  return {
+    trackAlias: 0,
+    groupId,
+    objectId: BigInt(objectId),
+    priority: keyframe ? "video_keyframe" : "video_delta",
+    payloadKind: "encoded_video_chunk",
+    payload,
+    payloadLen: payload.length,
+    captureTimestampUs: Date.now() * 1000,
+    encodeTimestampUs: 0,
+    sendTimestampUs: 0,
+    relayIngestTimestampUs: 0,
+    relayFanoutTimestampUs: 0,
+  };
+};
 
 function setGlobal(t, name, value) {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -54,7 +61,10 @@ test("recovery feedback cannot produce a keyframe on every captured frame", asyn
   }
   class Encoder {
     encodeQueueSize = 0;
-    configure() {}
+    configure(config) {
+      assert.equal(config.codec, "avc1.42e01f");
+      assert.equal(config.avc.format, "annexb");
+    }
     close() {}
     encode(value, options) {
       encoded.push({ at: now, key: options.keyFrame });
@@ -86,10 +96,12 @@ test("decoder integration waits on missing references, requests recovery and res
       this.callbacks = callbacks;
       decoders.push(this);
     }
-    configure() {}
+    configure(config) {
+      this.config = config;
+    }
     decode(chunk) {
       assert.equal(this.closed, false);
-      decoded.push(chunk.data[0]);
+      decoded.push(chunk.data.at(-1));
     }
     close() {
       this.closed = true;
@@ -140,6 +152,8 @@ test("decoder integration waits on missing references, requests recovery and res
   });
   t.after(() => controller.resetVideoReception());
   controller.decodeMediaObject(object(0, true), Date.now());
+  assert.equal(decoders[0].config.codec, "avc1.42e01f");
+  assert.equal(decoders[0].config.description, undefined);
   controller.decodeMediaObject(object(2), Date.now());
   await delay(60);
   assert.deepEqual(requests, []);
@@ -152,7 +166,8 @@ test("decoder integration waits on missing references, requests recovery and res
   assert.deepEqual(requests, ["sequence_gap"]);
   controller.decodeMediaObject(object(3), Date.now());
   assert.deepEqual(decoded, [0, 1, 2]);
-  controller.decodeMediaObject(object(5, true, 2n), Date.now());
+  controller.decodeMediaObject(object(5, true, 2n, [0x64, 0, 0x28]), Date.now());
+  assert.equal(decoders[1].config.codec, "avc1.640028");
   controller.decodeMediaObject(object(6, false, 2n), Date.now());
   assert.deepEqual(decoded, [0, 1, 2, 5, 6]);
   assert.equal(state.codec.video.waitingForKeyframe, false);
@@ -180,7 +195,7 @@ test("decoder keeps decoding across GOPs whose Object IDs restart at 0", (t) => 
     decodeQueueSize = 0;
     configure() {}
     decode(chunk) {
-      decoded.push(`${chunk.type}:${chunk.data[0]}`);
+      decoded.push(`${chunk.type}:${chunk.data.at(-1)}`);
     }
     close() {}
   }
@@ -327,7 +342,7 @@ test("audio reset preserves video decoding and stop releases both decoder owners
   assert.equal(audioDecoders[0].closed, true);
   assert.equal(videoDecoders[0].closed, false);
   controller.decodeMediaObject(object(1), Date.now());
-  assert.equal(videoDecoders[0].lastChunk.data[0], 1);
+  assert.equal(videoDecoders[0].lastChunk.data.at(-1), 1);
   controller.decodeMediaObject(audio(0), Date.now());
   let retiredOutputClosed = false;
   audioDecoders[0].callbacks.output({

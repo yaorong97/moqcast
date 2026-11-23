@@ -23,7 +23,10 @@ export type VideoPresentationTiming = {
   decoderQueueSizeAtInput: number;
 };
 
-type MediaCodecsState = Pick<ClientAppState, "session" | "codec" | "counters" | "adaptation">;
+type MediaCodecsState = Pick<
+  ClientAppState,
+  "session" | "catalog" | "codec" | "counters" | "adaptation"
+>;
 
 export type MediaCodecsOptions = {
   state: () => MediaCodecsState;

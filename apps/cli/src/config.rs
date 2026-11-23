@@ -263,7 +263,7 @@ fn default_video_enabled() -> bool {
 }
 
 fn default_video_codec() -> String {
-    "vp8".to_string()
+    "h264".to_string()
 }
 
 fn default_audio_codec() -> String {

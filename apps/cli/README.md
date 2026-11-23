@@ -130,6 +130,6 @@ flowchart LR
 - watch 使用 SDK 的有界媒体重排缓冲，音视频 appsrc 采用同一 capture timestamp 原点；当缺关键帧或 appsrc 拒绝视频对象，会按 800ms 限频向发布端请求关键帧。
 - watch 每 2 秒、publish 每 10 秒通过 SDK 上报与 Web 同语义的 QoE / telemetry。GStreamer 插件并没有统一的跨硬件“真实 paint/decode”计数接口，因此 CLI 当前的 decode/paint fps 是成功送入 appsrc 的保守近似值，不能和浏览器的 WebCodecs 指标做逐帧等同解释。
 - 两个 CLI 在信令或 WebTransport 断开后会重建 session：首次 1 秒、指数退避且最多 10 秒。重新连接时保持 GStreamer 采集 / 播放管线，不伪造平台设备重启。
-- H.264 codec config（SPS/PPS/AVCC 与 Annex-B）协商仍然比较初级；嵌入式产品主线应转到硬件优先的 H.264 + Opus，VP8 仅用于先与 Web MVP 互通。
+- CLI 和 Web 默认使用 H.264 + Opus。H.264 每个 object 携带一个 Annex-B access unit，关键帧携带 SPS/PPS，供观看端从中途开始解码。CLI 可显式配置 VP8 兼容旧流。
 
 跨端分层见 [客户端架构与跨端验收](../../docs/architecture/client.md)，后续工作见 [Roadmap](../../docs/planning/roadmap.md)。

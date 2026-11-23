@@ -148,7 +148,7 @@ export class SessionSignalingController {
         media_protocols: ["moqt"],
         video_codecs: advertisedVideoProfiles(config, state.adaptation.profile.current).map(
           (profile) => ({
-            codec: VIDEO_CODEC,
+            codec: selectedTrack?.codec.toLowerCase() === "vp8" ? "vp8" : VIDEO_CODEC,
             width: profile.width,
             height: profile.height,
             fps: profile.fps,

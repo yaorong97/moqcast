@@ -70,11 +70,6 @@ def run_round(direction, directory, binaries, chromium, env):
     room = f'smoke-{direction}'
     config = (ROOT / f'tests/runners/native-config/{cli_role}.toml').read_text()
     config = override_config(config, 'session', 'room_id', room)
-    if web_publishes:
-        config = override_config(config, 'video', 'codec', 'vp8')
-    else:
-        config = override_config(config, 'video.encoding', 'codec', 'vp8')
-        config = override_config(config, 'video.encoding', 'encoder_factory', 'vp8enc')
     config_path = directory / f'{cli_role}.toml'
     config_path.write_text(config)
     cli_command = [binaries / f'moqcast-{cli_role}', '--config', config_path]
