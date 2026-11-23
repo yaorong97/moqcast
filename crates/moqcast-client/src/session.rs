@@ -229,7 +229,7 @@ mod tests {
             publisher_id: "camera-01".to_string(),
             video_profiles: vec![NativeVideoProfile {
                 track: "camera/main/video".to_string(),
-                codec: "VP8".to_string(),
+                codec: "H264".to_string(),
                 width: 1280,
                 height: 720,
                 fps: 30,
@@ -268,7 +268,7 @@ mod tests {
                 moqcast_core::TrackName("microphone/main/audio".to_string())
             ]
         );
-        assert_eq!(request.capabilities.video_codecs[0].codec, "vp8");
+        assert_eq!(request.capabilities.video_codecs[0].codec, "h264");
         assert_eq!(request.capabilities.audio_codecs[0].codec, "opus");
     }
 

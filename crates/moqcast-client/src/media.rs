@@ -86,8 +86,8 @@ pub fn normalize_codec_name(codec: &str) -> String {
 pub fn ensure_supported_video_codec(codec: &str) -> Result<String> {
     let codec = normalize_codec_name(codec);
     match codec.as_str() {
-        "vp8" | "h264" => Ok(codec),
-        other => anyhow::bail!("unsupported video codec '{other}', expected vp8 or h264"),
+        "h264" => Ok(codec),
+        other => anyhow::bail!("unsupported video codec '{other}', expected h264"),
     }
 }
 
@@ -201,7 +201,7 @@ mod tests {
     fn native_capabilities_are_built_from_media_profiles() {
         let video = NativeVideoProfile {
             track: "camera/main/video".to_string(),
-            codec: "VP8".to_string(),
+            codec: "H264".to_string(),
             width: 1280,
             height: 720,
             fps: 30,
@@ -223,7 +223,7 @@ mod tests {
             vec![OPAQUE_OBJECT_FORMAT.to_string()]
         );
         assert_eq!(capabilities.media_protocols, vec![CURRENT_MEDIA_PROTOCOL]);
-        assert_eq!(capabilities.video_codecs[0].codec, "vp8");
+        assert_eq!(capabilities.video_codecs[0].codec, "h264");
         assert_eq!(capabilities.audio_codecs[0].codec, "opus");
         assert_eq!(
             capabilities.tracks,

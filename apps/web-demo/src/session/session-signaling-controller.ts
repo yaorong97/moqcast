@@ -60,6 +60,10 @@ export function createTrackCatalogState(): ClientTrackCatalogState {
   };
 }
 
+function isSupportedVideoTrack(track: TrackCatalogEntry) {
+  return track.kind === "video" && track.codec.trim().toLowerCase() === VIDEO_CODEC;
+}
+
 type SessionSignalingControllerOptions = {
   state: () => SessionSignalingState;
   browserClient: () => MoqCastBrowserClient;
@@ -127,7 +131,7 @@ export class SessionSignalingController {
       this.applyRoomSnapshot(snapshot);
       selectedTrack = this.selectedTrackEntry();
       if (!selectedTrack) {
-        throw new Error("房间中没有可观看的视频 track");
+        throw new Error("房间中没有可观看的 H.264 视频 track");
       }
     }
 
@@ -148,7 +152,7 @@ export class SessionSignalingController {
         media_protocols: ["moqt"],
         video_codecs: advertisedVideoProfiles(config, state.adaptation.profile.current).map(
           (profile) => ({
-            codec: selectedTrack?.codec.toLowerCase() === "vp8" ? "vp8" : VIDEO_CODEC,
+            codec: VIDEO_CODEC,
             width: profile.width,
             height: profile.height,
             fps: profile.fps,
@@ -402,10 +406,11 @@ export class SessionSignalingController {
       return;
     }
     if (event.type === "track.published" && event.track.kind === "video") {
-      const exists = state.catalog.videoTracks.some((track) => this.sameTrack(track, event.track));
-      if (!exists) {
-        state.catalog.videoTracks = this.sortTracks([...state.catalog.videoTracks, event.track]);
-      }
+      const tracks = state.catalog.videoTracks.filter(
+        (track) => !this.sameTrack(track, event.track),
+      );
+      if (isSupportedVideoTrack(event.track)) tracks.push(event.track);
+      state.catalog.videoTracks = this.sortTracks(tracks);
       if (!this.selectedTrackEntry()) {
         this.selectPreferredSubscriberTrack();
       }
@@ -458,9 +463,7 @@ export class SessionSignalingController {
     state.catalog.revision = event.revision;
     state.catalog.audioTracks = event.tracks.filter((track) => track.kind === "audio");
     this.options.onAudioTracksChanged();
-    state.catalog.videoTracks = this.sortTracks(
-      event.tracks.filter((track) => track.kind === "video"),
-    );
+    state.catalog.videoTracks = this.sortTracks(event.tracks.filter(isSupportedVideoTrack));
     this.selectPreferredSubscriberTrack();
     this.resolveSubscriberTrackCatalog?.();
     this.resolveSubscriberTrackCatalog = undefined;

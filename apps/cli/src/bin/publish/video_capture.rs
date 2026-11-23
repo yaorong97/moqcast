@@ -13,10 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::app::{
-    build_video_encoder, build_video_parser, normalized_video_codec, spawn_bus_logger,
-    VIDEO_CAPTURE_QUEUE_CAPACITY,
-};
+use crate::app::{build_video_encoder, spawn_bus_logger, VIDEO_CAPTURE_QUEUE_CAPACITY};
 use crate::capture::{capture_timestamp_us, CapturedFrame};
 use moqcast_cli::config::VideoEncodingConfig;
 use moqcast_cli::gst_elements::element;
@@ -29,7 +26,6 @@ pub(crate) struct VideoCapture {
     applied_size: (u32, u32),
     last_resize: Option<Instant>,
     encoder: gst::Element,
-    codec: String,
     encoder_factory: String,
     capabilities: VideoEncoderCapabilities,
     applied_bitrate_bps: u32,
@@ -65,38 +61,33 @@ impl VideoCapture {
         let output_caps = element("capsfilter", "moqcast_video_output_caps")?;
         let nominal_size = (encoding.width, encoding.height);
         output_caps.set_property("caps", raw_video_size(nominal_size));
-        let codec = normalized_video_codec(encoding);
         let encoder = build_video_encoder(encoding)?;
-        let parser = build_video_parser(encoding)?;
+        let parser = element("h264parse", "moqcast_video_parser")?;
+        parser.set_property("config-interval", -1_i32);
         let sink = element("appsink", "moqcast_video_sink")?
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow!("GStreamer appsink element has an unexpected type"))?;
         sink.set_property("sync", false);
         sink.set_property("max-buffers", VIDEO_CAPTURE_QUEUE_CAPACITY as u32);
         sink.set_property("drop", false);
-        if codec == "h264" {
-            // VideoToolbox emits AVC. Require h264parse to convert to the
-            // Annex-B access units consumed by both native and Web viewers.
-            sink.set_caps(Some(
-                &gst::Caps::builder("video/x-h264")
-                    .field("stream-format", "byte-stream")
-                    .field("alignment", "au")
-                    .build(),
-            ));
-        }
+        // Normalize encoder output to Annex-B access units for all viewers.
+        sink.set_caps(Some(
+            &gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build(),
+        ));
 
-        let mut chain = vec![
+        let chain = [
             &source,
             &convert,
             &video_rate,
             &scale,
             &output_caps,
             &encoder,
+            &parser,
+            sink.upcast_ref(),
         ];
-        if let Some(parser) = &parser {
-            chain.push(parser);
-        }
-        chain.push(sink.upcast_ref());
         pipeline.add_many(chain.iter().copied())?;
         gst::Element::link_many(chain).context("link video source and encoder pipeline")?;
         let _bus_logger = spawn_bus_logger(&pipeline, "video")?;
@@ -141,7 +132,7 @@ impl VideoCapture {
             .factory()
             .map(|factory| factory.name().to_string())
             .unwrap_or_default();
-        let mut capabilities = video_encoder_capabilities(&encoder_factory, &codec);
+        let mut capabilities = video_encoder_capabilities(&encoder_factory);
         capabilities.bitrate |= live_bitrate_property(&encoder, &encoder_factory).is_some();
         debug!(
             "video encoder capabilities factory={} bitrate={} fps={} profile={}",
@@ -155,7 +146,6 @@ impl VideoCapture {
             applied_size: nominal_size,
             last_resize: None,
             encoder,
-            codec,
             encoder_factory,
             capabilities,
             applied_bitrate_bps: encoding.bitrate_bps,
@@ -301,13 +291,8 @@ impl VideoCapture {
         if target_bitrate_bps == self.applied_bitrate_bps {
             return self.applied_bitrate_bps;
         }
-        let updated = match (self.codec.as_str(), self.encoder_factory.as_str()) {
-            ("vp8", "vp8enc") => {
-                self.encoder
-                    .set_property("target-bitrate", target_bitrate_bps as i32);
-                true
-            }
-            ("h264", "x264enc") => {
+        let updated = match self.encoder_factory.as_str() {
+            "x264enc" => {
                 self.encoder
                     .set_property("bitrate", target_bitrate_bps / 1_000);
                 true
@@ -505,21 +490,14 @@ fn profile_bitrate_for_target(
     }
 }
 
-fn video_encoder_capabilities(factory: &str, codec: &str) -> VideoEncoderCapabilities {
-    match (codec, factory) {
-        ("vp8", "vp8enc") | ("h264", "x264enc") => VideoEncoderCapabilities {
-            bitrate: true,
-            // `videorate` sits in front of the encoder, so this is a live
-            // output-rate limit rather than an encoder-specific property.
-            fps: true,
-            // Software encoders support the videoscale/capsfilter renegotiation.
-            profile: true,
-        },
-        _ => VideoEncoderCapabilities {
-            bitrate: false,
-            fps: true,
-            profile: false,
-        },
+fn video_encoder_capabilities(factory: &str) -> VideoEncoderCapabilities {
+    let is_x264 = factory == "x264enc";
+    VideoEncoderCapabilities {
+        bitrate: is_x264,
+        // videorate limits the frame rate before the encoder.
+        fps: true,
+        // x264 supports resolution changes through videoscale and capsfilter.
+        profile: is_x264,
     }
 }
 

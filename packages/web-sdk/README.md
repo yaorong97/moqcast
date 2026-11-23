@@ -74,7 +74,7 @@ const capabilities: CreateSessionRequest["capabilities"] = {
   media_protocols: ["moqt"],
   video_codecs: [
     {
-      codec: "vp8",
+      codec: "h264",
       width: 1280,
       height: 720,
       fps: 30,
@@ -134,7 +134,7 @@ signaling.send({
     namespace: session.session.namespace,
     track: "camera/main/video",
     kind: "video",
-    codec: "vp8",
+    codec: "h264",
   },
 });
 

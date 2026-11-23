@@ -182,14 +182,7 @@ export class VideoDecodingController {
 
     try {
       if (object.priority === "video_keyframe") {
-        const { catalog } = state;
-        const track = catalog.videoTracks.find(
-          (entry) =>
-            entry.track === catalog.selectedTrack &&
-            entry.namespace.publisher_id === catalog.selectedTrackPublisherId,
-        );
-        const codec = track?.codec.toLowerCase() === "vp8" ? "vp8" : annexBAvcCodec(object.payload);
-        this.configureVideoDecoder(codec);
+        this.configureVideoDecoder(annexBAvcCodec(object.payload));
       }
       const decoder = this.videoDecoder;
       if (!decoder) return;

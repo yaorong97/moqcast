@@ -615,32 +615,22 @@ pub(crate) mod app {
         normalize_codec_name(&encoding.codec)
     }
 
-    fn default_video_encoder_candidates(codec: &str) -> Result<&'static [&'static str]> {
-        match codec {
-            "vp8" => Ok(&["v4l2vp8enc", "vp8enc"]),
-            // Keep this list in hardware-preference order. Presence only means
-            // that a GStreamer plugin is installed; devices with a broken BSP
-            // can still force a known-good factory in publish.toml.
-            "h264" => Ok(&[
-                "v4l2h264enc",
-                "vaapih264enc",
-                "nvh264enc",
-                "vtenc_h264",
-                "x264enc",
-            ]),
-            other => bail!("no default video encoder candidates for codec '{other}'"),
-        }
-    }
-
-    fn select_default_video_encoder_factory(codec: &str) -> Result<String> {
-        let candidates = default_video_encoder_candidates(codec)?;
+    fn select_default_video_encoder_factory() -> Result<String> {
+        // Prefer installed hardware encoders. The config can override this order.
+        let candidates = [
+            "v4l2h264enc",
+            "vaapih264enc",
+            "nvh264enc",
+            "vtenc_h264",
+            "x264enc",
+        ];
         candidates
             .iter()
             .find(|factory| gst::ElementFactory::find(factory).is_some())
             .map(|factory| factory.to_string())
             .ok_or_else(|| {
                 anyhow!(
-                    "no installed encoder for {codec}; checked {}",
+                    "no installed encoder for h264; checked {}",
                     candidates.join(", ")
                 )
             })
@@ -654,34 +644,28 @@ pub(crate) mod app {
     }
 
     pub(crate) fn build_video_encoder(encoding: &VideoEncodingConfig) -> Result<gst::Element> {
-        let codec = normalized_video_codec(encoding);
         let factory = match &encoding.encoder_factory {
             Some(factory) => factory.clone(),
-            None => select_default_video_encoder_factory(&codec)?,
+            None => select_default_video_encoder_factory()?,
         };
         let encoder = element(&factory, "moqcast_video_encoder")?;
         let selection = if encoding.encoder_factory.is_some() {
             "configured"
-        } else if factory == "x264enc" || factory == "vp8enc" {
+        } else if factory == "x264enc" {
             "software fallback"
         } else {
             "hardware preferred"
         };
         debug!("video encoder selected: {factory} ({selection})");
 
-        match codec.as_str() {
-            "vp8" if factory == "vp8enc" => {
-                encoder.set_property("target-bitrate", encoding.bitrate_bps as i32);
-                encoder.set_property("keyframe-max-dist", encoding.fps as i32);
-                encoder.set_property("deadline", 1_i64);
-            }
-            "h264" if factory == "x264enc" => {
+        match factory.as_str() {
+            "x264enc" => {
                 encoder.set_property("bitrate", encoding.bitrate_bps / 1_000);
                 encoder.set_property("key-int-max", encoding.fps);
                 encoder.set_property_from_str("tune", "zerolatency");
                 encoder.set_property_from_str("speed-preset", "ultrafast");
             }
-            "h264" if matches!(factory.as_str(), "vtenc_h264" | "vtenc_h264_hw") => {
+            "vtenc_h264" | "vtenc_h264_hw" => {
                 encoder.set_property("bitrate", (encoding.bitrate_bps / 1_000).max(1));
                 encoder.set_property("max-keyframe-interval", encoding.fps as i32);
                 encoder.set_property("realtime", true);
@@ -693,20 +677,6 @@ pub(crate) mod app {
         apply_element_properties(&encoder, &encoding.encoder_properties)
             .with_context(|| format!("apply properties to video encoder {}", factory))?;
         Ok(encoder)
-    }
-
-    pub(crate) fn build_video_parser(
-        encoding: &VideoEncodingConfig,
-    ) -> Result<Option<gst::Element>> {
-        match normalized_video_codec(encoding).as_str() {
-            "vp8" => Ok(None),
-            "h264" => {
-                let parser = element("h264parse", "moqcast_video_parser")?;
-                parser.set_property("config-interval", -1_i32);
-                Ok(Some(parser))
-            }
-            other => bail!("unsupported video codec '{other}'"),
-        }
     }
 
     pub(crate) fn build_audio_encoder(encoding: &AudioEncodingConfig) -> Result<gst::Element> {

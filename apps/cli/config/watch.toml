@@ -11,8 +11,6 @@ enabled = true
 track = "camera/main/video"
 codec = "h264"
 
-# decoder_factory = "v4l2slvp8dec"
-
 [video.sink]
 factory = "autovideosink"
 
