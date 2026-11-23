@@ -121,7 +121,7 @@ flowchart LR
 - `apps/cli`：`moqcast-watch`，接收 VP8/H.264 视频和 Opus 音频 object，以 GStreamer `appsrc` 保留 object/编码帧边界并播放。
 - Opus payload 会解析当前私有 `MCA1` 小头，按每个 object 的 sample rate/channel 配置 `audio/x-opus` caps；音频 pipeline 的队列上限为 80ms，超出时丢弃旧数据以保护实时性。
 - `moqcast-publish`：由 TOML 配置文件驱动发布端。配置文件可定义视频采集节点、音频采集节点、编码类型、编码器节点、分辨率、帧率和码率；默认视频配置使用 H.264，自动优先选择已安装的硬件编码器，最后回退到 `x264enc`；采集节点和编码器由配置选择，管线通过 `appsink` 输出编码帧。Linux 默认采集链路见平台文档。每个 encoded frame / packet 会映射成一个 MoqCast object。发布端读取 SDK 的公共拥塞决策，并对 `vp8enc`/`x264enc` 动态调整码率。
-- Publisher 和 Watcher 的配置定义、默认值、TOML 加载和校验统一位于 `apps/cli/src/config.rs`，CLI 参数保留在各自入口。GStreamer capture 位于 `apps/cli/src/bin/publish/capture.rs`，telemetry 聚合由 `moqcast-client` 的 `NativePublisherMetrics` 提供；Watcher 的播放器相关 QoE 聚合位于 `apps/cli/src/bin/watch/metrics.rs`。两端共用 `apps/cli/src/{gst_elements,diagnostics}.rs` 中的节点构造和诊断函数。两个入口保留连接生命周期与媒体发送/接收编排，平台管线仍属于 CLI，不下沉到传输 SDK。
+- Publisher 和 Watcher 的配置定义、默认值、TOML 加载和校验统一位于 `apps/cli/src/config.rs`，CLI 参数保留在各自入口。发布端的视频和音频管线分别位于 [video_capture.rs](src/bin/publish/video_capture.rs) 和 [audio_capture.rs](src/bin/publish/audio_capture.rs)，共用的帧类型和时间戳转换位于 [capture.rs](src/bin/publish/capture.rs)。发布端 telemetry 由 `moqcast-client` 的 `NativePublisherMetrics` 聚合，Watcher 的 QoE 聚合位于 `apps/cli/src/bin/watch/metrics.rs`。两端共用 `apps/cli/src/{gst_elements,diagnostics}.rs` 中的节点构造和诊断函数。两个入口负责连接生命周期和媒体收发编排，平台管线由 CLI 管理。
 - 发布端将采集队列中的真实 pending objects/bytes 上报给 SDK telemetry；VP8/H.264 软件链路支持通过 `videorate` 动态限制 FPS，并动态调整编码码率。profile 热重协商需要 caps 重协商，当前能力声明为 unsupported。
 - TLS 默认使用系统根证书；本地自签名 Relay 调试通过配置文件中的 `session.insecure = true` 跳过证书校验。公网真实证书场景使用 `false`；CLI 没有 `--insecure` 参数。
 

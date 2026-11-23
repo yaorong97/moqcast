@@ -18,8 +18,20 @@ struct Args {
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "publish/audio_capture.rs"]
+mod audio_capture;
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "publish/camera.rs"]
+mod camera;
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "publish/capture.rs"]
-mod publish_capture;
+mod capture;
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "publish/video_capture.rs"]
+mod video_capture;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod app {
@@ -46,7 +58,10 @@ pub(crate) mod app {
     use tokio::sync::mpsc;
     use tracing::debug;
 
-    use super::publish_capture::{AudioCapture, CapturedFrame, VideoCapture};
+    use super::audio_capture::AudioCapture;
+    use super::camera;
+    use super::capture::CapturedFrame;
+    use super::video_capture::VideoCapture;
     use super::Args;
     use moqcast_cli::config::{
         enabled_audio, load_publish_config, AudioEncodingConfig, PublishConfig,
@@ -74,12 +89,18 @@ pub(crate) mod app {
         let ctrl_c = CtrlCSignal::listen();
 
         let client = config.session.client()?;
+        gst::init().context("initialize GStreamer")?;
+        let camera = camera::build(&config.video)?;
 
         let (video_sender, video_receiver) = mpsc::channel(VIDEO_CAPTURE_QUEUE_CAPACITY);
         let (audio_sender, audio_receiver) = mpsc::channel(AUDIO_CAPTURE_QUEUE_CAPACITY);
         let queued_capture_bytes = Arc::new(AtomicUsize::new(0));
-        let mut video_capture =
-            VideoCapture::start(&config, video_sender, Arc::clone(&queued_capture_bytes))?;
+        let mut video_capture = VideoCapture::start(
+            camera.upcast(),
+            &config.video.encoding,
+            video_sender,
+            Arc::clone(&queued_capture_bytes),
+        )?;
         let mut audio_capture = if audio_enabled(&config) {
             Some(AudioCapture::start(
                 &config,
@@ -724,54 +745,6 @@ pub(crate) mod app {
         }
     }
 
-    pub(crate) fn video_source_caps(config: &PublishConfig) -> gst::Caps {
-        let raw = gst::Structure::builder("video/x-raw")
-            .field("width", config.video.encoding.width as i32)
-            .field("height", config.video.encoding.height as i32)
-            .field(
-                "framerate",
-                gst::Fraction::new(config.video.encoding.fps as i32, 1),
-            )
-            .build();
-        let jpeg = gst::Structure::builder("image/jpeg")
-            .field("width", config.video.encoding.width as i32)
-            .field("height", config.video.encoding.height as i32)
-            .field(
-                "framerate",
-                gst::Fraction::new(config.video.encoding.fps as i32, 1),
-            )
-            .build();
-        [raw, jpeg].into_iter().collect()
-    }
-
-    pub(crate) fn link_decodebin_to(
-        decoder: &gst::Element,
-        downstream: &gst::Element,
-        label: &'static str,
-    ) {
-        let downstream = downstream.downgrade();
-        decoder.connect_pad_added(move |_decoder, src_pad| {
-            let Some(downstream) = downstream.upgrade() else {
-                return;
-            };
-            let Some(sink_pad) = downstream.static_pad("sink") else {
-                eprintln!("GStreamer {label} decodebin target has no sink pad");
-                return;
-            };
-            if sink_pad.is_linked() {
-                return;
-            }
-            match src_pad.link(&sink_pad) {
-                Ok(_) => debug!(
-                    "GStreamer {label} decodebin linked {} -> {}",
-                    src_pad.name(),
-                    sink_pad.name()
-                ),
-                Err(error) => eprintln!("GStreamer {label} decodebin link failed: {error:?}"),
-            }
-        });
-    }
-
     pub(crate) fn spawn_bus_logger(
         pipeline: &gst::Pipeline,
         label: &'static str,
@@ -878,6 +851,7 @@ pub(crate) mod app {
         #[test]
         #[ignore = "requires GStreamer runtime plugins: videotestsrc, x264enc, h264parse"]
         fn synthetic_capture_emits_annex_b_keyframes() {
+            gst::init().expect("initialize GStreamer");
             let path =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/publish_macos.toml");
             let mut config = load_publish_config(&path).unwrap();
@@ -890,8 +864,14 @@ pub(crate) mod app {
             config.video.encoding.width = 320;
             config.video.encoding.height = 240;
             let (sender, mut receiver) = mpsc::channel(4);
-            let mut capture = VideoCapture::start(&config, sender, Arc::new(AtomicUsize::new(0)))
-                .expect("start synthetic H.264 capture");
+            let camera = camera::build(&config.video).expect("build synthetic camera");
+            let mut capture = VideoCapture::start(
+                camera.upcast(),
+                &config.video.encoding,
+                sender,
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .expect("start synthetic H.264 capture");
             let deadline = Instant::now() + Duration::from_secs(10);
             let keyframe = loop {
                 if let Ok(CapturedFrame::Video {
