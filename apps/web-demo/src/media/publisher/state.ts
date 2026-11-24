@@ -5,7 +5,7 @@ import type {
   WebMediaRateEstimate,
 } from "@moqcast/web-sdk";
 import type { ConnectionConfig } from "../../app/client-config";
-import type { VideoDeltaTransportMode, VideoProfileId } from "../video-profiles";
+import type { VideoDeltaTransportMode, VideoProfile, VideoProfileId } from "../video-profiles";
 import type { CongestionState, DropReason } from "../publisher-congestion-policy";
 
 export type PendingMediaSend = {
@@ -57,6 +57,7 @@ export type ClientAdaptationState = {
   profile: {
     current: VideoProfileId;
     useConfiguredSettings: boolean;
+    negotiatedInitial?: VideoProfile;
     since: number;
     transitionCount: number;
     lastTransitionFrom?: VideoProfileId;

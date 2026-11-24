@@ -13,6 +13,8 @@ import {
   AUDIO_CHANNELS,
   AUDIO_CODEC,
   AUDIO_SAMPLE_RATE,
+  configuredVideoProfile,
+  selectInitialVideoProfile,
   VIDEO_CODEC,
   type VideoProfile,
 } from "../media/video-profiles";
@@ -69,7 +71,6 @@ type SessionSignalingControllerOptions = {
   browserClient: () => MoqCastBrowserClient;
   config: () => ConnectionConfig;
   currentVideoProfile: () => VideoProfile;
-  applyServerVideoProfilePolicy: () => void;
   onAdaptationRequest: (
     event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>,
   ) => void;
@@ -169,16 +170,31 @@ export class SessionSignalingController {
         tracks: role === "publisher" ? ["camera/main/video", "microphone/main/audio"] : [],
       },
     });
+    const { selected } = browserSession.session;
+    try {
+      if (selected.media_protocol !== "moqt") {
+        throw new Error(`服务端协商了 ${selected.media_protocol}，但当前 Web 播放器只实现 MOQT。`);
+      }
+      if (role === "publisher") {
+        const configured = configuredVideoProfile(config);
+        const initial = selectInitialVideoProfile(configured, selected.allowed_video_profiles);
+        state.adaptation.profile.current = initial.id;
+        state.adaptation.profile.useConfiguredSettings = initial === configured;
+        state.adaptation.profile.negotiatedInitial =
+          initial === configured ? configured : undefined;
+        if (initial !== configured) {
+          this.options.log(`当前配置不符合服务端限制，改用 ${initial.label}。`);
+        }
+      }
+    } catch (error) {
+      await browserSession.close().catch((closeError) => {
+        this.options.log(`清理未启动的信令 session 失败：${String(closeError)}`);
+      });
+      throw error;
+    }
     this.browserSession = browserSession;
     state.session.response = browserSession.session;
-    const negotiatedMediaProtocol = state.session.response.selected.media_protocol;
-    if (negotiatedMediaProtocol !== "moqt") {
-      throw new Error(`服务端协商了 ${negotiatedMediaProtocol}，但当前 Web 播放器只实现 MOQT。`);
-    }
     state.session.role = role;
-    if (role === "publisher") {
-      this.options.applyServerVideoProfilePolicy();
-    }
     this.options.log(
       `信令 session 创建成功：${state.session.response.session_id}，媒体端点 ${state.session.response.endpoint}`,
     );

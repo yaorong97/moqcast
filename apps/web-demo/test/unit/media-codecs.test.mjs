@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createClientAppState } from "../../src/app/client-state.ts";
 import { MediaCodecsController } from "../../src/media/media-codecs.ts";
 import { VideoEncodingController } from "../../src/media/codecs/video-encoder.ts";
+import { videoProfileById } from "../../src/media/video-profiles.ts";
 import { encodeAudioPayload } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -135,7 +136,6 @@ test("decoder integration waits on missing references, requests recovery and res
       fps: 30,
       bitrateBps: 1_000_000,
     }),
-    configuredVideoProfileId: () => "p720_mid",
     sendObject: async () => {},
     promoteCongestionImmediately() {},
     setDecodedVideoFrame() {},
@@ -250,7 +250,6 @@ function codecOptions(state, overrides = {}) {
       fps: 30,
       bitrateBps: 1_000_000,
     }),
-    configuredVideoProfileId: () => "p720_mid",
     sendObject: async () => {},
     promoteCongestionImmediately() {},
     setDecodedVideoFrame() {},
@@ -359,6 +358,55 @@ test("audio reset preserves video decoding and stop releases both decoder owners
   await controller.stop();
   assert.equal(audioDecoders[1].closed, true);
   assert.equal(videoDecoders[0].closed, true);
+});
+
+test("encoder starts with the negotiated fallback and rejects out-of-policy reconfiguration", async (t) => {
+  const configs = [];
+  let resets = 0;
+  class Processor {
+    readable = { getReader: () => ({ read: async () => ({ done: true }), releaseLock() {} }) };
+  }
+  class Encoder {
+    configure(config) {
+      configs.push(config);
+    }
+    reset() {
+      resets++;
+    }
+    close() {}
+  }
+  setGlobal(t, "window", { VideoEncoder: Encoder, MediaStreamTrackProcessor: Processor });
+  setGlobal(t, "VideoEncoder", Encoder);
+  setGlobal(t, "MediaStreamTrackProcessor", Processor);
+  const state = createClientAppState({
+    videoProfile: "p720_mid",
+    videoDeltaTransportMode: "stream_first",
+  });
+  state.session.clientState = "publishing";
+  state.session.response = {
+    selected: {
+      allowed_video_profiles: [
+        { codec: "h264", width: 1280, height: 720, fps: 15, bitrate_bps: 400_000 },
+      ],
+    },
+  };
+  state.adaptation.profile.current = "p720_floor";
+  state.adaptation.profile.useConfiguredSettings = false;
+  const options = codecOptions(state);
+  const controller = new VideoEncodingController({
+    ...options,
+    videoTrack: () => ({ kind: "video" }),
+    currentVideoProfile: () => videoProfileById(state.adaptation.profile.current),
+  });
+  await controller.startVideoEncoder();
+  assert.equal(state.adaptation.profile.current, "p720_floor");
+  assert.equal(state.adaptation.profile.useConfiguredSettings, false);
+  assert.equal(configs[0].bitrate, 400_000);
+  assert.equal(configs[0].framerate, 15);
+  assert.equal(controller.configureVideoEncoder(videoProfileById("p720_mid"), true), false);
+  assert.equal(configs.length, 1);
+  assert.equal(resets, 0);
+  await controller.flushAndClose();
 });
 
 test("stopping codecs cancels video capture and closes an encoder even when flush rejects", async (t) => {

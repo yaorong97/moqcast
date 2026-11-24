@@ -268,7 +268,7 @@ profile 的分辨率、帧率和码率。信令服务可用以下环境变量设
 - `MOQCAST_MAX_VIDEO_FPS`
 - `MOQCAST_MAX_VIDEO_BITRATE_BPS`
 
-未配置时不会额外限制。Web Demo 会在发布前应用该策略，并在本地自定义 profile 不被允许时回退到允许的内置 profile。
+未配置服务端上限时不会额外限制。Web Demo 在发布前应用白名单：本地配置不被允许时回退到允许的内置 profile；没有可用档位（包括空白名单）时拒绝启动发布。运行中的自适应切档也必须符合白名单。
 
 ## QoE 判定
 

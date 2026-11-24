@@ -2,7 +2,7 @@ import type { EncodedObjectHeader, ObjectPriority } from "@moqcast/web-sdk";
 import type { ClientAppState } from "../../app/client-state";
 import type { DropReason } from "../publisher-congestion-policy";
 import type { RemoteFrameTiming } from "../video-renderer";
-import type { VideoDeltaTransportMode, VideoProfile, VideoProfileId } from "../video-profiles";
+import type { VideoDeltaTransportMode, VideoProfile } from "../video-profiles";
 
 export type AudioCodecConfig = {
   codec: string;
@@ -30,7 +30,6 @@ export type MediaCodecsOptions = {
   videoTrack: () => MediaStreamTrack | undefined;
   audioTrack: () => MediaStreamTrack | undefined;
   currentVideoProfile: () => VideoProfile;
-  configuredVideoProfileId: () => VideoProfileId;
   sendObject: (
     header: EncodedObjectHeader,
     payload: Uint8Array,

@@ -1,5 +1,6 @@
 import {
   videoProfileIndex,
+  videoProfileIsAllowed,
   VIDEO_PROFILES,
   type VideoProfile,
   type VideoProfileId,
@@ -142,6 +143,8 @@ export class PublisherAdaptationController {
 
   applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
     const state = this.options.state();
+    const selected = state.session.response?.selected;
+    if (selected && !videoProfileIsAllowed(profile, selected.allowed_video_profiles)) return;
     try {
       const previousProfile = this.options.currentVideoProfile();
       const now = performance.now();
@@ -288,11 +291,13 @@ export class PublisherAdaptationController {
     }
 
     // A constrained uplink cannot afford several intermediate oversized GOPs.
-    const nextIndex = isDowngrade ? desiredIndex : currentIndex - 1;
-    const nextProfile = VIDEO_PROFILES[nextIndex];
-    if (!nextProfile) {
-      return;
-    }
-    this.applyVideoProfile(nextProfile, isDowngrade ? "downgrade" : "upgrade");
+    const candidates = isDowngrade
+      ? VIDEO_PROFILES.slice(desiredIndex)
+      : VIDEO_PROFILES.slice(desiredIndex, currentIndex).reverse();
+    const selected = state.session.response?.selected;
+    const nextProfile = candidates.find(
+      (profile) => !selected || videoProfileIsAllowed(profile, selected.allowed_video_profiles),
+    );
+    if (nextProfile) this.applyVideoProfile(nextProfile, isDowngrade ? "downgrade" : "upgrade");
   }
 }

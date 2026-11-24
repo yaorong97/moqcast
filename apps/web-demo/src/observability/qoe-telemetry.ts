@@ -9,6 +9,7 @@ import type { ClientAppState } from "../app/client-state";
 import type { CongestionState } from "../media/publisher-send-controller";
 import {
   videoProfileIndex,
+  videoProfileIsAllowed,
   VIDEO_PROFILES,
   type VideoProfile,
   type VideoProfileId,
@@ -411,7 +412,10 @@ export class QoeTelemetryController {
     if (currentIndex < 0 || desiredIndex <= currentIndex) {
       return;
     }
-    const nextProfile = VIDEO_PROFILES[currentIndex + 1];
+    const allowlist = state.session.response?.selected.allowed_video_profiles ?? [];
+    const nextProfile = VIDEO_PROFILES.slice(currentIndex + 1).find((profile) =>
+      videoProfileIsAllowed(profile, allowlist),
+    );
     if (!nextProfile) {
       return;
     }

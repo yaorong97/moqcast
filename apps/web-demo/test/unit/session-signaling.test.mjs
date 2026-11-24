@@ -16,6 +16,76 @@ const namespace = { tenant_id: "test", room_id: "room", publisher_id: "publisher
 
 const audioTrack = { namespace, track: "microphone/main/audio", kind: "audio", codec: "opus" };
 
+function publisher(limits, overrides = {}) {
+  const value = state();
+  let closed = 0;
+  const config = {
+    tenantId: namespace.tenant_id,
+    roomId: namespace.room_id,
+    userId: namespace.publisher_id,
+    videoProfile: "p720_mid",
+    videoWidth: 1280,
+    videoHeight: 720,
+    videoFps: 30,
+    videoBitrateKbps: 1000,
+    ...overrides,
+  };
+  const session = {
+    selected: { media_protocol: "moqt", allowed_video_profiles: limits },
+  };
+  const controller = new SessionSignalingController({
+    state: () => value,
+    config: () => config,
+    browserClient: () => ({
+      async openSession() {
+        return {
+          session,
+          async close() {
+            closed++;
+          },
+        };
+      },
+    }),
+    render: noop,
+    log: noop,
+  });
+  let socketOpened = false;
+  controller.connectSignalingSocket = () => {
+    socketOpened = true;
+  };
+  return { controller, value, closed: () => closed, socketOpened: () => socketOpened };
+}
+
+const ceiling = { codec: "h264", width: 1280, height: 720, fps: 15, bitrate_bps: 400_000 };
+
+test("publisher falls back when its configured video profile exceeds the server ceiling", async () => {
+  const { controller, value } = publisher([ceiling]);
+  await controller.createSession("publisher");
+  assert.equal(value.adaptation.profile.current, "p720_floor");
+  assert.equal(value.adaptation.profile.useConfiguredSettings, false);
+});
+
+test("publisher keeps a permitted custom profile even when no preset fits", async () => {
+  const limits = [{ codec: "h264", width: 400, height: 300, fps: 10, bitrate_bps: 150_000 }];
+  const { controller, value } = publisher(limits, {
+    videoWidth: 400,
+    videoHeight: 300,
+    videoFps: 10,
+    videoBitrateKbps: 150,
+  });
+  await controller.createSession("publisher");
+  assert.equal(value.adaptation.profile.useConfiguredSettings, true);
+  assert.equal(value.adaptation.profile.negotiatedInitial.bitrateBps, 150_000);
+});
+
+test("publisher rejects an empty video allowlist and closes the unused session", async () => {
+  const { controller, value, closed, socketOpened } = publisher([]);
+  await assert.rejects(controller.createSession("publisher"), /服务端未允许/);
+  assert.equal(closed(), 1);
+  assert.equal(socketOpened(), false);
+  assert.equal(value.session.response, undefined);
+});
+
 test("catalog keeps audio separately and reacts to late audio publication/removal", () => {
   const value = state();
   let changes = 0;

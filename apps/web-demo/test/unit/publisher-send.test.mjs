@@ -519,6 +519,43 @@ test("historical drops stop blocking recovery after a full healthy hold", (t) =>
   assert.deepEqual(changes, ["p720_floor"]);
 });
 
+test("healthy recovery can upgrade to the server ceiling but never past it", (t) => {
+  setWindow(t);
+  let now = 0;
+  setGlobal(t, "performance", { now: () => now });
+  const value = state();
+  value.session.clientState = "publishing";
+  value.session.response = {
+    selected: {
+      allowed_video_profiles: [
+        { codec: "h264", width: 1280, height: 720, fps: 15, bitrate_bps: 400_000 },
+      ],
+    },
+  };
+  value.adaptation.profile.current = "p360_low";
+  value.adaptation.profile.useConfiguredSettings = false;
+  const changes = [];
+  const controller = new PublisherSendController({
+    state: () => value,
+    congestionPolicy: () => ({
+      ...DEFAULT_CONGESTION_POLICY,
+      profile_upgrade_hold_ms: 1000,
+    }),
+    currentVideoProfile: () => ({ id: value.adaptation.profile.current, label: "test" }),
+    hasVideoEncoder: () => true,
+    configureVideoEncoder: (profile) => {
+      changes.push(profile.id);
+      return true;
+    },
+    resetReliableTrackWriter: noop,
+    log: noop,
+    scheduleMetricsRender: noop,
+  });
+  for (now of [0, 1000, 2000, 3000, 4000]) controller.updateCongestionState();
+  assert.deepEqual(changes, ["p720_floor"]);
+  assert.equal(value.adaptation.profile.current, "p720_floor");
+});
+
 test("enforced recovery keeps its healthy clock across ordinary in-flight frames and upgrades one tier", (t) => {
   setWindow(t);
   let now = 0;

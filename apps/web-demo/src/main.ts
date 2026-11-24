@@ -12,8 +12,6 @@ import {
   configuredVideoProfile,
   transportModeLabel,
   videoProfileById,
-  VIDEO_CODEC,
-  VIDEO_PROFILES,
   type VideoDeltaTransportMode,
   type VideoProfile,
   type VideoProfileId,
@@ -133,7 +131,6 @@ const mediaCodecs = new MediaCodecsController({
   videoTrack: () => mediaCapture.videoTrack,
   audioTrack: () => mediaCapture.audioTrack,
   currentVideoProfile,
-  configuredVideoProfileId: () => configStore.current.videoProfile,
   sendObject,
   recordDrop,
   requestKeyframe: (reason) => sessionSignaling.requestKeyframe(reason),
@@ -164,7 +161,6 @@ const sessionSignaling = new SessionSignalingController({
   browserClient: () => configStore.browserClient,
   config: () => configStore.current,
   currentVideoProfile,
-  applyServerVideoProfilePolicy,
   onAdaptationRequest: (event) => qoeTelemetry.handleAdaptationRequest(event),
   render,
   scheduleMetricsRender,
@@ -259,48 +255,12 @@ const uiRenderer = new UiRenderer({
 
 function currentVideoProfile() {
   if (state.adaptation.profile.useConfiguredSettings) {
-    return configuredVideoProfile(configStore.current, state.adaptation.profile.current);
+    return (
+      state.adaptation.profile.negotiatedInitial ??
+      configuredVideoProfile(configStore.current, state.adaptation.profile.current)
+    );
   }
   return videoProfileById(state.adaptation.profile.current);
-}
-
-function applyServerVideoProfilePolicy() {
-  const allowed = state.session.response?.selected.allowed_video_profiles ?? [];
-  if (!allowed.length) {
-    log("服务端未返回视频 profile 白名单，继续使用当前本地配置。");
-    return;
-  }
-  const permitted = VIDEO_PROFILES.filter((profile) =>
-    allowed.some(
-      (limit) =>
-        limit.codec.toLowerCase() === VIDEO_CODEC &&
-        profile.width <= limit.width &&
-        profile.height <= limit.height &&
-        profile.fps <= limit.fps &&
-        profile.bitrateBps <= limit.bitrate_bps,
-    ),
-  );
-  if (!permitted.length) {
-    throw new Error("服务端允许的 profile 不受当前 Web Demo 支持");
-  }
-  const configured = configuredVideoProfile(configStore.current, state.adaptation.profile.current);
-  const configuredAllowed = allowed.some(
-    (limit) =>
-      limit.codec.toLowerCase() === VIDEO_CODEC &&
-      configured.width <= limit.width &&
-      configured.height <= limit.height &&
-      configured.fps <= limit.fps &&
-      configured.bitrateBps <= limit.bitrate_bps,
-  );
-  if (configuredAllowed) {
-    return;
-  }
-  // VIDEO_PROFILES are ordered from highest to lowest quality. Pick the
-  // highest locally supported profile that fits the server ceiling.
-  const fallback = permitted[0];
-  state.adaptation.profile.current = fallback.id;
-  state.adaptation.profile.useConfiguredSettings = false;
-  log(`服务端 profile 策略限制为 ${fallback.label} 或更低，已应用该上限。`);
 }
 
 function log(
@@ -425,6 +385,7 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
     ) {
       state.adaptation.profile.current = config.videoProfile;
       state.adaptation.profile.useConfiguredSettings = true;
+      state.adaptation.profile.negotiatedInitial = undefined;
       state.adaptation.video.deltaTransportMode = config.videoDeltaTransportMode;
       state.adaptation.rateControl.mode = config.rateControlMode;
     }

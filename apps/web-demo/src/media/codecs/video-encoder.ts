@@ -1,11 +1,10 @@
 import { wallClockTimestampUs, type ObjectPriority } from "@moqcast/web-sdk";
-import { videoEncoderConfig, type VideoProfile } from "../video-profiles";
+import { videoEncoderConfig, videoProfileIsAllowed, type VideoProfile } from "../video-profiles";
 import { VideoFramePacer } from "../video-frame-pacer";
 import type { MediaCodecsOptions } from "./types";
 
 type VideoEncodingOptions = Pick<
   MediaCodecsOptions,
-  | "configuredVideoProfileId"
   | "currentVideoProfile"
   | "keyframeIntervalMs"
   | "log"
@@ -31,6 +30,8 @@ export class VideoEncodingController {
 
   configureVideoEncoder(profile: VideoProfile, reset: boolean) {
     if (!this.videoEncoder) return false;
+    const selected = this.options.state().session.response?.selected;
+    if (selected && !videoProfileIsAllowed(profile, selected.allowed_video_profiles)) return false;
     if (reset) this.videoEncoder.reset();
     this.videoEncoder.configure(videoEncoderConfig(profile));
     this.needsKeyframe = true;
@@ -48,11 +49,14 @@ export class VideoEncodingController {
       throw new Error("当前浏览器缺少 WebCodecs 或 MediaStreamTrackProcessor");
     }
 
+    const profile = this.options.currentVideoProfile();
+    const selected = state.session.response?.selected;
+    if (selected && !videoProfileIsAllowed(profile, selected.allowed_video_profiles)) {
+      throw new Error("当前视频 profile 不在服务端允许的范围内");
+    }
     this.videoEncoder?.close();
     const processor = new MediaStreamTrackProcessor<VideoFrame>({ track: videoTrack });
     this.videoTrackProcessor = processor;
-    state.adaptation.profile.current = this.options.configuredVideoProfileId();
-    state.adaptation.profile.useConfiguredSettings = true;
     state.adaptation.profile.since = performance.now();
     state.adaptation.video.forceNextKeyframe = true;
     state.adaptation.video.dropDeltasUntilKeyframe = false;
@@ -103,7 +107,7 @@ export class VideoEncodingController {
       },
     });
 
-    encoder.configure(videoEncoderConfig(this.options.currentVideoProfile()));
+    encoder.configure(videoEncoderConfig(profile));
     this.videoEncoder = encoder;
 
     const reader = processor.readable.getReader();

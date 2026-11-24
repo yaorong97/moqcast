@@ -1,3 +1,5 @@
+import type { SessionResponse } from "@moqcast/web-sdk";
+
 export type VideoProfileId =
   | "p720_high"
   | "p720_mid"
@@ -17,6 +19,29 @@ export type VideoProfile = {
   fps: number;
   bitrateBps: number;
 };
+
+type VideoProfileLimit = SessionResponse["selected"]["allowed_video_profiles"][number];
+
+export function videoProfileIsAllowed(profile: VideoProfile, limits: readonly VideoProfileLimit[]) {
+  return limits.some(
+    (limit) =>
+      limit.codec.toLowerCase() === VIDEO_CODEC &&
+      profile.width <= limit.width &&
+      profile.height <= limit.height &&
+      profile.fps <= limit.fps &&
+      profile.bitrateBps <= limit.bitrate_bps,
+  );
+}
+
+export function selectInitialVideoProfile(
+  configured: VideoProfile,
+  limits: readonly VideoProfileLimit[],
+): VideoProfile {
+  if (videoProfileIsAllowed(configured, limits)) return configured;
+  const fallback = VIDEO_PROFILES.find((profile) => videoProfileIsAllowed(profile, limits));
+  if (!fallback) throw new Error("服务端未允许当前 Web Demo 可用的 H.264 视频 profile");
+  return fallback;
+}
 
 export const VIDEO_CODEC = "h264";
 export const VIDEO_WIDTH = 1280;
