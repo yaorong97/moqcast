@@ -18,14 +18,14 @@ pub(super) struct Args {
     #[arg(
         long,
         env = "MOQCAST_RELAY_CERT_PEM",
-        default_value = "dev-certs/moqcast-relay.cert.pem"
+        default_value = ".local/certs/moqcast-relay.cert.pem"
     )]
     pub(super) cert_pem: PathBuf,
 
     #[arg(
         long,
         env = "MOQCAST_RELAY_KEY_PEM",
-        default_value = "dev-certs/moqcast-relay.key.pem"
+        default_value = ".local/certs/moqcast-relay.key.pem"
     )]
     pub(super) key_pem: PathBuf,
 

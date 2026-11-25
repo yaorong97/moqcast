@@ -19,8 +19,16 @@
 | `tests/fixtures/` | Rust 与 Web 共用的测试向量 |
 | `docs/` | 架构、协议解释、部署、平台、测试方法与规划 |
 
-`target/`、`node_modules/`、`dist/`、SDK 的 `src/generated/`、`.test/` 和开发证书属于
-本地构建或运行产物，不作为源码目录维护。
+`target/`、`node_modules/`、`dist/` 和 SDK 的 `src/generated/` 属于构建产物。
+仓库根目录 `.local/` 用于运行产物，整个目录不入库，也不进入 Docker 构建上下文：
+
+```text
+.local/
+├── certs/         # 本地 Relay 证书与私钥
+├── logs/          # Compose 挂载的服务日志
+├── data/          # 本地 Compose 的 Signaling 数据
+└── test-output/   # 测试报告与产物
+```
 
 ## 组件内部边界
 

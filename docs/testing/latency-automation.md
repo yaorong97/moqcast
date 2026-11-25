@@ -178,7 +178,7 @@ MOQCAST_RATE_CONTROL_MODE=shadow \
 不设置场景时，`MOQCAST_WEAK_{UP,DOWN}_{DELAY_MS,JITTER_MS,LOSS,RATE}` 作为整个弱网阶段的
 静态参数，未设置的方向沿用 `MOQCAST_WEAK_*`。
 
-每次运行输出到 `.test/weak-<场景>-<delta 模式>-<速率控制>-<时间>/`，除下文的常规产物外，还有
+每次运行输出到 `.local/test-output/weak-<场景>-<delta 模式>-<速率控制>-<时间>/`，除下文的常规产物外，还有
 实际执行的 `netem-steps.txt`，以及记录每次切换绝对时间的 `netem-timeline.jsonl`，可与
 `paint-samples.jsonl` 的 epoch 时间戳对齐，计算网络变化到拥塞状态和档位变化的反应时间。
 
@@ -209,8 +209,8 @@ MOQCAST_WEAK_SCENARIO=s1-uplink-step MOQCAST_RATE_CONTROL_MODE=shadow \
 错误会保存在 `summary.json` 的 `run_error` 中；网络 hook 部分失败也会执行清理。
 
 ```bash
-python3 tests/support/analyze-weak.py .test/<运行目录>
-python3 tests/support/analyze-weak.py .test/<运行目录> --check --max-recovery-gap-ms 3000
+python3 tests/support/analyze-weak.py .local/test-output/<运行目录>
+python3 tests/support/analyze-weak.py .local/test-output/<运行目录> --check --max-recovery-gap-ms 3000
 sh tests/runners/test-infra.sh
 ```
 
@@ -243,7 +243,7 @@ Web 需要[受支持的 Node.js 版本](../architecture/repository.md#构建与�
 cargo build --locked -p moqcast-cli -p moqcast-relay -p moqcast-signaling --bins
 python3 tests/weak-network/weak-network-matrix.py --backend netem \
   --modes shadow enforced --repeats 3 --warmup 5 --weak 10 --recovery 15 \
-  --output .test/netem-matrix
+  --output .local/test-output/netem-matrix
 ```
 
 `netem` 后端需要 Linux 的 `unshare`、`ip`、`tc`、`ethtool`，并允许非特权 user/network
@@ -261,7 +261,7 @@ python3 tests/weak-network/weak-network-matrix.py --client web \
   --backend netem \
   --scenarios clear rate800 rate400 loss3 burst blackout highrtt \
   --modes enforced --repeats 3 --warmup 5 --weak 10 --recovery 20 \
-  --output .test/web-matrix
+  --output .local/test-output/web-matrix
 ```
 
 Web 支持私有 namespace 中的内核 netem，也可使用 `--backend udp` 代理；实际启动 Chromium 页面，检查绘制、配对音频播放和
@@ -276,12 +276,12 @@ Relay 回复源地址隔离慢端音视频，Publisher 和健康端仍用 `127.0
 假摄像头。可以先生成 3 秒、720p/30fps 的循环素材，再执行持续限速：
 
 ```bash
-mkdir -p .test/media
+mkdir -p .local/test-output/media
 ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 3 -pix_fmt yuv420p \
-  -f yuv4mpegpipe .test/media/complex-720p.y4m
+  -f yuv4mpegpipe .local/test-output/media/complex-720p.y4m
 python3 tests/weak-network/udp-weak-network-e2e.py --client web --backend netem \
-  --scenario downlink400 --video-file .test/media/complex-720p.y4m \
-  --warmup 5 --weak 180 --recovery 20 --output .test/web-downlink-180s
+  --scenario downlink400 --video-file .local/test-output/media/complex-720p.y4m \
+  --warmup 5 --weak 180 --recovery 20 --output .local/test-output/web-downlink-180s
 ```
 
 Web 还记录独立于绘制样本的 `playback-samples.jsonl`，每约 100ms 采集一次音频播放计数和
@@ -295,8 +295,8 @@ Web 还记录独立于绘制样本的 `playback-samples.jsonl`，每约 100ms �
 ```bash
 python3 tests/weak-network/weak-network-matrix.py --client web --backend netem \
   --scenarios rate400 rate800 --modes enforced --repeats 3 \
-  --video-file .test/media/complex-720p.y4m --check-uplink \
-  --warmup 3 --weak 30 --recovery 8 --output .test/uplink-matrix
+  --video-file .local/test-output/media/complex-720p.y4m --check-uplink \
+  --warmup 3 --weak 30 --recovery 8 --output .local/test-output/uplink-matrix
 ```
 
 该开关仅适用于 Web 的 `rate400` / `rate800`；矩阵中其他场景继续执行原有检查。
@@ -320,7 +320,7 @@ Native/Web 矩阵、Relay 探针和压测目前均通过文档中的命令手动
 `MOQCAST_MEDIA_CERTIFICATE_HASH_ENABLED=false`，选择客户端信任库校验。
 该选项仅停止下发证书指纹，不会关闭浏览器的证书校验；客户端必须信任签发 CA，
 证书也必须匹配访问地址。默认 Compose 继续从 `/certs/moqcast-relay.cert.pem` 读取指纹。
-本机证书备份目录 `dev-certs.bak.*` 不入库。
+本机证书及其备份应留在不入库的 `.local/certs/` 下。
 
 ## macOS 弱网测试
 
@@ -347,7 +347,7 @@ Toxiproxy 等主要面向 TCP 的工具不能完整模拟 WebTransport/QUIC 的 
 默认输出到：
 
 ```text
-.test/latency-e2e/
+.local/test-output/latency-e2e/
 ```
 
 可以通过 `MOQCAST_LATENCY_OUTPUT_DIR` 修改。输出包括：
@@ -363,7 +363,7 @@ Toxiproxy 等主要面向 TCP 的工具不能完整模拟 WebTransport/QUIC 的 
 已有的逐帧 JSONL 也可以脱离浏览器重新分析：
 
 ```bash
-npm run analyze:latency --workspace @moqcast/web-demo -- ../../.test/latency-e2e/paint-samples.jsonl
+npm run analyze:latency --workspace @moqcast/web-demo -- ../../.local/test-output/latency-e2e/paint-samples.jsonl
 ```
 
 如果测试中途失败，会保存 `failure.json`；已完成阶段的样本会尽量写入 `paint-samples.partial.jsonl`。
@@ -412,10 +412,10 @@ MOQCAST_VIDEO_DELTA_MODE=datagram_first sh tests/runners/latency-e2e.sh
 ```bash
 python3 tests/weak-network/udp-weak-network-e2e.py --client web --backend netem \
   --real-camera --scenario rate400 --check-uplink \
-  --warmup 3 --weak 20 --recovery 40 --output .test/web-camera-400
+  --warmup 3 --weak 20 --recovery 40 --output .local/test-output/web-camera-400
 python3 tests/weak-network/udp-weak-network-e2e.py --client native --backend netem \
   --real-camera --scenario rate400 \
-  --warmup 5 --weak 20 --recovery 40 --output .test/cli-camera-400
+  --warmup 5 --weak 20 --recovery 40 --output .local/test-output/cli-camera-400
 ```
 
 Web 从浏览器实际获取摄像头和默认麦克风，并在报告记录设备名与采集参数。Native

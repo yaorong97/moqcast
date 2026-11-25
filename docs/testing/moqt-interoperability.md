@@ -12,8 +12,8 @@
 cargo build -p moqcast-relay -p moqcast-relay-bench --bin moqcast-relay-node --bin moqt-interop
 ./target/debug/moqcast-relay-node \
   --addr 127.0.0.1:4543 --stats-addr 127.0.0.1:4544 \
-  --cert-pem dev-certs/moqcast-relay.cert.pem \
-  --key-pem dev-certs/moqcast-relay.key.pem
+  --cert-pem .local/certs/moqcast-relay.cert.pem \
+  --key-pem .local/certs/moqcast-relay.key.pem
 ```
 
 在另一个终端中运行探针：

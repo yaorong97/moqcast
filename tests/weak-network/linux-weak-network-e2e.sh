@@ -268,7 +268,7 @@ else
 fi
 require_safe_name "scenario name" "$scenario_name"
 
-export MOQCAST_LATENCY_OUTPUT_DIR="${MOQCAST_LATENCY_OUTPUT_DIR:-$repo_root/.test/weak-$scenario_name-$MOQCAST_VIDEO_DELTA_MODE-$MOQCAST_RATE_CONTROL_MODE-$timestamp}"
+export MOQCAST_LATENCY_OUTPUT_DIR="${MOQCAST_LATENCY_OUTPUT_DIR:-$repo_root/.local/test-output/weak-$scenario_name-$MOQCAST_VIDEO_DELTA_MODE-$MOQCAST_RATE_CONTROL_MODE-$timestamp}"
 export MOQCAST_E2E_ROOM_ID="${MOQCAST_E2E_ROOM_ID:-linux-weak-$timestamp}"
 mkdir -p "$MOQCAST_LATENCY_OUTPUT_DIR"
 output_dir=$(CDPATH= cd -- "$MOQCAST_LATENCY_OUTPUT_DIR" && pwd)

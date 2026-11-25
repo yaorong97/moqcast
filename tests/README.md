@@ -54,7 +54,7 @@ netem 还要求 `unshare`、`ip`、`tc`、`ethtool` 及可用的非特权 user/n
 `#[ignore]` 的可选媒体插件测试、人工 CLI/Web 冒烟、真实摄像头验收
 仍按平台文档单独执行；小规模压测结果不代表容量基线。
 
-每次执行创建 `.test/suite-<UTC 时间>-<随机后缀>/`，含总览 `summary.json`、各集合日志及
+每次执行创建 `.local/test-output/suite-<UTC 时间>-<随机后缀>/`，含总览 `summary.json`、各集合日志及
 专项原始报告，也可用 `--output` 指定一个尚不存在的目录。独立集合失败后继续执行其余集合，
 最终任意失败或中断都会返回非零状态；缺少必需工具或平台不支持时会在执行前报错，
 不会把未执行的测试算作通过。Ctrl-C 会停止当前进程组并保留部分结果。
@@ -149,7 +149,7 @@ netem 后端使用 Gilbert-Elliott 模型。`scenarios/*.steps` 还包含独立�
 cargo build --locked -p moqcast-cli -p moqcast-relay -p moqcast-signaling --bins
 python3 tests/weak-network/weak-network-matrix.py \
   --client native --backend udp --scenarios clear rate400 loss3 blackout \
-  --modes enforced --repeats 3 --output .test/native-matrix
+  --modes enforced --repeats 3 --output .local/test-output/native-matrix
 ```
 
 完整场景、Web 慢观看者隔离及判定门槛见[延迟自动化](../docs/testing/latency-automation.md)。
@@ -158,9 +158,9 @@ Web 指标包含 Canvas 绘制和音频播放时钟；Native 默认使用 `fakes
 
 ## 结果与产物
 
-E2E 和弱网测试的默认产物归档到根目录 `.test/`，已被 Git 忽略：
+E2E 和弱网测试的默认产物归档到根目录 `.local/test-output/`，已被 Git 忽略：
 
-- Web 健康网络默认 `.test/latency-e2e/`，Native 默认 `.test/native-latency/`；
+- Web 健康网络默认 `.local/test-output/latency-e2e/`，Native 默认 `.local/test-output/native-latency/`；
 - 弱网编排生成独立目录，矩阵和单次本机入口要求 `--output` 指定的新目录；
 - 使用 `MOQCAST_LATENCY_OUTPUT_DIR` 可以显式覆盖 E2E 输出位置；
 - 需要留存的结果连同版本、命令和失败信息整理到 `docs/testing/results/`。

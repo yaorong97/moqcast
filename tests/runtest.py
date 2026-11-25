@@ -21,6 +21,7 @@ from runners.local_stack import stop
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = ROOT / 'tests'
+DEFAULT_OUTPUT_ROOT = ROOT / '.local/test-output'
 QUICK = ['infra', 'rust', 'web']
 ALL = QUICK + ['cli', 'relay', 'interop', 'e2e-native', 'e2e-web', 'weak-native', 'weak-web']
 CHOICES = ['quick', 'all', 'check', 'e2e', 'weak', *ALL]
@@ -36,7 +37,8 @@ def parser():
     result.add_argument('--chromium', type=Path, help='use an installed Chromium instead of downloading one')
     result.add_argument('--repeats', type=int, default=1, help='weak-network repeats per scenario')
     result.add_argument('--duration', type=int, default=10, help='seconds per small Relay benchmark')
-    result.add_argument('--output', type=Path, help='new report directory (default: unique directory under .test/)')
+    result.add_argument('--output', type=Path,
+                        help='new report directory (default: unique directory under .local/test-output/)')
     result.add_argument('--dry-run', action='store_true', help='show suites without running commands or creating files')
     return result
 
@@ -278,9 +280,9 @@ def main(argv=None):
             output = args.output.resolve()
             output.mkdir(parents=True, exist_ok=False)
         else:
-            (ROOT / '.test').mkdir(exist_ok=True)
+            DEFAULT_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-            output = Path(tempfile.mkdtemp(prefix=f'suite-{stamp}-', dir=ROOT / '.test'))
+            output = Path(tempfile.mkdtemp(prefix=f'suite-{stamp}-', dir=DEFAULT_OUTPUT_ROOT))
         return Runner(args, output).run(suites)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         cli.exit(1, f'test runner: {error}\n')

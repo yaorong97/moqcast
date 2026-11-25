@@ -31,13 +31,13 @@ http://127.0.0.1:5173
 
 ### WebTransport 证书
 
-Relay 首次启动时会在 `dev-certs/` 生成自签证书，并在日志里打印 SHA-256：
+Relay 首次启动时会在 `.local/certs/` 生成自签证书，并在日志里打印 SHA-256：
 
 ```text
 MoqCast relay certificate SHA-256 bytes: [...]
 ```
 
-本地 compose 会直接读取 `dev-certs/moqcast-relay.cert.pem`，并由 Signaling 自动计算 `media_certificate_hash`，Web Demo 会用 `serverCertificateHashes` 校验证书。
+Signaling 启动时会读取宿主机 `.local/certs/moqcast-relay.cert.pem`（容器内为 `/certs/moqcast-relay.cert.pem`）并计算 `media_certificate_hash`。Web Demo 会用 `serverCertificateHashes` 校验证书。
 
 如果你替换了 Relay 证书文件，直接重启本地 compose 即可，无需再手动维护指纹。
 Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不会自动续期。重建本地证书后应同时重启 Relay 与 Signaling，让服务和返回的证书指纹保持一致。
@@ -55,7 +55,7 @@ Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不�
 | `moqcast-signaling` | [services/signaling/Dockerfile](../../services/signaling/Dockerfile) | Axum 信令 REST + WebSocket | `8080/tcp` |
 | `moqcast-relay` | [services/relay/Dockerfile](../../services/relay/Dockerfile) | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
 
-公网部署使用 [docker-compose.public.yml](../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../deploy/nginx.public.conf) 做 HTTPS 入口。项目名固定为 `moqcast`，证书放在 `deploy/certs/`，日志写入根目录的 `logs/`。
+公网部署使用 [docker-compose.public.yml](../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../deploy/nginx.public.conf) 做 HTTPS 入口。项目名固定为 `moqcast`，证书放在 `deploy/certs/`，日志写入仓库根目录的 `.local/logs/`。
 
 - `443/tcp`：前端页面、管理后台、信令 REST、WebSocket。
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
@@ -149,18 +149,17 @@ Relay 转发规则通过 `PUT/GET/DELETE /v1/forwarding/{rule_id}` 动态管理�
 docker compose -f deploy/docker-compose.public.yml logs -f signaling relay
 ```
 
-同时，`signaling` 和 `relay` 设置了 `MOQCAST_LOG_DIR=/var/log/moqcast`，并把容器目录映射到宿主机 `./logs`。Rust 服务会按 UTC 日期把 `tracing` 日志按天轮转写入：
+同时，`signaling` 和 `relay` 设置了 `MOQCAST_LOG_DIR=/var/log/moqcast`，并把容器目录映射到仓库根目录的 `.local/logs/`。Rust 服务会按 UTC 日期把 `tracing` 日志按天轮转写入：
 
 ```text
-logs/signaling.log.YYYY-MM-DD
-logs/relay.log.YYYY-MM-DD
+.local/logs/signaling.log.YYYY-MM-DD
+.local/logs/relay.log.YYYY-MM-DD
 ```
 
 公网压测后可以直接分析对应日期的文件：
 
 ```bash
-mkdir -p logs
-python3 scripts/analyze_cc_logs.py logs/signaling.log.$(date -u +%F)
+python3 scripts/analyze_cc_logs.py ".local/logs/signaling.log.$(date -u +%F)"
 ```
 
 脚本会从结构化日志里汇总：
@@ -286,7 +285,7 @@ Signaling 重启都会中断对应实时连接，客户端需要重新创建 ses
 3. `MOQCAST_SESSION_CREATION_SECRET`、`MOQCAST_ADMIN_SECRET` 和媒体 secret 相互独立；
 4. Relay certificate/key 与 `MOQCAST_MEDIA_ENDPOINT` 的公网域名匹配；
 5. `443/tcp`、`443/udp` 已放行，Relay stats 端口未公开；
-6. registry 的 Compose 命名卷、宿主机 `logs/` 和 `deploy/certs/` 已准备好；
+6. registry 的 Compose 命名卷、宿主机 `.local/logs/` 和 `deploy/certs/` 已准备好；
 7. health、ready 和一次真实 session 创建均通过。
 
 服务变量、默认值和部署文件见上文[公网部署](#公网部署)。

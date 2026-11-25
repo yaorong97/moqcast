@@ -29,7 +29,7 @@ pub(crate) struct Args {
     #[arg(
         long,
         env = "MOQCAST_MEDIA_CERT_PEM",
-        default_value = "dev-certs/moqcast-relay.cert.pem"
+        default_value = ".local/certs/moqcast-relay.cert.pem"
     )]
     pub(crate) media_cert_pem: PathBuf,
 

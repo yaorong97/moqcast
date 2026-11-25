@@ -37,7 +37,7 @@ def run():
         recovery_grace_ms=number('MOQCAST_NATIVE_RECOVERY_GRACE_MS', 3000),
     )
     require_audio = os.environ.get('MOQCAST_E2E_REQUIRE_AUDIO', '1') != '0'
-    output = Path(os.environ.get('MOQCAST_LATENCY_OUTPUT_DIR', ROOT / '.test/native-latency')).resolve()
+    output = Path(os.environ.get('MOQCAST_LATENCY_OUTPUT_DIR', ROOT / '.local/test-output/native-latency')).resolve()
     output.mkdir(parents=True, exist_ok=True)
     if (output / 'summary.json').exists():
         raise ValueError(f'refusing to overwrite an existing run: {output}')

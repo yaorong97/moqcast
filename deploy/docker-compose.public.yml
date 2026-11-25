@@ -46,7 +46,7 @@ services:
       MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
       - signaling-data:/var/lib/moqcast
-      - ../logs:/var/log/moqcast
+      - ../.local/logs:/var/log/moqcast
 
   relay:
     image: ghcr.io/yaorong97/moqcast-relay:latest
@@ -62,7 +62,7 @@ services:
       MOQCAST_LOG_DIR: /var/log/moqcast
     volumes:
       - ./certs:/certs:ro
-      - ../logs:/var/log/moqcast
+      - ../.local/logs:/var/log/moqcast
     ports:
       - "443:4443/udp"
 
