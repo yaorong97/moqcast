@@ -669,13 +669,40 @@ pub(crate) mod app {
                 encoder.set_property("bitrate", (encoding.bitrate_bps / 1_000).max(1));
                 encoder.set_property("max-keyframe-interval", encoding.fps as i32);
                 encoder.set_property("realtime", true);
-                encoder.set_property("allow-frame-reordering", false);
             }
             _ => {}
         }
 
+        let no_b_frames = match factory.as_str() {
+            "x264enc" | "nvh264enc" => Some(("bframes", "0")),
+            "vaapih264enc" => Some(("max-bframes", "0")),
+            "vah264enc" => Some(("b-frames", "0")),
+            "vtenc_h264" | "vtenc_h264_hw" => Some(("allow-frame-reordering", "false")),
+            // Rockchip MPP exposes a profile selector instead of a B-frame count.
+            "mpph264enc" => Some(("profile", "baseline")),
+            _ => None,
+        };
+        if let Some((property, value)) = no_b_frames {
+            if encoder.find_property(property).is_some() {
+                encoder.set_property_from_str(property, value);
+            } else {
+                debug!("video encoder {factory} does not expose {property}");
+            }
+        }
+
         apply_element_properties(&encoder, &encoding.encoder_properties)
             .with_context(|| format!("apply properties to video encoder {}", factory))?;
+
+        if factory == "v4l2h264enc" && encoder.find_property("extra-controls").is_some() {
+            // Keep the caller's controls and default the B-frame count when omitted.
+            let mut controls = encoder
+                .property::<Option<gst::Structure>>("extra-controls")
+                .unwrap_or_else(|| gst::Structure::new_empty("controls"));
+            if !controls.has_field("video_b_frames") {
+                controls.set("video_b_frames", 0_i32);
+                encoder.set_property("extra-controls", controls);
+            }
+        }
         Ok(encoder)
     }
 
@@ -799,6 +826,7 @@ pub(crate) mod app {
             let encoder = build_video_encoder(&encoding).expect("initialize x264 encoder");
             assert_eq!(encoder.property::<u32>("key-int-max"), 30);
             assert_eq!(encoder.property::<u32>("bitrate"), 1_000);
+            assert_eq!(encoder.property::<u32>("bframes"), 0);
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
