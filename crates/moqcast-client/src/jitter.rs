@@ -8,7 +8,7 @@ use std::{
 };
 
 /// MOQT Location `(group_id, object_id)`. Object IDs are scoped to their Group
-/// (draft-18 §2.1), so this is the only track-wide order on the wire.
+/// (draft-23 §2.1), so this is the only track-wide order on the wire.
 type Location = (u64, u64);
 
 /// A bounded Location reordering buffer for datagram-capable media tracks.
@@ -16,7 +16,7 @@ type Location = (u64, u64);
 /// a Location gap once the bounded window fills, so one lost datagram cannot
 /// stall live playback indefinitely.
 ///
-/// A gap is not proof of loss: draft-18 allows Object ID gaps, and only
+/// A gap is not proof of loss: draft-23 allows Object ID gaps, and only
 /// PRIOR_OBJECT_ID_GAP declares an absence. Skips are therefore counted as
 /// events (`skipped_gaps`), never as a number of lost objects.
 #[derive(Debug)]
@@ -152,7 +152,7 @@ impl NativeMediaJitterBuffer {
 
 /// Whether `next` can be released right after `last` without waiting for a
 /// reordered object. A later Group starting at Object 0 follows directly:
-/// Group IDs may have gaps (draft-18 §2.3.1) and a new Group is an
+/// Group IDs may have gaps (draft-23 §2.3.1) and a new Group is an
 /// independent join point.
 fn follows(last: Location, next: Location) -> bool {
     if next.0 == last.0 {

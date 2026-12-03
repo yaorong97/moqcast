@@ -1,4 +1,4 @@
-//! Generic, application-independent IETF MOQT draft-18 wire codec.
+//! Generic, application-independent IETF MOQT draft-23 wire codec.
 //! Binary names, properties and payloads are opaque. Parsers are incremental
 //! and bounded; authorization and stream lifecycle belong to endpoints.
 mod control;
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn normative_vi64_examples_and_all_boundaries() {
-        // Hand-transcribed from pinned draft-18 §1.4.1 Table 2, not sibling code.
+        // Hand-transcribed from pinned draft-23 §8.1 Table 2, not sibling code.
         for (bytes, value) in [
             ("25", 37),
             ("8025", 37),
@@ -640,7 +640,7 @@ mod tests {
                         if flags & 8 != 0 {
                             1
                         } else {
-                            5
+                            7
                         }
                     } else {
                         5
@@ -753,7 +753,7 @@ mod tests {
             .iter()
             .flat_map(|m| m.encode().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(&bytes[..4], &[0xaf, 0, 0, 3]);
+        assert_eq!(&bytes[..4], &[0xaf, 0, 3, 5]);
         for split in 0..=bytes.len() {
             let mut r = ControlReader::new(Limits::default());
             let mut out = r.push(&bytes[..split]).unwrap();
@@ -775,7 +775,7 @@ mod tests {
         .is_err());
         assert!(ControlMessage::decode(&[3, 0, 0, 0], Limits::default()).is_err());
         let mut r = ControlReader::new(Limits::default());
-        r.push(&[3, 0]).unwrap();
+        r.push(&[3, 0x80]).unwrap();
         assert!(r.finish().is_err());
         assert!(validate_request_id(u64::MAX, true).is_ok());
         assert!(validate_request_id(0, false).is_ok());
@@ -878,56 +878,48 @@ mod tests {
 
     #[test]
     fn core_lifecycle_opaque_names() {
-        let blocked = PublishBlocked {
+        let blocked = PublishSkipped {
             suffix: vec![vec![255]],
             track: vec![0, 255],
         };
         assert_eq!(
-            PublishBlocked::decode(&blocked.encode().unwrap()).unwrap(),
+            PublishSkipped::decode(&blocked.encode().unwrap()).unwrap(),
             blocked
         );
-        for request_id in [None, Some(u64::MAX)] {
-            let message = GoAway {
-                uri: b"https://example.test/".to_vec(),
-                timeout: u64::MAX,
-                request_id,
-            };
-            let bytes = message.encode().unwrap();
-            assert_eq!(
-                GoAway::decode(&bytes, request_id.is_some()).unwrap(),
-                message
-            );
-            assert!(GoAway::decode(&bytes, request_id.is_none()).is_err());
-        }
+        let message = GoAway {
+            uri: b"https://example.test/".to_vec(),
+            timeout: u64::MAX,
+        };
+        let bytes = message.encode().unwrap();
+        assert_eq!(GoAway::decode(&bytes).unwrap(), message);
         assert!(GoAway {
             uri: vec![0; 8193],
             timeout: 0,
-            request_id: None
         }
         .encode()
         .is_err());
-        assert!(PublishBlocked {
+        assert!(PublishSkipped {
             suffix: vec![vec![1; 4096]],
             track: vec![0]
         }
         .encode()
         .is_err());
-        assert!(PublishBlocked {
+        assert!(PublishSkipped {
             suffix: vec![vec![]],
             track: vec![]
         }
         .encode()
         .is_err());
         assert!(
-            PublishBlocked::decode(&protocol::encode_control(0xf, &[1, 0, 0]).unwrap()).is_err()
+            PublishSkipped::decode(&protocol::encode_control(0xf, &[1, 0, 0]).unwrap()).is_err()
         );
     }
 
     #[test]
     fn shared_rust_web_literal_fixture_manifest() {
-        let manifest = include_str!("../../../tests/fixtures/moqt-standard-draft18.json");
+        let manifest = include_str!("../../../tests/fixtures/moqt-standard-draft23.json");
         assert!(
-            manifest.contains("9e6b32cb7797c151e9e127374c1291af3ed546b2d453cd5bbb15946977eeeeb6")
+            manifest.contains("d02aa279326b524113cbb622571f241e54b28cfcd3421f97d38ad13b0eed0fe7")
         );
         let vector = |name: &str| -> Vec<u8> {
             let line = manifest
@@ -988,7 +980,7 @@ mod tests {
                 .status,
             ObjectStatus::EndOfTrack
         );
-        for name in ["fetch-ok-no-request-id", "request-error-no-request-id"] {
+        for name in ["request-ok-no-request-id", "request-error-no-request-id"] {
             let bytes = vector(name);
             assert_eq!(
                 ControlMessage::decode(&bytes, Limits::default())
@@ -1010,5 +1002,57 @@ mod tests {
         assert!(FetchReader::new(GroupOrder::Ascending, Limits::default())
             .push(&vector("fetch-missing-first-identifiers"))
             .is_err());
+    }
+    #[test]
+    fn draft23_literal_fetch_deltas_ranges_and_end_indicators() {
+        let bytes = [
+            5, 0, 0x1c, 8, 0, 7, 1, 0x41, 4, 0, 1, 0x42, 0x80, 0x80, 0x0c, 0, 0, 1, 0x43, 0x80,
+            0x81,
+        ];
+        for split in 0..=bytes.len() {
+            let mut reader = FetchReader::new(GroupOrder::Ascending, Limits::default());
+            let mut records = reader.push(&bytes[..split]).unwrap();
+            records.extend(reader.push(&bytes[split..]).unwrap());
+            reader.finish().unwrap();
+            assert!(matches!(&records[1], FetchRecord::Object(o) if o.object_id == 2));
+            assert_eq!(records[2], FetchRecord::EndOfGroup);
+            assert!(
+                matches!(&records[3], FetchRecord::Object(o) if o.group_id == 9 && o.object_id == 0)
+            );
+            assert_eq!(records[4], FetchRecord::EndOfTrack);
+        }
+        for (flags, kind) in [
+            (0x8c, RangeKind::NonExistent),
+            (0x10c, RangeKind::Unknown),
+            (0x20c, RangeKind::TimedOut),
+            (0x40c, RangeKind::Gone),
+        ] {
+            let mut bytes = vec![5, 0];
+            encode_varint(flags, &mut bytes);
+            bytes.extend([8, 3]);
+            encode_varint(flags, &mut bytes);
+            bytes.extend([0, 0]); // Range deltas use +1; ordinary objects use +2.
+            let mut reader = FetchReader::new(GroupOrder::Ascending, Limits::default());
+            assert_eq!(
+                reader.push(&bytes).unwrap(),
+                vec![
+                    FetchRecord::EndOfRange {
+                        kind,
+                        location: Location {
+                            group_id: 8,
+                            object_id: 3
+                        }
+                    },
+                    FetchRecord::EndOfRange {
+                        kind,
+                        location: Location {
+                            group_id: 8,
+                            object_id: 4
+                        }
+                    }
+                ]
+            );
+            reader.finish().unwrap();
+        }
     }
 }

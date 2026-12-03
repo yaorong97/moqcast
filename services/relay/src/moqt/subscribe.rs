@@ -2,7 +2,7 @@ use super::{
     control::{reject, ControlReader},
     live_output::LiveOutput,
     storage::{self, Event, Key, TrackCounters, TrackMetadata},
-    validate_auth_parameters, Joining, RegisterError, Session, IO_TIMEOUT,
+    validate_auth_parameters, RegisterError, Session, IO_TIMEOUT,
 };
 use moqcast_transport::moqt::{self as wire, protocol as p};
 use std::{sync::Arc, time::Duration};
@@ -54,9 +54,6 @@ impl Subscription {
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Ok(mut subscriptions) = self.session.joining_subscriptions() {
-            subscriptions.remove(&self.request);
-        }
         if let Ok(mut registry) = self.session.registry() {
             registry.unsubscribe(&self.key, self.session.id, self.request);
         }
@@ -66,76 +63,48 @@ impl Drop for Subscription {
 #[derive(Clone, Default)]
 struct Filter {
     start: wire::Location,
-    end_group: Option<u64>,
+    end: Option<wire::Location>,
     forward: bool,
     priority: u8,
+    group_order: u8,
 }
 impl Filter {
     fn parse(params: &[p::Parameter], largest: Option<wire::Location>) -> anyhow::Result<Self> {
         let mut filter = Self {
             forward: true,
             priority: 128,
+            group_order: 1,
             ..Self::default()
         };
         for p in params {
             match (p.kind, &p.value) {
-                (16, p::ParameterValue::Uint8(v)) => filter.forward = *v == 1,
+                (17, p::ParameterValue::Uint8(v)) => filter.forward = *v == 0,
                 (32, p::ParameterValue::Uint8(v)) => filter.priority = *v,
-                (33, p::ParameterValue::Bytes(bytes)) => {
-                    let mut cursor = bytes.as_slice();
-                    let mut int = || -> anyhow::Result<u64> {
-                        let (v, n) = wire::decode_varint(cursor)?;
-                        cursor = &cursor[n..];
-                        Ok(v)
-                    };
-                    let kind = int()?;
-                    match kind {
-                        1 => {
-                            filter.start = largest
-                                .map(|l| wire::Location {
-                                    group_id: l.group_id.saturating_add(1),
-                                    object_id: 0,
-                                })
-                                .unwrap_or_default()
-                        }
-                        2 => {
-                            filter.start = largest
-                                .map(|l| wire::Location {
-                                    group_id: l.group_id,
-                                    object_id: l.object_id.saturating_add(1),
-                                })
-                                .unwrap_or_default()
-                        }
-                        3 | 4 => {
-                            filter.start = wire::Location {
-                                group_id: int()?,
-                                object_id: int()?,
-                            };
-                            if kind == 4 {
-                                filter.end_group = Some(
-                                    filter
-                                        .start
-                                        .group_id
-                                        .checked_add(int()?)
-                                        .ok_or_else(|| anyhow::anyhow!("filter overflow"))?,
-                                )
-                            }
-                        }
-                        _ => anyhow::bail!("invalid subscription filter"),
-                    };
-                    if !cursor.is_empty() {
-                        anyhow::bail!("trailing filter bytes")
-                    }
+                (34, p::ParameterValue::Uint8(v)) => filter.group_order = *v,
+                (33, p::ParameterValue::LocationFilter(f)) => {
+                    let (start, end) = f.resolve(largest, false)?;
+                    filter.start = start;
+                    filter.end = end;
                 }
                 _ => {}
             }
         }
         Ok(filter)
     }
+    fn location_filter(&self) -> p::LocationFilter {
+        match self.end {
+            None => p::LocationFilter::AbsoluteStart(self.start),
+            Some(end) => p::LocationFilter::AbsoluteRange {
+                start: self.start,
+                end_group_delta: end.group_id - self.start.group_id,
+                end_object: end.object_id,
+            },
+        }
+    }
     fn accepts<P>(&self, obj: &wire::Object<P>) -> bool {
         self.forward
             && obj.location() >= self.start
-            && self.end_group.is_none_or(|end| obj.group_id <= end)
+            && self.end.is_none_or(|end| obj.location() <= end)
     }
 }
 
@@ -261,20 +230,27 @@ pub(super) async fn subscribe(
             Err(RegisterError::State(error)) => return Err(error.into()),
         }
     };
-    let mut filter = Filter::parse(&request.parameters, metadata.largest)
-        .inspect_err(|_| session.close_protocol("invalid filter"))?;
+    let mut filter = match Filter::parse(&request.parameters, metadata.largest) {
+        Ok(filter) => filter,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<wire::Error>(),
+                Some(wire::Error::Protocol(_))
+            ) =>
+        {
+            return reject(&mut send, 0x11, "invalid location range").await
+        }
+        Err(error) => {
+            session.close_error(0x400, "invalid location filter");
+            return Err(error);
+        }
+    };
+    if !request.parameters.iter().any(|p| p.kind == 34) {
+        filter.group_order = storage::property_value(&metadata.properties, 34).unwrap_or(1) as u8;
+    }
     let alias = session
         .next_alias
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    session.joining_subscriptions()?.insert(
-        request.request_id,
-        Joining {
-            key: key.clone(),
-            generation: metadata.generation,
-            location: metadata.largest,
-            forward: filter.forward,
-        },
-    );
     let params = metadata
         .largest
         .map(|l| {
@@ -290,6 +266,24 @@ pub(super) async fn subscribe(
         &metadata.properties,
     )?)
     .await?;
+    let mut fill_tasks = tokio::task::JoinSet::new();
+    let fill_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    super::fetch::spawn_fill(
+        &mut fill_tasks,
+        session.clone(),
+        &key,
+        &request.parameters,
+        request.request_id,
+        !filter.forward,
+        super::fetch::FillContext {
+            largest: metadata.largest,
+            generation: metadata.generation,
+            filter: Some(filter.location_filter()),
+            priority: filter.priority,
+            group_order: filter.group_order,
+            opened: fill_count.clone(),
+        },
+    )?;
     let mut output = LiveOutput::new(
         session.connection.clone(),
         alias,
@@ -301,6 +295,7 @@ pub(super) async fn subscribe(
     let mut maintenance = tokio::time::interval(Duration::from_millis(25));
     loop {
         tokio::select! {
+            _ = fill_tasks.join_next(), if !fill_tasks.is_empty() => {},
             _ = maintenance.tick() => output.reap_finished().await?,
             _ = send.stopped() => break,
             _ = session.connection.closed() => break,
@@ -313,42 +308,50 @@ pub(super) async fn subscribe(
                     session.close_protocol("unexpected subscription message");
                     anyhow::bail!("unexpected subscription message");
                 }
-                let (id, params) = p::decode_request_update(&bytes)?;
+                let (id, params) = p::decode_request_update(&bytes).inspect_err(|e| session.close_error(e.session_error_code(0x300), "invalid request update"))?;
                 session.request_id(id)?;
                 if validate_auth_parameters(&params).is_err() {
-                    reject(&mut send, 1, "authorization update not supported").await?;
-                    break;
+                    send.write_all(&p::encode_request_error(&p::RequestError { code: 1, retry_interval: 0, reason: "authorization update not supported".into(), details: vec![] })?).await?;
+                    continue;
+                }
+                if super::has_range_filters(&params) {
+                    send.write_all(&p::encode_request_error(&p::RequestError { code: 0x36, retry_interval: 0, reason: "MAX_FILTER_RANGES is zero".into(), details: vec![] })?).await?;
+                    continue;
                 }
                 let largest = session
                     .registry()?
                     .track_metadata(&key)
                     .and_then(|track| track.largest);
-                let updated = Filter::parse(&params, largest)?;
+                let updated = match Filter::parse(&params, largest) {
+                    Ok(filter) => filter,
+                    Err(error) if matches!(error.downcast_ref::<wire::Error>(), Some(wire::Error::Protocol(_))) => {
+                        send.write_all(&p::encode_request_error(&p::RequestError { code: 0x11, retry_interval: 0, reason: "invalid location range".into(), details: vec![] })?).await?;
+                        continue;
+                    }
+                    Err(error) => { session.close_error(0x400, "invalid location filter"); return Err(error); }
+                };
                 let was_forward = filter.forward;
                 for p in &params {
                     match p.kind {
-                        16 => filter.forward = updated.forward,
+                        17 => filter.forward = updated.forward,
                         32 => filter.priority = updated.priority,
                         33 => {
                             filter.start = updated.start;
-                            filter.end_group = updated.end_group;
+                            filter.end = updated.end;
                         }
                         _ => {}
                     }
                 }
                 output.set_priority(filter.priority);
-                let joining = if !was_forward && filter.forward {
+                let resumed_at = if !was_forward && filter.forward {
                     largest
                 } else {
                     None
                 };
-                if let Some(j) = session.joining_subscriptions()?.get_mut(&request.request_id) {
-                    j.forward = filter.forward;
-                    if !was_forward && filter.forward {
-                        j.location = largest;
-                    }
-                }
-                let ack = joining
+                super::fetch::spawn_fill(&mut fill_tasks, session.clone(), &key, &params, id, !filter.forward,
+                    super::fetch::FillContext { largest, generation: metadata.generation, filter: Some(filter.location_filter()),
+                        priority: filter.priority, group_order: filter.group_order, opened: fill_count.clone() })?;
+                let ack = resumed_at.or_else(|| if filter.forward && params.iter().any(|p| p.kind == 35) { largest } else { None })
                     .map(|l| {
                         vec![p::Parameter {
                             kind: 9,
@@ -370,9 +373,12 @@ pub(super) async fn subscribe(
                 Some(Event::Reset { group, subgroup }) => output.reset(group, subgroup),
                 Some(Event::Done) => {
                     output.finish_all().await?;
+                    while let Some(result) = fill_tasks.join_next().await {
+                        let _ = result;
+                    }
                     send.write_all(&p::encode_publish_done(&p::PublishDone {
                         status_code: 2,
-                        stream_count: output.stream_count(),
+                        stream_count: output.stream_count() + fill_count.load(std::sync::atomic::Ordering::Relaxed),
                         reason: "upstream publication ended".into(),
                     })?)
                     .await?;

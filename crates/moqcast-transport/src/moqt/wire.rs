@@ -12,8 +12,29 @@ pub enum Error {
     Incomplete,
     #[error("MOQT protocol violation: {0}")]
     Protocol(&'static str),
+    #[error("MOQT invalid parameter: {0}")]
+    InvalidParameter(&'static str),
+    #[error("MOQT delta overflow: {0}")]
+    DeltaOverflow(&'static str),
+    #[error("MOQT invalid namespace: {0}")]
+    InvalidNamespace(&'static str),
+    #[error("MOQT invalid field: {0}")]
+    InvalidField(&'static str),
     #[error("MOQT resource limit exceeded: {0}")]
     Limit(&'static str),
+}
+impl Error {
+    /// Draft-23 session error code; callers supply the control/data parse category.
+    pub fn session_error_code(&self, malformed: u32) -> u32 {
+        match self {
+            Self::InvalidParameter(_) => 0x305,
+            Self::DeltaOverflow(_) => 0x400,
+            Self::InvalidNamespace(_) => 0x302,
+            Self::InvalidField(_) => 0x301,
+            Self::Limit(_) => 0x401,
+            Self::Incomplete | Self::Protocol(_) => malformed,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -100,7 +121,7 @@ impl<P> Object<P> {
     }
 }
 
-/// Draft-18 §1.4.1 vi64, deliberately not QUIC's variable-length integer.
+/// Draft-23 §8.1 vi64, deliberately not QUIC's variable-length integer.
 pub fn encode_varint(value: u64, out: &mut Vec<u8>) {
     let len = (1..=8).find(|n| value < (1u64 << (7 * n))).unwrap_or(9);
     if len == 9 {

@@ -2,6 +2,7 @@ import test from "node:test";
 import { BrowserPublisher } from "@moqcast/web-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
+import { decodeControlFrame, decodeStandardControl } from "../src/moqt-standard.ts";
 
 const header = (priority, objectId = 0n) => ({
   priority,
@@ -177,7 +178,7 @@ test("two reliable objects create two FIN streams and publish actual stream_coun
     assert.equal(state.released, 1);
   }
   await publisher.close();
-  assert.equal(done[0][4], 2); // PUBLISH_DONE status then stream_count.
+  assert.equal(decodeStandardControl(decodeControlFrame(done[0])).streamCount, 2n);
 });
 
 test("reset cancels opening object; late old writer never writes or touches replacement", async () => {

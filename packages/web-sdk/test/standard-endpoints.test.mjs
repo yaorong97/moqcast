@@ -16,7 +16,7 @@ const session = {
   endpoint: "https://relay.example/moq",
   token: "secret",
   namespace: { tenant_id: "t", room_id: "r", publisher_id: "p" },
-  moq_version: "draft-18",
+  moq_version: "draft-23",
   object_format: "opaque",
 };
 const opaque = (id = 0n) => ({
@@ -69,8 +69,8 @@ for (const selected of ["", "other", undefined]) {
     };
     try {
       const conn = new BrowserMediaConnection(session, "publisher");
-      await assert.rejects(conn.ready, /did not select moqt-18/);
-      assert.deepEqual(options.protocols, ["moqt-18"]);
+      await assert.rejects(conn.ready, /did not select moqt-23/);
+      assert.deepEqual(options.protocols, ["moqt-23"]);
       assert.equal(writes, 0);
       assert.equal(closes, 1);
     } finally {
@@ -254,13 +254,13 @@ test("standard FETCH registers request ID before opening, cleans failures", asyn
   const subscriber = new BrowserSubscriber(conn);
   subscriber.alias = 0;
   subscriber.subscriptionId = 2;
-  const fetching = subscriber.fetchJoining();
+  const fetching = subscriber.requestFetch({ track });
   assert.equal(subscriber.pendingFetches.has(0n), true);
   release({
     writable: new WritableStream(),
-    readable: response({ kind: "request-ok", parameters: [] }),
+    readable: response({ kind: "publish-done", statusCode: 0n, streamCount: 0n, reason: "" }),
   });
-  await assert.rejects(fetching, /FETCH_OK/);
+  await assert.rejects(fetching, /REQUEST_OK/);
   assert.equal(subscriber.pendingFetches.size, 0);
 });
 
@@ -412,7 +412,7 @@ test("standard delivery forwards payload bytes without an application envelope",
   assert.deepEqual(media[0].payload, new Uint8Array([4, 5, 6]));
 });
 
-for (const kind of ["standalone", "relative", "absolute"]) {
+for (const kind of ["range", "unfiltered"]) {
   test(`public requestFetch ${kind} routes pending objects without subscription`, async () => {
     const requests = [],
       output = [],
@@ -438,9 +438,7 @@ for (const kind of ["standalone", "relative", "absolute"]) {
           },
         }),
         readable: response({
-          kind: "fetch-ok",
-          endOfTrack: false,
-          end: { groupId: 1n, objectId: 1n },
+          kind: "request-ok",
           parameters: [],
           properties: [],
         }),
@@ -449,17 +447,24 @@ for (const kind of ["standalone", "relative", "absolute"]) {
     const subscriber = new BrowserSubscriber(conn, {
       onOpaqueObject: (value) => output.push(value),
     });
-    const fetch =
-      kind === "standalone"
+    const fetch = {
+      track,
+      ...(kind === "range"
         ? {
-            kind,
-            track,
-            start: { groupId: 0n, objectId: 0n },
-            end: { groupId: 2n, objectId: 0n },
+            filter: {
+              kind: "group-range",
+              start: { groupId: 0n, objectId: 0n },
+              endGroupDelta: 2n,
+            },
           }
-        : { kind, joiningRequestId: 4n, joiningStart: 1n };
+        : {}),
+    };
     const id = await subscriber.requestFetch(fetch, 17n);
-    assert.deepEqual(requests[0].fetch, fetch);
+    assert.deepEqual(requests[0].fetch, { track });
+    if (fetch.filter)
+      assert.ok(
+        requests[0].parameters.some((p) => p.type === 33n && p.value.kind === "group-range"),
+      );
     const encoder = new FetchEncoder(BigInt(id));
     await subscriber.readStream(
       new ReadableStream({
@@ -510,7 +515,7 @@ for (const reset of [false, true]) {
     });
     globalThis.window = { WebTransport: true };
     globalThis.WebTransport = class {
-      protocol = "moqt-18";
+      protocol = "moqt-23";
       ready = Promise.resolve();
       closed = new Promise(() => {});
       incomingUnidirectionalStreams = new ReadableStream({
@@ -564,9 +569,7 @@ test("requestFetch descending encodes GROUP_ORDER and routes group deltas", asyn
         },
       }),
       readable: response({
-        kind: "fetch-ok",
-        endOfTrack: false,
-        end: { groupId: 9n, objectId: 0n },
+        kind: "request-ok",
         parameters: [],
         properties: [],
       }),
@@ -577,10 +580,7 @@ test("requestFetch descending encodes GROUP_ORDER and routes group deltas", asyn
   });
   const id = await subscriber.requestFetch(
     {
-      kind: "standalone",
       track,
-      start: { groupId: 0n, objectId: 0n },
-      end: { groupId: 10n, objectId: 0n },
     },
     0n,
     "descending",
@@ -700,3 +700,78 @@ for (const role of ["publish", "subscribe"]) {
     assert.equal(readable.locked, false);
   });
 }
+
+test("draft-23 subscribe requests initial fill and reserves routing only for existing history", async () => {
+  for (const hasHistory of [false, true]) {
+    const conn = connection(),
+      requests = [],
+      output = [];
+    conn.transport = {
+      createBidirectionalStream: async () => ({
+        writable: new WritableStream({
+          write(frame) {
+            const decoder = new ControlDecoder();
+            requests.push(decodeStandardControl(decoder.push(frame)[0]));
+          },
+        }),
+        readable: response({
+          kind: "subscribe-ok",
+          trackAlias: 7n,
+          parameters: hasHistory ? [{ type: 9n, value: { groupId: 1n, objectId: 0n } }] : [],
+          properties: [],
+        }),
+      }),
+    };
+    const subscriber = new BrowserSubscriber(conn, {
+      onOpaqueObject: (value) => output.push(value),
+    });
+    subscriber.startReaders = () => {};
+    await subscriber.subscribeOpaqueTrack(track);
+    assert.deepEqual(requests[0].parameters, [
+      { type: 33n, value: { kind: "next-object" } },
+      {
+        type: 35n,
+        value: [
+          { type: 33n, value: { kind: "none" } },
+          { type: 34n, value: 1 },
+        ],
+      },
+    ]);
+    assert.equal(subscriber.pendingFetches.has(0n), hasHistory);
+    if (hasHistory) {
+      const encoder = new FetchEncoder(0n);
+      await subscriber.readStream(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(concatBytes(encoder.encodeHeader(), encoder.encodeObject(opaque())));
+            c.close();
+          },
+        }),
+      );
+      assert.equal(output[0].trackAlias, 7n);
+      assert.equal(output[0].fetchRequestId, 0n);
+      assert.equal(subscriber.pendingFetches.size, 0);
+    }
+    subscriber.close();
+  }
+});
+
+test("FETCH stream dispatch accepts a fragmented nonminimal vi64 type", async () => {
+  const output = [],
+    subscriber = new BrowserSubscriber(connection(), {
+      onOpaqueObject: (value) => output.push(value),
+    });
+  subscriber.pendingFetches.set(8n, { alias: 7n, active: false });
+  const encoder = new FetchEncoder(8n);
+  const bytes = concatBytes(new Uint8Array([0x80, 5, 8]), encoder.encodeObject(opaque()));
+  await subscriber.readStream(
+    new ReadableStream({
+      start(c) {
+        for (const byte of bytes) c.enqueue(new Uint8Array([byte]));
+        c.close();
+      },
+    }),
+  );
+  assert.equal(output[0].trackAlias, 7n);
+  assert.equal(subscriber.pendingFetches.size, 0);
+});

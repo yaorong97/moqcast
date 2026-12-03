@@ -1,7 +1,7 @@
 {
-  "specification": "draft-ietf-moq-transport-18",
-  "source": "https://www.ietf.org/archive/id/draft-ietf-moq-transport-18.txt",
-  "source_sha256": "9e6b32cb7797c151e9e127374c1291af3ed546b2d453cd5bbb15946977eeeeb6",
+  "specification": "draft-ietf-moq-transport-23",
+  "source": "https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.txt",
+  "source_sha256": "d02aa279326b524113cbb622571f241e54b28cfcd3421f97d38ad13b0eed0fe7",
   "vectors": [
     { "name": "vi64-128", "codec": "vi64", "hex": "8080", "value": "128" },
     { "name": "vi64-max-u64", "codec": "vi64", "hex": "ffffffffffffffffff", "value": "18446744073709551615" },
@@ -11,8 +11,8 @@
     { "name": "fetch-first-then-implicit", "codec": "fetch", "order": "ascending", "hex": "05001c0a048001aa0001bb", "request_id": "0", "objects": [{ "group_id": "10", "object_id": "4", "subgroup_id": "0", "priority": 128, "payload": "aa" }, { "group_id": "10", "object_id": "5", "subgroup_id": "0", "priority": 128, "payload": "bb" }] },
     { "name": "fetch-absolute-range", "codec": "fetch", "order": "ascending", "hex": "0500808c0102", "request_id": "0", "range": { "kind": "nonexistent", "group_id": "1", "object_id": "2" } },
     { "name": "datagram-end-of-track", "codec": "datagram", "hex": "200102048004", "track_alias": "1", "group_id": "2", "object_id": "4", "priority": 128, "status": 4, "payload": "" },
-    { "name": "fetch-ok-no-request-id", "codec": "control", "hex": "18000400020300", "type": "24", "payload": "00020300" },
-    { "name": "request-error-no-request-id", "codec": "control", "hex": "050003020000", "type": "5", "payload": "020000" }
+    { "name": "request-ok-no-request-id", "codec": "control", "hex": "070401090203", "type": "7", "payload": "01090203" },
+    { "name": "request-error-no-request-id", "codec": "control", "hex": "0503020000", "type": "5", "payload": "020000" }
   ],
   "invalid_vectors": [
     { "name": "reserved-subgroup-mode", "codec": "subgroup", "hex": "16" },

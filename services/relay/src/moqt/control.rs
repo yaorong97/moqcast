@@ -14,7 +14,7 @@ pub(super) async fn establish_control(
     let setup = tokio::time::timeout(timeout, async {
         let mut control_send = connection.open_uni().await?.await?;
         control_send
-            .write_all(&p::encode_setup("moqcast-relay/moqt-draft-18")?)
+            .write_all(&p::encode_setup("moqcast-relay/moqt-draft-23")?)
             .await?;
         let mut control_recv = connection.accept_uni().await?;
         let setup = read_control(&mut control_recv).await?;
@@ -85,9 +85,20 @@ async fn read_int(stream: &mut RecvStream) -> anyhow::Result<(u64, Vec<u8>)> {
 }
 pub(super) async fn read_control(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
     let (_, mut out) = read_int(stream).await?;
-    let mut length = [0; 2];
-    stream.read_exact(&mut length).await?;
-    let n = u16::from_be_bytes(length) as usize;
+    let mut length = Vec::new();
+    loop {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await?;
+        length.push(byte[0]);
+        match wire::decode_varint(&length) {
+            Ok((_, _)) => break,
+            Err(wire::Error::Incomplete) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (n, _) = wire::decode_varint(&length)?;
+    let n = usize::try_from(n).map_err(|_| anyhow::anyhow!("control message too large"))?;
+    anyhow::ensure!(n <= 65535, "control message too large");
     out.extend(length);
     let mut body = vec![0; n];
     stream.read_exact(&mut body).await?;
@@ -99,6 +110,7 @@ pub(super) async fn reject(send: &mut SendStream, code: u64, reason: &str) -> an
         code,
         retry_interval: 0,
         reason: reason.into(),
+        details: Vec::new(),
     })?)
     .await?;
     tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;

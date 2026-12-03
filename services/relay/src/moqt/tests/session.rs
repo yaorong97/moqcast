@@ -72,32 +72,32 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
             tokio::task::yield_now().await;
         }
         let (mut fetch_send, mut fetch_recv) = client.open_bi().await.unwrap().await.unwrap();
-        let fetch = p::Fetch::Standalone {
+        let fetch = p::Fetch {
             request_id: 2,
             namespace: key.namespace.clone(),
             track: key.track.clone(),
-            start: Location {
-                group_id: 3,
-                object_id: 0,
-            },
-            end: Location {
-                group_id: 3,
-                object_id: 0,
-            },
-            parameters: Vec::new(),
+            parameters: vec![p::Parameter {
+                kind: 33,
+                value: p::ParameterValue::LocationFilter(p::LocationFilter::GroupRange {
+                    start: Location {
+                        group_id: 3,
+                        object_id: 0,
+                    },
+                    end_group_delta: 0,
+                }),
+            }],
         };
         fetch_send
             .write_all(&p::encode_fetch(&fetch).unwrap())
             .await
             .unwrap();
         let ok = p::decode_fetch_ok(&read_control(&mut fetch_recv).await.unwrap()).unwrap();
-        assert_eq!(
-            ok.end,
-            Location {
-                group_id: 3,
-                object_id: 2
-            }
-        );
+        assert!(ok.parameters.iter().any(|p| p.kind == 9
+            && p.value
+                == p::ParameterValue::Location(Location {
+                    group_id: 3,
+                    object_id: 2
+                })));
         assert_eq!(ok.track_properties, publish.track_properties);
         let mut stream = client.accept_uni().await.unwrap();
         let mut reader =
@@ -159,13 +159,11 @@ async fn actual_loopback_subscriber_token_cannot_publish_and_auth_is_exact_tuple
         let (mut send, mut recv) = client.open_bi().await.unwrap().await.unwrap();
         let mut namespace = key.namespace;
         namespace[1].push(b'x');
-        let fetch = p::Fetch::Standalone {
+        let fetch = p::Fetch {
             request_id: 2,
             namespace,
             track: key.track,
-            start: Location::default(),
-            end: Location::default(),
-            parameters: Vec::new(),
+            parameters: vec![],
         };
         send.write_all(&p::encode_fetch(&fetch).unwrap())
             .await
@@ -369,7 +367,7 @@ async fn trickle_byte_attack_does_not_pin_object_stream_slot() {
         let wtransport::error::ConnectionError::ApplicationClosed(close) = error else {
             panic!("expected application protocol close, got {error:?}");
         };
-        assert_eq!(close.code(), VarInt::from_u32(3));
+        assert_eq!(close.code(), VarInt::from_u32(0x201));
         assert_eq!(close.reason(), b"invalid object stream");
 
         // Clean up.

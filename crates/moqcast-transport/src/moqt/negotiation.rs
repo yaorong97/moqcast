@@ -1,5 +1,5 @@
-//! WebTransport draft-18 protocol offer admission. No legacy wire fallback.
-pub const STANDARD_PROTOCOL: &str = "moqt-18";
+//! WebTransport draft-23 protocol offer admission. No legacy wire fallback.
+pub const STANDARD_PROTOCOL: &str = "moqt-23";
 pub const AVAILABLE_PROTOCOLS_HEADER: &str = "wt-available-protocols";
 pub const SELECTED_PROTOCOL_HEADER: &str = "wt-protocol";
 
@@ -289,19 +289,25 @@ mod tests {
     use super::*;
     #[test]
     fn standard_offer_is_required_without_downgrade() {
-        for offer in [None, Some("moqt-18"), Some("\"other\""), Some("")] {
+        for offer in [
+            None,
+            Some("moqt-23"),
+            Some("\"moqt-18\""),
+            Some("\"other\""),
+            Some(""),
+        ] {
             assert!(validate_protocol_offer(offer).is_err(), "{offer:?}");
         }
-        assert!(validate_protocol_offer(Some("\"other\", \"moqt-18\";test=?1")).is_ok());
+        assert!(validate_protocol_offer(Some("\"other\", \"moqt-23\";test=?1")).is_ok());
     }
     #[test]
     fn selection_must_be_single_standard_protocol() {
-        assert!(validate_selected_protocol(Some("\"moqt-18\";test=?1")).is_ok());
+        assert!(validate_selected_protocol(Some("\"moqt-23\";test=?1")).is_ok());
         for selected in [
             None,
-            Some("moqt-18"),
+            Some("moqt-23"),
             Some("\"other\""),
-            Some("\"moqt-18\", \"other\""),
+            Some("\"moqt-23\", \"other\""),
         ] {
             assert!(validate_selected_protocol(selected).is_err());
         }

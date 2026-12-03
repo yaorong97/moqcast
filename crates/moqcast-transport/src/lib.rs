@@ -1,4 +1,4 @@
-//! IETF MOQT draft-18 codecs and transport types.
+//! IETF MOQT draft-23 codecs and transport types.
 //! Application payload bytes are never decoded or rewritten by MOQT.
 mod error;
 pub mod media;

@@ -48,7 +48,7 @@ impl NativeConnection {
 
         let endpoint = create_client_endpoint(&media_url, allow_insecure_certificate)?;
         let mut options = wtransport::endpoint::ConnectOptions::builder(media_url.as_str());
-        options = options.add_header("wt-available-protocols", "\"moqt-18\"");
+        options = options.add_header("wt-available-protocols", "\"moqt-23\"");
         let connection = endpoint
             .connect(options.build())
             .await
@@ -187,10 +187,24 @@ pub(super) async fn read_control_message(
             Err(error) => return Err(error.into()),
         }
     }
-    let mut length = [0; 2];
-    stream.read_exact(&mut length).await?;
+    let mut length = Vec::new();
+    loop {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await?;
+        length.push(byte[0]);
+        match moqt::decode_varint(&length) {
+            Ok((_, _)) => break,
+            Err(moqt::Error::Incomplete) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
     message.extend_from_slice(&length);
-    let mut body = vec![0; u16::from_be_bytes(length) as usize];
+    let (length, _) = moqt::decode_varint(&length)?;
+    let length =
+        usize::try_from(length).map_err(|_| anyhow::anyhow!("control message too large"))?;
+    anyhow::ensure!(length <= 65535, "control message too large");
+
+    let mut body = vec![0; length];
     stream.read_exact(&mut body).await?;
     message.extend_from_slice(&body);
     Ok(message)
@@ -367,14 +381,14 @@ mod tests {
                                 .headers()
                                 .get("wt-available-protocols")
                                 .map(String::as_str),
-                            Some("\"moqt-18\"")
+                            Some("\"moqt-23\"")
                         );
                         if !accepted {
                             request.forbidden().await;
                             return Ok::<_, anyhow::Error>(None);
                         }
                         let peer = request
-                            .accept_with_headers([("wt-protocol", "\"moqt-18\"")])
+                            .accept_with_headers([("wt-protocol", "\"moqt-23\"")])
                             .await?;
                         let streams = establish_moqt_session(&peer).await?;
                         Ok(Some((peer, streams)))

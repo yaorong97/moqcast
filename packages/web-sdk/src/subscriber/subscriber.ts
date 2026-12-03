@@ -7,6 +7,8 @@ import { MoqCastClientError } from "../errors";
 
 import {
   encodeStandardControl,
+  readVarint,
+  concatBytes,
   decodeDatagram,
   SubgroupDecoder,
   FetchDecoder,
@@ -85,7 +87,16 @@ export class BrowserSubscriber {
           kind: "subscribe",
           requestId: BigInt(subscribeRequestId),
           track: opaqueTrack ?? standardTrack(this.connection.session, track),
-          parameters: [],
+          parameters: [
+            { type: 33n, value: { kind: "next-object" } },
+            {
+              type: 35n,
+              value: [
+                { type: 33n, value: { kind: "none" } },
+                { type: 34n, value: 1 },
+              ],
+            },
+          ],
         }),
       );
     } catch (error) {
@@ -95,6 +106,7 @@ export class BrowserSubscriber {
       writer.releaseLock();
     }
     let alias: number;
+    let hasFill: boolean;
     {
       const response = await readStandardResponse(request.readable);
       if (
@@ -102,6 +114,7 @@ export class BrowserSubscriber {
         (!this.opaque && response.trackAlias > BigInt(Number.MAX_SAFE_INTEGER))
       )
         throw new MoqCastClientError("protocol", "invalid SUBSCRIBE_OK");
+      hasFill = response.parameters.some((p) => p.type === 9n);
       this.wireAlias = response.trackAlias;
       this.wireAliases.add(response.trackAlias);
       alias = Number(response.trackAlias);
@@ -109,6 +122,12 @@ export class BrowserSubscriber {
     if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
     this.alias = alias;
     this.subscriptionId = subscribeRequestId;
+    if (hasFill)
+      this.pendingFetches.set(BigInt(subscribeRequestId), {
+        alias: this.wireAlias,
+        active: false,
+        order: "ascending",
+      });
     this.subscribedTrack = track;
     this.startReaders();
     return this.opaque ? this.wireAlias : this.alias;
@@ -126,23 +145,7 @@ export class BrowserSubscriber {
     return this.stopped ? "closed" : this.alias === undefined ? "idle" : "subscribed";
   }
 
-  async fetchJoining(joiningRequestId = this.subscribeRequestId) {
-    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
-    if (joiningRequestId < 0) {
-      throw new MoqCastClientError("protocol", "缺少有效的 SUBSCRIBE request ID");
-    }
-    {
-      if (this.alias === undefined)
-        throw new MoqCastClientError("protocol", "FETCH requires a subscription");
-      return this.requestFetch({
-        kind: "relative",
-        joiningRequestId: BigInt(joiningRequestId),
-        joiningStart: 0n,
-      });
-    }
-  }
-
-  /** All draft-18 FETCH forms. Standalone FETCH needs no prior subscription.
+  /** All draft-23 FETCH forms. Standalone FETCH needs no prior subscription.
    * trackAlias is local callback metadata because FETCH_HEADER contains only request ID.
    */
   requestFetch(
@@ -192,8 +195,8 @@ export class BrowserSubscriber {
         this.requestStreams.add(request);
         this.fetchStreams.set(BigInt(id), request);
         const response = await readStandardResponse(request.readable);
-        if (response.kind !== "fetch-ok")
-          throw new MoqCastClientError("protocol", "Relay did not return FETCH_OK");
+        if (response.kind !== "request-ok")
+          throw new MoqCastClientError("protocol", "Relay did not return REQUEST_OK");
       } catch (error) {
         void writer.abort(error).catch(() => undefined);
         throw error;
@@ -296,20 +299,30 @@ export class BrowserSubscriber {
     let decoder: SubgroupDecoder | FetchDecoder | undefined;
     let fetchId: bigint | undefined;
     let claimedFetch = false;
+    let typePrefix: Uint8Array = new Uint8Array(0);
     const fetchHeaderBytes: number[] = [];
     try {
       while (!this.stopped) {
-        const { done, value } = await reader.read();
-        if (done) {
+        const result = await reader.read();
+        if (result.done) {
           if (this.stopped) return;
           if (!decoder) throw new Error("empty MOQT object stream");
           decoder.finish();
           if (claimedFetch && fetchId !== undefined) this.retireFetch(fetchId);
           return;
         }
+        let value = result.value;
         if (!decoder) {
           if (!value.length) continue;
-          decoder = value[0] === 0x05 ? new FetchDecoder() : new SubgroupDecoder();
+          value = concatBytes(typePrefix, value);
+          let width = 1;
+          for (let mask = 0x80; mask && value[0] & mask; mask >>= 1) width++;
+          if (value.length < width) {
+            typePrefix = value;
+            continue;
+          }
+          decoder = readVarint(value).value === 5n ? new FetchDecoder() : new SubgroupDecoder();
+          typePrefix = new Uint8Array(0);
         }
         // Feed bounded pieces so arbitrarily long multi-object streams retain
         // only the current partial object, not the full stream until FIN.

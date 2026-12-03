@@ -95,9 +95,19 @@ async fn control(stream: &mut RecvStream) -> Result<Vec<u8>> {
             Err(error) => return Err(error.into()),
         }
     }
-    let mut length = [0; 2];
-    stream.read_exact(&mut length).await?;
-    let mut body = vec![0; u16::from_be_bytes(length) as usize];
+    let mut length = Vec::new();
+    let size = loop {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await?;
+        length.push(byte[0]);
+        match moqt::decode_varint(&length) {
+            Ok((size, _)) => break size,
+            Err(moqt::Error::Incomplete) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    anyhow::ensure!(size <= 65535, "control message too large");
+    let mut body = vec![0; size as usize];
     stream.read_exact(&mut body).await?;
     bytes.extend_from_slice(&length);
     bytes.extend_from_slice(&body);
@@ -152,7 +162,7 @@ async fn connect(
     }
     // Avoid including the URL with credentials in error output.
     let mut options = wtransport::endpoint::ConnectOptions::builder(url.as_str());
-    options = options.add_header("wt-available-protocols", "\"moqt-18\"");
+    options = options.add_header("wt-available-protocols", "\"moqt-23\"");
     let connection = endpoint
         .connect(options.build())
         .await

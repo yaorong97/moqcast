@@ -1,5 +1,5 @@
-/** MOQT draft-18 helpers shared by the WebTransport media path. */
-export const MOQ_DRAFT_VERSION = "draft-18";
+/** MOQT draft-23 helpers shared by the WebTransport media path. */
+export const MOQ_DRAFT_VERSION = "draft-23";
 export const OPAQUE_OBJECT_FORMAT = "opaque";
 
 export type ObjectPriority = "audio" | "video_keyframe" | "video_delta" | "metadata";

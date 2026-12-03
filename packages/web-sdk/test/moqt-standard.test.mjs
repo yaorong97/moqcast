@@ -69,7 +69,7 @@ function atEverySplit(Decoder, bytes, ...args) {
   return expected;
 }
 
-test("draft18 normative vi64 vectors use 1–9 bytes and retain all unsigned 64 bits", () => {
+test("draft23 normative vi64 vectors use 1–9 bytes and retain all unsigned 64 bits", () => {
   for (const [value, encoded] of [
     [0n, "00"],
     [127n, "7f"],
@@ -99,7 +99,7 @@ test("binary names stay opaque with namespace and full-name limits", () => {
   assert.equal(text(encodeFullTrackName(track)), "0202ff0001800200fe");
   assert.deepEqual(decodeFullTrackName(encodeFullTrackName(track)), track);
   assert.deepEqual(decodeNamespace(hex("00")), []);
-  assert.deepEqual(decodeFullTrackName(hex("0000")), { namespace: [], name: new Uint8Array() });
+  assert.throws(() => decodeFullTrackName(hex("0000")));
   assert.throws(() => encodeNamespace([new Uint8Array()]));
   assert.throws(() => decodeNamespace(hex("0100")));
   assert.throws(() => decodeNamespace(hex("21")));
@@ -331,98 +331,84 @@ test("FETCH validates prior fields, flags, arithmetic and truncation", () => {
   assert.equal(events.at(-1).object.objectId, 5n);
 });
 
-test("control framing is uint16 BE, vi64 and incremental across message boundaries", () => {
+test("control framing uses vi64 lengths and incremental across message boundaries", () => {
   const frames = [
     { type: 0x2f00n, payload: hex("0701ff") },
     { type: 3n, payload: hex("0100") },
   ];
   const bytes = concatBytes(...frames.map(encodeControlFrame));
-  assert.equal(text(bytes), "af0000030701ff0300020100");
+  assert.equal(text(bytes), "af00030701ff03020100");
   assert.deepEqual(atEverySplit(ControlDecoder, bytes), frames);
   assert.deepEqual(decodeControlFrame(encodeControlFrame(frames[0])), frames[0]);
   assert.throws(() => encodeControlFrame({ type: 3n, payload: new Uint8Array(65536) }));
   assert.throws(() => decodeControlFrame(hex("03000201")));
   assert.throws(() => decodeControlFrame(hex("03000000")));
   const d = new ControlDecoder();
-  d.push(hex("03000201"));
+  d.push(hex("030201"));
   assert.throws(() => d.finish());
-  assert.throws(() => new ControlDecoder(3).push(hex("03000101")));
+  assert.throws(() => new ControlDecoder(3).push(hex("030201ff")));
 });
 
 test("typed control requests keep binary names and bigint IDs; responses carry no request ID", () => {
-  const parameters = [
-    { type: 2n, value: 128n },
-    { type: 9n, value: { groupId: MAX_U64, objectId: 2n } },
-    { type: 16n, value: 1 },
-    { type: 32n, value: 7 },
-    { type: 34n, value: 2 },
-  ];
-  const properties = [
-    { type: 6n, value: 128n },
-    { type: 7n, value: hex("ff00") },
-  ];
+  const properties = [{ type: 6n, value: 128n }];
   const messages = [
     { kind: "setup", options: [{ type: 7n, value: hex("ff00") }] },
-    { kind: "subscribe", requestId: MAX_U64, track, parameters },
-    { kind: "publish", requestId: MAX_U64, track, trackAlias: MAX_U64, parameters, properties },
-    { kind: "subscribe-ok", trackAlias: MAX_U64, parameters, properties },
-    ...["relative", "absolute"].map((kind) => ({
-      kind: "fetch",
-      requestId: MAX_U64,
-      fetch: { kind, joiningRequestId: MAX_U64, joiningStart: 8n },
-      parameters,
-    })),
     {
-      kind: "fetch",
+      kind: "subscribe",
       requestId: MAX_U64,
-      fetch: {
-        kind: "standalone",
-        track,
-        start: { groupId: 0n, objectId: 0n },
-        end: { groupId: MAX_U64, objectId: 0n },
-      },
-      parameters,
+      track,
+      parameters: [
+        { type: 17n, value: 1 },
+        { type: 33n, value: { kind: "next-object" } },
+        { type: 35n, value: [{ type: 33n, value: { kind: "none" } }] },
+      ],
     },
     {
-      kind: "fetch-ok",
-      endOfTrack: true,
-      end: { groupId: MAX_U64, objectId: 0n },
-      parameters,
+      kind: "publish",
+      requestId: MAX_U64,
+      track,
+      trackAlias: MAX_U64,
+      parameters: [{ type: 9n, value: { groupId: MAX_U64, objectId: 2n } }],
       properties,
     },
-    { kind: "request-ok", parameters, properties: [] },
+    {
+      kind: "subscribe-ok",
+      trackAlias: MAX_U64,
+      parameters: [{ type: 9n, value: { groupId: MAX_U64, objectId: 2n } }],
+      properties,
+    },
+    {
+      kind: "fetch",
+      requestId: MAX_U64,
+      fetch: { track },
+      parameters: [
+        {
+          type: 33n,
+          value: {
+            kind: "absolute-range",
+            start: { groupId: 2n, objectId: 0n },
+            endGroupDelta: 3n,
+            endObject: MAX_U64,
+          },
+        },
+        { type: 34n, value: 2 },
+      ],
+    },
+    {
+      kind: "request-ok",
+      parameters: [{ type: 9n, value: { groupId: MAX_U64, objectId: 2n } }],
+      properties,
+    },
+    { kind: "request-update", requestId: MAX_U64, parameters: [{ type: 17n, value: 0 }] },
   ];
-  const scoped = {
-    subscribe: [2n, 16n, 32n, 34n],
-    publish: [9n, 16n],
-    "subscribe-ok": [9n],
-    fetch: [32n, 34n],
-    "fetch-ok": [],
-    "request-ok": [2n, 9n, 16n, 32n, 34n],
-  };
-  for (const original of messages) {
-    const message = original.parameters
-      ? {
-          ...original,
-          parameters: original.parameters.filter((p) => scoped[original.kind].includes(p.type)),
-        }
-      : original;
+  for (const message of messages)
     assert.deepEqual(
       decodeStandardControl(decodeControlFrame(encodeStandardControl(message))),
       message,
     );
-  }
   assert.equal(
-    text(
-      encodeStandardControl({
-        kind: "fetch-ok",
-        endOfTrack: false,
-        end: { groupId: 2n, objectId: 3n },
-        parameters: [],
-        properties: [],
-      }),
-    ),
-    "18000400020300",
+    text(encodeStandardControl({ kind: "request-ok", parameters: [], properties: [] })),
+    "070100",
   );
   assert.throws(() => decodeStandardControl({ type: 3n, payload: hex("000000017f") })); // unknown parameter
   assert.throws(() => decodeStandardControl({ type: 0x16n, payload: hex("0004") }));
@@ -464,7 +450,7 @@ test("all 128 FETCH flags obey subgroup/datagram and delta field rules", () => {
       events.at(-1).object,
       object({
         groupId: f & 8 ? 3n : 2n,
-        objectId: f & 4 ? (f & 8 ? 2n : 6n) : 5n,
+        objectId: f & 4 ? (f & 8 ? 2n : 8n) : 5n,
         subgroupId: f & 0x40 ? undefined : [0n, 8n, 9n, 7n][f & 3],
         priority: f & 0x10 ? 9 : 12,
         properties: f & 0x20 ? [{ type: 6n, value: 1n }] : [],
@@ -476,13 +462,13 @@ test("all 128 FETCH flags obey subgroup/datagram and delta field rules", () => {
 
 test("request-error and publish-done carry bounded UTF-8 reasons, not request IDs", () => {
   for (const message of [
-    { kind: "request-error", errorCode: 2n, retryInterval: 0n, reason: "denied" },
+    { kind: "request-error", errorCode: 2n, retryInterval: 0n, reason: "denied", details: [] },
     {
       kind: "request-error",
       errorCode: 0x34n,
       retryInterval: 1n,
       reason: "redirect",
-      redirect: { uri: "https://relay.test/moq", track },
+      details: [{ type: 1n, value: concatBytes(hex("00"), encodeFullTrackName(track)) }],
     },
     { kind: "publish-done", statusCode: 0n, streamCount: MAX_U64, reason: "finished" },
   ])
@@ -499,7 +485,7 @@ test("request-error and publish-done carry bounded UTF-8 reasons, not request ID
         reason: "",
       }),
     ),
-    "050003020000",
+    "0503020000",
   );
   assert.throws(() =>
     encodeStandardControl({
@@ -541,7 +527,7 @@ test("adversarial empty FIN, unknown control and declared sizes fail immediately
   assert.throws(() => encodeControlFrame({ type: 127n, payload: hex("") }));
   assert.throws(() => decodeControlFrame(hex("7f0000")));
   const boundedControl = new ControlDecoder(4);
-  assert.throws(() => boundedControl.push(hex("070005")));
+  assert.throws(() => boundedControl.push(hex("0705")));
   assert.throws(() =>
     encodeStandardControl({
       kind: "fetch",
@@ -564,14 +550,14 @@ test("item limits bound each emitted collection, not legitimate long stream life
   assert.throws(() => over.push(hex("0000")));
 });
 
-test("literal cross-language draft18 manifest uses the same bytes as Rust", () => {
+test("literal cross-language draft23 manifest uses the same bytes as Rust", () => {
   const fixture = JSON.parse(
     readFileSync(
-      path.join(process.env.MOQCAST_WORKSPACE_ROOT, "tests/fixtures/moqt-standard-draft18.json"),
+      path.join(process.env.MOQCAST_WORKSPACE_ROOT, "tests/fixtures/moqt-standard-draft23.json"),
       "utf8",
     ),
   );
-  assert.equal(fixture.specification, "draft-ietf-moq-transport-18");
+  assert.equal(fixture.specification, "draft-ietf-moq-transport-23");
   for (const v of fixture.vectors) {
     const bytes = hex(v.hex);
     if (v.codec === "vi64") assert.equal(readVarint(bytes).value, BigInt(v.value));
@@ -647,4 +633,81 @@ test("request allocator validates peer parity, duplicates and full-width IDs", (
   assert.throws(() => client.acceptPeer(0n));
   server.acceptPeer(MAX_U64 - 1n);
   assert.throws(() => server.acceptPeer(1n));
+});
+
+test("draft-23 literal fill/FETCH frames reject v18 framing and FORWARD", () => {
+  for (const bytes of [
+    hex("030d000101ff010102210502012100"),
+    hex("160f020101ff0101022104080000000102"),
+  ]) {
+    assert.deepEqual(
+      encodeStandardControl(decodeStandardControl(decodeControlFrame(bytes))),
+      bytes,
+    );
+  }
+  assert.throws(() => decodeStandardControl(decodeControlFrame(hex("030007000101ff010100"))));
+  assert.throws(() => decodeStandardControl(decodeControlFrame(hex("0309000101ff0101011001"))));
+  assert.throws(() => decodeControlFrame(hex("1800")));
+});
+
+test("draft-23 FETCH explicit deltas, new ranges and compact ends", () => {
+  const bytes = hex("05001c08000701410400014280800c000001438081");
+  for (let split = 0; split <= bytes.length; split++) {
+    const decoder = new FetchDecoder();
+    const events = [...decoder.push(bytes.slice(0, split)), ...decoder.push(bytes.slice(split))];
+    decoder.finish();
+    const objects = events
+      .filter((e) => e.kind === "object")
+      .map((e) => [e.object.groupId, e.object.objectId]);
+    assert.deepEqual(objects, [
+      [8n, 0n],
+      [8n, 2n],
+      [9n, 0n],
+    ]);
+    assert.deepEqual(
+      events.filter((e) => e.kind.startsWith("end")).map((e) => e.kind),
+      ["end-group", "end-track"],
+    );
+  }
+  for (const [flags, kind] of [
+    [0x8cn, "nonexistent"],
+    [0x10cn, "unknown"],
+    [0x20cn, "timed-out"],
+    [0x40cn, "gone"],
+  ]) {
+    const decoder = new FetchDecoder();
+    const events = decoder.push(
+      concatBytes(hex("0500"), encodeVarint(flags), hex("0803"), encodeVarint(flags), hex("0000")),
+    );
+    decoder.finish();
+    assert.deepEqual(
+      events.filter((e) => e.kind === "range").map((e) => e.range),
+      [
+        { groupId: 8n, objectId: 3n, kind },
+        { groupId: 8n, objectId: 4n, kind },
+      ],
+    );
+  }
+});
+
+test("draft-23 SETUP limits and REDIRECT detail validation", () => {
+  const setup = (options) => encodeStandardControl({ kind: "setup", options });
+  assert.doesNotThrow(() => setup([{ type: 9n, value: encodeVarint(65535n) }]));
+  assert.throws(() => setup([{ type: 9n, value: encodeVarint(65534n) }]));
+  assert.throws(() =>
+    setup([
+      { type: 7n, value: hex("") },
+      { type: 7n, value: hex("") },
+    ]),
+  );
+  assert.doesNotThrow(() =>
+    setup([
+      { type: 157n, value: hex("") },
+      { type: 157n, value: hex("") },
+    ]),
+  );
+  assert.throws(() => setup([{ type: 1n, value: hex("") }]));
+  for (const bytes of ["0503340000", "05053400000100"]) {
+    assert.throws(() => decodeStandardControl(decodeControlFrame(hex(bytes))));
+  }
 });

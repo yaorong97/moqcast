@@ -4,7 +4,7 @@ use super::{
     MoqtRelayState, Session, IO_TIMEOUT,
 };
 use moqcast_transport::moqt::{self as wire, protocol as p};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use wtransport::{
     stream::{RecvStream, SendStream},
     VarInt,
@@ -20,64 +20,28 @@ pub(super) async fn fetch_request(
         Some(p) => p,
         None => return reject(&mut send, 0, "FETCH concurrency limit").await,
     };
-    let (key, start, end, generation) = match &fetch {
-        p::Fetch::Standalone {
-            namespace,
-            track,
-            start,
-            end,
-            ..
-        } => (
-            Key {
-                namespace: namespace.clone(),
-                track: track.clone(),
-            },
-            *start,
-            *end,
-            None,
-        ),
-        p::Fetch::RelativeJoining {
-            joining_request_id,
-            joining_start_groups,
-            ..
-        }
-        | p::Fetch::AbsoluteJoining {
-            joining_request_id,
-            joining_start_group: joining_start_groups,
-            ..
-        } => {
-            let Some(joining) = session.joining_subscription(*joining_request_id)? else {
-                return reject(&mut send, 0x1b, "joining subscription does not exist").await;
-            };
-            if !joining.forward {
-                return reject(&mut send, 0x11, "joining subscription is not forwarding").await;
-            }
-            let Some(location) = joining.location else {
-                return reject(&mut send, 0x11, "joining subscription has no objects").await;
-            };
-            let group = if matches!(fetch, p::Fetch::RelativeJoining { .. }) {
-                location.group_id.saturating_sub(*joining_start_groups)
-            } else {
-                *joining_start_groups
-            };
-            let end = wire::Location {
-                group_id: location.group_id,
-                object_id: location
-                    .object_id
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("joining object overflow"))?,
-            };
-            (
-                joining.key,
-                wire::Location {
-                    group_id: group,
-                    object_id: 0,
-                },
-                end,
-                Some(joining.generation),
-            )
-        }
+    let key = Key {
+        namespace: fetch.namespace.clone(),
+        track: fetch.track.clone(),
     };
+    let largest = session
+        .registry()?
+        .track_metadata(&key)
+        .and_then(|m| m.largest);
+    let filter = fetch
+        .parameters
+        .iter()
+        .find_map(|p| match &p.value {
+            p::ParameterValue::LocationFilter(f) if p.kind == 33 => Some(f),
+            _ => None,
+        })
+        .cloned()
+        .unwrap_or(p::LocationFilter::None);
+    let (start, end) = match filter.resolve(largest, true) {
+        Ok(v) => v,
+        Err(_) => return reject(&mut send, 0x11, "invalid FETCH range").await,
+    };
+    let end = end.unwrap_or(largest.unwrap_or_default());
     if !session.authorize(&key, false) {
         return reject(&mut send, 1, "FETCH not authorized").await;
     }
@@ -87,15 +51,7 @@ pub(super) async fn fetch_request(
     };
     let snapshot = {
         let registry = session.registry()?;
-        registry
-            .fetch_snapshot(&key, start, end)
-            .and_then(|snapshot| {
-                if generation.is_some_and(|expected| expected != snapshot.track.generation) {
-                    Err(0x1b)
-                } else {
-                    Ok(snapshot)
-                }
-            })
+        registry.fetch_snapshot(&key, start, end)
     };
     let snapshot = match snapshot {
         Ok(s) => s,
@@ -128,9 +84,17 @@ pub(super) async fn fetch_request(
         })
         .unwrap_or(128);
     let response = p::encode_fetch_ok(&p::FetchOk {
-        end_of_track: snapshot.track.ended && snapshot.track.largest == Some(snapshot.end),
-        end: snapshot.end,
-        parameters: Vec::new(),
+        parameters: snapshot
+            .track
+            .largest
+            .filter(|l| *l >= start && *l <= end)
+            .map(|l| {
+                vec![p::Parameter {
+                    kind: 9,
+                    value: p::ParameterValue::Location(l),
+                }]
+            })
+            .unwrap_or_default(),
         track_properties: snapshot.track.properties.clone(),
     })?;
     let stopped = send.quic_stream().stopped();
@@ -202,6 +166,133 @@ impl Drop for FetchPermit {
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
+pub(super) struct FillContext {
+    pub largest: Option<wire::Location>,
+    pub generation: uuid::Uuid,
+    pub filter: Option<p::LocationFilter>,
+    pub group_order: u8,
+    pub priority: u8,
+    pub opened: Arc<std::sync::atomic::AtomicU64>,
+}
+
+// Aborting the subscription task must RESET its unfinished fill streams.
+struct FillStream {
+    stream: SendStream,
+    complete: bool,
+}
+impl Drop for FillStream {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.stream.reset(VarInt::from_u32(1));
+        }
+    }
+}
+
+pub(super) fn spawn_fill(
+    tasks: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+    session: Arc<Session>,
+    key: &Key,
+    parameters: &[p::Parameter],
+    id: u64,
+    paused: bool,
+    context: FillContext,
+) -> anyhow::Result<()> {
+    let Some(fill) = parameters.iter().find_map(|p| match &p.value {
+        p::ParameterValue::Parameters(v) if p.kind == 35 => Some(v),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    if paused {
+        return Ok(());
+    }
+    let Some(largest) = context.largest else {
+        return Ok(());
+    };
+    let filter = fill
+        .iter()
+        .find_map(|p| match &p.value {
+            p::ParameterValue::LocationFilter(f) if p.kind == 33 => Some(f.clone()),
+            _ => None,
+        })
+        .or(context.filter)
+        .unwrap_or(p::LocationFilter::None);
+    // Empty fills open no stream, including an inherited NextObject filter.
+    if let Ok((start, end)) = filter.resolve(Some(largest), false) {
+        if start > end.unwrap_or(largest).min(largest) {
+            return Ok(());
+        }
+    }
+    let snapshot = match filter.resolve(Some(largest), true) {
+        Ok((start, end)) => {
+            let end = end.unwrap_or(largest).min(largest);
+            if start > end {
+                return Ok(());
+            }
+            let snapshot = session.registry()?.fetch_snapshot(key, start, end);
+            snapshot.and_then(|s| {
+                if s.track.generation == context.generation {
+                    Ok(s)
+                } else {
+                    Err(0x10)
+                }
+            })
+        }
+        Err(_) => Err(0x11),
+    };
+    let descending = fill
+        .iter()
+        .find_map(|p| match (p.kind, &p.value) {
+            (34, p::ParameterValue::Uint8(v)) => Some(*v),
+            _ => None,
+        })
+        .unwrap_or(context.group_order)
+        == 2;
+    let priority = fill
+        .iter()
+        .find_map(|p| match (p.kind, &p.value) {
+            (32, p::ParameterValue::Uint8(v)) => Some(*v),
+            _ => None,
+        })
+        .unwrap_or(context.priority);
+    let timeout = fill
+        .iter()
+        .find_map(|p| match (p.kind, &p.value) {
+            (10, p::ParameterValue::VarInt(v)) if *v > 0 => Some(Duration::from_millis(*v)),
+            _ => None,
+        })
+        .unwrap_or(IO_TIMEOUT)
+        .min(IO_TIMEOUT);
+    let slot = session.state.fetch_slots.clone().try_acquire_owned();
+    tasks.spawn(async move {
+        tokio::time::timeout(timeout, async {
+            let mut output = FillStream {
+                stream: session.connection.open_uni().await?.await?,
+                complete: false,
+            };
+            context
+                .opened
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            output.stream.set_priority(255 - i32::from(priority));
+            if let (Ok(_slot), Ok(snapshot)) = (slot, snapshot) {
+                send_fetch(&mut output.stream, id, snapshot, descending, &session.state).await?;
+            } else {
+                let header = wire::FetchWriter::new(
+                    id,
+                    wire::GroupOrder::Ascending,
+                    wire::Limits::default(),
+                );
+                output.stream.write_all(header.header_bytes()).await?;
+                let _ = output.stream.reset(VarInt::from_u32(0));
+            }
+            output.complete = true;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    });
+    Ok(())
+}
 async fn send_fetch(
     output: &mut SendStream,
     id: u64,
@@ -230,6 +321,11 @@ async fn send_fetch(
                 stats.replay_objects += 1;
                 stats.replay_bytes += object.payload.len() as u64;
             }
+            PlannedRecord::End(record) => {
+                let mut bytes = Vec::new();
+                writer.write_record(&record, &mut bytes)?;
+                output.write_all(&bytes).await?;
+            }
             PlannedRecord::Range { kind, location } => {
                 let record = wire::FetchRecord::EndOfRange { kind, location };
                 let mut bytes = Vec::new();
@@ -246,13 +342,10 @@ async fn send_fetch(
 mod tests {
     use super::fetch_request;
     use crate::moqt::{
-        control::read_control,
-        tests::support::{
-            connect_loopback, key, loopback, loopback_endpoints, stored, test_session,
-        },
-        Joining, MoqtRelayState,
+        tests::support::{connect_loopback, key, loopback_endpoints, stored, test_session},
+        MoqtRelayState,
     };
-    use moqcast_transport::moqt::{protocol as p, Location};
+    use moqcast_transport::moqt::protocol as p;
     use std::{sync::Arc, time::Duration};
 
     #[tokio::test]
@@ -285,18 +378,10 @@ mod tests {
         let (send, mut recv) = server.accept_bi().await.unwrap();
         let mut start = [0; 5];
         recv.read_exact(&mut start).await.unwrap();
-        let fetch = p::Fetch::Standalone {
+        let fetch = p::Fetch {
             request_id: 0,
             namespace: key.namespace,
             track: key.track,
-            start: Location {
-                group_id: 1,
-                object_id: 0,
-            },
-            end: Location {
-                group_id: 1,
-                object_id: 0,
-            },
             parameters: vec![],
         };
         let task = tokio::spawn(fetch_request(session, send, recv, fetch));
@@ -315,53 +400,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.fetch_slots.available_permits(), 8);
-    }
-
-    #[tokio::test]
-    async fn joining_fetch_rejects_replaced_publication_generation() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (server, client, _se, _ce) = loopback().await;
-            let state = Arc::new(MoqtRelayState::default());
-            let session = test_session(server.clone(), state.clone());
-            let key = key();
-            let old_generation = uuid::Uuid::new_v4();
-            session.joining_subscriptions().unwrap().insert(
-                0,
-                Joining {
-                    key: key.clone(),
-                    generation: old_generation,
-                    location: Some(Location {
-                        group_id: 1,
-                        object_id: 0,
-                    }),
-                    forward: true,
-                },
-            );
-            let new_generation = uuid::Uuid::new_v4();
-            {
-                let mut registry = state.inner.lock().unwrap();
-                registry.test_publish(key.clone(), new_generation);
-                registry.ingest(&key, new_generation, stored(1, 0)).unwrap();
-            }
-            let (mut request, mut response) = client.open_bi().await.unwrap().await.unwrap();
-            request.write_all(b"s").await.unwrap();
-            let (send, mut recv) = server.accept_bi().await.unwrap();
-            recv.read_exact(&mut [0; 1]).await.unwrap();
-            let fetch = p::Fetch::RelativeJoining {
-                request_id: 2,
-                joining_request_id: 0,
-                joining_start_groups: 0,
-                parameters: vec![],
-            };
-            let (result, bytes) = tokio::join!(
-                fetch_request(session, send, recv, fetch),
-                read_control(&mut response)
-            );
-            result.unwrap();
-            assert_eq!(p::decode_request_error(&bytes.unwrap()).unwrap().code, 0x1b);
-            assert_eq!(state.fetch_slots.available_permits(), 8);
-        })
-        .await
-        .unwrap();
     }
 }

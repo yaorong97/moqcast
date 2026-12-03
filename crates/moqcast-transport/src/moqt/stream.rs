@@ -153,7 +153,7 @@ impl SubgroupState {
             Some(p) => p
                 .checked_add(delta)
                 .and_then(|n| n.checked_add(1))
-                .ok_or(Error::Protocol("object id overflow"))?,
+                .ok_or(Error::DeltaOverflow("object id overflow"))?,
         };
         let properties = if header.properties {
             c.properties(limits)?
@@ -585,11 +585,15 @@ pub enum GroupOrder {
 pub enum RangeKind {
     NonExistent,
     Unknown,
+    TimedOut,
+    Gone,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchRecord {
     Object(Object),
     EndOfRange { kind: RangeKind, location: Location },
+    EndOfGroup,
+    EndOfTrack,
 }
 #[derive(Default, Clone)]
 struct FetchState {
@@ -604,19 +608,55 @@ fn fetch_record(
     limits: Limits,
 ) -> Result<(FetchRecord, FetchState)> {
     let flags = c.int()?;
-    if flags == 0x8c || flags == 0x10c {
-        let location = Location {
-            group_id: c.int()?,
-            object_id: c.int()?,
+    if matches!(flags, 0x80 | 0x81) {
+        let mut next = state.clone();
+        let prior = next
+            .location
+            .as_mut()
+            .ok_or(Error::Protocol("end without prior object"))?;
+        prior.object_id = u64::MAX;
+        return Ok((
+            if flags == 0x80 {
+                FetchRecord::EndOfGroup
+            } else {
+                FetchRecord::EndOfTrack
+            },
+            next,
+        ));
+    }
+    if matches!(flags, 0x8c | 0x10c | 0x20c | 0x40c) {
+        let group = c.int()?;
+        let object = c.int()?;
+        let location = match state.location {
+            None => Location {
+                group_id: group,
+                object_id: object,
+            },
+            Some(p) => Location {
+                group_id: match order {
+                    GroupOrder::Ascending => p.group_id.checked_add(group),
+                    GroupOrder::Descending => p.group_id.checked_sub(group),
+                }
+                .ok_or(Error::DeltaOverflow("range delta overflow"))?,
+                object_id: if group == 0 {
+                    p.object_id
+                        .checked_add(object)
+                        .and_then(|v| v.checked_add(1))
+                        .ok_or(Error::DeltaOverflow("range delta overflow"))?
+                } else {
+                    object
+                },
+            },
         };
         let mut next = state.clone();
         next.location = Some(location);
         return Ok((
             FetchRecord::EndOfRange {
-                kind: if flags == 0x8c {
-                    RangeKind::NonExistent
-                } else {
-                    RangeKind::Unknown
+                kind: match flags {
+                    0x8c => RangeKind::NonExistent,
+                    0x10c => RangeKind::Unknown,
+                    0x20c => RangeKind::TimedOut,
+                    _ => RangeKind::Gone,
                 },
                 location,
             },
@@ -637,12 +677,12 @@ fn fetch_record(
             Some(p) => {
                 let amount = delta
                     .checked_add(1)
-                    .ok_or(Error::Protocol("group delta overflow"))?;
+                    .ok_or(Error::DeltaOverflow("group delta overflow"))?;
                 match order {
                     GroupOrder::Ascending => p.group_id.checked_add(amount),
                     GroupOrder::Descending => p.group_id.checked_sub(amount),
                 }
-                .ok_or(Error::Protocol("group delta overflow"))?
+                .ok_or(Error::DeltaOverflow("group delta overflow"))?
             }
         }
     } else {
@@ -662,7 +702,7 @@ fn fetch_record(
                 .subgroup
                 .ok_or(Error::Protocol("missing prior subgroup"))?
                 .checked_add(1)
-                .ok_or(Error::Protocol("subgroup overflow"))?,
+                .ok_or(Error::DeltaOverflow("subgroup overflow"))?,
             3 => c.int()?,
             _ => unreachable!(),
         })
@@ -676,14 +716,15 @@ fn fetch_record(
                 .ok_or(Error::Protocol("missing prior object"))?
                 .object_id
                 .checked_add(delta)
-                .ok_or(Error::Protocol("object overflow"))?
+                .and_then(|v| v.checked_add(2))
+                .ok_or(Error::DeltaOverflow("object overflow"))?
         }
     } else {
         prior
             .ok_or(Error::Protocol("missing prior object"))?
             .object_id
             .checked_add(1)
-            .ok_or(Error::Protocol("object overflow"))?
+            .ok_or(Error::DeltaOverflow("object overflow"))?
     };
     let priority = if flags & 0x10 != 0 {
         c.byte()?
@@ -832,17 +873,56 @@ impl FetchWriter {
         &self.bytes
     }
     pub fn write_record(&mut self, record: &FetchRecord, out: &mut Vec<u8>) -> Result<()> {
+        if matches!(record, FetchRecord::EndOfGroup | FetchRecord::EndOfTrack) {
+            let mut location = self
+                .state
+                .location
+                .ok_or(Error::Protocol("end without prior object"))?;
+            encode_varint(
+                if matches!(record, FetchRecord::EndOfGroup) {
+                    0x80
+                } else {
+                    0x81
+                },
+                out,
+            );
+            location.object_id = u64::MAX;
+            self.state.location = Some(location);
+            return Ok(());
+        }
         if let FetchRecord::EndOfRange { kind, location } = record {
             let mut bytes = Vec::new();
             encode_varint(
                 match kind {
                     RangeKind::NonExistent => 0x8c,
                     RangeKind::Unknown => 0x10c,
+                    RangeKind::TimedOut => 0x20c,
+                    RangeKind::Gone => 0x40c,
                 },
                 &mut bytes,
             );
-            encode_varint(location.group_id, &mut bytes);
-            encode_varint(location.object_id, &mut bytes);
+            let (group, object) = match self.state.location {
+                None => (location.group_id, location.object_id),
+                Some(p) => {
+                    let group = match self.order {
+                        GroupOrder::Ascending => location.group_id.checked_sub(p.group_id),
+                        GroupOrder::Descending => p.group_id.checked_sub(location.group_id),
+                    }
+                    .ok_or(Error::Protocol("range out of order"))?;
+                    let object = if group == 0 {
+                        location
+                            .object_id
+                            .checked_sub(p.object_id)
+                            .and_then(|v| v.checked_sub(1))
+                            .ok_or(Error::Protocol("range out of order"))?
+                    } else {
+                        location.object_id
+                    };
+                    (group, object)
+                }
+            };
+            encode_varint(group, &mut bytes);
+            encode_varint(object, &mut bytes);
             out.extend(bytes);
             self.state.location = Some(*location);
             return Ok(());
@@ -880,6 +960,7 @@ impl FetchWriter {
                         object
                             .object_id
                             .checked_sub(p.object_id)
+                            .and_then(|v| v.checked_sub(2))
                             .ok_or(Error::Protocol("fetch objects out of order"))?,
                     )
                 };
