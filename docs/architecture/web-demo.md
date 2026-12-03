@@ -4,7 +4,7 @@
 
 本文说明 `packages/web-sdk` 与 `apps/web-demo` 的职责和数据流。公开 API 与完整示例见
 [Web SDK](../../packages/web-sdk/README.md)，协议行为以[信令协议](../protocol/signaling.md)和
-[MOQT draft-18 协议](../protocol/moqt-profile.md)为准。
+[MOQT draft-23 协议](../protocol/moqt-profile.md)为准。
 
 ## 分层与依赖
 
@@ -42,7 +42,7 @@ Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 
 `MoqCastBrowserSession` 持有逻辑 session 并懒加载信令和媒体连接；
 `BrowserPublisher` 管理 PUBLISH、alias 与对象发送，`BrowserSubscriber` 管理 SUBSCRIBE、
-joining FETCH 和对象接收。SDK 在 JSON 边界使用生成 validator，并向应用返回统一的
+订阅 fill 和对象接收。SDK 在 JSON 边界使用生成 validator，并向应用返回统一的
 错误分类。具体调用方式见 [Web SDK](../../packages/web-sdk/README.md)。
 
 SDK 的协议字段来源是 `generated/`。`protocol/types.ts` 仅定义 SDK 视图和明确的兼容差异：
@@ -70,7 +70,7 @@ SDK 的协议字段来源是 `generated/`。`protocol/types.ts` 仅定义 SDK �
 | `media/media-codecs.ts` | 编解码统一入口、对象分派与停止顺序 |
 | `media/codecs/video-encoder.ts` / `audio-encoder.ts` | 各自的 encoder、采集 reader、编码循环与媒体对象封装 |
 | `media/codecs/video-decoder.ts` / `audio-decoder.ts` | 各自的 decoder、接收缓冲与错误恢复；视频额外维护关键帧依赖和帧时间关联 |
-| `media/media-transport-controller.ts` | 主媒体连接、Publisher、视频订阅、joining FETCH、watchdog 与重连协调 |
+| `media/media-transport-controller.ts` | 主媒体连接、Publisher、视频订阅、订阅 fill、watchdog 与重连协调 |
 | `media/transport/audio-subscription.ts` | 独立音频订阅、namespace 配对、generation 隔离、重试与无数据恢复 |
 | `media/transport/metrics.ts` | 信令健康探测与当前媒体连接的统计采样；忽略旧连接的异步结果 |
 | `media/publisher-send-controller.ts` | 有界发送队列、音视频独立发送通道、delta 丢弃、关键帧恢复与发送计数 |
@@ -96,7 +96,7 @@ controller 通过 `main.ts`
       -> capture + encode -> PublisherSendController -> BrowserPublisher -> Relay
 
 观看：UI -> MediaPipeline.subscribe -> session/signaling -> WebTransport/SUBSCRIBE
-      -> joining FETCH + live objects -> decode -> video/audio playback -> QoE
+      -> 订阅 fill + live objects -> decode -> video/audio playback -> QoE
 ```
 
 发布端在媒体连接和 encoder 就绪后宣告 track。视频关键帧走可靠 subgroup stream，音频

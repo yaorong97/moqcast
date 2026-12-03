@@ -35,7 +35,7 @@ Rust 的 `moqcast_transport::moqt` 只处理控制消息与 opaque object framin
 
 - 创建/关闭 session，校验 schema version 和 selected capability；
 - 建立 WebSocket 和 WebTransport/MOQT，处理断开和幂等关闭；
-- 发布、订阅和 joining FETCH；
+- 发布、订阅和初始 fill；
 - 解析 `room.snapshot`、track、关键帧和 adaptation 事件；
 - 按公共策略选择 stream/datagram，并在 datagram 不可用或过大时回退；
 - 上报 Subscriber QoE 或 Publisher telemetry；
@@ -63,7 +63,7 @@ Rust 的 `moqcast_transport::moqt` 只处理控制消息与 opaque object framin
 | [`signaling.rs`](../../crates/moqcast-client/src/signaling.rs) | WebSocket 连接、消息发送和接收 |
 | [`signaling/messages.rs`](../../crates/moqcast-client/src/signaling/messages.rs) | 原生信令事件模型、解析与 wire 类型转换，不依赖 WebSocket I/O |
 | [`transport.rs`](../../crates/moqcast-client/src/transport.rs) | WebTransport 连接配置与 MOQT 握手、控制流管理 |
-| [`transport/publisher.rs`](../../crates/moqcast-client/src/transport/publisher.rs) / [`transport/subscriber.rs`](../../crates/moqcast-client/src/transport/subscriber.rs) | MOQT 发布/订阅、发送指标与策略应用、stream/datagram 接收和 joining FETCH |
+| [`transport/publisher.rs`](../../crates/moqcast-client/src/transport/publisher.rs) / [`transport/subscriber.rs`](../../crates/moqcast-client/src/transport/subscriber.rs) | MOQT 发布/订阅、发送指标与策略应用、stream/datagram 接收和初始 fill |
 
 单元测试放在对应实现模块内；跨端共用测试向量继续位于仓库根目录 `tests/fixtures/`。
 

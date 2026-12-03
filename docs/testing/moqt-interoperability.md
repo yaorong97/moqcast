@@ -2,7 +2,7 @@
 
 ## 本地探针能验证什么
 
-`tools/relay-bench/src/bin/moqt-interop.rs` 是 **MoqCast 内部传输探针**。它通过真实的本机回环 WebTransport 连接访问 MoqCast Relay，两端使用仓库内的 draft-18 编解码器。它还运行实际的 `NativeClient` 发布与订阅往返，确认收到 PUBLISH 和 SUBSCRIBE 成功响应后仍能传输对象。
+`tools/relay-bench/src/bin/moqt-interop.rs` 是 **MoqCast 内部传输探针**。它通过真实的本机回环 WebTransport 连接访问 MoqCast Relay，两端使用仓库内的 draft-23 编解码器。它还运行实际的 `NativeClient` 发布与订阅往返，确认收到 PUBLISH 和 SUBSCRIBE 成功响应后仍能传输对象。
 
 探针不依赖特定媒体载荷格式、音视频编解码器、信令服务、公网端点或外部仓库代码。它验证内部实现的一致性，不能作为与独立实现互操作的证明。
 
@@ -24,7 +24,7 @@ cargo build -p moqcast-relay -p moqcast-relay-bench --bin moqcast-relay-node --b
 
 测试结束后停止 Relay。`--insecure` 仅用于本地测试，会禁用 TLS 证书校验。探针在连接前拒绝非回环端点，因此应使用回环 IP 地址而非主机名；Relay URL 不能含有凭据或查询参数。
 
-两个会话均声明支持 `moqt-18`，并在 CONNECT 后验证标准 SETUP。上游 `wtransport 0.7.1` 不提供 CONNECT 响应头访问接口，因此 NativeClient 和探针无法直接验证响应中的 `wt-protocol`。Relay 仍会返回该响应头；浏览器 SDK 通过 WebTransport API 检查选定协议。不支持的协议声明、格式错误的声明和缺少声明的连接均会被拒绝，不会降级为兼容协议。
+两个会话均声明支持 `moqt-23`，并在 CONNECT 后验证标准 SETUP。上游 `wtransport 0.7.1` 不提供 CONNECT 响应头访问接口，因此 NativeClient 和探针无法直接验证响应中的 `wt-protocol`。Relay 仍会返回该响应头；浏览器 SDK 通过 WebTransport API 检查选定协议。不支持的协议声明、格式错误的声明和缺少声明的连接均会被拒绝，不会降级为兼容协议。
 
 ### 授权
 
@@ -45,8 +45,8 @@ cargo build -p moqcast-relay -p moqcast-relay-bench --bin moqcast-relay-node --b
 - 非 UTF-8 轨道名、不透明轨道属性和对象属性。
 - 同一子组流中的多个对象、分片输入、稀疏对象 ID、空的正常载荷、终止状态，以及组、子组、优先级和别名元数据；逐字节比较载荷和属性，不进行媒体解码。
 - 不透明数据报转发和别名改写。
-- 独立 FETCH、相对和绝对加入式 FETCH、请求 ID、缓存正常对象的字节与元数据、明确标记未知缓存缺口，以及响应流和数据流的 FIN。FETCH 没有对象状态字段，缓存的子组终止状态通过等价的 NonExistent 区间表示。
-- 未授权命名空间访问、订阅者发布、不存在的加入请求、奇数请求 ID 和重复请求 ID。
+- 独立 FETCH、SUBSCRIBE 初始 fill、请求 ID、缓存正常对象的字节与元数据、明确标记未知缓存缺口，以及响应流和数据流的 FIN。FETCH 没有对象状态字段；已知最后对象之后使用 End of Group / End of Track 指示符，其他确定不存在的范围使用 NonExistent。
+- 未授权命名空间访问、订阅者发布、奇数请求 ID 和重复请求 ID。
 - 取消请求流之后继续使用会话。取消小型 FETCH 时，数据可能已进入发送缓冲区，因此此项不证明传输一定在数据发出前中断。
 - 实际 Relay 的 128 个并发请求准入上限，以及本地编解码器的载荷大小和增量缓冲区边界。此项不属于进程内存或性能基准测试。
 
@@ -54,19 +54,19 @@ cargo build -p moqcast-relay -p moqcast-relay-bench --bin moqcast-relay-node --b
 
 ## SDK 与客户端行为
 
-Native 和浏览器客户端始终声明并建立 `moqt-18`，没有协议配置切换或降级路径。SDK 发送标准 MOQT 对象，不透明载荷原样到达应用，由应用负责解释。
+Native 和浏览器客户端始终声明并建立 `moqt-23`，没有协议配置切换或降级路径。SDK 发送标准 MOQT 对象，不透明载荷原样到达应用，由应用负责解释。
 
 Relay 只接受标准协议声明。不支持或缺少声明的连接会在建立 WebTransport 会话时被拒绝。
 
 ## 规范与测试向量
 
-编解码器以 [draft-ietf-moq-transport-18](https://www.ietf.org/archive/id/draft-ietf-moq-transport-18.txt) 为依据。参考文本的 SHA-256 为 `9e6b32cb7797c151e9e127374c1291af3ed546b2d453cd5bbb15946977eeeeb6`。
+编解码器以 [draft-ietf-moq-transport-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.txt) 为依据。参考文本的 SHA-256 为 `d02aa279326b524113cbb622571f241e54b28cfcd3421f97d38ad13b0eed0fe7`。
 
 相关源码和测试制品：
 
 - [`crates/moqcast-transport/src/moqt.rs`](../../crates/moqcast-transport/src/moqt.rs)：文件末尾包含标准线协议向量和有内存边界的增量解析测试。
 - [`crates/moqcast-transport/src/moqt/protocol.rs`](../../crates/moqcast-transport/src/moqt/protocol.rs)：带类型的控制消息和业务授权命名空间适配。
-- [`services/relay/src/moqt/tests.rs`](../../services/relay/src/moqt/tests.rs)：缓存、生命周期和真实回环连接测试，由 `moqt.rs` 作为私有测试子模块加载。
+- [`services/relay/src/moqt/tests/mod.rs`](../../services/relay/src/moqt/tests/mod.rs)：缓存、生命周期和真实回环连接测试，由 `moqt.rs` 作为私有测试子模块加载。
 - [`packages/web-sdk/test/moqt-standard.test.mjs`](../../packages/web-sdk/test/moqt-standard.test.mjs)：Web 编解码器的线协议向量测试。
 - [`tools/relay-bench/src/bin/moqt-interop.rs`](../../tools/relay-bench/src/bin/moqt-interop.rs)：实际本地 Relay 探针。
 

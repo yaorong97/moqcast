@@ -64,7 +64,7 @@ missing_at_deadline 包含 Relay 淘汰、网络故障和截止时仍在途的�
 不能直接解释为 UDP 丢包率。接收速率包含 drain 窗口，不能直接除以发布时长
 当作稳态出口带宽。payload 是共享的合成内容，不模拟真实关键帧大小分布。
 
-当前只测视频可靠 stream，不覆盖音频 datagram、joining FETCH、
+当前只测视频可靠 stream，不覆盖音频 datagram、订阅 fill、
 真实解码恢复；请结合 Relay stats 与系统监控。
 
 每个订阅者串行读流。接收延迟在完整对象的 FIN 通过校验后采样，

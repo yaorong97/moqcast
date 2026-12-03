@@ -7,7 +7,7 @@ SDK 负责：
 - 创建、校验和关闭 signaling session；
 - 管理版本化 WebSocket signaling envelope；
 - 建立 WebTransport 和 MOQT control session；
-- 发布、订阅和 joining FETCH；
+- 发布、订阅、初始 fill 与独立 FETCH；
 - 编解码标准 MOQT object，并以 opaque payload 交给应用层解释；
 - 提供媒体 payload、延迟、WebTransport stats、与 Native SDK 对齐的媒体速率估算，以及 Relay stats helper。
 
@@ -54,7 +54,7 @@ const client = new MoqCastBrowserClient({
 ```
 
 构造函数会校验 URL scheme。HTTP 地址必须使用 `http:`/`https:`，WebSocket 地址必须使用 `ws:`/`wss:`。
-媒体连接固定使用 MOQT draft-18，不提供 `transportProfile` 配置。
+媒体连接固定使用 MOQT draft-23，不提供 `transportProfile` 配置。
 
 ## Session capabilities
 
@@ -210,7 +210,6 @@ const subscriber = await session.openSubscriber({
 });
 
 await subscriber.subscribeTrack("camera/main/video");
-await subscriber.fetchJoining();
 
 // 停止时释放事件处理器、media connection 和 signaling session。
 stopEvents();
@@ -218,9 +217,9 @@ subscriber.close();
 await session.close();
 ```
 
-`subscribeTrack()` 返回 Relay 分配的 track alias。`fetchJoining()` 默认使用 subscriber 内部保存的 SUBSCRIBE request ID，通常不应把 alias 作为参数传入。
+`subscribeTrack()` 返回 Relay 分配的 track alias，并通过 SUBSCRIBE 的 `FILL_PARAMETERS` 请求初始历史；实时部分从 Next Object 开始。不再提供 draft-18 的 `fetchJoining()`。
 
-`BrowserSubscriber` 把 datagram、subgroup stream 和 joining FETCH object 统一交给 `onObject`。`state` 可用于区分 `idle`、`subscribed` 和 `closed`。
+`BrowserSubscriber` 把 datagram、subgroup stream 和 fill/FETCH object 统一交给 `onObject`。`state` 可用于区分 `idle`、`subscribed` 和 `closed`。
 
 ## 独立音频订阅
 

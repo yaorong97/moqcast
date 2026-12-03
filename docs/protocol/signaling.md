@@ -26,7 +26,7 @@ POST /v1/session
   "user_id": "user_456",
   "capabilities": {
     "transports": ["webtransport"],
-    "moq_draft": "draft-18",
+    "moq_draft": "draft-23",
     "object_formats": ["opaque"],
     "media_protocols": ["moqt"],
     "video_codecs": [
@@ -105,7 +105,7 @@ POST /v1/session
   },
   "selected": {
     "transport": "webtransport",
-    "moq_draft": "draft-18",
+    "moq_draft": "draft-23",
     "object_format": "opaque",
     "media_protocol": "moqt",
     "video_codec": "avc1.4d0034",
@@ -126,7 +126,7 @@ POST /v1/session
 `congestion_policy` 的完整字段由 `schemas/protocol/v1/create-session-response.schema.json` 和
 `schemas/protocol/v1/congestion-policy.default.json` 定义。
 
-`selected.media_protocol` 是应用媒体映射的显式协商字段。当前唯一支持值为 `moqt`，对应 MOQT draft-18 的内部 PUBLISH/SUBSCRIBE/subgroup profile。
+`selected.media_protocol` 是应用媒体映射的显式协商字段。当前唯一支持值为 `moqt`，对应 MOQT draft-23 的内部 PUBLISH/SUBSCRIBE/subgroup profile。
 
 ## 关闭 Session
 
@@ -253,7 +253,7 @@ X-MoqCast-Publisher-Id: publisher_789
 
 服务端会用这些已认证头覆盖 JSON 中的 `tenant_id`、`room_id`、`user_id` 和订阅目标 publisher；Publisher 请求则强制以自己的 `user_id` 发布。缺失、错误或不合法的头会拒绝请求。该 secret 只能保存在 gateway/服务端，不能下发给浏览器。未配置时仍是本地开发兼容模式。
 
-无论是否开启 gateway，session 创建都会校验身份字段长度与控制字符，并只接受 `webtransport`、`draft-18` 和 `opaque` 的能力组合。`opaque` 表示 MOQT 原样传输应用 payload，不附加 MoqCast 私有媒体头；其他 draft 或对象格式不会协商成功。能力列表、视频尺寸/FPS/码率以及音频采样率/声道数均有服务端上限；不合法请求返回 `400`。
+无论是否开启 gateway，session 创建都会校验身份字段长度与控制字符，并只接受 `webtransport`、`draft-23` 和 `opaque` 的能力组合。`opaque` 表示 MOQT 原样传输应用 payload，不附加 MoqCast 私有媒体头；其他 draft 或对象格式不会协商成功。能力列表、视频尺寸/FPS/码率以及音频采样率/声道数均有服务端上限；不合法请求返回 `400`。
 
 `POST /v1/session` 的响应包含短期媒体 token，因此会返回 `Cache-Control: no-store` 与 `Pragma: no-cache`；API gateway 不应缓存或记录响应体中的 token。
 
