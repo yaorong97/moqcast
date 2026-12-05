@@ -1,8 +1,12 @@
 use anyhow::Context;
+use axum::http::HeaderValue;
 use std::{io, sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, task::JoinHandle};
 use tracing::{debug, error, info, warn};
-use wtransport::{config::QuicTransportConfig, tls::Sha256DigestFmt, ServerConfig};
+use wtransport::{
+    config::QuicTransportConfig, endpoint::endpoint_side::Server, tls::Sha256DigestFmt, Endpoint,
+    ServerConfig,
+};
 
 mod config;
 mod connection;
@@ -14,17 +18,53 @@ use config::{load_or_generate_identity, Args};
 use connection::AuthenticatedSession;
 use moqcast_base::logging::init_logging;
 use moqcast_relay::{handle_moqt_connection, MoqtRelayState, RelayLimits};
+use quic_listener::QuicListenerThread;
 use stats::start_stats_server;
+
+struct Relay {
+    _listener_thread: QuicListenerThread,
+    endpoint: Endpoint<Server>,
+    _stats_task: JoinHandle<()>,
+    state: Arc<MoqtRelayState>,
+    media_token_secret: Option<String>,
+    max_connections: usize,
+    max_handshakes: usize,
+    handshake_timeout: Duration,
+}
 
 fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
-    runtime.block_on(run())
+    runtime.block_on(async {
+        let relay = initialize().await?;
+        serve(&relay).await
+    })
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn initialize() -> anyhow::Result<Relay> {
     init_logging("relay", "moqcast_relay=info")?;
 
     let args = Args::parse();
+    let stats_token = args.stats_token.filter(|token| !token.trim().is_empty());
+    if !args.stats_addr.ip().is_loopback() && stats_token.is_none() {
+        anyhow::bail!(
+            "MOQCAST_RELAY_STATS_TOKEN is required when stats listens on a non-loopback address"
+        );
+    }
+    if let Some(token) = &stats_token {
+        let header = HeaderValue::from_str(token)
+            .context("MOQCAST_RELAY_STATS_TOKEN must be a valid HTTP header value")?;
+        header
+            .to_str()
+            .context("MOQCAST_RELAY_STATS_TOKEN must be ASCII text")?;
+    }
+    let web_origin = match args.web_origin.parse::<HeaderValue>() {
+        Ok(origin) => Some(origin),
+        Err(error) => {
+            error!(%error, web_origin = %args.web_origin, "invalid stats CORS origin");
+            None
+        }
+    };
+
     let identity = load_or_generate_identity(&args.cert_pem, &args.key_pem).await?;
     let certificate = identity
         .certificate_chain()
@@ -48,27 +88,21 @@ async fn run() -> anyhow::Result<()> {
         .with_bind_address(args.addr)
         .with_custom_transport(identity, transport_config)
         .build();
-    let (endpoint, _listener_thread) = quic_listener::QuicListenerThread::start(config).await?;
+    let (endpoint, listener_thread) = QuicListenerThread::start(config).await?;
     let state = Arc::new(MoqtRelayState::with_limits(RelayLimits {
         max_subscribers: args.max_subscribers,
         max_tracks_per_namespace: args.max_tracks_per_namespace,
         max_fetch_requests_per_subscriber: args.max_fetch_requests_per_subscriber,
         max_tracks: args.max_tracks,
     }));
-    let media_token_secret = args.media_token_secret.clone();
-    let stats_token = args.stats_token.filter(|token| !token.trim().is_empty());
-    if !args.stats_addr.ip().is_loopback() && stats_token.is_none() {
-        anyhow::bail!(
-            "MOQCAST_RELAY_STATS_TOKEN is required when stats listens on a non-loopback address"
-        );
-    }
+    let media_token_secret = args.media_token_secret;
     let peers = Arc::new(peer::PeerManager::new(
         endpoint.local_addr()?,
         media_token_secret.clone(),
     ));
-    let _stats_task = start_stats_server(
+    let stats_task = start_stats_server(
         args.stats_addr,
-        args.web_origin.clone(),
+        web_origin,
         stats_token,
         Arc::clone(&state),
         peers,
@@ -84,9 +118,23 @@ async fn run() -> anyhow::Result<()> {
         args.stats_addr
     );
 
-    let connections = Arc::new(Semaphore::new(args.max_connections as usize));
-    let handshakes = Arc::new(Semaphore::new(args.max_handshakes as usize));
-    let handshake_timeout = Duration::from_secs(args.handshake_timeout_seconds.into());
+    Ok(Relay {
+        _listener_thread: listener_thread,
+        endpoint,
+        _stats_task: stats_task,
+        state,
+        media_token_secret,
+        max_connections: args.max_connections as usize,
+        max_handshakes: args.max_handshakes as usize,
+        handshake_timeout: Duration::from_secs(args.handshake_timeout_seconds.into()),
+    })
+}
+
+async fn serve(relay: &Relay) -> anyhow::Result<()> {
+    let endpoint = &relay.endpoint;
+    let connections = Arc::new(Semaphore::new(relay.max_connections));
+    let handshakes = Arc::new(Semaphore::new(relay.max_handshakes));
+    let handshake_timeout = relay.handshake_timeout;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let signal_result = loop {
@@ -97,7 +145,7 @@ async fn run() -> anyhow::Result<()> {
         };
         // Also count transport connections whose driver is still tearing down
         // after an application handshake timeout.
-        if endpoint.open_connections() >= args.max_connections as usize {
+        if endpoint.open_connections() >= relay.max_connections {
             incoming_session.refuse();
             continue;
         }
@@ -109,8 +157,8 @@ async fn run() -> anyhow::Result<()> {
             incoming_session.refuse();
             continue;
         };
-        let state = Arc::clone(&state);
-        let media_token_secret = media_token_secret.clone();
+        let state = Arc::clone(&relay.state);
+        let media_token_secret = relay.media_token_secret.clone();
         tokio::spawn(async move {
             let _connection_permit = connection_permit;
             let established = accept_media_session(

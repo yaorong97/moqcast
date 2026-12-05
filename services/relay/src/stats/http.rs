@@ -23,23 +23,11 @@ struct StatsServerState {
 
 pub(crate) async fn start_stats_server(
     addr: SocketAddr,
-    web_origin: String,
+    web_origin: Option<HeaderValue>,
     access_token: Option<String>,
     state: Arc<MoqtRelayState>,
     peers: Arc<crate::peer::PeerManager>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let cors = match web_origin.parse::<HeaderValue>() {
-        Ok(origin) => Some(
-            CorsLayer::new()
-                .allow_origin(origin)
-                .allow_methods([Method::GET, Method::PUT, Method::DELETE, Method::OPTIONS])
-                .allow_headers(tower_http::cors::Any),
-        ),
-        Err(error) => {
-            error!(%error, %web_origin, "invalid stats CORS origin");
-            None
-        }
-    };
     let app = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/stats", get(stats_handler))
@@ -48,7 +36,11 @@ pub(crate) async fn start_stats_server(
             access_token: access_token.clone().map(Arc::from),
         })
         .merge(forwarding_router(peers, access_token));
-    let app = if let Some(cors) = cors {
+    let app = if let Some(origin) = web_origin {
+        let cors = CorsLayer::new()
+            .allow_origin(origin)
+            .allow_methods([Method::GET, Method::PUT, Method::DELETE, Method::OPTIONS])
+            .allow_headers(tower_http::cors::Any);
         app.layer(cors)
     } else {
         app
