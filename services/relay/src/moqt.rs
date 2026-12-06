@@ -274,6 +274,7 @@ pub async fn handle_moqt_connection(
                     }
                 }
                 stream = connection.accept_bi() => {
+                    // Read MoQT requests and send replies on the same stream.
                     let (send, recv) = stream?;
                     if requests.len() >= MAX_CONCURRENT_REQUESTS {
                         let mut send = send;
@@ -289,6 +290,7 @@ pub async fn handle_moqt_connection(
                     });
                 }
                 stream = connection.accept_uni() => {
+                    // Read media objects sent by a publisher on a subgroup stream.
                     let recv = stream?;
                     if objects.len() >= MAX_OBJECT_STREAMS {
                         recv.stop(VarInt::from_u32(9));

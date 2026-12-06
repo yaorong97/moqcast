@@ -1,9 +1,11 @@
 //! Relay stats polling, freshness cache and counter-delta windows.
 
+use axum::http::HeaderValue;
 pub(crate) use moqcast_core::protocol::{
     RelayStatsResponse as RelayStatsSnapshot, RelaySubscriberStats as RelaySubscriberStatsSnapshot,
     RelayTrackStats as RelayTrackStatsSnapshot,
 };
+use reqwest::Url;
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -17,8 +19,8 @@ const RELAY_STATS_MAX_AGE: Duration = Duration::from_secs(6);
 
 #[derive(Clone)]
 pub(crate) struct RelayStatsService {
-    url: String,
-    access_token: Option<String>,
+    url: Url,
+    access_token: Option<HeaderValue>,
     client: reqwest::Client,
     poll_interval: Duration,
     cache: Arc<RwLock<RelayStatsCache>>,
@@ -39,21 +41,20 @@ struct RelayStatsCache {
 }
 
 impl RelayStatsService {
-    pub(crate) fn new(url: String, client: reqwest::Client) -> Self {
+    pub(crate) fn new(
+        url: Url,
+        access_token: Option<HeaderValue>,
+        client: reqwest::Client,
+    ) -> Self {
         let (updates, _) = watch::channel(None);
         Self {
             url,
-            access_token: None,
+            access_token,
             client,
             poll_interval: RELAY_STATS_POLL_INTERVAL,
             cache: Arc::new(RwLock::new(RelayStatsCache::default())),
             updates,
         }
-    }
-
-    pub(crate) fn with_access_token(mut self, access_token: Option<String>) -> Self {
-        self.access_token = access_token.filter(|token| !token.trim().is_empty());
-        self
     }
 
     pub(crate) fn latest(&self) -> Option<Arc<RelayStatsReading>> {
@@ -117,9 +118,9 @@ impl RelayStatsService {
     }
 
     async fn fetch(&self) -> Option<RelayStatsSnapshot> {
-        let request = self.client.get(&self.url);
+        let request = self.client.get(self.url.clone());
         let request = if let Some(access_token) = &self.access_token {
-            request.header("x-moqcast-stats-token", access_token)
+            request.header("x-moqcast-stats-token", access_token.clone())
         } else {
             request
         };
@@ -300,7 +301,8 @@ mod service_tests {
     #[test]
     fn relay_stats_cache_expires_and_recovers_with_a_fresh_snapshot() {
         let service = RelayStatsService::new(
-            "http://relay.invalid/stats".to_string(),
+            Url::parse("http://relay.invalid/stats").expect("relay stats URL"),
+            None,
             reqwest::Client::new(),
         );
         let first_at = Instant::now();
@@ -338,7 +340,8 @@ mod service_tests {
     #[test]
     fn relay_stats_service_shares_one_reading_with_cache_and_subscribers() {
         let service = RelayStatsService::new(
-            "http://relay.invalid/stats".to_string(),
+            Url::parse("http://relay.invalid/stats").expect("relay stats URL"),
+            None,
             reqwest::Client::new(),
         );
         let mut updates = service.subscribe();
@@ -388,9 +391,12 @@ mod service_tests {
             .expect("bind fake relay");
         let address = listener.local_addr().expect("fake relay address");
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let service =
-            RelayStatsService::new(format!("http://{address}/stats"), reqwest::Client::new())
-                .with_poll_interval(Duration::from_millis(20));
+        let service = RelayStatsService::new(
+            Url::parse(&format!("http://{address}/stats")).expect("relay stats URL"),
+            None,
+            reqwest::Client::new(),
+        )
+        .with_poll_interval(Duration::from_millis(20));
         let mut updates = service.subscribe();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let poller = tokio::spawn({

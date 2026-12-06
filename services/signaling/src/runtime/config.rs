@@ -1,4 +1,7 @@
+use anyhow::{ensure, Context};
+use axum::http::HeaderValue;
 use clap::Parser;
+use reqwest::Url;
 use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Debug, Parser)]
@@ -36,7 +39,7 @@ pub(crate) struct Args {
     #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
     pub(crate) media_token_secret: Option<String>,
 
-    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS", default_value_t = 3600)]
+    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_TTL_SECONDS", default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) media_token_ttl_seconds: u64,
 
     /// Enables trusted-gateway identity enforcement for POST /v1/session.
@@ -107,6 +110,46 @@ impl Args {
     }
 }
 
+pub(crate) fn parse_cors_origin(name: &str, origin: &str) -> anyhow::Result<HeaderValue> {
+    let origin = HeaderValue::from_str(origin)
+        .with_context(|| format!("{name} must be a valid HTTP header value"))?;
+    ensure!(
+        origin != "*",
+        "{name} must specify an origin instead of '*'"
+    );
+    Ok(origin)
+}
+
+pub(crate) fn parse_http_url(name: &str, value: &str) -> anyhow::Result<Url> {
+    let url = Url::parse(value).with_context(|| format!("invalid URL for {name}"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.has_host(),
+        "{name} must be an absolute HTTP or HTTPS URL"
+    );
+    Ok(url)
+}
+
+pub(crate) fn parse_secret_header(name: &str, secret: &str) -> anyhow::Result<HeaderValue> {
+    let mut header = HeaderValue::from_str(secret)
+        .with_context(|| format!("{name} must be a valid HTTP header value"))?;
+    header
+        .to_str()
+        .with_context(|| format!("{name} must be ASCII text"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+pub(crate) fn validate_optional_secret(
+    name: &str,
+    secret: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    let secret = secret.filter(|value| !value.trim().is_empty());
+    if let Some(value) = &secret {
+        parse_secret_header(name, value)?;
+    }
+    Ok(secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +175,42 @@ mod tests {
             "--media-certificate-hash-enabled"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn cors_origins_reject_a_wildcard_and_invalid_header_values() {
+        assert!(parse_cors_origin("MOQCAST_WEB_ORIGIN", "https://example.test").is_ok());
+        for invalid in ["*", "https://example.test\n"] {
+            let error = parse_cors_origin("MOQCAST_WEB_ORIGIN", invalid).unwrap_err();
+            assert!(error.to_string().contains("MOQCAST_WEB_ORIGIN"));
+        }
+    }
+
+    #[test]
+    fn relay_stats_url_requires_an_absolute_http_url() {
+        assert!(parse_http_url("MOQCAST_RELAY_STATS_URL", "http://relay.test/stats").is_ok());
+        for invalid in ["/stats", "file:///stats"] {
+            let error = parse_http_url("MOQCAST_RELAY_STATS_URL", invalid).unwrap_err();
+            assert!(error.to_string().contains("MOQCAST_RELAY_STATS_URL"));
+        }
+    }
+
+    #[test]
+    fn secret_header_rejects_values_the_receiver_cannot_read() {
+        assert!(parse_secret_header("MOQCAST_RELAY_STATS_TOKEN", "valid-token").is_ok());
+        for invalid in ["token\nvalue", "token-é"] {
+            let error = parse_secret_header("MOQCAST_RELAY_STATS_TOKEN", invalid).unwrap_err();
+            assert!(error.to_string().contains("MOQCAST_RELAY_STATS_TOKEN"));
+            assert!(!error.to_string().contains(invalid));
+        }
+    }
+
+    #[test]
+    fn media_token_ttl_requires_a_positive_value() {
+        for (ttl, valid) in [("0", false), ("1", true)] {
+            let parsed =
+                <Args as Parser>::try_parse_from(["signaling", "--media-token-ttl-seconds", ttl]);
+            assert_eq!(parsed.is_ok(), valid);
+        }
     }
 }

@@ -30,7 +30,9 @@ use catalog::room_registry::RoomRegistry;
 use catalog::room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
 use moqcast_base::logging::init_logging;
 use relay_stats::RelayStatsService;
-use runtime::config::Args;
+use runtime::config::{
+    parse_cors_origin, parse_http_url, parse_secret_header, validate_optional_secret, Args,
+};
 use runtime::media_certificate_hash::load_media_certificate_hash;
 use runtime::observability::{healthz, metrics, readyz};
 use runtime::process_lifecycle::{run_state_janitor, shutdown_signal};
@@ -42,17 +44,69 @@ use signaling::event_hub::RoomEventHub;
 use signaling::ws_connection::ws_handler;
 use state::AppState;
 
-fn main() -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
-    runtime.block_on(run())
+struct SignalingServer {
+    listener: TcpListener,
+    app: Router,
+    state: AppState,
+    max_connections: usize,
 }
 
-async fn run() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("failed to initialize Tokio runtime")?;
+    runtime.block_on(async {
+        let server = initialize().await?;
+        serve(server).await
+    })
+}
+
+async fn initialize() -> anyhow::Result<SignalingServer> {
     init_logging(
         "signaling",
         "moqcast_signaling=info,moqcast_signaling_server=info,tower_http=info",
     )?;
     let args = Args::parse();
+    let web_origin = parse_cors_origin("MOQCAST_WEB_ORIGIN", &args.web_origin)?;
+    let admin_origin = parse_cors_origin("MOQCAST_ADMIN_ORIGIN", &args.admin_origin)?;
+    let media_endpoint = parse_http_url("MOQCAST_MEDIA_ENDPOINT", &args.media_endpoint)?;
+    anyhow::ensure!(
+        media_endpoint.scheme() == "https" && media_endpoint.fragment().is_none(),
+        "MOQCAST_MEDIA_ENDPOINT must be an HTTPS URL without a fragment"
+    );
+    let admin = validate_optional_secret("MOQCAST_ADMIN_SECRET", args.admin_secret)?
+        .map(|secret| AdminConfig { secret });
+    let session_creation_auth = validate_optional_secret(
+        "MOQCAST_SESSION_CREATION_SECRET",
+        args.session_creation_secret,
+    )?
+    .map(|secret| SessionCreationAuthConfig { secret });
+    let relay_pressure_url = args
+        .relay_pressure_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty());
+    let relay_pressure_enabled = relay_pressure_url.is_some();
+    let relay_stats = if admin.is_some() || relay_pressure_enabled {
+        let (url_name, url) = match relay_pressure_url {
+            Some(url) => ("MOQCAST_RELAY_PRESSURE_URL", url),
+            None => ("MOQCAST_RELAY_STATS_URL", args.relay_stats_url.as_str()),
+        };
+        let url = parse_http_url(url_name, url)?;
+        let access_token = args
+            .relay_stats_token
+            .as_deref()
+            .filter(|token| !token.trim().is_empty())
+            .map(|token| parse_secret_header("MOQCAST_RELAY_STATS_TOKEN", token))
+            .transpose()?;
+        Some(RelayStatsService::new(
+            url,
+            access_token,
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()?,
+        ))
+    } else {
+        None
+    };
+
     let media_certificate_hash = if args.media_certificate_hash_enabled {
         load_media_certificate_hash(args.media_certificate_hash.as_deref(), &args.media_cert_pem)?
     } else {
@@ -69,26 +123,6 @@ async fn run() -> anyhow::Result<()> {
     let (room_revision_persistence, rooms) = room_revision_persistence
         .map(|(persistence, rooms)| (Some(persistence), rooms))
         .unwrap_or_else(|| (None, RoomRegistry::default()));
-    let admin = args
-        .admin_secret
-        .filter(|secret| !secret.trim().is_empty())
-        .map(|secret| AdminConfig { secret });
-    let relay_pressure_url = args.relay_pressure_url.filter(|url| !url.trim().is_empty());
-    let relay_pressure_enabled = relay_pressure_url.is_some();
-    let relay_stats_url = relay_pressure_url.unwrap_or(args.relay_stats_url);
-    let relay_stats = if admin.is_some() || relay_pressure_enabled {
-        Some(
-            RelayStatsService::new(
-                relay_stats_url,
-                reqwest::Client::builder()
-                    .timeout(Duration::from_secs(2))
-                    .build()?,
-            )
-            .with_access_token(args.relay_stats_token),
-        )
-    } else {
-        None
-    };
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let events = Arc::new(RoomEventHub::new(256));
     let state = AppState {
@@ -112,19 +146,30 @@ async fn run() -> anyhow::Result<()> {
             room_revision_persistence,
         )),
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
-        session_creation_auth: args
-            .session_creation_secret
-            .filter(|secret| !secret.trim().is_empty())
-            .map(|secret| SessionCreationAuthConfig { secret }),
+        session_creation_auth,
         admin,
         relay_stats,
         relay_pressure_enabled,
-        shutdown: shutdown.clone(),
+        shutdown,
     };
-    let web_origin = args.web_origin.parse::<HeaderValue>()?;
-    let admin_origin = args.admin_origin.parse::<HeaderValue>()?;
     let app = build_router(state.clone(), web_origin, admin_origin);
     let listener = TcpListener::bind(args.addr).await?;
+    info!("MoqCast signaling server listening on http://{}", args.addr);
+    Ok(SignalingServer {
+        listener,
+        app,
+        state,
+        max_connections: args.max_connections as usize,
+    })
+}
+
+async fn serve(server: SignalingServer) -> anyhow::Result<()> {
+    let SignalingServer {
+        listener,
+        app,
+        state,
+        max_connections,
+    } = server;
     let relay_pressure_task = state
         .relay_pressure_enabled
         .then(|| tokio::spawn(run_relay_pressure_controller(state.clone())));
@@ -133,17 +178,16 @@ async fn run() -> anyhow::Result<()> {
         tokio::spawn(async move { relay_stats.run(shutdown).await })
     });
     let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
-    info!("MoqCast signaling server listening on http://{}", args.addr);
     let server_result = moqcast_base::http_server::serve(
         listener,
         app,
-        args.max_connections as usize,
+        max_connections,
         Duration::from_secs(10),
         Duration::from_secs(30),
-        shutdown_signal(shutdown.clone()),
+        shutdown_signal(state.shutdown.clone()),
     )
     .await;
-    shutdown.send_replace(true);
+    state.shutdown.send_replace(true);
     if let Some(task) = relay_pressure_task {
         if let Err(error) = task.await {
             tracing::warn!(%error, "relay pressure task failed during shutdown");
