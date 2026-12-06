@@ -100,10 +100,10 @@ impl QueueBench {
     }
 
     /// Includes lock wait, fanout, queue protection and bounded cache maintenance.
-    /// Returns listeners offered this object, including any disconnected by it.
+    /// Returns subscribers offered this object, including any disconnected by it.
     pub fn push(&self, object: PreparedObject) -> anyhow::Result<usize> {
         let mut registry = self.registry()?;
-        let offered = registry.tracks[self.key.as_ref()].listeners.len();
+        let offered = registry.tracks[self.key.as_ref()].subscribers.len();
         registry.ingest(&self.key, self.owner, object.0)?;
         Ok(offered)
     }
@@ -116,7 +116,7 @@ impl QueueBench {
         let track = &registry.tracks[self.key.as_ref()];
         let totals = registry.aggregate_sums();
         Snapshot {
-            active_listeners: track.listeners.len(),
+            active_listeners: track.subscribers.len(),
             enqueued_objects: totals.queued_fanout_objects,
             dropped_delta: totals.subscriber_queue_dropped_delta,
             dropped_non_delta: totals.subscriber_queue_dropped_non_delta,
@@ -140,7 +140,7 @@ impl Subscriber {
         None
     }
 
-    /// Call after consumers stop. Count backlog, including disconnected listeners,
+    /// Call after consumers stop. Count backlog, including disconnected subscribers,
     /// then release it without classifying those objects as delivered or dropped.
     pub fn drain_pending(&mut self) -> Pending {
         let mut pending = Pending::default();

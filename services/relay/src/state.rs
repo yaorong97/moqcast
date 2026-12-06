@@ -12,7 +12,7 @@ pub struct RelayLimits {
     pub max_fetch_requests_per_subscriber: usize,
     /// Process-wide cap on distinct tracks held by the relay.
     /// When exceeded, the registry evicts an idle (no owner, no
-    /// listeners) track to make room. Defaults to
+    /// subscribers) track to make room. Defaults to
     /// [`DEFAULT_MAX_TRACKS`].
     pub max_tracks: usize,
 }

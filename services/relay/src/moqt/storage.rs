@@ -65,7 +65,7 @@ impl Stored {
 }
 pub(super) struct Queued {
     stored: Arc<Stored>,
-    // Two parallel depth atomics so the per-listener accounting can be
+    // Two parallel depth atomics so the per-subscriber accounting can be
     // reported on the basis the consumer expects:
     // - `queued_bytes` includes payload, properties, and fixed object overhead,
     //   independent of the storage layout. It gates QUEUE_BYTES.
@@ -104,7 +104,7 @@ pub(super) enum Event {
     Reset { group: u64, subgroup: u64 },
     Done,
 }
-struct Listener {
+struct TrackSubscriber {
     session: uuid::Uuid,
     request: u64,
     sender: mpsc::Sender<Event>,
@@ -134,20 +134,20 @@ struct Listener {
     /// amortised to a single `Relaxed` fetch_add.
     ///
     /// `LiveOutput` keeps its own clone of this `Arc`; the
-    /// `Listener`'s copy is here as a backstop and to make the
+    /// `TrackSubscriber`'s copy is here as a backstop and to make the
     /// `Arc` lifetime unambiguous (the field is intentionally never
-    /// read in `Listener` itself).
+    /// read in `TrackSubscriber` itself).
     #[allow(dead_code)]
     track_counters: Arc<TrackCounters>,
-    /// Set when the listener's per-call broadcast already routed it into
-    /// the slow path. Subsequent ingests skip the listener entirely
-    /// (no depth accounting, no try_send) and the relay-side listener
-    /// struct is removed from `Track::listeners` at the end of the
+    /// Set when the subscriber's per-call broadcast already routed it into
+    /// the slow path. Subsequent ingests skip the subscriber entirely
+    /// (no depth accounting, no try_send) and the relay-side subscriber
+    /// struct is removed from `Track::subscribers` at the end of the
     /// broadcast call. The corresponding `mpsc::Sender` is dropped
     /// with it, so the subscriber's `events.recv()` returns `None` and
     /// its subscribe task breaks — finally reaping the `Subscription`
     /// and decrementing `Registry::subscribers`. Without this, a
-    /// slow listener would block on `events.recv()` forever, leak the
+    /// slow subscriber would block on `events.recv()` forever, leak the
     /// subscription slot, and tie up a publisher stream's resources.
     closed: bool,
 }
@@ -179,15 +179,15 @@ pub(super) struct TrackCounters {
     pub(super) subscriber_queue_dropped_delta: AtomicU64,
     pub(super) subscriber_queue_dropped_non_delta: AtomicU64,
     /// Cumulative number of times a subscriber on this track went slow —
-    /// either because the per-listener byte budget overflowed or because
+    /// either because the per-subscriber byte budget overflowed or because
     /// the delivery channel was closed mid-broadcast. Accumulated on the
-    /// `Track` itself rather than derived from the live `listener`s so
+    /// `Track` itself rather than derived from live subscriber entries, so
     /// the field stays monotonic even when individual subscriptions drop
-    /// and their listeners are reaped.
+    /// and their subscribers are reaped.
     pub(super) slow_subscribers: AtomicU64,
-    /// Cumulative number of transitions of `listener.closed` from
+    /// Cumulative number of transitions of `subscriber.closed` from
     /// `false` to `true` triggered by a slow event. Distinct from
-    /// `slow_subscribers` because a listener can only ever close once
+    /// `slow_subscribers` because a subscriber can only ever close once
     /// per subscription, even if it overflows the byte budget on
     /// multiple ingests in the same call.
     pub(super) slow_subscriber_disconnects: AtomicU64,
@@ -235,7 +235,7 @@ struct Track {
     closed_streams: HashSet<(u64, u64)>,
     expected: Option<u64>,
     completed_streams: u64,
-    listeners: Vec<Listener>,
+    subscribers: Vec<TrackSubscriber>,
     /// Per-track change notification. Publisher and subscriber
     /// waiters pick up this `Arc<Notify>` under the registry lock,
     /// drop the lock, and `notified().enable()` on the cloned
@@ -247,11 +247,11 @@ struct Track {
     /// track change, which produced O(publishers × subscribers)
     /// wasted wakeups under load.
     notify: Arc<Notify>,
-    /// Shared with every `Listener` of this track. The publisher-side
+    /// Shared with every `TrackSubscriber` of this track. The publisher-side
     /// ingest path bumps `ingested_*` while holding the registry
     /// lock, the subscriber-side fanout path bumps `fanout_*` and
     /// the slow / drop fields without taking the lock. Cloning the
-    /// `Arc` into each `Listener` is what makes the per-subscriber
+    /// `Arc` into each `TrackSubscriber` is what makes the per-subscriber
     /// counters lock-free.
     counters: Arc<TrackCounters>,
 }
@@ -296,7 +296,7 @@ impl Track {
             closed_streams: HashSet::new(),
             expected: None,
             completed_streams: 0,
-            listeners: Vec::new(),
+            subscribers: Vec::new(),
             notify: Arc::new(Notify::new()),
             counters: Arc::new(TrackCounters::default()),
         }
@@ -361,7 +361,7 @@ impl Registry {
             let unused = self
                 .tracks
                 .iter()
-                .find(|(_, t)| t.owner.is_none() && t.listeners.is_empty())
+                .find(|(_, t)| t.owner.is_none() && t.subscribers.is_empty())
                 .map(|(key, _)| key.clone());
             if let Some(unused) = unused {
                 if let Some(track) = self.tracks.remove(&unused) {
@@ -378,7 +378,7 @@ impl Registry {
             previous.order.clear();
             previous.bytes = 0;
             // Old subscription guards still release their own admission slots.
-            previous.listeners.clear();
+            previous.subscribers.clear();
             self.bytes -= bytes;
             self.eviction_order.retain(|entry| entry != key);
         }
@@ -463,13 +463,17 @@ impl Registry {
         if track.owner.is_none() {
             return Err(0x10);
         }
-        if track.listeners.iter().any(|l| l.session == session_id) {
+        if track
+            .subscribers
+            .iter()
+            .any(|subscriber| subscriber.session == session_id)
+        {
             return Err(0x19);
         }
         let metadata = track.metadata();
         let (sender, receiver) = mpsc::channel(QUEUE_OBJECTS);
         let track_counters = Arc::clone(&track.counters);
-        track.listeners.push(Listener {
+        track.subscribers.push(TrackSubscriber {
             session: session_id,
             request,
             sender,
@@ -492,9 +496,9 @@ impl Registry {
 
     pub(super) fn unsubscribe(&mut self, key: &Key, session_id: uuid::Uuid, request: u64) {
         if let Some(track) = self.tracks.get_mut(key) {
-            track
-                .listeners
-                .retain(|l| !(l.session == session_id && l.request == request));
+            track.subscribers.retain(|subscriber| {
+                !(subscriber.session == session_id && subscriber.request == request)
+            });
         }
         self.subscribers = self.subscribers.saturating_sub(1);
     }
@@ -534,7 +538,7 @@ impl Registry {
         track.generation = owner;
     }
     #[cfg(test)]
-    pub fn test_add_listener(
+    pub fn test_add_subscriber(
         &mut self,
         key: &Key,
         sender: mpsc::Sender<Event>,
@@ -543,7 +547,7 @@ impl Registry {
     ) {
         let track = self.tracks.get_mut(key).unwrap();
         let track_counters = Arc::clone(&track.counters);
-        track.listeners.push(Listener {
+        track.subscribers.push(TrackSubscriber {
             session,
             request,
             sender,
@@ -561,8 +565,11 @@ impl Registry {
         });
     }
     #[cfg(test)]
-    pub fn test_listener_count(&self, key: &Key) -> usize {
-        self.tracks.get(key).map(|t| t.listeners.len()).unwrap_or(0)
+    pub fn test_subscriber_count(&self, key: &Key) -> usize {
+        self.tracks
+            .get(key)
+            .map(|t| t.subscribers.len())
+            .unwrap_or(0)
     }
     #[cfg(test)]
     pub fn test_remove_track(&mut self, key: &Key) {
@@ -688,7 +695,7 @@ impl Registry {
 
         // Bump per-track ingest counters using the same byte basis as the
         // top-level aggregate. `t.counters` is shared with every
-        // subscriber's `Listener` so the per-subscriber fanout path can
+        // `TrackSubscriber` so the fanout path can
         // bump `fanout_*` without re-locking the registry — but the
         // ingest-side fields below are still incremented under the
         // registry lock. `fetch_add` with `Relaxed` is the same
@@ -708,108 +715,108 @@ impl Registry {
                 .fetch_add(payload_bytes, Ordering::Relaxed);
         }
 
-        // Fan the object out to each listener; record per-subscriber queue
+        // Fan the object out to each subscriber; record per-subscriber queue
         // depth and any drops so the relay pressure controller and admin
         // overview have real numbers to join on.
         //
-        // A listener that overflows its byte budget or whose delivery
+        // A subscriber that overflows its byte budget or whose delivery
         // channel is closed mid-broadcast is dropped at the end of this
         // iteration — its `mpsc::Sender` is released, the subscriber's
         // `events.recv()` returns `None` on the next poll, the subscribe
         // task exits the `None` arm, and `Subscription::drop` reaps the
-        // listener (no-op — already gone) and decrements
+        // subscriber (no-op — already gone) and decrements
         // `Registry::subscribers`. Without this, slow subscribers would
         // hold their subscription slot forever, leak the publisher
         // stream's resources, and pin the active-subscribers count above
         // the configured limit.
         //
         // The historical slow / dropped accounting for the dropped
-        // listener is preserved via the `Registry::cumulative` fields
+        // subscriber is preserved via the `Registry::cumulative` fields
         // (and the per-track `TrackCounters` projections) — both are
         // bumped in lockstep below and live on the `Registry` /
-        // `Track`, not on the listener struct, so they survive listener
+        // `Track`, not on the subscriber struct, so they survive subscriber
         // removal.
-        let mut keep: Vec<Listener> = Vec::with_capacity(t.listeners.len());
-        for mut listener in t.listeners.drain(..) {
-            if listener.closed {
-                keep.push(listener);
+        let mut keep: Vec<TrackSubscriber> = Vec::with_capacity(t.subscribers.len());
+        for mut subscriber in t.subscribers.drain(..) {
+            if subscriber.closed {
+                keep.push(subscriber);
                 continue;
             }
             // Apply the same queue policy regardless of payload fragmentation.
-            let queued = listener
+            let queued = subscriber
                 .queued_bytes
                 .fetch_add(queue_bytes as u64, Ordering::Relaxed)
                 + queue_bytes as u64;
             if queued > QUEUE_BYTES as u64 {
-                listener
+                subscriber
                     .queued_bytes
                     .fetch_sub(queue_bytes as u64, Ordering::Relaxed);
                 if is_delta {
-                    listener.dropped_delta.fetch_add(1, Ordering::Relaxed);
+                    subscriber.dropped_delta.fetch_add(1, Ordering::Relaxed);
                     t.counters
                         .subscriber_queue_dropped_delta
                         .fetch_add(1, Ordering::Relaxed);
                     self.cumulative.subscriber_queue_dropped_delta += 1;
                 } else {
-                    listener.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
+                    subscriber.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
                     t.counters
                         .subscriber_queue_dropped_non_delta
                         .fetch_add(1, Ordering::Relaxed);
                     self.cumulative.subscriber_queue_dropped_non_delta += 1;
                 }
-                listener.slow_strikes.fetch_add(1, Ordering::Relaxed);
-                listener.slow_events.fetch_add(1, Ordering::Relaxed);
+                subscriber.slow_strikes.fetch_add(1, Ordering::Relaxed);
+                subscriber.slow_events.fetch_add(1, Ordering::Relaxed);
                 t.counters.slow_subscribers.fetch_add(1, Ordering::Relaxed);
                 self.cumulative.slow_subscribers += 1;
                 t.counters
                     .slow_subscriber_disconnects
                     .fetch_add(1, Ordering::Relaxed);
                 self.cumulative.slow_subscriber_disconnects += 1;
-                // The relay is forcibly removing the listener (it
-                // exhausted its per-listener byte budget). The web
+                // The relay is forcibly removing the subscriber (it
+                // exhausted its per-subscriber byte budget). The web
                 // demo's `断开的观看者` column reads
                 // `RelayStatsResponse.dropped_subscribers` directly, so
                 // this counter has to be bumped here in addition to
                 // the slow-event counters above. Bumped at every
                 // relay-initiated removal so the field stays in
-                // lockstep with the per-listener closure rate.
+                // lockstep with the per-subscriber closure rate.
                 self.cumulative.dropped_subscribers += 1;
-                // Drop the listener on this slow event. The mpsc::Sender
+                // Drop the subscriber on this slow event. The mpsc::Sender
                 // is released with it — the subscribe side's `events.recv()`
                 // returns `None` and its task ends via the `None` arm.
                 // Cumulative counters we just bumped are unaffected
                 // because they live on the Registry/Track, not on the
-                // listener struct.
-                listener.closed = true;
+                // subscriber struct.
+                subscriber.closed = true;
                 continue;
             }
-            listener.queued_objects.fetch_add(1, Ordering::Relaxed);
+            subscriber.queued_objects.fetch_add(1, Ordering::Relaxed);
             // Payload-only basis — this is the depth the signaling
             // pressure controller reads from `subscriber_stats` and
             // compares against 262_144/786_432 byte thresholds. Bumping
             // it from the same single source as `queued_bytes` keeps
             // the two views in lockstep without a second accounting pass.
-            listener
+            subscriber
                 .queued_payload_bytes
                 .fetch_add(payload_bytes, Ordering::Relaxed);
-            listener
+            subscriber
                 .total_queued_objects
                 .fetch_add(1, Ordering::Relaxed);
             let queued = Queued {
                 stored: stored.clone(),
-                queued_bytes: listener.queued_bytes.clone(),
-                queued_payload_bytes: listener.queued_payload_bytes.clone(),
-                queued_objects: listener.queued_objects.clone(),
+                queued_bytes: subscriber.queued_bytes.clone(),
+                queued_payload_bytes: subscriber.queued_payload_bytes.clone(),
+                queued_objects: subscriber.queued_objects.clone(),
                 bytes: queue_bytes,
                 payload_bytes,
             };
-            match listener.sender.try_send(Event::Object(queued)) {
+            match subscriber.sender.try_send(Event::Object(queued)) {
                 Ok(()) => {
                     t.counters
                         .queued_fanout_objects
                         .fetch_add(1, Ordering::Relaxed);
                     self.cumulative.queued_fanout_objects += 1;
-                    keep.push(listener);
+                    keep.push(subscriber);
                 }
                 Err(_) => {
                     // The unsent `queued` is dropped locally, which
@@ -820,24 +827,24 @@ impl Registry {
                     // `total_queued_objects` — never touched by
                     // `Queued::drop` — needs an explicit rollback
                     // because the object never reached the consumer.
-                    listener
+                    subscriber
                         .total_queued_objects
                         .fetch_sub(1, Ordering::Relaxed);
                     if is_delta {
-                        listener.dropped_delta.fetch_add(1, Ordering::Relaxed);
+                        subscriber.dropped_delta.fetch_add(1, Ordering::Relaxed);
                         t.counters
                             .subscriber_queue_dropped_delta
                             .fetch_add(1, Ordering::Relaxed);
                         self.cumulative.subscriber_queue_dropped_delta += 1;
                     } else {
-                        listener.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
+                        subscriber.dropped_non_delta.fetch_add(1, Ordering::Relaxed);
                         t.counters
                             .subscriber_queue_dropped_non_delta
                             .fetch_add(1, Ordering::Relaxed);
                         self.cumulative.subscriber_queue_dropped_non_delta += 1;
                     }
-                    listener.slow_strikes.fetch_add(1, Ordering::Relaxed);
-                    listener.slow_events.fetch_add(1, Ordering::Relaxed);
+                    subscriber.slow_strikes.fetch_add(1, Ordering::Relaxed);
+                    subscriber.slow_events.fetch_add(1, Ordering::Relaxed);
                     t.counters.slow_subscribers.fetch_add(1, Ordering::Relaxed);
                     self.cumulative.slow_subscribers += 1;
                     t.counters
@@ -847,19 +854,19 @@ impl Registry {
                     // Same accounting as the byte-budget branch: the
                     // delivery channel was closed mid-broadcast, the
                     // subscriber can't accept more, and the relay
-                    // drops the listener — so the demo's
+                    // drops the subscriber — so the demo's
                     // `dropped_subscribers` total must advance.
                     self.cumulative.dropped_subscribers += 1;
-                    // Drop the listener — same rationale as the budget
+                    // Drop the subscriber — same rationale as the budget
                     // branch: the channel is broken and the subscription
                     // must end. The cumulative counters we just bumped
                     // are the only historical record of the slow event.
-                    listener.closed = true;
+                    subscriber.closed = true;
                     continue;
                 }
             }
         }
-        t.listeners = keep;
+        t.subscribers = keep;
         // Oversized objects may be forwarded if within queue policy, but never
         // consume more than the fixed per-track cache allowance.
         if cache_bytes <= TRACK_BYTES {
@@ -974,8 +981,8 @@ fn broadcast(
     cumulative: &mut CumulativeCounters,
     mut event: impl FnMut() -> Event,
 ) {
-    track.listeners.retain(|listener| {
-        if listener.sender.try_send(event()).is_ok() {
+    track.subscribers.retain(|subscriber| {
+        if subscriber.sender.try_send(event()).is_ok() {
             return true;
         }
         track
@@ -1335,20 +1342,20 @@ mod tests {
         );
     }
 
-    // Removing a closed listener must release its subscription while retaining
+    // Removing a closed subscriber must release its subscription while retaining
     // process counters, including after the originating track is evicted.
     #[test]
-    fn slow_subscriber_counters_survive_listener_removal_and_track_eviction() {
+    fn slow_subscriber_counters_survive_removal_and_track_eviction() {
         let (mut registry, owner, key) = registry();
         let (sender, receiver) = mpsc::channel::<Event>(8);
         drop(receiver);
-        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 7);
+        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 7);
         let mut stored = (*stored(3, 1)).clone();
         stored.object.priority = 200;
         stored.header.as_mut().unwrap().priority = Some(200);
         registry.ingest(&key, owner, Arc::new(stored)).unwrap();
 
-        assert_eq!(registry.test_listener_count(&key), 0);
+        assert_eq!(registry.test_subscriber_count(&key), 0);
         assert!(registry.subscriber_stats().is_empty());
         let tracks = registry.track_stats();
         assert_eq!(tracks.len(), 1);
@@ -1376,7 +1383,7 @@ mod tests {
     fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
         let (mut registry, owner, key) = registry();
         let (sender, mut receiver) = mpsc::channel::<Event>(64);
-        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 5);
+        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 5);
         const PAYLOAD_LEN: usize = 1024;
         let mut stored = (*stored(4, 0)).clone();
         stored.object.priority = 200;
@@ -1399,7 +1406,7 @@ mod tests {
     fn large_chunked_object_fits_empty_queue_but_backlog_still_disconnects() {
         let (mut registry, owner, key) = registry();
         let (sender, mut receiver) = mpsc::channel::<Event>(4);
-        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 5);
+        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 5);
 
         const LIMIT: usize = 1024 * 1024;
         let mut large = (*stored(4, 0)).clone();
@@ -1428,7 +1435,7 @@ mod tests {
         let mut next = (*stored(4, 1)).clone();
         next.object.payload = vec![0xCD; 2048].into();
         registry.ingest(&key, owner, Arc::new(next)).unwrap();
-        assert_eq!(registry.test_listener_count(&key), 0);
+        assert_eq!(registry.test_subscriber_count(&key), 0);
         assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
         drop(queued);
     }
@@ -1437,11 +1444,11 @@ mod tests {
     fn full_fin_queue_records_forced_disconnect() {
         let (mut registry, owner, key) = registry();
         let (sender, mut receiver) = mpsc::channel(1);
-        registry.test_add_listener(&key, sender, uuid::Uuid::new_v4(), 0);
+        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 0);
         registry.open_stream(&key, owner, 1, 7).unwrap();
         registry.ingest(&key, owner, stored(1, 0)).unwrap();
         registry.finish_stream(&key, owner, 1, 7);
-        assert_eq!(registry.test_listener_count(&key), 0);
+        assert_eq!(registry.test_subscriber_count(&key), 0);
         assert_eq!(registry.test_cumulative().dropped_subscribers, 1);
         assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
         assert!(receiver.try_recv().is_ok());

@@ -75,7 +75,7 @@ impl Registry {
                     subscriber_queue_dropped_delta: snap.subscriber_queue_dropped_delta,
                     subscriber_queue_dropped_non_delta: snap.subscriber_queue_dropped_non_delta,
                     // Cumulative on the track itself, NOT a sum of live
-                    // `listener.slow_events`. The signaling
+                    // `subscriber.slow_events`. The signaling
                     // `RelayStatsWindow` treats this as monotonic and
                     // computes deltas against the previous snapshot, so a
                     // value that drops when subscriptions disconnect
@@ -92,7 +92,7 @@ impl Registry {
             .collect()
     }
     /// Per-subscriber counters as exposed to the signaling/admin consumers.
-    /// Includes every listener still attached to a track — both the open
+    /// Includes every subscriber still attached to a track — both the open
     /// ones and the recently-closed ones (whose budget overflowed or whose
     /// channel died during broadcast). The latter are kept around for one
     /// or more snapshot cycles so the slow-strike / dropped accounting
@@ -103,27 +103,27 @@ impl Registry {
         for (key, track) in &self.tracks {
             let namespace = namespace_string(&key.namespace);
             let track_name = track_string(&key.track);
-            for listener in &track.listeners {
+            for subscriber in &track.subscribers {
                 let connected_seconds = now
-                    .saturating_duration_since(listener.connected_at)
+                    .saturating_duration_since(subscriber.connected_at)
                     .as_secs();
                 out.push(RelaySubscriberStats {
-                    subscriber_id: subscriber_id(listener.session, listener.request),
+                    subscriber_id: subscriber_id(subscriber.session, subscriber.request),
                     namespace: namespace.clone(),
                     track: track_name.clone(),
                     connected_seconds,
-                    queued_objects: listener.queued_objects.load(Ordering::Relaxed),
+                    queued_objects: subscriber.queued_objects.load(Ordering::Relaxed),
                     // Payload-only basis — the signaling
                     // `relay_track_pressure` compares this against
                     // 262_144 / 786_432 byte thresholds. Exclude the
                     // properties and fixed object overhead used for admission.
-                    queued_bytes: listener.queued_payload_bytes.load(Ordering::Relaxed),
-                    slow_strikes: listener.slow_strikes.load(Ordering::Relaxed),
-                    total_queued_objects: listener.total_queued_objects.load(Ordering::Relaxed),
-                    dropped_delta: listener.dropped_delta.load(Ordering::Relaxed),
-                    dropped_non_delta: listener.dropped_non_delta.load(Ordering::Relaxed),
-                    slow_events: listener.slow_events.load(Ordering::Relaxed),
-                    closed: listener.closed,
+                    queued_bytes: subscriber.queued_payload_bytes.load(Ordering::Relaxed),
+                    slow_strikes: subscriber.slow_strikes.load(Ordering::Relaxed),
+                    total_queued_objects: subscriber.total_queued_objects.load(Ordering::Relaxed),
+                    dropped_delta: subscriber.dropped_delta.load(Ordering::Relaxed),
+                    dropped_non_delta: subscriber.dropped_non_delta.load(Ordering::Relaxed),
+                    slow_events: subscriber.slow_events.load(Ordering::Relaxed),
+                    closed: subscriber.closed,
                 });
             }
         }
