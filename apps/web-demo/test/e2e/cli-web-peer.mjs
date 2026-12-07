@@ -27,8 +27,6 @@ try {
       userId: role === "publish" ? "linux_camera" : "web_viewer",
       targetPublisherId: "linux_camera",
       publishSource: "camera",
-      signalingBaseUrl: "http://127.0.0.1:8080",
-      signalingWsUrl: "ws://127.0.0.1:8080/v1/ws",
     });
     if (role === "publish") {
       await page.evaluate(() => window.MOQCAST_TEST.publish());

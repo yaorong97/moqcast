@@ -137,7 +137,7 @@ DELETE /v1/session/{session_id}
 MVP 行为：
 
 - 请求必须携带该 session 的媒体 token：`Authorization: Bearer <token>`。服务端校验 token 签名/过期时间（开发模式仅接受显式 `mcdev.*` token）并比对 session、role 和 namespace；session 已经被关闭时，同一有效 token 的重复 `DELETE` 仍返回 `200 OK`。
-- 服务端从内存 session registry 删除该 session；启用 `MOQCAST_REGISTRY_PATH` 时只把 room revision 游标落盘。活跃 track、session 和 WebSocket 都不会跨重启恢复。
+- 服务端从内存 session registry 删除该 session；启用 `registry_path` 时只把 room revision 游标落盘。活跃 track、session 和 WebSocket 都不会跨重启恢复。
 - 如果被删除的是 Publisher session，服务端会清理该 publisher 的 track catalog。
 - 服务端向同房间广播对应的 `track.unpublished` 和 `session.closed`。
 - 如果 session 不存在，当前仍返回 `200 OK`，方便前端重复关闭时保持幂等。
@@ -145,7 +145,7 @@ MVP 行为：
 
 ### 媒体 Token 验证
 
-配置 `MOQCAST_MEDIA_TOKEN_SECRET` 后，Signaling 会签发有过期时间的 `mct1` HMAC token，Relay 必须配置**相同的值**才能接受媒体连接。Relay 会校验签名、过期时间、token 内 role 与 URL role，并从 token claims 绑定 tenant / room / publisher namespace。未配置 secret 时仅用于本地开发，双方使用显式 `mcdev.*` token；公网部署不得省略该变量。
+配置 `auth.media_token_secret` 后，Signaling 会签发有过期时间的 `mct1` HMAC token，Relay 必须配置**相同的值**才能接受媒体连接。Relay 会校验签名、过期时间、token 内 role 与 URL role，并从 token claims 绑定 tenant / room / publisher namespace。未配置 secret 时仅用于本地开发，双方使用显式 `mcdev.*` token；公网部署不得省略该配置。
 
 ## WebSocket 事件
 
@@ -223,7 +223,7 @@ MVP 当前 WebSocket 行为：
 
 - 客户端连接 `/v1/ws?session_id=...&ticket=...` 后，服务端消费 session 响应中一次性的 `signaling_ticket`，并只从 server-side session record 取得 tenant、room、role 和 publisher 身份；缺失、失效、不匹配或已使用的 ticket 会收到 `401`。媒体 token 不会再出现在 WebSocket URL 中。验证成功后服务端立即发送当前房间的 `room.snapshot`，其中包含单调递增的 `revision`；客户端可将后续 `track.*` 视为目录增量，并在重连或接收滞后后以 snapshot 重新同步。
 - 服务端按 `tenant_id + room_id` 隔离事件。经认证和授权后，服务端用 canonical 协议对象重新编码事件；不会把客户端原始文本直接转发给其他连接。
-- Signaling 服务端维护每个房间的活跃 track catalog。设置 `MOQCAST_REGISTRY_PATH=/data/moqcast/registry.json` 时，v2 文件只保存 revision 游标，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空状态启动；v1 文件中的旧 track 会被丢弃。
+- Signaling 服务端维护每个房间的活跃 track catalog。设置 `registry_path=/data/moqcast/registry.json` 时，v2 文件只保存 revision 游标，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空状态启动；v1 文件中的旧 track 会被丢弃。
 - 单条 Publisher 目录变更广播带 revision 的 `track.published` / `track.unpublished`；批量 `tracks.published` / `tracks.unpublished` 完成后广播一次 `room.snapshot`。session 清理仍按 track 广播 `track.unpublished`。每条实际目录变更递增一次 revision，批次可以跨越多个 revision，房间变空时 revision 也不会重置。
 - 客户端以 `room.snapshot.revision` 建立目录基线，并忽略 revision 小于或等于当前值的 `track.*`，避免订阅和首个 snapshot 之间的重复事件被应用两次。
 - 只有 Publisher session 可以变更 track catalog，且 event 中 namespace 必须和该 session 的 room/publisher 完全一致；Subscriber 的 keyframe request 和 QoE report 也只能指向其 session 绑定的 publisher。
@@ -241,10 +241,10 @@ MVP 当前 WebSocket 行为：
 
 ### Trusted gateway 身份边界
 
-如果配置 `MOQCAST_SESSION_CREATION_SECRET`，`POST /v1/session` 必须由可信 API gateway 调用，并携带：
+如果配置 `auth.session_creation_secret`，`POST /v1/session` 必须由可信 API gateway 调用，并携带：
 
 ```http
-Authorization: Bearer ${MOQCAST_SESSION_CREATION_SECRET}
+Authorization: Bearer <session_creation_secret>
 X-MoqCast-Tenant-Id: demo
 X-MoqCast-Room-Id: live_123
 X-MoqCast-User-Id: user_456
@@ -261,12 +261,12 @@ X-MoqCast-Publisher-Id: publisher_789
 
 发布端在 `capabilities.video_codecs` 中声明可用 encoder profile。Session 响应的
 `selected.allowed_video_profiles` 是控制面允许的子集；发布端只能使用不超过其中任一
-profile 的分辨率、帧率和码率。信令服务可用以下环境变量设上限：
+profile 的分辨率、帧率和码率。信令服务可用 YAML 配置字段设置上限：
 
-- `MOQCAST_MAX_VIDEO_WIDTH`
-- `MOQCAST_MAX_VIDEO_HEIGHT`
-- `MOQCAST_MAX_VIDEO_FPS`
-- `MOQCAST_MAX_VIDEO_BITRATE_BPS`
+- `video.max_width`
+- `video.max_height`
+- `video.max_fps`
+- `video.max_bitrate_bps`
 
 未配置服务端上限时不会额外限制。Web Demo 在发布前应用白名单：本地配置不被允许时回退到允许的内置 profile；没有可用档位（包括空白名单）时拒绝启动发布。运行中的自适应切档也必须符合白名单。
 
@@ -312,8 +312,8 @@ profile 的分辨率、帧率和码率。信令服务可用以下环境变量设
 - subscriber 当前队列压力；
 - `publisher.adaptation.request` 的 Relay pressure 输入。
 
-设置 `MOQCAST_RELAY_PRESSURE_URL` 会启用压力控制，并把该 URL 作为共享统计源；只启用
-管理后台时使用 `MOQCAST_RELAY_STATS_URL`。管理请求本身不会访问 Relay。快照超过 6 秒
+Relay 压力感知和通知默认持续运行，与管理后台统一使用 `relay.stats_url` 作为统计源，
+无需服务端开关，也不依赖管理 API。管理请求本身不会访问 Relay。快照超过 6 秒
 未成功更新时，管理 API 将 `relay_available` 设为 `false`；成功轮询后自动恢复。
 
 Relay 的累计 datagram/stream/slow 指标必须先转换为相邻快照差值，避免历史累计值在

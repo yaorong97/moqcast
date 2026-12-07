@@ -67,12 +67,16 @@ def stack_environment(output, web, endpoint):
     for key in list(env):
         if key.startswith('MOQCAST_') or key in ('PUBLISH_CONFIG', 'WATCH_CONFIG'):
             del env[key]
-    env.update(MOQCAST_MEDIA_ENDPOINT=endpoint,
-               MOQCAST_WEB_ORIGIN='http://127.0.0.1:5173',
-               MOQCAST_MEDIA_CERTIFICATE_HASH_ENABLED='true' if web else 'false',
-               MOQCAST_MEDIA_CERT_PEM=str(output / 'relay.cert.pem'),
-               MOQCAST_RELAY_CERT_PEM=str(output / 'relay.cert.pem'),
-               MOQCAST_RELAY_KEY_PEM=str(output / 'relay.key.pem'))
+    # JSON flow mappings are valid YAML and need no additional Python dependency.
+    relay = {'tls': {'cert_pem': str(output / 'relay.cert.pem'),
+                     'key_pem': str(output / 'relay.key.pem')},
+             'auth': {'stats_token': 'local-dev-stats-token'}}
+    signaling = {'relay': {'media_endpoint': endpoint,
+                           'stats_token': 'local-dev-stats-token',
+                           'certificate_hash_enabled': web,
+                           'cert_pem': str(output / 'relay.cert.pem')}}
+    for name, config in [('relay', relay), ('signaling', signaling)]:
+        (output / f'{name}.yaml').write_text(json.dumps(config, indent=2))
     return env
 
 
@@ -81,8 +85,8 @@ def local_stack(output, binaries, env, *, web, proxy=False):
     processes = []
     with ExitStack() as stack:
         services = [
-            ('relay', [str(binaries / 'moqcast-relay-node')]),
-            ('signaling', [str(binaries / 'moqcast-signaling-server')]),
+            ('relay', [str(binaries / 'moqcast-relay-node'), '-c', str(output / 'relay.yaml')]),
+            ('signaling', [str(binaries / 'moqcast-signaling-server'), '-c', str(output / 'signaling.yaml')]),
         ]
         if proxy:
             services.append(('proxy', [sys.executable, str(ROOT / 'tests/weak-network/udp-impairment-proxy.py')]))
@@ -104,7 +108,7 @@ def local_stack(output, binaries, env, *, web, proxy=False):
             if any(p.poll() is not None for p in processes):
                 raise RuntimeError('test service exited; inspect service logs')
             try:
-                with urllib.request.urlopen('http://127.0.0.1:4444/stats', timeout=.2):
+                with urllib.request.urlopen('http://127.0.0.1:4444/healthz', timeout=.2):
                     pass
                 with socket.create_connection(('127.0.0.1', 8080), timeout=.2):
                     pass

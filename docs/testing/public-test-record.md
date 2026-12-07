@@ -26,10 +26,9 @@
 | 音频 | Opus 48kHz |
 | Relay stats 来源 | Web Demo / Admin Console / Signaling admin overview |
 | Web Demo Relay stats 配置 | 已配置 / 未配置 |
-| `MOQCAST_RELAY_STATS_URL` | URL / 未配置 |
-| `MOQCAST_RELAY_PRESSURE_URL` | 已配置 / 未配置 |
-| `MOQCAST_MEDIA_TOKEN_SECRET` | 已配置 / 未配置 |
-| `MOQCAST_REGISTRY_PATH` | 已配置 / 未配置 |
+| `relay.stats_url` | URL / 未配置 |
+| `auth.media_token_secret` | 已配置 / 未配置 |
+| `registry_path` | 已配置 / 未配置 |
 
 ## 观看端高级选项快照
 

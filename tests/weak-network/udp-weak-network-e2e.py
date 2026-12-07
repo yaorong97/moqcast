@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a local Native or Chromium media stack through UDP proxy or private netem."""
 import argparse
+import json
 import os
 from pathlib import Path
 import signal
@@ -54,11 +55,10 @@ def main():
     netem = ROOT / 'tests/weak-network/local-netem.py'
     if args.backend == 'netem':
         subprocess.run([sys.executable, str(netem), 'setup', '--parent-netns', args.parent_netns], check=True)
-        env['MOQCAST_MEDIA_ENDPOINT'] = 'https://127.0.0.1:4443/moq'
-        if args.client == 'web' and args.scenario == 'downlink400':
-            # The private namespace has loopback only. Serve both .1
-            # (publisher/healthy viewer) and .2 (shaped viewer).
-            env['MOQCAST_RELAY_ADDR'] = '0.0.0.0:4443'
+        config_path = output / 'signaling.yaml'
+        config = json.loads(config_path.read_text())
+        config['relay']['media_endpoint'] = 'https://127.0.0.1:4443/moq'
+        config_path.write_text(json.dumps(config, indent=2))
     with local_stack(output, binaries, env, web=args.client == 'web', proxy=args.backend == 'udp'):
         # Safe shell quoting is necessary because the native driver accepts hooks.
         import shlex
@@ -102,9 +102,9 @@ def main():
             env.update(MOQCAST_WEB_URL='http://127.0.0.1:5173/',
                        MOQCAST_E2E_REAL_CAMERA='1' if args.real_camera else '0',
                        MOQCAST_E2E_CHECK_UPLINK='1' if args.check_uplink else '0',
-                       MOQCAST_E2E_SIGNALING_BASE_URL='http://127.0.0.1:8080',
-                       MOQCAST_E2E_SIGNALING_WS_URL='ws://127.0.0.1:8080/v1/ws',
-                       MOQCAST_E2E_RELAY_STATS_URL='http://127.0.0.1:4444/stats',
+                       MOQCAST_E2E_SIGNALING_BASE_URL='http://127.0.0.1:5173',
+                       MOQCAST_E2E_SIGNALING_WS_URL='ws://127.0.0.1:5173/v1/ws',
+                       MOQCAST_E2E_RELAY_STATS_URL='',
                        MOQCAST_E2E_REQUIRE_AUDIO='1',
                        MOQCAST_E2E_HEALTHY_VIEWER='1' if args.scenario == 'downlink400' else '0',
                        MOQCAST_E2E_SLOW_RELAY_ADDRESS='127.0.0.2' if args.scenario == 'downlink400' else '',

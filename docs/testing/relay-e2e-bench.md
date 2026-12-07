@@ -8,8 +8,10 @@
 
 启动开发 Relay（另一个终端）：
 
+宿主机直接运行前，先按[服务端部署说明](../deployment/server.md#运行时配置)将 local YAML 中的容器路径改为宿主机路径。
+
 ```sh
-cargo run --release --bin moqcast-relay-node
+cargo run --release --bin moqcast-relay-node -- -c deploy/config/moqcast-relay.local.yaml
 ```
 
 开始压测：

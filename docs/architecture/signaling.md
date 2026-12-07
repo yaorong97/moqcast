@@ -40,7 +40,7 @@ flowchart LR
     Probe[探针与监控] -->|/healthz /readyz /metrics| Router
 
     subgraph Signaling[moqcast-signaling-server：控制面]
-        Router[Axum Router + CORS + Trace]
+        Router[Axum Router + Trace]
         SessionAPI[session_api + auth<br/>请求校验、身份绑定、删除鉴权]
         Certificate[media_certificate_hash<br/>证书哈希加载]
         SessionSvc[session_service<br/>能力协商、namespace、媒体 token]
@@ -90,7 +90,7 @@ flowchart LR
 
 ## 请求、状态与后台任务
 
-服务入口在 `main.rs`。启动时解析环境变量/CLI 参数，读取 Relay 证书哈希，恢复可选的
+服务入口在 `main.rs`。启动时加载 `-c` 指定的 YAML 配置，读取 Relay 证书哈希，恢复可选的
 房间 revision 游标，并组装共享 `AppState`。`build_router()` 暴露以下接口：
 
 | 路径 | 职责 |
@@ -152,9 +152,9 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | 文件 | 作用 |
 |---|---|
 | [`Cargo.toml`](../../services/signaling/Cargo.toml) | 定义 `moqcast-signaling` crate、二进制入口和依赖；生产侧使用 Axum/Tokio/Reqwest，测试侧补充 WebSocket 与 Router 测试工具。 |
-| [`Dockerfile`](../../services/signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中以 `0.0.0.0:8080` 启动。 |
+| [`Dockerfile`](../../services/signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中通过 `-c` 指定配置文件启动。 |
 | [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
-| [`src/runtime/config.rs`](../../services/signaling/src/runtime/config.rs) | 用 Clap 定义 CLI 与环境变量：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化及 CORS origin。 |
+| [`src/runtime/config.rs`](../../services/signaling/src/runtime/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
 | [`src/runtime/media_certificate_hash.rs`](../../services/signaling/src/runtime/media_certificate_hash.rs) | 统一加载配置的或 PEM 派生的 Relay 证书 SHA-256 哈希；启动时计算一次后注入 session service。 |
 | [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |
@@ -187,16 +187,18 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 ## 与 Relay 的契约
 
 Signaling 与 Relay 的连接仅限于两类控制面数据：创建 session 时返回的媒体 endpoint、
-namespace、token 和证书哈希，以及可选的 Relay `/stats` 轮询。二者必须配置相同的
-`MOQCAST_MEDIA_TOKEN_SECRET`，才能让 Relay 接受 Signaling 签发的生产 token。媒体流、
+namespace、token 和证书哈希，以及持续的 Relay `/stats` 轮询。二者必须配置相同的
+`auth.media_token_secret`，才能让 Relay 接受 Signaling 签发的生产 token。媒体流、
 MOQT 的 `PUBLISH`/`SUBSCRIBE`/`FETCH` 以及慢消费者队列都属于 Relay 数据面；其内部
 实现见 [Relay 架构](relay.md)。信令 wire 格式和事件字段见
 [信令协议](../protocol/signaling.md)。
 
 ## 运行时注意事项
 
-- `MOQCAST_SESSION_CREATION_SECRET` 启用后，只有受信任网关可创建 session；浏览器不应持有此 secret。未启用时是本地开发兼容模式，应置于可信 HTTPS 边界后。
-- `MOQCAST_ADMIN_SECRET` 与媒体/session token 分离；管理 API 应只对管理网络或网关开放。
-- `MOQCAST_REGISTRY_PATH` 保存 room revision 游标，避免同一部署重启后目录序号回退；它不恢复活跃 track、客户端连接或 session。Publisher 必须在重连后重新发布 track。
-- 仅在配置 `MOQCAST_RELAY_PRESSURE_URL` 时启用基于 Relay 队列压力的控制回路；仅启用管理 API 时也会轮询 stats，但不会发送自适应请求。
+- `auth.session_creation_secret` 启用后，只有受信任网关可创建 session；浏览器不应持有此 secret。未启用时是本地开发兼容模式，应置于可信 HTTPS 边界后。
+- `auth.admin_secret` 与媒体/session token 分离；管理 API 应只对管理网络或网关开放。
+- `registry_path` 保存 room revision 游标，避免同一部署重启后目录序号回退；它不恢复活跃 track、客户端连接或 session。Publisher 必须在重连后重新发布 track。
+- Relay 队列压力感知与通知默认持续运行，通过 `relay.stats_url` 获取数据，与管理 API 共用统计缓存。
 - 当前实现刻意保持单实例。未来多副本时，session、room revision、QoE 节流和房间事件必须迁移至共享状态/跨实例 pub-sub，并为每个 room 或 Relay 压力回路指定唯一决策者；不能仅通过增加 Signaling 副本扩容。
+
+浏览器通过页面同源的 `/v1/` 代理访问 Signaling：公网由入口 Nginx 转发，本地容器由前端 Nginx 转发，开发模式由 Vite 转发 HTTP 和 WebSocket。Signaling 不配置前端地址，也不提供 CORS 许可响应头；接口鉴权仍由 session token、可信网关密钥和管理密钥执行。

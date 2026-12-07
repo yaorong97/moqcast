@@ -55,16 +55,7 @@
 export MOQCAST_WEB_URL=https://your-web-demo.example.com
 ```
 
-如果页面地址与被测后端不是同一套部署，可以单独覆盖 E2E 页面使用的端点：
-
-```bash
-export MOQCAST_E2E_SIGNALING_BASE_URL=http://127.0.0.1:18080
-export MOQCAST_E2E_SIGNALING_WS_URL=ws://127.0.0.1:18080/v1/ws
-export MOQCAST_E2E_RELAY_STATS_URL=http://127.0.0.1:14444/stats
-```
-
-这些值只通过测试桥更新当前浏览器页面，不改变 Web Demo 的构建配置。未设置时继续使用
-页面自身的运行时配置。
+页面通过自身同源的 `/v1/` 代理访问 Signaling。需要切换被测后端时，调整该页面入口的 Nginx/Vite 代理目标；不要把浏览器直接指向另一个端口的 Signaling。`MOQCAST_E2E_SIGNALING_BASE_URL`、`MOQCAST_E2E_SIGNALING_WS_URL` 若显式设置，也应指向页面同源入口。浏览器不直接读取 Relay stats，统计由 Signaling 的管理 API 聚合。
 
 Playwright 是锁定版本的开发依赖，不进入生产前端包。首次运行需要安装对应 Chromium：
 
@@ -147,7 +138,7 @@ Publisher 的 ACK。判断单个慢观看者是否影响其他观看者，需要
 
 测试本机 `docker compose` 时设置 `MOQCAST_WEAK_LOCAL_STACK=1`。namespace 内会把
 `127.0.0.1` 的 5173/8080/4444 TCP 和 4443 UDP 转发到宿主机（经过被整形的 veth），页面
-origin 仍是 `http://127.0.0.1:5173`，CORS 与证书指纹无需修改；端口可用
+origin 仍是 `http://127.0.0.1:5173`，HTTP/WebSocket 通过同源 `/v1/` 代理，证书指纹无需修改；端口可用
 `MOQCAST_WEAK_LOCAL_PORTS` 覆盖。宿主机防火墙需放行来自 `10.203.0.0/24` 的访问。
 
 用 `MOQCAST_WEAK_SCENARIO` 选择 `tests/weak-network/scenarios/` 下的定时场景（也可给出

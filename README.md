@@ -53,7 +53,7 @@ npm ci
 
 ### 公网 Docker Compose
 
-确认 [docker-compose.public.yml](deploy/docker-compose.public.yml) 中的域名、镜像和媒体密钥，准备 TLS 证书，并设置独立的 `MOQCAST_RELAY_STATS_TOKEN` 环境变量后在仓库根目录启动：
+确认 [docker-compose.public.yml](deploy/docker-compose.public.yml) 中的域名和镜像，编辑 Git 管理的服务端 local/public YAML 配置、准备 TLS 证书后在仓库根目录启动：
 
 ```bash
 docker compose -f deploy/docker-compose.public.yml up -d

@@ -8,18 +8,17 @@
 
 在一个终端中构建并启动本地 Relay：
 
+宿主机直接运行前，先按[服务端部署说明](../deployment/server.md#运行时配置)将 local YAML 中的容器路径改为宿主机路径。
+
 ```sh
 cargo build -p moqcast-relay -p moqcast-relay-bench --bin moqcast-relay-node --bin moqt-interop
-./target/debug/moqcast-relay-node \
-  --addr 127.0.0.1:4543 --stats-addr 127.0.0.1:4544 \
-  --cert-pem .local/certs/moqcast-relay.cert.pem \
-  --key-pem .local/certs/moqcast-relay.key.pem
+./target/debug/moqcast-relay-node -c deploy/config/moqcast-relay.local.yaml
 ```
 
 在另一个终端中运行探针：
 
 ```sh
-./target/debug/moqt-interop --relay https://127.0.0.1:4543/moq --insecure
+./target/debug/moqt-interop --relay https://127.0.0.1:4443/moq --insecure
 ```
 
 测试结束后停止 Relay。`--insecure` 仅用于本地测试，会禁用 TLS 证书校验。探针在连接前拒绝非回环端点，因此应使用回环 IP 地址而非主机名；Relay URL 不能含有凭据或查询参数。

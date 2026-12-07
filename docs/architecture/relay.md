@@ -18,8 +18,8 @@ Subscriber，并提供有限的回放缓存与 HTTP 统计接口。Session 创�
 5. 持续接收连接、校验媒体 token、建立 MOQT control stream，并按 token role 分派给
    Publisher 或 Subscriber。
 
-Relay 默认监听 `127.0.0.1:4443/udp`，stats 默认监听 `127.0.0.1:4444/tcp`。
-容器部署会显式覆盖监听地址。stats 含有会话和队列状态，应只暴露给受信任网络。
+Relay 通过 `listen.media_port`（默认 4443/udp）和 `listen.stats_port`（默认 4444/tcp）配置端口，固定监听 `0.0.0.0`。
+stats 含有会话和队列状态，应只暴露给受信任网络。
 
 ```mermaid
 flowchart LR
@@ -51,7 +51,7 @@ flowchart LR
 | 文件 | 责任 | 关键内容 |
 |---|---|---|
 | [`main.rs`](../../services/relay/src/main.rs) | 进程组装与连接分派 | 创建 QUIC endpoint、启动 stats 任务、接受连接、根据 token role 调用标准连接处理器。 |
-| [`config.rs`](../../services/relay/src/config.rs) | 启动配置与 TLS identity | 定义 CLI/environment 参数；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
+| [`config.rs`](../../services/relay/src/config.rs) | 启动配置与 TLS identity | 定义 YAML 配置；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
 | [`connection.rs`](../../services/relay/src/connection.rs) | 连接认证 | 解析 URL token 和可选 `role`，验证 `mct1` token。 |
 | [`lib.rs`](../../services/relay/src/lib.rs) | 共享 Relay 库入口 | 导出标准 draft-18 连接处理器、运行状态和准入限制；bench feature 下导出队列压测适配器。 |
 | [`moqt.rs`](../../services/relay/src/moqt.rs) | MOQT 会话与请求分派 | 管理共享状态和连接生命周期，将请求及对象流分派给子模块。 |
@@ -62,7 +62,7 @@ flowchart LR
 | [`moqt/storage/replay.rs`](../../services/relay/src/moqt/storage/replay.rs)、[`moqt/storage/stats.rs`](../../services/relay/src/moqt/storage/stats.rs) | 回放规划与统计 | 生成 FETCH 快照和回放记录，汇总 track、队列和缓存统计。 |
 | [`moqt/storage/bench.rs`](../../services/relay/src/moqt/storage/bench.rs) | 生产队列压测适配器 | 复用 `Registry`、`ingest` 和订阅队列，为 `relay-queue-bench` 提供合成发布与消费入口。 |
 | [`stats.rs`](../../services/relay/src/stats.rs) | 指标权威写入与快照组装 | 更新全局和逐 track 指标，读取 Subscriber/replay 快照并组装 `RelayStatsResponse`；不依赖 HTTP 层。 |
-| [`stats/http.rs`](../../services/relay/src/stats/http.rs) | 统计 HTTP 接口 | 负责 listener、路由、CORS、访问 token 校验和 JSON 响应。 |
+| [`stats/http.rs`](../../services/relay/src/stats/http.rs) | 统计 HTTP 接口 | 负责 listener、路由、访问 token 校验和 JSON 响应。 |
 
 ## 连接认证与角色分派
 
@@ -87,7 +87,7 @@ sequenceDiagram
     end
 ```
 
-设置 `MOQCAST_MEDIA_TOKEN_SECRET` 后，Relay 仅接受由相同 secret 签发且未过期的
+设置 `auth.media_token_secret` 后，Relay 仅接受由相同 secret 签发且未过期的
 签名 token；未设置时保留开发 token 路径。Publisher 请求若显式带 `role`，必须与 token
 声明一致；未指定时默认按 Publisher 处理。
 
@@ -205,9 +205,8 @@ payload。缓存和队列的容量、淘汰策略仍独立；只有具体发送�
 成对更新，调用方不直接复制两套加法。字段新增时应同时更新 protocol、投影、schema 以及
 Web 生成物。
 
-`MOQCAST_WEB_ORIGIN` 控制 stats endpoint 的 CORS origin。对于公网部署，通常由
-Signaling 在受信任容器网络内轮询 stats，再为 Admin 提供聚合读模型；不建议让公网浏览器
-直接读取 Relay stats。设置 `MOQCAST_RELAY_STATS_TOKEN` 后，`/stats` 还要求请求携带
+Relay stats 和转发管理 HTTP 接口供服务端及运维工具访问，不提供浏览器跨域访问的 CORS 响应头。
+Signaling 在受信任容器网络内轮询 stats，再为 Admin 提供聚合读模型。`auth.stats_token` 为必填项，`/stats` 要求请求携带
 `x-moqcast-stats-token`；Signaling 使用相同配置自动添加该 header。`/healthz` 保持为
 无鉴权的进程存活探针。
 
@@ -238,7 +237,7 @@ Content-Type: application/json
 
 `direction=pull` 表示本 Relay 从 `endpoint` 订阅并写入本地；`direction=push` 表示本 Relay 订阅本地 track 并发布到 `endpoint`。`GET /v1/forwarding` 列出规则，`GET /v1/forwarding/{rule_id}` 查询状态，`DELETE /v1/forwarding/{rule_id}` 停止并清理规则。重复提交相同规则幂等，规则 ID 配置冲突返回 `409`。任务断开后自动退避重连，状态会显示 `connecting`、`forwarding` 或 `retrying`。
 
-接口复用 `MOQCAST_RELAY_STATS_ADDR`（默认 `127.0.0.1:4444`）。例如在 B 上创建一条从 A 拉取视频的规则：
+接口复用 `listen.stats_port`（默认 4444，监听 `0.0.0.0`）。例如在 B 上创建一条从 A 拉取视频的规则：
 
 ```bash
 curl -X PUT http://127.0.0.1:4444/v1/forwarding/video-from-a \

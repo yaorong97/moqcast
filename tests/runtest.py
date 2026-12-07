@@ -151,23 +151,28 @@ class Runner:
     @contextmanager
     def relay(self, output):
         env = {key: value for key, value in self.env.items() if not key.startswith('MOQCAST_')}
-        # Dedicated loopback ports and certificates keep this separate from a running deployment.
+        # Dedicated ports and certificates keep this separate from a running deployment.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, socket.socket() as tcp:
             udp.bind(('127.0.0.1', 0))
             tcp.bind(('127.0.0.1', 0))
             media_port, stats_port = udp.getsockname()[1], tcp.getsockname()[1]
+        config_path = output / 'relay.yaml'
+        config_path.write_text(json.dumps({
+            'listen': {'media_port': media_port, 'stats_port': stats_port},
+            'auth': {'stats_token': 'local-dev-stats-token'},
+            'tls': {'cert_pem': str(output / 'relay.cert.pem'),
+                    'key_pem': str(output / 'relay.key.pem')},
+        }, indent=2))
         with (output / 'relay.log').open('w') as log:
             process = subprocess.Popen([
-                str(self.release_dir / 'moqcast-relay-node'), '--addr', f'127.0.0.1:{media_port}',
-                '--stats-addr', f'127.0.0.1:{stats_port}', '--cert-pem', str(output / 'relay.cert.pem'),
-                '--key-pem', str(output / 'relay.key.pem')], cwd=ROOT, env=env,
+                str(self.release_dir / 'moqcast-relay-node'), '-c', str(config_path)], cwd=ROOT, env=env,
                 stdout=log, stderr=log, start_new_session=True)
             try:
                 for _ in range(100):
                     if process.poll() is not None:
                         raise RuntimeError('Relay exited; inspect relay/relay.log')
                     try:
-                        with urllib.request.urlopen(f'http://127.0.0.1:{stats_port}/stats', timeout=.2):
+                        with urllib.request.urlopen(f'http://127.0.0.1:{stats_port}/healthz', timeout=.2):
                             break
                     except OSError:
                         time.sleep(.1)
