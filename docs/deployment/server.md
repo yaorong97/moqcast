@@ -169,7 +169,7 @@ Web Demo 默认不从浏览器直连 Relay stats；管理后台通过同源 `/v1
 
 信令服务提供 `GET /healthz`（进程存活）、`GET /readyz`（注册表完成恢复且控制面锁可用）和 Prometheus 文本格式的 `GET /metrics`（session、room、track 与 QoE 聚合窗口 gauge）。公网应仅通过受控的反向代理或内网暴露 metrics。
 
-Signaling 默认持续每 2s 从 `relay.stats_url` 读取 per-track / per-subscriber 队列压力，并把压力聚合成 `publisher.adaptation.request` 发给目标发布端，不依赖 `auth.admin_secret`，不需要启用管理后台。管理后台同时启用时不会重复请求 Relay，而是读取同一份缓存和差值窗口；连续 6s 没有成功快照后，管理 API 会把 Relay 标记为不可用。
+Signaling 默认持续每 2s 从 `relay.stats_url` 读取 per-track / per-subscriber 队列压力，并把压力聚合成 `publisher.adaptation.request` 发给目标发布端，不依赖 `auth.admin_secret`，不需要启用管理后台。是否执行码率、帧率和分辨率调整由推流客户端决定：CLI 的 `rate_control.mode`、Web 的 `rateControlMode` 设为 `enforced` 才执行自动调整；`shadow` 只观测，`off` 关闭速率估算，二者都继续接收压力信号。管理后台同时启用时不会重复请求 Relay，而是读取同一份缓存和差值窗口；连续 6s 没有成功快照后，管理 API 会把 Relay 标记为不可用。
 
 #### 公网日志回收
 

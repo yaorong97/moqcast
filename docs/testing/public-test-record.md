@@ -27,6 +27,7 @@
 | Relay stats 来源 | Web Demo / Admin Console / Signaling admin overview |
 | Web Demo Relay stats 配置 | 已配置 / 未配置 |
 | `relay.stats_url` | URL / 未配置 |
+| 发布端速率控制模式（CLI `rate_control.mode` / Web `rateControlMode`） | `enforced` / `shadow` / `off` |
 | `auth.media_token_secret` | 已配置 / 未配置 |
 | `registry_path` | 已配置 / 未配置 |
 

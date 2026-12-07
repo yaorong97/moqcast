@@ -320,7 +320,11 @@ export class QoeTelemetryController {
     const desiredIndex = videoProfileIndex(
       this.options.desiredProfileForCongestion(event.target_state),
     );
-    if (desiredIndex <= videoProfileIndex(state.adaptation.profile.current)) return;
+    if (
+      state.adaptation.rateControl.mode === "enforced" &&
+      desiredIndex <= videoProfileIndex(state.adaptation.profile.current)
+    )
+      return;
     const now = performance.now();
     if (
       state.telemetry.remote.lastAdaptationAt &&
@@ -331,7 +335,12 @@ export class QoeTelemetryController {
     }
     state.telemetry.remote.lastAdaptationAt = now;
     state.telemetry.qoe.adaptationRequestsReceived += 1;
-    this.applyRemoteCongestionSuggestion(event.target_state, event.reason, event.source);
+    state.telemetry.remote.congestionState = event.target_state;
+    state.telemetry.remote.congestionReason = event.reason;
+    state.telemetry.remote.congestionSource = event.source;
+    if (state.adaptation.rateControl.mode === "enforced") {
+      this.applyRemoteCongestionSuggestion(event.target_state, event.reason, event.source);
+    }
     this.options.scheduleMetricsRender();
   }
 
@@ -399,9 +408,6 @@ export class QoeTelemetryController {
     if (!this.options.hasVideoEncoder()) {
       return;
     }
-    state.telemetry.remote.congestionState = targetState;
-    state.telemetry.remote.congestionReason = reason;
-    state.telemetry.remote.congestionSource = source;
     state.adaptation.congestion.candidateState = targetState;
     state.adaptation.congestion.candidateSince = performance.now();
     if (targetState === "severe") {

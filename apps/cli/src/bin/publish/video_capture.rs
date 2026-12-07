@@ -200,11 +200,12 @@ impl VideoCapture {
         mode: MediaRateControlMode,
         nominal_bitrate_bps: u32,
     ) -> u32 {
-        let rate_limit_bps = (mode == MediaRateControlMode::Enforced)
-            .then(|| rate.map(|estimate| estimate.target_bitrate_bps))
-            .flatten();
+        if mode != MediaRateControlMode::Enforced {
+            return self.applied_bitrate_bps;
+        }
+        let rate_limit_bps = rate.map(|estimate| estimate.target_bitrate_bps);
         let decision = self.effective_congestion_decision(decision);
-        self.enforced_recovery = mode == MediaRateControlMode::Enforced;
+        self.enforced_recovery = true;
         if decision.state.rank() == 0 && rate.is_some_and(|rate| rate.state.rank() == 0) {
             self.healthy_since.get_or_insert_with(Instant::now);
         } else {
@@ -534,6 +535,49 @@ fn live_bitrate_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_modes_do_not_reconfigure_the_encoder_under_pressure() {
+        gst::init().unwrap();
+        // Core elements need no capture device or encoder plugins. If the
+        // observation modes try to configure them, the property write fails.
+        let pipeline = gst::Pipeline::new();
+        let element = pipeline.clone().upcast::<gst::Element>();
+        let mut capture = VideoCapture {
+            pipeline,
+            video_rate: element.clone(),
+            output_caps: element.clone(),
+            nominal_size: (1280, 720),
+            applied_size: (1280, 720),
+            last_resize: None,
+            encoder: element,
+            encoder_factory: "x264enc".into(),
+            capabilities: VideoEncoderCapabilities {
+                bitrate: true,
+                fps: true,
+                profile: true,
+            },
+            applied_bitrate_bps: 1_000_000,
+            nominal_fps: 30,
+            applied_fps: 30,
+            last_profile_change: None,
+            healthy_since: None,
+            enforced_recovery: false,
+            remote_decision: None,
+            last_keyframe_request: None,
+        };
+        let decision = moqcast_core::MediaCongestionPolicy::default()
+            .decision_for_state(moqcast_core::MediaCongestionState::Severe);
+        capture.set_remote_congestion_decision(decision, 10_000);
+        for mode in [MediaRateControlMode::Off, MediaRateControlMode::Shadow] {
+            assert_eq!(
+                capture.apply_rate_control(decision, None, mode, 1_000_000),
+                1_000_000
+            );
+            assert_eq!(capture.applied_fps, 30);
+            assert_eq!(capture.applied_size, (1280, 720));
+        }
+    }
 
     #[test]
     fn satisfied_remote_suggestions_do_not_renew_recovery_holds() {

@@ -47,7 +47,8 @@ pub(crate) mod app {
         NativeReconnectPolicy, NativeSenderControllerConfig, NativeVideoProfile,
     };
     use moqcast_core::{
-        MediaCongestionDecision, MediaCongestionState, MediaRatePolicy, ObjectPriority, PayloadKind,
+        MediaCongestionDecision, MediaCongestionState, MediaRateControlMode, MediaRatePolicy,
+        ObjectPriority, PayloadKind,
     };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -249,6 +250,7 @@ pub(crate) mod app {
                         video_capture,
                         &config.video.track,
                         config.video.encoding.bitrate_bps,
+                        config.rate_control.mode,
                     );
                 }
                 frame = video_samples.recv() => {
@@ -452,6 +454,7 @@ pub(crate) mod app {
         video_capture: &mut VideoCapture,
         video_track: &str,
         nominal_bitrate_bps: u32,
+        rate_control_mode: MediaRateControlMode,
     ) {
         match event {
             NativePublisherControlEvent::KeyframeRequest(request) => {
@@ -485,12 +488,14 @@ pub(crate) mod app {
                     request.max_score.unwrap_or_default(),
                     request.avg_score.unwrap_or_default()
                 );
-                apply_remote_congestion_suggestion(
-                    request.target_state,
-                    publisher_session,
-                    video_capture,
-                    nominal_bitrate_bps,
-                );
+                if rate_control_mode == MediaRateControlMode::Enforced {
+                    apply_remote_congestion_suggestion(
+                        request.target_state,
+                        publisher_session,
+                        video_capture,
+                        nominal_bitrate_bps,
+                    );
+                }
             }
         }
     }

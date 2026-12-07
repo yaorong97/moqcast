@@ -71,11 +71,11 @@ export function shellHtml(selectedTrack: string, profileSummary: string) {
             </select>
           </label>
           <label class="field">
-            <span>QUIC 媒体速率控制</span>
+            <span>推流自适应</span>
             <select id="rateControlMode">
-              <option value="off">关闭新策略</option>
-              <option value="shadow">Shadow 验证</option>
-              <option value="enforced">启用控制</option>
+              <option value="off">关闭自动调整和速率估算</option>
+              <option value="shadow">仅观测，保持编码参数</option>
+              <option value="enforced">自动调整码率和画质</option>
             </select>
           </label>
           <label class="field"><span>视频分辨率宽度</span><input id="videoWidth" type="number" min="160" max="3840" step="2" required></label>

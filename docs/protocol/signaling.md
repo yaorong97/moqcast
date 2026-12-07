@@ -313,7 +313,9 @@ profile 的分辨率、帧率和码率。信令服务可用 YAML 配置字段设
 - `publisher.adaptation.request` 的 Relay pressure 输入。
 
 Relay 压力感知和通知默认持续运行，与管理后台统一使用 `relay.stats_url` 作为统计源，
-无需服务端开关，也不依赖管理 API。管理请求本身不会访问 Relay。快照超过 6 秒
+无需服务端开关，也不依赖管理 API。发布端自行决定是否调整编码参数：CLI 的
+`rate_control.mode`、Web 的 `rateControlMode` 为 `enforced` 时执行自动调整；
+`shadow` 和 `off` 继续接收压力信息但不调整编码器。管理请求本身不会访问 Relay。快照超过 6 秒
 未成功更新时，管理 API 将 `relay_available` 设为 `false`；成功轮询后自动恢复。
 
 Relay 的累计 datagram/stream/slow 指标必须先转换为相邻快照差值，避免历史累计值在

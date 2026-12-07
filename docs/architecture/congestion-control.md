@@ -59,7 +59,10 @@ Native SDK 的默认模式仍是 `shadow`，便于其他外壳逐步接入。
 
 Web 与 Native 还使用相同行为语义的实验性媒体速率估算：从可用的 ACK goodput、发送
 速率、丢包和 `smoothedRtt - minRtt` 推断容量；只有处于发送容量上限时才把估算值当
-上限。`shadow` 只记录建议和置信度，`enforced` 才把建议映射到媒体码率。Web Demo 新配置
+上限。压力感知和服务端通知持续运行，由发布端配置决定是否执行自动调整：CLI 使用
+`rate_control.mode`，Web 使用 `rateControlMode`。`shadow` 只记录建议和置信度；`off`
+关闭速率估算，但仍接收压力信号；这两种模式均保持编码器参数，只有 `enforced`
+会根据本地拥塞或远端建议自动调整码率、帧率和分辨率。Web Demo 新配置
 默认 `enforced`，已保存的有效模式保持不变；CLI 默认 `enforced`，公共 Native SDK 默认仍为 `shadow`。浏览器
 未提供 `WebTransport.getStats()` 时保持字段缺失，不能把实际发送速率伪装成链路容量；
 Web 可在有条件时用 Relay ingress 差值作中等置信度反馈，Native 优先使用 Quinn 可见

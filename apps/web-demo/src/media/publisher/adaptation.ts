@@ -143,6 +143,7 @@ export class PublisherAdaptationController {
 
   applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
     const state = this.options.state();
+    if (reason !== "initial" && state.adaptation.rateControl.mode !== "enforced") return;
     const selected = state.session.response?.selected;
     if (selected && !videoProfileIsAllowed(profile, selected.allowed_video_profiles)) return;
     try {
@@ -244,7 +245,11 @@ export class PublisherAdaptationController {
 
   maybeAdaptVideoProfile() {
     const state = this.options.state();
-    if (state.session.clientState !== "publishing" || !this.options.hasVideoEncoder()) {
+    if (
+      state.adaptation.rateControl.mode !== "enforced" ||
+      state.session.clientState !== "publishing" ||
+      !this.options.hasVideoEncoder()
+    ) {
       return;
     }
     if (

@@ -87,7 +87,7 @@ RUST_LOG=moqcast_cli=debug,moqcast_publish=debug sh tests/smoke/cli-web-smoke.sh
 
 可用 `WATCH_CONFIG=/path/watch.toml` 或 `PUBLISH_CONFIG=/path/publish.toml` 替换配置。Linux 弱网验证见 [Linux 平台文档](../../docs/platforms/linux.md#弱网验证)。
 
-发布端连接成功后会以 `debug` 级别输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会停止客户端并释放媒体连接。发布端会通过 SDK 解析 `video.keyframe.request` 与 `publisher.adaptation.request`，并向 GStreamer encoder 发送 force-key-unit 事件。本地 QUIC RTT、窗口丢包、cwnd、congestion event、写入 p95 和 object age 会进入公共策略；Quinn 未公开 ACK goodput、pacing/PTO 时 SDK 保持字段 unavailable。`rate_control.mode = "shadow"` 只计算 SDK 速率建议，并以 `debug` 级别记录；`"enforced"` 会在公共策略与服务端 adaptation request 的保守上限之外，再应用建议码率上限。当前软件 `x264enc` 会动态调整码率，硬件 encoder 因属性不统一暂不写入未知属性；跨 encoder 的帧率/profile 重配仍待补齐。
+发布端连接成功后会以 `debug` 级别输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会停止客户端并释放媒体连接。发布端会通过 SDK 解析 `video.keyframe.request` 与 `publisher.adaptation.request`，并向 GStreamer encoder 发送 force-key-unit 事件。本地 QUIC RTT、窗口丢包、cwnd、congestion event、写入 p95 和 object age 会进入公共策略；Quinn 未公开 ACK goodput、pacing/PTO 时 SDK 保持字段 unavailable。`rate_control.mode = "shadow"` 只计算 SDK 速率建议，并以 `debug` 级别记录；`"off"` 关闭速率估算，但仍接收服务端压力信息。这两种模式均不自动调整编码器参数；只有 `"enforced"` 会根据公共策略、服务端 adaptation request 和建议码率上限调整码率、帧率及分辨率。当前软件 `x264enc` 会动态调整码率，硬件 encoder 因属性不统一暂不写入未知属性；跨 encoder 的帧率/profile 重配仍待补齐。
 
 ## 公网连接
 

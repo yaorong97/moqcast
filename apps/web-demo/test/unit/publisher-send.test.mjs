@@ -23,6 +23,7 @@ function state() {
   return createClientAppState({
     videoProfile: "p720_mid",
     videoDeltaTransportMode: "stream_first",
+    rateControlMode: "enforced",
   });
 }
 
@@ -324,6 +325,37 @@ test("profile adaptation coordinates encoder reconfiguration with writer and key
   assert.equal(value.adaptation.video.dropDeltasUntilKeyframe, true);
   assert.equal(value.adaptation.profile.transitionCount, 1);
 });
+
+for (const mode of ["off", "shadow"]) {
+  test(`${mode} keeps pressure sensing active without changing the encoder`, (t) => {
+    setWindow(t);
+    setGlobal(t, "performance", { now: () => 60_000 });
+    const value = state();
+    value.session.clientState = "publishing";
+    value.adaptation.rateControl.mode = mode;
+    value.adaptation.profile.since = 0;
+    value.adaptation.congestion.current = "severe";
+    value.adaptation.congestion.since = 0;
+    value.publisherSend.pending.objects = 1000;
+    let changes = 0;
+    const controller = new PublisherSendController({
+      state: () => value,
+      congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
+      currentVideoProfile: () => ({ id: "p720_mid" }),
+      hasVideoEncoder: () => true,
+      configureVideoEncoder: () => {
+        changes++;
+        return true;
+      },
+      log: noop,
+    });
+    controller.updateCongestionState();
+    controller.applyVideoProfile({ id: "p180_emergency" }, "downgrade");
+    assert.equal(value.adaptation.congestion.current, "severe");
+    assert.equal(changes, 0);
+    assert.equal(value.adaptation.profile.current, "p720_mid");
+  });
+}
 
 test("normal keyframes do not rotate GOP writers; recovery still cancels obsolete objects", async (t) => {
   const { value, controller } = sender(t, async () => ({ wireBytes: 1 }));

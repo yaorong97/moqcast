@@ -14,7 +14,8 @@ video_delta_mode = "stream_first"
 
 [rate_control]
 # `enforced` applies the shared Web/Native recommendation to the encoder;
-# `shadow` only logs it and `off` skips rate estimation.
+# `shadow` only logs it and `off` skips rate estimation. Both keep receiving
+# pressure signals without automatically changing encoder settings.
 mode = "enforced"
 
 [video]

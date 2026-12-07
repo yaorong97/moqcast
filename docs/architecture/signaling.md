@@ -198,7 +198,7 @@ MOQT 的 `PUBLISH`/`SUBSCRIBE`/`FETCH` 以及慢消费者队列都属于 Relay �
 - `auth.session_creation_secret` 启用后，只有受信任网关可创建 session；浏览器不应持有此 secret。未启用时是本地开发兼容模式，应置于可信 HTTPS 边界后。
 - `auth.admin_secret` 与媒体/session token 分离；管理 API 应只对管理网络或网关开放。
 - `registry_path` 保存 room revision 游标，避免同一部署重启后目录序号回退；它不恢复活跃 track、客户端连接或 session。Publisher 必须在重连后重新发布 track。
-- Relay 队列压力感知与通知默认持续运行，通过 `relay.stats_url` 获取数据，与管理 API 共用统计缓存。
+- Relay 队列压力感知与通知默认持续运行，通过 `relay.stats_url` 获取数据，与管理 API 共用统计缓存；是否根据建议调整编码器由推流客户端的速率控制模式决定。
 - 当前实现刻意保持单实例。未来多副本时，session、room revision、QoE 节流和房间事件必须迁移至共享状态/跨实例 pub-sub，并为每个 room 或 Relay 压力回路指定唯一决策者；不能仅通过增加 Signaling 副本扩容。
 
 浏览器通过页面同源的 `/v1/` 代理访问 Signaling：公网由入口 Nginx 转发，本地容器由前端 Nginx 转发，开发模式由 Vite 转发 HTTP 和 WebSocket。Signaling 不配置前端地址，也不提供 CORS 许可响应头；接口鉴权仍由 session token、可信网关密钥和管理密钥执行。
