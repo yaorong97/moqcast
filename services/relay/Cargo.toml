@@ -18,13 +18,12 @@ axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
 moqcast-core = { path = "../../crates/moqcast-core" }
-moqcast-base = { path = "../../crates/moqcast-base", features = ["http-server"] }
+moqcast-base = { path = "../../crates/moqcast-base", features = ["http-server", "server-config"] }
 moqcast-client = { path = "../../crates/moqcast-client" }
 moqcast-transport = { path = "../../crates/moqcast-transport" }
 reqwest.workspace = true
 serde.workspace = true
 tokio.workspace = true
-tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 wtransport.workspace = true

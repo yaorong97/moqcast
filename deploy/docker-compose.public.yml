@@ -30,36 +30,18 @@ services:
   signaling:
     image: ghcr.io/yaorong97/moqcast-signaling:latest
     restart: unless-stopped
-    environment:
-      MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
-      MOQCAST_MEDIA_ENDPOINT: https://www.moqcast.tech/moq
-      MOQCAST_MEDIA_TOKEN_SECRET: change-me-media-token-secret
-      MOQCAST_SESSION_CREATION_SECRET: ""
-      MOQCAST_ADMIN_SECRET: ""
-      MOQCAST_RELAY_STATS_URL: http://relay:4444/stats
-      MOQCAST_RELAY_STATS_TOKEN: ${MOQCAST_RELAY_STATS_TOKEN:?Set MOQCAST_RELAY_STATS_TOKEN before starting public Compose}
-      MOQCAST_RELAY_PRESSURE_URL: http://relay:4444/stats
-      MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
-      MOQCAST_WEB_ORIGIN: https://www.moqcast.tech
-      MOQCAST_ADMIN_ORIGIN: https://www.moqcast.tech
-      MOQCAST_LOG_DIR: /var/log/moqcast
+    command: ["-c", "/etc/moqcast/signaling.yaml"]
     volumes:
+      - ./config/moqcast-signaling.public.yaml:/etc/moqcast/signaling.yaml:ro
       - signaling-data:/var/lib/moqcast
       - ../.local/logs:/var/log/moqcast
 
   relay:
     image: ghcr.io/yaorong97/moqcast-relay:latest
     restart: unless-stopped
-    environment:
-      MOQCAST_RELAY_ADDR: 0.0.0.0:4443
-      MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
-      MOQCAST_RELAY_STATS_TOKEN: ${MOQCAST_RELAY_STATS_TOKEN:?Set MOQCAST_RELAY_STATS_TOKEN before starting public Compose}
-      MOQCAST_RELAY_CERT_PEM: /certs/fullchain.pem
-      MOQCAST_RELAY_KEY_PEM: /certs/privkey.pem
-      MOQCAST_MEDIA_TOKEN_SECRET: change-me-media-token-secret
-      MOQCAST_WEB_ORIGIN: https://www.moqcast.tech
-      MOQCAST_LOG_DIR: /var/log/moqcast
+    command: ["-c", "/etc/moqcast/relay.yaml"]
     volumes:
+      - ./config/moqcast-relay.public.yaml:/etc/moqcast/relay.yaml:ro
       - ./certs:/certs:ro
       - ../.local/logs:/var/log/moqcast
     ports:

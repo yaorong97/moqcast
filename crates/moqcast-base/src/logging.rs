@@ -1,7 +1,7 @@
 use std::{
     env, fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -75,12 +75,26 @@ impl Write for DailyLogWriter {
 /// Set `MOQCAST_LOG_DIR` to also write `{service}.log.YYYY-MM-DD` files.
 /// `RUST_LOG` overrides `default_filter` when present.
 pub fn init_logging(service: &str, default_filter: &str) -> io::Result<()> {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let filter = env::var("RUST_LOG")
+        .ok()
+        .filter(|value| EnvFilter::try_new(value).is_ok())
+        .unwrap_or_else(|| default_filter.to_owned());
+    let log_dir = env::var_os("MOQCAST_LOG_DIR").map(PathBuf::from);
+    init_logging_configured(service, &filter, log_dir.as_deref())
+}
+
+/// Initializes logging exclusively from explicit configuration, without environment overrides.
+pub fn init_logging_configured(
+    service: &str,
+    filter: &str,
+    log_dir: Option<&Path>,
+) -> io::Result<()> {
+    let env_filter = EnvFilter::try_new(filter)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let stdout_layer = tracing_subscriber::fmt::layer();
 
-    if let Some(log_dir) = env::var_os("MOQCAST_LOG_DIR") {
-        fs::create_dir_all(&log_dir)?;
+    if let Some(log_dir) = log_dir {
+        fs::create_dir_all(log_dir)?;
         let file_writer = DailyLogMakeWriter::new(PathBuf::from(log_dir), service);
         let file_layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)

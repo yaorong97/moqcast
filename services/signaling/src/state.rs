@@ -26,6 +26,5 @@ pub(crate) struct AppState {
     pub(crate) session_creation_auth: Option<SessionCreationAuthConfig>,
     pub(crate) admin: Option<AdminConfig>,
     pub(crate) relay_stats: Option<RelayStatsService>,
-    pub(crate) relay_pressure_enabled: bool,
     pub(crate) shutdown: watch::Sender<bool>,
 }

@@ -1,6 +1,5 @@
 use anyhow::Context;
-use axum::http::HeaderValue;
-use std::{io, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tracing::{debug, error, info, warn};
 use wtransport::{
@@ -14,9 +13,10 @@ mod peer;
 mod quic_listener;
 mod stats;
 
-use config::{load_or_generate_identity, Args};
+use clap::Parser;
+use config::{load_or_generate_identity, Config};
 use connection::AuthenticatedSession;
-use moqcast_base::logging::init_logging;
+use moqcast_base::{logging::init_logging_configured, server_config::ServerArgs};
 use moqcast_relay::{handle_moqt_connection, MoqtRelayState, RelayLimits};
 use quic_listener::QuicListenerThread;
 use stats::start_stats_server;
@@ -41,31 +41,21 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn initialize() -> anyhow::Result<Relay> {
-    init_logging("relay", "moqcast_relay=info")?;
+    let args = Config::load(&ServerArgs::parse().config)?;
+    init_logging_configured(
+        "relay",
+        args.logging
+            .filter
+            .as_deref()
+            .unwrap_or("moqcast_relay=info"),
+        args.logging.directory.as_deref(),
+    )?;
+    let stats_token = args
+        .auth
+        .stats_token
+        .filter(|token| !token.trim().is_empty());
 
-    let args = Args::parse();
-    let stats_token = args.stats_token.filter(|token| !token.trim().is_empty());
-    if !args.stats_addr.ip().is_loopback() && stats_token.is_none() {
-        anyhow::bail!(
-            "MOQCAST_RELAY_STATS_TOKEN is required when stats listens on a non-loopback address"
-        );
-    }
-    if let Some(token) = &stats_token {
-        let header = HeaderValue::from_str(token)
-            .context("MOQCAST_RELAY_STATS_TOKEN must be a valid HTTP header value")?;
-        header
-            .to_str()
-            .context("MOQCAST_RELAY_STATS_TOKEN must be ASCII text")?;
-    }
-    let web_origin = match args.web_origin.parse::<HeaderValue>() {
-        Ok(origin) => Some(origin),
-        Err(error) => {
-            error!(%error, web_origin = %args.web_origin, "invalid stats CORS origin");
-            None
-        }
-    };
-
-    let identity = load_or_generate_identity(&args.cert_pem, &args.key_pem).await?;
+    let identity = load_or_generate_identity(&args.tls.cert_pem, &args.tls.key_pem).await?;
     let certificate = identity
         .certificate_chain()
         .as_slice()
@@ -79,35 +69,30 @@ async fn initialize() -> anyhow::Result<Relay> {
         "MoqCast relay certificate"
     );
 
+    let media_addr = SocketAddr::from(([0, 0, 0, 0], args.listen.media_port));
+    let stats_addr = SocketAddr::from(([0, 0, 0, 0], args.listen.stats_port));
     let mut transport_config = QuicTransportConfig::default();
     transport_config
         .datagram_send_buffer_size(moqcast_transport::media::LIVE_DATAGRAM_SEND_BUFFER_BYTES);
     transport_config.max_concurrent_uni_streams(1024u32.into());
     transport_config.max_concurrent_bidi_streams(256u32.into());
     let config = ServerConfig::builder()
-        .with_bind_address(args.addr)
+        .with_bind_address(media_addr)
         .with_custom_transport(identity, transport_config)
         .build();
     let (endpoint, listener_thread) = QuicListenerThread::start(config).await?;
     let state = Arc::new(MoqtRelayState::with_limits(RelayLimits {
-        max_subscribers: args.max_subscribers,
-        max_tracks_per_namespace: args.max_tracks_per_namespace,
-        max_fetch_requests_per_subscriber: args.max_fetch_requests_per_subscriber,
-        max_tracks: args.max_tracks,
+        max_subscribers: args.limits.max_subscribers,
+        max_tracks_per_namespace: args.limits.max_tracks_per_namespace,
+        max_fetch_requests_per_subscriber: args.limits.max_fetch_requests_per_subscriber,
+        max_tracks: args.limits.max_tracks,
     }));
-    let media_token_secret = args.media_token_secret;
+    let media_token_secret = args.auth.media_token_secret;
     let peers = Arc::new(peer::PeerManager::new(
         endpoint.local_addr()?,
         media_token_secret.clone(),
     ));
-    let stats_task = start_stats_server(
-        args.stats_addr,
-        web_origin,
-        stats_token,
-        Arc::clone(&state),
-        peers,
-    )
-    .await?;
+    let stats_task = start_stats_server(stats_addr, stats_token, Arc::clone(&state), peers).await?;
 
     info!(
         "MoqCast relay WebTransport server listening on https://{}",
@@ -115,7 +100,7 @@ async fn initialize() -> anyhow::Result<Relay> {
     );
     info!(
         "MoqCast relay stats server listening on http://{}",
-        args.stats_addr
+        stats_addr
     );
 
     Ok(Relay {
@@ -124,9 +109,9 @@ async fn initialize() -> anyhow::Result<Relay> {
         _stats_task: stats_task,
         state,
         media_token_secret,
-        max_connections: args.max_connections as usize,
-        max_handshakes: args.max_handshakes as usize,
-        handshake_timeout: Duration::from_secs(args.handshake_timeout_seconds.into()),
+        max_connections: args.limits.max_connections as usize,
+        max_handshakes: args.limits.max_handshakes as usize,
+        handshake_timeout: Duration::from_secs(args.limits.handshake_timeout_seconds.into()),
     })
 }
 

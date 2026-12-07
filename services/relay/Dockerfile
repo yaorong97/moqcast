@@ -16,8 +16,6 @@ RUN apt-get update \
 
 COPY --from=builder /app/target/release/moqcast-relay-node /usr/local/bin/moqcast-relay-node
 
-ENV MOQCAST_RELAY_ADDR=0.0.0.0:4443
-ENV MOQCAST_RELAY_STATS_ADDR=0.0.0.0:4444
 EXPOSE 4443/udp
 EXPOSE 4444/tcp
 

@@ -16,7 +16,6 @@ RUN apt-get update \
 
 COPY --from=builder /app/target/release/moqcast-signaling-server /usr/local/bin/moqcast-signaling-server
 
-ENV MOQCAST_SIGNALING_ADDR=0.0.0.0:8080
 EXPOSE 8080/tcp
 
 ENTRYPOINT ["/usr/local/bin/moqcast-signaling-server"]

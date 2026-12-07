@@ -1,0 +1,38 @@
+# 启动配置仅从本文件读取，不读取环境变量，也不展开 ${ENV}。
+# 可选项使用 null；修改配置后重启服务。
+
+listen:
+  # QUIC/UDP 媒体端口；固定监听 0.0.0.0。
+  media_port: 4443
+  # HTTP 统计和转发管理端口；固定监听 0.0.0.0，必须配置 auth.stats_token。
+  stats_port: 4444
+
+tls:
+  # 证书路径；相对路径以此 YAML 所在目录为基准。
+  cert_pem: /certs/fullchain.pem
+  key_pem: /certs/privkey.pem
+
+auth:
+  # 媒体签名密钥：两端必须相同；null 仅用于本地开发。
+  media_token_secret: change-me-media-token-secret
+  # stats 访问密钥；需与 Signaling 的 relay.stats_token 一致。
+  stats_token: change-me-stats-token
+
+limits:
+  # 连接总量（包含握手/空闲连接），必须大于 0。
+  max_connections: 8192
+  max_handshakes: 128
+  handshake_timeout_seconds: 15
+  # 并发订阅者上限。
+  max_subscribers: 4096
+  # 单个 namespace 的轨道上限。
+  max_tracks_per_namespace: 32
+  # 全进程缓存轨道上限。
+  max_tracks: 256
+  # 单个订阅连接的并发 FETCH 上限。
+  max_fetch_requests_per_subscriber: 64
+
+# filter 为 tracing 过滤规则；directory 为日志目录，null 时只输出到 stdout。
+logging:
+  filter: moqcast_relay=info
+  directory: /var/log/moqcast

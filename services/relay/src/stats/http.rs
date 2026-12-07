@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::get,
@@ -12,7 +12,6 @@ use moqcast_core::protocol::RelayStatsResponse;
 use moqcast_relay::MoqtRelayState;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
-use tower_http::cors::CorsLayer;
 use tracing::error;
 
 #[derive(Clone)]
@@ -23,7 +22,6 @@ struct StatsServerState {
 
 pub(crate) async fn start_stats_server(
     addr: SocketAddr,
-    web_origin: Option<HeaderValue>,
     access_token: Option<String>,
     state: Arc<MoqtRelayState>,
     peers: Arc<crate::peer::PeerManager>,
@@ -36,15 +34,6 @@ pub(crate) async fn start_stats_server(
             access_token: access_token.clone().map(Arc::from),
         })
         .merge(forwarding_router(peers, access_token));
-    let app = if let Some(origin) = web_origin {
-        let cors = CorsLayer::new()
-            .allow_origin(origin)
-            .allow_methods([Method::GET, Method::PUT, Method::DELETE, Method::OPTIONS])
-            .allow_headers(tower_http::cors::Any);
-        app.layer(cors)
-    } else {
-        app
-    };
     let listener = TcpListener::bind(addr).await?;
     Ok(tokio::spawn(async move {
         if let Err(error) = moqcast_base::http_server::serve(

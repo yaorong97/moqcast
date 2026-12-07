@@ -1,95 +1,136 @@
-use clap::Parser;
-use std::{net::SocketAddr, path::PathBuf};
+use anyhow::Context;
+use axum::http::HeaderValue;
+use moqcast_base::server_config::{self, LoggingConfig};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use wtransport::tls::Identity;
 
-#[derive(Debug, Parser)]
-#[command(name = "moqcast-relay-node")]
-pub(super) struct Args {
-    #[arg(long, env = "MOQCAST_RELAY_ADDR", default_value = "127.0.0.1:4443")]
-    pub(super) addr: SocketAddr,
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Config {
+    pub(super) listen: ListenConfig,
+    pub(super) tls: TlsConfig,
+    pub(super) auth: AuthConfig,
+    pub(super) limits: LimitsConfig,
+    pub(super) logging: LoggingConfig,
+}
 
-    #[arg(
-        long,
-        env = "MOQCAST_RELAY_STATS_ADDR",
-        default_value = "127.0.0.1:4444"
-    )]
-    pub(super) stats_addr: SocketAddr,
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct ListenConfig {
+    /// QUIC/UDP media listener, bound to all IPv4 interfaces.
+    pub(super) media_port: u16,
+    /// HTTP stats and forwarding listener, bound to all IPv4 interfaces.
+    pub(super) stats_port: u16,
+}
 
-    #[arg(
-        long,
-        env = "MOQCAST_RELAY_CERT_PEM",
-        default_value = ".local/certs/moqcast-relay.cert.pem"
-    )]
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self {
+            media_port: 4443,
+            stats_port: 4444,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct TlsConfig {
     pub(super) cert_pem: PathBuf,
-
-    #[arg(
-        long,
-        env = "MOQCAST_RELAY_KEY_PEM",
-        default_value = ".local/certs/moqcast-relay.key.pem"
-    )]
     pub(super) key_pem: PathBuf,
+}
 
-    #[arg(
-        long,
-        env = "MOQCAST_WEB_ORIGIN",
-        default_value = "https://127.0.0.1:5173"
-    )]
-    pub(super) web_origin: String,
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            cert_pem: ".local/certs/moqcast-relay.cert.pem".into(),
+            key_pem: ".local/certs/moqcast-relay.key.pem".into(),
+        }
+    }
+}
 
-    /// Must match `MOQCAST_MEDIA_TOKEN_SECRET` on Signaling. When set, Relay
-    /// accepts only signed, non-expired `mct1` tokens.
-    #[arg(long, env = "MOQCAST_MEDIA_TOKEN_SECRET")]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct AuthConfig {
+    /// Must match auth.media_token_secret on the other server.
     pub(super) media_token_secret: Option<String>,
-
-    /// Optional shared secret required by GET /stats as the
-    /// `x-moqcast-stats-token` header. Set this whenever stats listens on a
-    /// non-loopback address.
-    #[arg(long, env = "MOQCAST_RELAY_STATS_TOKEN")]
+    /// Shared secret sent as the x-moqcast-stats-token header.
     pub(super) stats_token: Option<String>,
+}
 
-    /// Includes unauthenticated, handshaking and idle media connections.
-    #[arg(long, env = "MOQCAST_RELAY_MAX_CONNECTIONS", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..))]
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct LimitsConfig {
+    /// Includes unauthenticated, handshaking and idle connections.
     pub(super) max_connections: u32,
-
-    #[arg(long, env = "MOQCAST_RELAY_MAX_HANDSHAKES", default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
     pub(super) max_handshakes: u32,
-
-    #[arg(long, env = "MOQCAST_RELAY_HANDSHAKE_TIMEOUT_SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u32).range(1..))]
     pub(super) handshake_timeout_seconds: u32,
-
     /// Maximum concurrent subscribers accepted by this Relay process.
-    #[arg(long, env = "MOQCAST_RELAY_MAX_SUBSCRIBERS", default_value_t = 4_096)]
     pub(super) max_subscribers: usize,
-
-    /// Maximum distinct tracks, aliases and request IDs accepted for one
-    /// namespace's PUBLISH session.
-    #[arg(
-        long,
-        env = "MOQCAST_RELAY_MAX_TRACKS_PER_NAMESPACE",
-        default_value_t = 32
-    )]
+    /// Maximum distinct tracks, aliases and request IDs per PUBLISH session.
     pub(super) max_tracks_per_namespace: usize,
-
-    /// Process-wide cap on distinct tracks held by the relay. When
-    /// exceeded, the registry evicts an idle track to make room. The
-    /// cache size (`CACHE_BYTES`) and per-track budget are independent.
-    /// Mirrors `RelayLimits::default().max_tracks` — duplicated here
-    /// because the binary uses the value before the lib is linked.
-    #[arg(long, env = "MOQCAST_RELAY_MAX_TRACKS", default_value_t = 256)]
+    /// Process-wide cap on tracks; mirrors RelayLimits::default().max_tracks.
     pub(super) max_tracks: usize,
-
-    /// Maximum distinct FETCH request IDs accepted over one subscription.
-    #[arg(
-        long,
-        env = "MOQCAST_RELAY_MAX_FETCH_REQUESTS_PER_SUBSCRIBER",
-        default_value_t = 64
-    )]
+    /// Maximum distinct FETCH request IDs per subscription.
     pub(super) max_fetch_requests_per_subscriber: usize,
 }
 
-impl Args {
-    pub(super) fn parse() -> Self {
-        <Self as Parser>::parse()
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 8192,
+            max_handshakes: 128,
+            handshake_timeout_seconds: 15,
+            max_subscribers: 4096,
+            max_tracks_per_namespace: 32,
+            max_tracks: 256,
+            max_fetch_requests_per_subscriber: 64,
+        }
+    }
+}
+
+impl Config {
+    pub(super) fn load(path: &Path) -> anyhow::Result<Self> {
+        server_config::load(path, |config: &mut Self, base| {
+            anyhow::ensure!(
+                config.listen.media_port > 0,
+                "listen.media_port must be between 1 and 65535"
+            );
+            anyhow::ensure!(
+                config.listen.stats_port > 0,
+                "listen.stats_port must be between 1 and 65535"
+            );
+            anyhow::ensure!(
+                config.limits.max_connections > 0,
+                "limits.max_connections must be positive"
+            );
+            anyhow::ensure!(
+                config.limits.max_handshakes > 0,
+                "limits.max_handshakes must be positive"
+            );
+            anyhow::ensure!(
+                config.limits.handshake_timeout_seconds > 0,
+                "limits.handshake_timeout_seconds must be positive"
+            );
+            let token = config
+                .auth
+                .stats_token
+                .as_deref()
+                .filter(|value| !value.trim().is_empty());
+            anyhow::ensure!(token.is_some(), "auth.stats_token is required");
+            if let Some(token) = token {
+                let header =
+                    HeaderValue::from_str(token).context("invalid auth.stats_token header")?;
+                header
+                    .to_str()
+                    .context("auth.stats_token must be ASCII text")?;
+            }
+            server_config::resolve_path(base, &mut config.tls.cert_pem)?;
+            server_config::resolve_path(base, &mut config.tls.key_pem)?;
+            config.logging.resolve_paths(base)?;
+            config.logging.validate()?;
+            Ok(())
+        })
     }
 }
 

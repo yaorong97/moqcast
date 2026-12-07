@@ -9,9 +9,6 @@ use crate::{
 use tracing::warn;
 
 pub(crate) async fn run_relay_pressure_controller(state: AppState) {
-    if !state.relay_pressure_enabled {
-        return;
-    }
     let Some(relay_stats) = state.relay_stats.as_ref() else {
         return;
     };

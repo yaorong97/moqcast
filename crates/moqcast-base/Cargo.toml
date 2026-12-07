@@ -10,10 +10,15 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+server-config = ["dep:anyhow", "dep:clap", "dep:serde", "dep:serde_yaml_ng"]
 shutdown = ["dep:tokio"]
 http-server = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 
 [dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_yaml_ng = { version = "0.10", optional = true }
 axum = { workspace = true, optional = true }
 hyper = { version = "1", features = ["server", "http1"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }

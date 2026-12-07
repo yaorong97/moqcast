@@ -1,0 +1,47 @@
+# 启动配置仅从本文件读取，不读取环境变量，也不展开 ${ENV}。
+# 可选项使用 null；修改配置后重启服务。
+
+listen:
+  # HTTP/WebSocket 端口；固定监听 0.0.0.0。
+  port: 8080
+  # 连接总量（包含握手/空闲连接），必须大于 0。
+  max_connections: 8192
+
+relay:
+  # 提供给客户端的 Relay HTTPS 地址。
+  media_endpoint: https://127.0.0.1:4443/moq
+  # 显式证书 SHA-256；null 时尝试从 relay.cert_pem 计算。
+  certificate_hash: null
+  # 使用客户端系统信任的证书时可设为 false。
+  certificate_hash_enabled: true
+  # 容器内 Relay 证书路径；宿主机直接运行时改为 ../../.local/certs/ 下的路径。
+  cert_pem: /certs/moqcast-relay.cert.pem
+  # Relay 统计地址；Signaling 持续采集压力并通知发布端，管理后台共用缓存。
+  stats_url: http://relay:4444/stats
+  # 与 Relay 的 auth.stats_token 一致。
+  stats_token: local-dev-stats-token
+
+auth:
+  # 媒体签名密钥：两端必须相同；null 仅用于本地开发。
+  media_token_secret: null
+  # 媒体 token 有效期（秒），必须大于 0。
+  media_token_ttl_seconds: 3600
+  # 可信网关创建 session 的密钥；null 表示开发模式。
+  session_creation_secret: null
+  # 管理 API 密钥；null 表示关闭。
+  admin_secret: local-dev-admin-secret
+
+video:
+  # 发布端视频限制；null 表示不额外限制。
+  max_width: null
+  max_height: null
+  max_fps: null
+  max_bitrate_bps: null
+
+# 房间 revision 持久化文件；null 禁用持久化。
+registry_path: /var/lib/moqcast/registry.json
+
+# filter 为 tracing 过滤规则；directory 为日志目录，null 时只输出到 stdout。
+logging:
+  filter: moqcast_signaling=info,moqcast_signaling_server=info,tower_http=info
+  directory: /var/log/moqcast

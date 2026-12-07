@@ -3,21 +3,9 @@ services:
     build:
       context: .
       dockerfile: services/signaling/Dockerfile
-    environment:
-      MOQCAST_SIGNALING_ADDR: 0.0.0.0:8080
-      MOQCAST_MEDIA_ENDPOINT: https://127.0.0.1:4443/moq
-      MOQCAST_MEDIA_CERT_PEM: /certs/moqcast-relay.cert.pem
-      MOQCAST_MEDIA_TOKEN_SECRET: ""
-      MOQCAST_SESSION_CREATION_SECRET: ""
-      MOQCAST_ADMIN_SECRET: local-dev-admin-secret
-      MOQCAST_RELAY_STATS_URL: http://relay:4444/stats
-      MOQCAST_RELAY_STATS_TOKEN: local-dev-stats-token
-      MOQCAST_RELAY_PRESSURE_URL: http://relay:4444/stats
-      MOQCAST_REGISTRY_PATH: /var/lib/moqcast/registry.json
-      MOQCAST_WEB_ORIGIN: http://127.0.0.1:5173
-      MOQCAST_ADMIN_ORIGIN: http://127.0.0.1:5174
-      MOQCAST_LOG_DIR: /var/log/moqcast
+    command: ["-c", "/etc/moqcast/signaling.yaml"]
     volumes:
+      - ./deploy/config/moqcast-signaling.local.yaml:/etc/moqcast/signaling.yaml:ro
       - ./.local/data:/var/lib/moqcast
       - ./.local/certs:/certs:ro
       - ./.local/logs:/var/log/moqcast
@@ -28,16 +16,9 @@ services:
     build:
       context: .
       dockerfile: services/relay/Dockerfile
-    environment:
-      MOQCAST_RELAY_ADDR: 0.0.0.0:4443
-      MOQCAST_RELAY_STATS_ADDR: 0.0.0.0:4444
-      MOQCAST_RELAY_STATS_TOKEN: local-dev-stats-token
-      MOQCAST_RELAY_CERT_PEM: /certs/moqcast-relay.cert.pem
-      MOQCAST_RELAY_KEY_PEM: /certs/moqcast-relay.key.pem
-      MOQCAST_MEDIA_TOKEN_SECRET: ""
-      MOQCAST_WEB_ORIGIN: http://127.0.0.1:5173
-      MOQCAST_LOG_DIR: /var/log/moqcast
+    command: ["-c", "/etc/moqcast/relay.yaml"]
     volumes:
+      - ./deploy/config/moqcast-relay.local.yaml:/etc/moqcast/relay.yaml:ro
       - ./.local/certs:/certs
       - ./.local/logs:/var/log/moqcast
     ports:

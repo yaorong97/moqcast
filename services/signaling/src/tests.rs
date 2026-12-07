@@ -19,7 +19,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{
         header::{AUTHORIZATION, CONTENT_TYPE},
-        HeaderValue, Method, Request, StatusCode,
+        Method, Request, StatusCode,
     },
 };
 use futures_util::SinkExt;
@@ -254,17 +254,12 @@ pub(crate) fn test_state() -> AppState {
         session_creation_auth: None,
         admin: None,
         relay_stats: None,
-        relay_pressure_enabled: false,
         shutdown: tokio::sync::watch::channel(false).0,
     }
 }
 
 fn integration_router(state: AppState) -> axum::Router {
-    build_router(
-        state,
-        HeaderValue::from_static("http://localhost:5173"),
-        HeaderValue::from_static("http://localhost:5174"),
-    )
+    build_router(state)
 }
 
 fn integration_state_with_admin(admin_secret: &str) -> AppState {
