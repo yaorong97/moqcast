@@ -48,10 +48,6 @@ services:
     build:
       context: .
       dockerfile: apps/web-demo/Dockerfile
-    environment:
-      MOQCAST_SIGNALING_BASE_URL: http://127.0.0.1:8080
-      MOQCAST_SIGNALING_WS_URL: ws://127.0.0.1:8080/v1/ws
-      MOQCAST_RELAY_STATS_URL: ""
     ports:
       - "5173:80/tcp"
     depends_on:
@@ -62,8 +58,6 @@ services:
     build:
       context: .
       dockerfile: apps/admin-console/Dockerfile
-    environment:
-      MOQCAST_SIGNALING_BASE_URL: http://127.0.0.1:8080
     ports:
       - "5174:80/tcp"
     depends_on:

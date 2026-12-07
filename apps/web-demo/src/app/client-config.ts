@@ -48,26 +48,24 @@ function saneNumber(value: unknown, fallback: number) {
 
 function runtimeDefaults() {
   const runtime = window.MOQCAST_CONFIG ?? {};
+  const env = import.meta.env ?? {};
   const signalingBaseUrl = trimTrailingSlash(
     firstConfiguredValue(
       runtime.signalingBaseUrl,
-      import.meta.env.VITE_SIGNALING_BASE_URL,
-      `http://${window.location.hostname || "127.0.0.1"}:8080`,
+      env.VITE_SIGNALING_BASE_URL,
+      window.location.origin,
     ),
   );
   const runtimeRelayStatsUrl = runtime.relayStatsUrl?.trim();
   const relayStatsUrl =
     runtimeRelayStatsUrl !== undefined
       ? runtimeRelayStatsUrl
-      : import.meta.env.VITE_RELAY_STATS_URL?.trim() ||
-        (window.location.protocol === "https:"
-          ? ""
-          : `http://${window.location.hostname || "127.0.0.1"}:4444/stats`);
+      : env.VITE_RELAY_STATS_URL?.trim() || "";
   return {
     signalingBaseUrl,
     signalingWsUrl: firstConfiguredValue(
       runtime.signalingWsUrl,
-      import.meta.env.VITE_SIGNALING_WS_URL,
+      env.VITE_SIGNALING_WS_URL,
       signalingWebSocketUrl(signalingBaseUrl),
     ),
     relayStatsUrl,

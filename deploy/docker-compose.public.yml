@@ -18,15 +18,14 @@ services:
   web:
     image: ghcr.io/yaorong97/moqcast-web:latest
     restart: unless-stopped
-    environment:
-      MOQCAST_SIGNALING_BASE_URL: https://www.moqcast.tech
-      MOQCAST_SIGNALING_WS_URL: wss://www.moqcast.tech/v1/ws
+    depends_on:
+      - signaling
 
   admin:
     image: ghcr.io/yaorong97/moqcast-admin:latest
     restart: unless-stopped
-    environment:
-      MOQCAST_SIGNALING_BASE_URL: https://www.moqcast.tech
+    depends_on:
+      - signaling
 
   signaling:
     image: ghcr.io/yaorong97/moqcast-signaling:latest

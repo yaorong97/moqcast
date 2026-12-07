@@ -5,8 +5,8 @@ escape_js() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
-SIGNALING_BASE_URL_ESCAPED=$(escape_js "${MOQCAST_SIGNALING_BASE_URL:-http://127.0.0.1:8080}")
-SIGNALING_WS_URL_ESCAPED=$(escape_js "${MOQCAST_SIGNALING_WS_URL:-ws://127.0.0.1:8080/v1/ws}")
+SIGNALING_BASE_URL_ESCAPED=$(escape_js "${MOQCAST_SIGNALING_BASE_URL:-}")
+SIGNALING_WS_URL_ESCAPED=$(escape_js "${MOQCAST_SIGNALING_WS_URL:-}")
 RELAY_STATS_URL_ESCAPED=$(escape_js "${MOQCAST_RELAY_STATS_URL:-}")
 
 {

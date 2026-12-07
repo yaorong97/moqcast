@@ -54,7 +54,10 @@ const state: { token: string; overview?: Overview; error?: string; updatedAt?: D
 };
 
 const config = window.MOQCAST_ADMIN_CONFIG ?? {};
-const signalingBaseUrl = (config.signalingBaseUrl ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
+const signalingBaseUrl = (config.signalingBaseUrl?.trim() || window.location.origin).replace(
+  /\/+$/,
+  "",
+);
 
 function formatBytes(value: number) {
   if (value < 1024) return `${value} B`;

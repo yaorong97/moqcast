@@ -27,7 +27,7 @@ export function signalingFetchFailureHint(url: string, pageLocation: Location = 
   if (pageLocation.protocol === "https:" && target.protocol === "http:") {
     hints.push("HTTPS 页面不能请求 HTTP 信令地址，请改用 HTTPS/WSS 信令入口");
   }
-  hints.push("请确认信令服务已启动，并且 CORS 允许当前页面 Origin");
+  hints.push("请确认信令服务已启动，且当前站点的 /v1/ 代理能访问该服务");
   return hints.join("；");
 }
 
