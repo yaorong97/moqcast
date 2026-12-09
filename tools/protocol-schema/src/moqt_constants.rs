@@ -45,6 +45,9 @@ pub fn export() -> Value {
         "mediaCacheDurationMs": wire_values!(media::cache_duration_ms;
             AUDIO, VIDEO_DELTA, DEFAULT,
         ),
+        "mediaObjectPriority": number_values!(media::object_priority;
+            AUDIO, VIDEO_KEYFRAME, METADATA, VIDEO_DELTA, AUDIO_MAX, VIDEO_KEYFRAME_MAX, METADATA_MAX,
+        ),
         "groupOrder": number_values!(moqt::group_order; ASCENDING, DESCENDING),
         "priority": number_values!(moqt::priority; DEFAULT_PUBLISHER, DEFAULT_SUBSCRIBER),
         "wireLimits": number_values!(moqt::wire_limits;

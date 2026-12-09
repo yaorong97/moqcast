@@ -2,7 +2,7 @@
 //!
 //! MoqCast media profile: MOQT draft-23 objects carrying LOC-05 and
 //! MoqCast-private Object Properties (docs/protocol/moqt-profile.md).
-use super::cache_duration_ms;
+use super::{cache_duration_ms, object_priority};
 use crate::{moqt, TransportError};
 use moqcast_core::{MediaObjectHeader, MediaObjectTiming, ObjectPriority, PayloadKind, TrackName};
 
@@ -150,17 +150,20 @@ fn property_varint(properties: &[moqt::Property], kind: u64) -> Option<u64> {
 }
 pub fn priority_to_moq(priority: ObjectPriority) -> u8 {
     match priority {
-        ObjectPriority::Audio => 0,
-        ObjectPriority::VideoKeyframe => 32,
-        ObjectPriority::VideoDelta => 128,
-        ObjectPriority::Metadata => 64,
+        ObjectPriority::Audio => object_priority::AUDIO,
+        ObjectPriority::VideoKeyframe => object_priority::VIDEO_KEYFRAME,
+        ObjectPriority::VideoDelta => object_priority::VIDEO_DELTA,
+        ObjectPriority::Metadata => object_priority::METADATA,
     }
 }
 pub fn priority_from_moq(priority: u8) -> ObjectPriority {
-    match priority {
-        0..=15 => ObjectPriority::Audio,
-        16..=63 => ObjectPriority::VideoKeyframe,
-        64..=95 => ObjectPriority::Metadata,
-        _ => ObjectPriority::VideoDelta,
+    if priority <= object_priority::AUDIO_MAX {
+        ObjectPriority::Audio
+    } else if priority <= object_priority::VIDEO_KEYFRAME_MAX {
+        ObjectPriority::VideoKeyframe
+    } else if priority <= object_priority::METADATA_MAX {
+        ObjectPriority::Metadata
+    } else {
+        ObjectPriority::VideoDelta
     }
 }

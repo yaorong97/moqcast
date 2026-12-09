@@ -67,6 +67,15 @@
     "DEFAULT": "1000",
     "VIDEO_DELTA": "350"
   },
+  "mediaObjectPriority": {
+    "AUDIO": 0,
+    "AUDIO_MAX": 15,
+    "METADATA": 64,
+    "METADATA_MAX": 95,
+    "VIDEO_DELTA": 128,
+    "VIDEO_KEYFRAME": 32,
+    "VIDEO_KEYFRAME_MAX": 63
+  },
   "mediaProperty": {
     "LOC_TIMESTAMP_PROPERTY": "16",
     "MOQCAST_DURATION_PROPERTY": "14336",

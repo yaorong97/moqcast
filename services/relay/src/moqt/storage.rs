@@ -1,4 +1,5 @@
 use crate::state::RelayLimits;
+use moqcast_transport::media::object_priority;
 use moqcast_transport::moqt::{self as wire, group_order, property, request_error};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -664,7 +665,7 @@ impl Registry {
         let queue_bytes = stored.queue_bytes();
         let cache_bytes = stored.cache_bytes();
         let is_datagram = stored.datagram.is_some();
-        let is_delta = stored.object.priority >= 128;
+        let is_delta = stored.object.priority >= object_priority::RELAY_DELTA_MIN;
         // Per-track ingest counters and aggregate top-level counters
         // (`stats.ingested_*`) MUST agree on the byte basis; otherwise the
         // admin sharding overview totals would not match the per-track

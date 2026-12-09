@@ -9,6 +9,22 @@ pub mod cache_duration_ms {
     pub const DEFAULT: u64 = 1_000;
 }
 
+/// Object priority values in the MoqCast media profile.
+pub mod object_priority {
+    pub const AUDIO: u8 = 0;
+    pub const VIDEO_KEYFRAME: u8 = 32;
+    pub const METADATA: u8 = 64;
+    pub const VIDEO_DELTA: u8 = 128;
+
+    /// Inclusive upper bounds for decoding a received priority.
+    pub const AUDIO_MAX: u8 = 15;
+    pub const VIDEO_KEYFRAME_MAX: u8 = 63;
+    pub const METADATA_MAX: u8 = 95;
+
+    /// Minimum priority value the relay treats as delta media for queue drops.
+    pub const RELAY_DELTA_MIN: u8 = 128;
+}
+
 /// Keep only a small flight of unsent live datagrams. Quinn's 1 MiB default
 /// can retain minutes of Opus during an outage; newer audio must evict it.
 /// This byte bound is not a delivery deadline and still permits an MTU packet.
