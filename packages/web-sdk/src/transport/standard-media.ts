@@ -1,4 +1,5 @@
 import {
+  mediaCacheDurationMs,
   mediaProperty,
   objectStatus,
   property,
@@ -51,7 +52,11 @@ function mediaProperties(header: EncodedObjectHeader): Property[] {
   const entries: [bigint, bigint | undefined][] = [
     [
       property.MAX_CACHE_DURATION,
-      header.priority === "audio" ? 200n : header.priority === "video_delta" ? 350n : 1_000n,
+      header.priority === "audio"
+        ? mediaCacheDurationMs.AUDIO
+        : header.priority === "video_delta"
+          ? mediaCacheDurationMs.VIDEO_DELTA
+          : mediaCacheDurationMs.DEFAULT,
     ],
     [mediaProperty.LOC_TIMESTAMP_PROPERTY, nonzero(header.captureTimestampUs)],
     [mediaProperty.MOQCAST_DURATION_PROPERTY, header.durationUs],

@@ -62,6 +62,11 @@
     "NO_LOCATION_FILTER": "0",
     "RELATIVE_START": "1"
   },
+  "mediaCacheDurationMs": {
+    "AUDIO": "200",
+    "DEFAULT": "1000",
+    "VIDEO_DELTA": "350"
+  },
   "mediaProperty": {
     "LOC_TIMESTAMP_PROPERTY": "16",
     "MOQCAST_DURATION_PROPERTY": "14336",

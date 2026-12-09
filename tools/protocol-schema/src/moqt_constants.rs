@@ -42,6 +42,9 @@ pub fn export() -> Value {
             LOC_TIMESTAMP_PROPERTY, MOQCAST_DURATION_PROPERTY, MOQCAST_ENCODE_TIMESTAMP_PROPERTY,
             MOQCAST_SEND_TIMESTAMP_PROPERTY,
         ),
+        "mediaCacheDurationMs": wire_values!(media::cache_duration_ms;
+            AUDIO, VIDEO_DELTA, DEFAULT,
+        ),
         "groupOrder": number_values!(moqt::group_order; ASCENDING, DESCENDING),
         "priority": number_values!(moqt::priority; DEFAULT_PUBLISHER, DEFAULT_SUBSCRIBER),
         "wireLimits": number_values!(moqt::wire_limits;

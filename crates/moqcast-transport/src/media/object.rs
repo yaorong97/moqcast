@@ -2,6 +2,7 @@
 //!
 //! MoqCast media profile: MOQT draft-23 objects carrying LOC-05 and
 //! MoqCast-private Object Properties (docs/protocol/moqt-profile.md).
+use super::cache_duration_ms;
 use crate::{moqt, TransportError};
 use moqcast_core::{MediaObjectHeader, MediaObjectTiming, ObjectPriority, PayloadKind, TrackName};
 
@@ -110,9 +111,9 @@ fn media_properties(header: &MediaObjectHeader) -> Vec<moqt::Property> {
         (
             moqt::property::MAX_CACHE_DURATION,
             Some(match header.priority {
-                ObjectPriority::Audio => 200,
-                ObjectPriority::VideoDelta => 350,
-                _ => 1_000,
+                ObjectPriority::Audio => cache_duration_ms::AUDIO,
+                ObjectPriority::VideoDelta => cache_duration_ms::VIDEO_DELTA,
+                _ => cache_duration_ms::DEFAULT,
             }),
         ),
         (LOC_TIMESTAMP_PROPERTY, nonzero(timing.capture_timestamp_us)),
