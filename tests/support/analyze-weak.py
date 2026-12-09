@@ -27,15 +27,17 @@ def gap_ms(samples, lo, hi):
 
 
 def queue_depth(snapshot):
-    # queued_fanout_objects is cumulative; only subscriber gauges measure depth.
+    # Only subscriber gauges measure pending depth.
     subscribers = snapshot.get('subscriber_stats')
     if subscribers is None:
         return None
     if not subscribers and snapshot.get('active_subscribers', 0):
         return None  # Older servers sometimes omitted per-subscriber details.
-    if any('queued_objects' not in subscriber for subscriber in subscribers):
+    counts = [subscriber.get('pending_objects', subscriber.get('queued_objects'))
+              for subscriber in subscribers]
+    if any(count is None for count in counts):
         return None
-    return sum(subscriber['queued_objects'] for subscriber in subscribers)
+    return sum(counts)
 
 
 def counter_delta(stats, key, lo, hi):

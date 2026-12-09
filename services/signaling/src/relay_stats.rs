@@ -457,8 +457,8 @@ mod stats_tests {
         let normal_subscriber = RelaySubscriberStatsSnapshot {
             namespace: track.namespace.clone(),
             track: track.track.clone(),
-            queued_objects: 4,
-            queued_bytes: 4096,
+            pending_objects: 4,
+            pending_payload_bytes: 4096,
             slow_strikes: 0,
             ..Default::default()
         };
@@ -468,7 +468,7 @@ mod stats_tests {
         );
 
         let congested_subscriber = RelaySubscriberStatsSnapshot {
-            queued_objects: 16,
+            pending_objects: 16,
             ..normal_subscriber.clone()
         };
         assert_eq!(
@@ -489,11 +489,11 @@ mod stats_tests {
     #[test]
     fn one_slow_viewer_does_not_downshift_healthy_viewers() {
         let healthy = RelaySubscriberStatsSnapshot {
-            queued_objects: 4,
+            pending_objects: 4,
             ..Default::default()
         };
         let slow = RelaySubscriberStatsSnapshot {
-            queued_objects: 80,
+            pending_objects: 80,
             slow_strikes: 10,
             ..Default::default()
         };

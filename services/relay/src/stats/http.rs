@@ -119,6 +119,7 @@ mod tests {
         let encoded = serde_json::to_value(response).unwrap();
         assert_eq!(encoded["schema_version"], 1);
         assert_eq!(encoded["active_publishers"], 0);
+        assert_eq!(encoded["total_enqueued_fanout_objects"], 0);
         assert!(encoded.get("track_stats").unwrap().is_array());
     }
 

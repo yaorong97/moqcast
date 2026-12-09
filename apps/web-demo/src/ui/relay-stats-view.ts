@@ -23,7 +23,7 @@ export function renderRelayStats(state: ClientRelayStatsState, relayStatsUrl: st
   updateText("#relayReplayObjects", String(stats.replay_objects));
   updateText("#relayReplayGroups", replayGroupText(stats));
   updateText("#relayDroppedSubscribers", String(stats.dropped_subscribers));
-  updateText("#relayQueuedFanoutObjects", String(stats.queued_fanout_objects ?? 0));
+  updateText("#relayQueuedFanoutObjects", String(stats.total_enqueued_fanout_objects ?? 0));
   updateText("#relayQueueDroppedDelta", String(stats.subscriber_queue_dropped_delta ?? 0));
   updateText("#relayQueueDroppedNonDelta", String(stats.subscriber_queue_dropped_non_delta ?? 0));
   updateText("#relaySlowSubscribers", String(stats.slow_subscribers ?? 0));
@@ -79,7 +79,7 @@ function relaySubscriberStatsHtml(stats: RelayStatsResponse) {
       <p>
         <strong>#${subscriber.subscriber_id}</strong>
         ${escapeHtml(subscriber.namespace)} / ${escapeHtml(subscriber.track)}，
-        queue ${subscriber.queued_objects} / ${formatBytes(subscriber.queued_bytes)}，
+        queue ${subscriber.pending_objects} / ${formatBytes(subscriber.pending_payload_bytes)}，
         slow strikes ${subscriber.slow_strikes}，
         drop delta ${subscriber.dropped_delta}，
         ${subscriber.connected_seconds}s

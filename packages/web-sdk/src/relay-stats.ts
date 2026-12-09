@@ -98,17 +98,17 @@ export function relayPressureForTrack(
       if (right.slow_strikes !== left.slow_strikes) {
         return right.slow_strikes - left.slow_strikes;
       }
-      if (right.queued_bytes !== left.queued_bytes) {
-        return right.queued_bytes - left.queued_bytes;
+      if (right.pending_payload_bytes !== left.pending_payload_bytes) {
+        return right.pending_payload_bytes - left.pending_payload_bytes;
       }
-      return right.queued_objects - left.queued_objects;
+      return right.pending_objects - left.pending_objects;
     })[0];
 
   return {
     trackDroppedDelta: trackStats?.subscriber_queue_dropped_delta ?? 0,
     trackSlowSubscribers: trackStats?.slow_subscribers ?? 0,
-    subscriberQueuedObjects: subscriberStats?.queued_objects ?? 0,
-    subscriberQueuedBytes: subscriberStats?.queued_bytes ?? 0,
+    subscriberQueuedObjects: subscriberStats?.pending_objects ?? 0,
+    subscriberQueuedBytes: subscriberStats?.pending_payload_bytes ?? 0,
     subscriberSlowStrikes: subscriberStats?.slow_strikes ?? 0,
   };
 }

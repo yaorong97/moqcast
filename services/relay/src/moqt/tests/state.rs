@@ -138,14 +138,14 @@ async fn stats_snapshot_populates_per_track_and_per_subscriber_arrays() {
             track.fanout_stream_objects >= 1,
             "fanout_stream_objects should be non-zero after stream fanout"
         );
-        assert!(track.queued_fanout_objects >= 1);
+        assert!(track.total_enqueued_fanout_objects >= 1);
         // The top-level aggregate must mirror the per-track value.
         // /stats and the admin overview reconcile through the same
         // byte basis, so any drift here means the admin overview
         // shows zero queued fanout totals even when traffic is flowing.
         assert_eq!(
-            snapshot.queued_fanout_objects, track.queued_fanout_objects,
-            "top-level queued_fanout_objects must equal the sum of \
+            snapshot.total_enqueued_fanout_objects, track.total_enqueued_fanout_objects,
+            "top-level total_enqueued_fanout_objects must equal the sum of \
                  per-track counters"
         );
         assert_eq!(snapshot.subscriber_queue_dropped_delta, 0);
@@ -172,8 +172,8 @@ async fn stats_snapshot_populates_per_track_and_per_subscriber_arrays() {
             "active subscriber must report closed=false"
         );
         assert!(
-            subscriber.total_queued_objects >= 1,
-            "total_queued_objects should reflect the 3 objects fanned out"
+            subscriber.total_enqueued_objects >= 1,
+            "total_enqueued_objects should reflect the 3 objects fanned out"
         );
         assert_eq!(subscriber.slow_events, 0);
         assert_eq!(subscriber.dropped_delta, 0);

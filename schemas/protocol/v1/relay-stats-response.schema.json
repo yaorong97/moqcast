@@ -56,12 +56,12 @@
         "namespace": {
           "type": "string"
         },
-        "queued_bytes": {
+        "pending_objects": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
-        "queued_objects": {
+        "pending_payload_bytes": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -81,7 +81,7 @@
           "minimum": 0,
           "type": "integer"
         },
-        "total_queued_objects": {
+        "total_enqueued_objects": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -95,10 +95,10 @@
         "namespace",
         "track",
         "connected_seconds",
-        "queued_objects",
-        "queued_bytes",
+        "pending_objects",
+        "pending_payload_bytes",
         "slow_strikes",
-        "total_queued_objects",
+        "total_enqueued_objects",
         "dropped_delta",
         "dropped_non_delta",
         "slow_events",
@@ -156,11 +156,6 @@
         "namespace": {
           "type": "string"
         },
-        "queued_fanout_objects": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "slow_subscribers": {
           "format": "uint64",
           "minimum": 0,
@@ -176,6 +171,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "total_enqueued_fanout_objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "track": {
           "type": "string"
         }
@@ -187,7 +187,7 @@
         "ingested_bytes",
         "fanout_objects",
         "fanout_bytes",
-        "queued_fanout_objects",
+        "total_enqueued_fanout_objects",
         "subscriber_queue_dropped_delta",
         "subscriber_queue_dropped_non_delta",
         "slow_subscribers",
@@ -267,11 +267,6 @@
       "minimum": 0,
       "type": "integer"
     },
-    "queued_fanout_objects": {
-      "format": "uint64",
-      "minimum": 0,
-      "type": "integer"
-    },
     "replay_bytes": {
       "format": "uint64",
       "minimum": 0,
@@ -323,6 +318,11 @@
       },
       "type": "array"
     },
+    "total_enqueued_fanout_objects": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "track_stats": {
       "items": {
         "$ref": "#/$defs/RelayTrackStats"
@@ -343,7 +343,7 @@
     "replay_objects",
     "replay_bytes",
     "dropped_subscribers",
-    "queued_fanout_objects",
+    "total_enqueued_fanout_objects",
     "subscriber_queue_dropped_delta",
     "subscriber_queue_dropped_non_delta",
     "slow_subscribers",

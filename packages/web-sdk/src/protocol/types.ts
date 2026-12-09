@@ -62,7 +62,7 @@ export type PublisherTelemetryReport = Extract<
 // Preserve optional observation fields in the SDK view. Runtime wire validation
 // remains strict: these aliases do not make incomplete network responses valid.
 type OptionalRelayCounters =
-  | "queued_fanout_objects"
+  | "total_enqueued_fanout_objects"
   | "subscriber_queue_dropped_delta"
   | "subscriber_queue_dropped_non_delta"
   | "slow_subscribers"

@@ -491,7 +491,7 @@ docker compose -f deploy/docker-compose.public.yml up -d
 
 - `publisher_connections`、`subscriber_connections`、`dropped_subscribers`；
 - `ingested_objects/bytes`、`fanout_objects/bytes`、`replay_objects/bytes`；
-- `queued_fanout_objects`、`subscriber_queue_dropped_*`、`slow_subscribers`、
+- `total_enqueued_fanout_objects`、`subscriber_queue_dropped_*`、`slow_subscribers`、
   `slow_subscriber_disconnects`；
 - `ingested_datagram_*`、`fanout_datagram_objects`、
   `fanout_datagram_send_failures`、`fanout_stream_objects`；
@@ -504,7 +504,7 @@ docker compose -f deploy/docker-compose.public.yml up -d
 
 - `active_publishers`、`active_subscribers` 是当前活跃数量；
 - `replay_groups` 是当前缓存 group 列表及对象/字节数；
-- `subscriber_stats` 是当前 subscriber 列表；其中 `queued_objects`、`queued_bytes`、
+- `subscriber_stats` 是当前 subscriber 列表；其中 `pending_objects`、`pending_payload_bytes`、
   `slow_strikes` 和 `closed` 是当前状态，其余为该 subscriber 生命周期累计值。
 
 `namespace` 使用 `tenant/{tenant}/room/{room}/publisher/{publisher}`，`track` 是应用

@@ -79,9 +79,11 @@ class AnalysisTests(unittest.TestCase):
             self.assertTrue(any('healthy video weak-phase P95' in error for error in report['validation_errors']))
 
     def test_queue_gauge_not_cumulative_counter(self):
-        self.assertEqual(analyzer.queue_depth({'queued_fanout_objects': 9000,
+        self.assertEqual(analyzer.queue_depth({'total_enqueued_fanout_objects': 9000,
+            'subscriber_stats': [{'pending_objects': 2}, {'pending_objects': 3}]}), 5)
+        self.assertIsNone(analyzer.queue_depth({'total_enqueued_fanout_objects': 9000}))
+        self.assertEqual(analyzer.queue_depth({
             'subscriber_stats': [{'queued_objects': 2}, {'queued_objects': 3}]}), 5)
-        self.assertIsNone(analyzer.queue_depth({'queued_fanout_objects': 9000}))
         self.assertIsNone(analyzer.queue_depth({'active_subscribers': 2, 'subscriber_stats': []}))
 
     def test_counters_use_boundary_baseline_and_handle_reset(self):

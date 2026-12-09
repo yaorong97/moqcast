@@ -69,7 +69,7 @@ impl MoqtRelayState {
         result.subscriber_stats = registry.subscriber_stats();
         result.replay_groups = registry.replay_groups();
 
-        // Top-level aggregates (`queued_fanout_objects`,
+        // Top-level aggregates (`total_enqueued_fanout_objects`,
         // `subscriber_queue_dropped_*`, `slow_subscribers`,
         // `slow_subscriber_disconnects`, `dropped_subscribers`) are
         // documented as process-wide cumulative counters. The relay's
@@ -83,7 +83,7 @@ impl MoqtRelayState {
         // byte-budget overflow and delivery-channel-closed paths in
         // `Registry::ingest`).
         let sums = registry.aggregate_sums();
-        result.queued_fanout_objects = sums.total_enqueued_fanout_objects;
+        result.total_enqueued_fanout_objects = sums.total_enqueued_fanout_objects;
         result.subscriber_queue_dropped_delta = sums.subscriber_queue_dropped_delta;
         result.subscriber_queue_dropped_non_delta = sums.subscriber_queue_dropped_non_delta;
         result.slow_subscribers = sums.slow_subscribers;

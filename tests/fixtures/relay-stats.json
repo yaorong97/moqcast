@@ -11,7 +11,7 @@
   "replay_objects": 0,
   "replay_bytes": 0,
   "dropped_subscribers": 0,
-  "queued_fanout_objects": 0,
+  "total_enqueued_fanout_objects": 0,
   "subscriber_queue_dropped_delta": 0,
   "subscriber_queue_dropped_non_delta": 0,
   "slow_subscribers": 0,

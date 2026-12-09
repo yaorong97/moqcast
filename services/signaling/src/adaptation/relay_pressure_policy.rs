@@ -41,11 +41,15 @@ pub(crate) fn relay_transport_state(
     // or reacting to one isolated slow viewer downshifts everyone unnecessarily.
     let severe = subscribers
         .iter()
-        .filter(|s| s.queued_objects >= 48 || s.queued_bytes >= 786_432 || s.slow_strikes >= 8)
+        .filter(|s| {
+            s.pending_objects >= 48 || s.pending_payload_bytes >= 786_432 || s.slow_strikes >= 8
+        })
         .count();
     let congested = subscribers
         .iter()
-        .filter(|s| s.queued_objects >= 16 || s.queued_bytes >= 262_144 || s.slow_strikes > 0)
+        .filter(|s| {
+            s.pending_objects >= 16 || s.pending_payload_bytes >= 262_144 || s.slow_strikes > 0
+        })
         .count();
     let majority = subscribers.len() / 2 + 1;
     if severe >= majority {

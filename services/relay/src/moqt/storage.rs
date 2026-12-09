@@ -147,7 +147,7 @@ struct TrackSubscriber {
 /// registry lock) and the per-subscriber fanout path (lock-free)
 /// can both bump them without contending on a single mutex. The
 /// counter set is duplicated on `Registry::cumulative` for the
-/// process-wide fields (`queued_fanout_objects`, the slow / drop
+/// process-wide fields (`total_enqueued_fanout_objects`, the slow / drop
 /// counts) so those survive when a track is evicted under the
 /// `max_tracks` cap.
 ///
@@ -308,7 +308,7 @@ pub(super) struct Registry {
     eviction_order: VecDeque<Key>,
     /// Process-wide cumulative queue / drop / slow counters. These
     /// are the source of truth for the `RelayStatsResponse` top-level
-    /// fields (`queued_fanout_objects`, `subscriber_queue_dropped_*`,
+    /// fields (`total_enqueued_fanout_objects`, `subscriber_queue_dropped_*`,
     /// `slow_subscribers`, `slow_subscriber_disconnects`) and the
     /// signaling `RelayStatsWindow` treats them as monotonic — a
     /// decreasing value would be misread as a counter reset and
@@ -1381,7 +1381,7 @@ mod tests {
         assert!(validate_properties(&[unknown.clone(), unknown]).is_ok());
     }
     #[test]
-    fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
+    fn subscriber_stats_pending_bytes_use_payload_basis() {
         let (mut registry, owner, key) = registry();
         let (sender, mut receiver) = mpsc::channel::<Event>(64);
         registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 5);
@@ -1398,9 +1398,9 @@ mod tests {
 
         let stats = registry.subscriber_stats();
         assert_eq!(stats.len(), 1);
-        assert_eq!(stats[0].queued_bytes, PAYLOAD_LEN as u64);
+        assert_eq!(stats[0].pending_payload_bytes, PAYLOAD_LEN as u64);
         drop(receiver.try_recv().expect("event enqueued"));
-        assert_eq!(registry.subscriber_stats()[0].queued_bytes, 0);
+        assert_eq!(registry.subscriber_stats()[0].pending_payload_bytes, 0);
     }
 
     #[test]

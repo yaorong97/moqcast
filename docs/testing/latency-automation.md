@@ -220,8 +220,8 @@ Linux CI 运行完整集合，其他平台会跳过 Linux 专属调度、namespa
 测试配置使用 `fakesink`。Native Publisher 当前的时间戳还可能省略编码前后的排队时间，
 不能把这些接收延迟直接解释为完整的采集到显示延迟。
 
-报告的 `queue_peak` 来自 `subscriber_stats[].queued_objects`，缺少该指标显示 `N/A`。
-`queued_fanout_objects` 是累计入队次数，不用于计算队列峰值；累计 ingest/drop 计数按相邻
+报告的 `queue_peak` 来自 `subscriber_stats[].pending_objects`，缺少该指标显示 `N/A`。
+`total_enqueued_fanout_objects` 是累计入队次数，不用于计算队列峰值；累计 ingest/drop 计数按相邻
 快照求差并处理重置。接收码率以完整阶段时长计算，静默期也计入分母。Relay 指标当前是
 全实例范围，比较时应使用独立测试实例，避免其他房间污染结果。
 

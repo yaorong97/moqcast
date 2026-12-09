@@ -136,7 +136,7 @@ pub(crate) fn build_admin_overview(
         replay_objects: 0,
         replay_bytes: 0,
         dropped_subscribers: 0,
-        queued_fanout_objects: 0,
+        total_enqueued_fanout_objects: 0,
         subscriber_queue_dropped_delta: 0,
         subscriber_queue_dropped_non_delta: 0,
         ingested_datagram_objects: 0,
@@ -256,12 +256,12 @@ fn admin_stream_overview(
         viewers: subscribers.len(),
         queued_objects: subscribers
             .iter()
-            .map(|subscriber| subscriber.queued_objects)
+            .map(|subscriber| subscriber.pending_objects)
             .map(|value| value as usize)
             .sum(),
         queued_bytes: subscribers
             .iter()
-            .map(|subscriber| subscriber.queued_bytes)
+            .map(|subscriber| subscriber.pending_payload_bytes)
             .map(|value| value as usize)
             .sum(),
         slow_viewers: subscribers
@@ -320,16 +320,16 @@ mod tests {
                 RelaySubscriberStatsSnapshot {
                     namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
                     track: "camera/main/video".to_string(),
-                    queued_objects: 3,
-                    queued_bytes: 300,
+                    pending_objects: 3,
+                    pending_payload_bytes: 300,
                     slow_strikes: 1,
                     ..Default::default()
                 },
                 RelaySubscriberStatsSnapshot {
                     namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
                     track: "*".to_string(),
-                    queued_objects: 2,
-                    queued_bytes: 200,
+                    pending_objects: 2,
+                    pending_payload_bytes: 200,
                     slow_strikes: 0,
                     ..Default::default()
                 },
@@ -407,7 +407,7 @@ mod tests {
             subscriber_stats: vec![RelaySubscriberStatsSnapshot {
                 namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
                 track: "camera/main/video".to_string(),
-                queued_objects: 48,
+                pending_objects: 48,
                 ..Default::default()
             }],
             ..Default::default()

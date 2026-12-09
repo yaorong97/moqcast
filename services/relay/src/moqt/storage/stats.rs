@@ -71,7 +71,7 @@ impl Registry {
                     ingested_bytes: snap.ingested_bytes,
                     fanout_objects: snap.fanout_objects,
                     fanout_bytes: snap.fanout_bytes,
-                    queued_fanout_objects: snap.total_enqueued_fanout_objects,
+                    total_enqueued_fanout_objects: snap.total_enqueued_fanout_objects,
                     subscriber_queue_dropped_delta: snap.subscriber_queue_dropped_delta,
                     subscriber_queue_dropped_non_delta: snap.subscriber_queue_dropped_non_delta,
                     // Cumulative on the track itself, NOT a sum of live
@@ -112,14 +112,16 @@ impl Registry {
                     namespace: namespace.clone(),
                     track: track_name.clone(),
                     connected_seconds,
-                    queued_objects: subscriber.pending.objects.load(Ordering::Relaxed),
+                    pending_objects: subscriber.pending.objects.load(Ordering::Relaxed),
                     // Payload-only basis — the signaling
                     // `relay_track_pressure` compares this against
                     // 262_144 / 786_432 byte thresholds. Exclude the
                     // properties and fixed object overhead used for admission.
-                    queued_bytes: subscriber.pending.payload_bytes.load(Ordering::Relaxed),
+                    pending_payload_bytes: subscriber.pending.payload_bytes.load(Ordering::Relaxed),
                     slow_strikes: subscriber.slow_strikes.load(Ordering::Relaxed),
-                    total_queued_objects: subscriber.total_enqueued_objects.load(Ordering::Relaxed),
+                    total_enqueued_objects: subscriber
+                        .total_enqueued_objects
+                        .load(Ordering::Relaxed),
                     dropped_delta: subscriber.dropped_delta.load(Ordering::Relaxed),
                     dropped_non_delta: subscriber.dropped_non_delta.load(Ordering::Relaxed),
                     slow_events: subscriber.slow_events.load(Ordering::Relaxed),
