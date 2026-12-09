@@ -206,7 +206,6 @@ export class MediaTransportController {
     });
     this.subscriber = subscriber;
     const subscribedAlias = await subscriber.subscribeTrack(state.catalog.selectedTrack);
-    const subscribeRequestId = subscriber.subscribeRequestId;
     if (generation !== this.subscriberGeneration) {
       transport.close();
       return;
@@ -221,13 +220,6 @@ export class MediaTransportController {
     );
     this.updateStats();
 
-    void subscriber.fetchJoining(subscribeRequestId).catch((error) => {
-      if (generation === this.subscriberGeneration) {
-        // A just-created live track can legitimately have no cached group yet.
-        // Its SUBSCRIBE remains valid and will receive the first new keyframe.
-        this.options.log(`首帧 joining FETCH 未命中：${String(error)}`);
-      }
-    });
     transport.closed
       .then(() => this.handleTransportClosed(transport, "观看 WebTransport 已关闭。"))
       .catch((error) =>

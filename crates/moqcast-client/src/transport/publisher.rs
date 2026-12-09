@@ -446,7 +446,7 @@ impl Publisher {
         })
     }
 
-    /// Publishes an application-independent object using the draft-18 wire format.
+    /// Publishes an application-independent object using the draft-23 wire format.
     /// Payload bytes are transmitted unchanged. A missing subgroup
     /// ID selects a datagram when it fits; otherwise its object ID selects a
     /// one-object subgroup. Explicit subgroup IDs retain one stream until

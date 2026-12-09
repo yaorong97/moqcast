@@ -1,4 +1,4 @@
-//! Local, moqcast-only draft-18 transport probes. Not independent interop proof.
+//! Local, moqcast-only draft-23 transport probes. Not independent interop proof.
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use moqcast_client::{NativeClient, NativeClientConfig};
@@ -21,7 +21,7 @@ const MAX_RECEIVED: usize = 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
-    about = "Local moqcast-only opaque draft-18 probes (not independent interoperability proof)"
+    about = "Local moqcast-only opaque draft-23 probes (not independent interoperability proof)"
 )]
 struct Args {
     /// Only loopback HTTPS endpoints are accepted; no public endpoints.
@@ -149,7 +149,7 @@ fn native_session(args: &Args, token: String) -> CreateSessionResponse {
         congestion_policy: MediaCongestionPolicy::default(),
         selected: SelectedCapabilities {
             transport: "webtransport".into(),
-            moq_draft: "draft-18".into(),
+            moq_draft: "draft-23".into(),
             object_format: "opaque-test".into(),
             media_protocol: MediaProtocolVersion::Moqt,
             video_codec: None,
@@ -234,9 +234,19 @@ async fn read_control(recv: &mut RecvStream) -> Result<Vec<u8>> {
         out[0] = first[0];
         recv.read_exact(&mut out[1..]).await?;
         wire::decode_varint(&out)?;
-        let mut length = [0; 2];
-        recv.read_exact(&mut length).await?;
-        let mut body = vec![0; u16::from_be_bytes(length) as usize];
+        let mut length = Vec::new();
+        let size = loop {
+            let mut byte = [0];
+            recv.read_exact(&mut byte).await?;
+            length.push(byte[0]);
+            match wire::decode_varint(&length) {
+                Ok((size, _)) => break size,
+                Err(wire::Error::Incomplete) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        anyhow::ensure!(size <= 65535, "control message too large");
+        let mut body = vec![0; size as usize];
         recv.read_exact(&mut body).await?;
         out.extend(length);
         out.extend(body);
@@ -249,7 +259,7 @@ async fn connect(args: &Args, subscriber: bool) -> Result<Session> {
     let endpoint = endpoint(args)?;
     let url = local_url(args, subscriber)?;
     let options = wtransport::endpoint::ConnectOptions::builder(url.as_str())
-        .add_header("wt-available-protocols", "\"moqt-18\"")
+        .add_header("wt-available-protocols", "\"moqt-23\"")
         .build();
     let connection = timeout(DEADLINE, endpoint.connect(options))
         .await
@@ -388,20 +398,8 @@ async fn receive_live(session: &Session, alias: u64) -> Result<Vec<wire::Object>
     .await
     .context("live object deadline")?
 }
-async fn fetch(
-    session: &Session,
-    value: &p::Fetch,
-    expected: &[wire::Object],
-    props: &[wire::Property],
-) -> Result<()> {
-    let mut req = request(session, &p::encode_fetch(value)?).await?;
-    let ok = p::decode_fetch_ok(&read_control(req.recv()?).await?)?;
-    ensure!(
-        ok.track_properties == props
-            && ok.end == expected.last().context("empty fixture")?.location(),
-        "FETCH_OK properties/end mismatch"
-    );
-    let records = timeout(DEADLINE, async {
+async fn receive_fetch(session: &Session, id: u64) -> Result<Vec<wire::FetchRecord>> {
+    timeout(DEADLINE, async {
         let mut recv = session.connection.accept_uni().await?;
         let mut reader =
             wire::FetchReader::new(wire::GroupOrder::Ascending, wire::Limits::default());
@@ -414,19 +412,37 @@ async fn fetch(
             records.extend(reader.push(&buffer[..n])?);
         }
         reader.finish()?;
-        ensure!(
-            reader.request_id() == Some(value.request_id()),
-            "FETCH request ID mismatch"
-        );
+        ensure!(reader.request_id() == Some(id), "FETCH request ID mismatch");
         Ok::<_, anyhow::Error>(records)
     })
     .await
-    .context("FETCH object deadline")??;
+    .context("FETCH object deadline")?
+}
+async fn fetch(
+    session: &Session,
+    value: &p::Fetch,
+    expected: &[wire::Object],
+    props: &[wire::Property],
+) -> Result<()> {
+    let mut req = request(session, &p::encode_fetch(value)?).await?;
+    let ok = p::decode_fetch_ok(&read_control(req.recv()?).await?)?;
+    ensure!(
+        ok.track_properties == props,
+        "FETCH REQUEST_OK properties mismatch"
+    );
+    let records = receive_fetch(session, value.request_id()).await?;
     let mut want = Vec::new();
-    let mut next = match value {
-        p::Fetch::Standalone { start, .. } => start.object_id,
-        _ => 0,
-    };
+    let mut next = value
+        .parameters
+        .iter()
+        .find_map(|p| match &p.value {
+            p::ParameterValue::LocationFilter(f) if p.kind == 33 => {
+                f.resolve(None, true).ok().map(|(s, _)| s.object_id)
+            }
+            _ => None,
+        })
+        .unwrap_or(0);
+    let end_location = expected.last().context("empty fixture")?.location();
     let mut group = expected.first().context("empty fixture")?.group_id;
     for object in expected {
         if object.group_id != group {
@@ -445,18 +461,27 @@ async fn fetch(
         if object.status == wire::ObjectStatus::Normal {
             want.push(wire::FetchRecord::Object(object.clone()));
         } else {
-            let end = if object.group_id == ok.end.group_id {
-                ok.end.object_id
+            let end = if object.group_id == end_location.group_id {
+                end_location.object_id
             } else {
                 u64::MAX
             };
-            want.push(wire::FetchRecord::EndOfRange {
-                kind: wire::RangeKind::NonExistent,
-                location: wire::Location {
-                    group_id: object.group_id,
-                    object_id: end,
-                },
-            });
+            if matches!(want.last(), Some(wire::FetchRecord::Object(last)) if last.group_id == object.group_id && last.object_id.checked_add(1) == Some(object.object_id))
+            {
+                want.push(if object.status == wire::ObjectStatus::EndOfTrack {
+                    wire::FetchRecord::EndOfTrack
+                } else {
+                    wire::FetchRecord::EndOfGroup
+                });
+            } else {
+                want.push(wire::FetchRecord::EndOfRange {
+                    kind: wire::RangeKind::NonExistent,
+                    location: wire::Location {
+                        group_id: object.group_id,
+                        object_id: end,
+                    },
+                });
+            }
         }
         next = object.object_id + 1;
     }
@@ -489,12 +514,13 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     let ep = endpoint(args)?;
     let url = local_url(args, true)?;
     for (offer, label) in [
+        (Some("\"moqt-18\""), "draft18_offer_rejected"),
         (
             Some("\"moqt-999\""),
             "unsupported_offer_rejected_without_legacy_downgrade",
         ),
         (
-            Some("moqt-18"),
+            Some("moqt-23"),
             "malformed_offer_rejected_without_legacy_downgrade",
         ),
         (None, "missing_offer_rejected"),
@@ -523,13 +549,14 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     let mut publication = request(&publisher, &p::encode_publish(&desc)?).await?;
     p::decode_request_ok(&read_control(publication.recv()?).await?)?;
     let mut live_desc = descriptor(args, 0, &track, None);
-    let mut absolute_start = Vec::new();
-    for value in [3, 7, 2] {
-        wire::encode_varint(value, &mut absolute_start);
-    }
     live_desc.parameters.push(p::Parameter {
         kind: 33,
-        value: p::ParameterValue::Bytes(absolute_start),
+        value: p::ParameterValue::LocationFilter(p::LocationFilter::AbsoluteStart(
+            wire::Location {
+                group_id: 7,
+                object_id: 2,
+            },
+        )),
     });
     let mut subscription = request(&subscriber, &p::encode_subscribe(&live_desc)?).await?;
     let (alias, _, received_props) =
@@ -569,69 +596,60 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         "opaque datagram bytes/metadata mismatch"
     );
     summary.pass("opaque_datagram_bytes_properties_priority_alias");
-    let standalone = |id| p::Fetch::Standalone {
+    let standalone = |id| p::Fetch {
         request_id: id,
         namespace: p::business_namespace(&namespace(args)),
         track: track.to_vec(),
-        start: wire::Location {
-            group_id: 7,
-            object_id: 2,
-        },
-        end: wire::Location {
-            group_id: 7,
-            object_id: 11,
-        },
-        parameters: Vec::new(),
+        parameters: vec![p::Parameter {
+            kind: 33,
+            value: p::ParameterValue::LocationFilter(p::LocationFilter::AbsoluteRange {
+                start: wire::Location {
+                    group_id: 7,
+                    object_id: 2,
+                },
+                end_group_delta: 0,
+                end_object: 10,
+            }),
+        }],
     };
     fetch(&subscriber, &standalone(2), &objects, &props).await?;
-    summary.pass("standalone_FETCH_exact_bytes_metadata_and_FIN");
-    // A session may have only one subscription for a track. Keep the live
-    // subscriber separate; joining snapshots must be taken after cache ingest.
-    let subscriber = connect(args, true).await?;
-    let mut joining = request(
-        &subscriber,
-        &p::encode_subscribe(&descriptor(args, 4, &track, None))?,
-    )
-    .await?;
-    p::decode_subscribe_ok(&read_control(joining.recv()?).await?)?;
-    let mut joining_expected = objects.clone();
-    joining_expected.push(datagram.object.clone());
-    fetch(
-        &subscriber,
-        &p::Fetch::AbsoluteJoining {
-            request_id: 6,
-            joining_request_id: 4,
-            joining_start_group: 7,
-            parameters: Vec::new(),
+    summary.pass("FETCH_inclusive_range_exact_bytes_metadata_and_FIN");
+    let fill_subscriber = connect(args, true).await?;
+    let mut fill_desc = descriptor(args, 4, &track, None);
+    fill_desc.parameters = vec![
+        p::Parameter {
+            kind: 33,
+            value: p::ParameterValue::LocationFilter(p::LocationFilter::NextObject),
         },
-        &joining_expected,
-        &props,
-    )
-    .await?;
-    fetch(
-        &subscriber,
-        &p::Fetch::RelativeJoining {
-            request_id: 8,
-            joining_request_id: 4,
-            joining_start_groups: 1,
-            parameters: Vec::new(),
+        p::Parameter {
+            kind: 35,
+            value: p::ParameterValue::Parameters(standalone(0).parameters),
         },
-        &joining_expected,
-        &props,
-    )
-    .await?;
-    summary.pass("absolute_and_relative_joining_FETCH");
-    rejected(
-        &subscriber,
-        &p::encode_fetch(&p::Fetch::RelativeJoining {
-            request_id: 10,
-            joining_request_id: 9998,
-            joining_start_groups: 0,
-            parameters: Vec::new(),
-        })?,
-        0x1b,
-    )
-    .await?;
+    ];
+    let mut filled_subscription =
+        request(&fill_subscriber, &p::encode_subscribe(&fill_desc)?).await?;
+    let (_, _, fill_props) =
+        p::decode_subscribe_ok(&read_control(filled_subscription.recv()?).await?)?;
+    ensure!(fill_props == props, "fill track properties mismatch");
+    let fill_records = receive_fetch(&fill_subscriber, 4).await?;
+    let fill_objects = fill_records
+        .into_iter()
+        .filter_map(|record| match record {
+            wire::FetchRecord::Object(o) => Some(o),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        fill_objects
+            == objects
+                .iter()
+                .filter(|o| o.status == wire::ObjectStatus::Normal)
+                .cloned()
+                .collect::<Vec<_>>(),
+        "initial fill bytes/metadata mismatch"
+    );
+    filled_subscription.cancel();
+    summary.pass("SUBSCRIBE_fill_uses_subscription_request_id_and_preserves_bytes");
     let mut unauthorized = descriptor(args, 12, &track, None);
     unauthorized.namespace.push(b"outside-grant".to_vec());
     rejected(&subscriber, &p::encode_subscribe(&unauthorized)?, 1).await?;
@@ -641,45 +659,6 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         1,
     )
     .await?;
-    summary.pass("unknown_joining_request_and_business_authorization_rejections");
-    joining.cancel();
-    // Cancellation is asynchronous. Poll boundedly using fresh IDs, not reused IDs.
-    let mut canceled = false;
-    for id in (16..36).step_by(2) {
-        let value = p::Fetch::RelativeJoining {
-            request_id: id,
-            joining_request_id: 4,
-            joining_start_groups: 0,
-            parameters: Vec::new(),
-        };
-        let mut req = request(&subscriber, &p::encode_fetch(&value)?).await?;
-        let response = read_control(req.recv()?).await?;
-        if p::decode_control_type(&response)? == p::REQUEST_ERROR {
-            ensure!(
-                p::decode_request_error(&response)?.code == 0x1b,
-                "canceled joining error mismatch"
-            );
-            canceled = true;
-            break;
-        }
-        // Already-dispatched small FETCH may finish before cancellation. Drain its bounded output.
-        let mut recv = timeout(DEADLINE, subscriber.connection.accept_uni()).await??;
-        timeout(DEADLINE, async {
-            let mut buffer = [0; 1024];
-            let mut total = 0;
-            while let Some(n) = recv.read(&mut buffer).await? {
-                total += n;
-                ensure!(total <= MAX_RECEIVED, "cancel drain bound");
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    ensure!(
-        canceled,
-        "subscription cancellation not observed within bound"
-    );
     let mut cancel_fetch = request(&subscriber, &p::encode_fetch(&standalone(36))?).await?;
     p::decode_fetch_ok(&read_control(cancel_fetch.recv()?).await?)?;
     cancel_fetch.cancel();
@@ -769,7 +748,7 @@ fn main() -> Result<std::process::ExitCode> {
 async fn run() -> std::process::ExitCode {
     let args = Args::parse();
     let mut summary = Summary {
-        suite: "moqcast-local-moqt-draft-18",
+        suite: "moqcast-local-moqt-draft-23",
         independent_interoperability: false,
         external_end_to_end: "deferred_not_executed",
         passed: Vec::new(),

@@ -147,30 +147,7 @@ pub(super) async fn publish(
     // existed), this one covers the "subscriber arrived first"
     // case.
     session.state.created.notify_waiters();
-    let forward = request
-        .parameters
-        .iter()
-        .find_map(|p| {
-            if p.kind == 16 {
-                if let p::ParameterValue::Uint8(v) = p.value {
-                    Some(v)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .unwrap_or(1);
-    let ack = if forward == 0 {
-        vec![p::Parameter {
-            kind: 16,
-            value: p::ParameterValue::Uint8(1),
-        }]
-    } else {
-        Vec::new()
-    };
-    send.write_all(&p::encode_request_ok(&ack, &[])?).await?;
+    send.write_all(&p::encode_request_ok(&[], &[])?).await?;
     // Wake only the waiters for *this* track. Under the registry
     // lock so the waker (here) and the future-side waiter
     // (`subscribe`'s `track.notify.notified()`) coordinate on the

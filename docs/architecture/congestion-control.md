@@ -92,7 +92,7 @@ Relay 在 `moqt/storage.rs` 中按 `(namespace, track)` 保存有界对象缓存
 `try_send` 分发；订阅者超过队列字节预算或无法接收时，Relay 移除该 listener，
 由订阅任务完成退出，不阻塞其他订阅者。
 
-同一对象缓存支持 joining 和 standalone FETCH，按 Location 和请求过滤条件选择对象。
+同一对象缓存支持 fill 和独立 FETCH，按 Location 和请求过滤条件选择对象。
 Relay `/stats` 提供全局、逐 track 和逐
 Subscriber 的 ingest、fanout、队列、丢弃、慢观看者及 datagram/stream 计数。累计
 计数必须先求相邻快照差值，不能直接当作当前压力。队列与统计字段的细节见

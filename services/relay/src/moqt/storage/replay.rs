@@ -14,20 +14,11 @@ impl Registry {
         let largest = t.largest.ok_or(0x11u64)?;
         if start > largest
             || end.group_id < start.group_id
-            || end.group_id == start.group_id
-                && end.object_id != 0
-                && end.object_id <= start.object_id
+            || end.group_id == start.group_id && end.object_id < start.object_id
         {
             return Err(0x11);
         }
-        let requested_end = wire::Location {
-            group_id: end.group_id,
-            object_id: if end.object_id == 0 {
-                u64::MAX
-            } else {
-                end.object_id - 1
-            },
-        };
+        let requested_end = end;
         let actual = requested_end.min(largest);
         let objects = t
             .objects
@@ -52,6 +43,7 @@ pub(in crate::moqt) struct FetchSnapshot {
 }
 pub(in crate::moqt) enum PlannedRecord {
     Object(usize),
+    End(wire::FetchRecord),
     Range {
         kind: wire::RangeKind,
         location: wire::Location,
@@ -68,6 +60,7 @@ impl FetchSnapshot {
                 PlannedRecord::Object(i) => wire::FetchRecord::Object(
                     self.objects[i].object.clone().map_payload(|p| p.to_bytes()),
                 ),
+                PlannedRecord::End(record) => record,
                 PlannedRecord::Range { kind, location } => {
                     wire::FetchRecord::EndOfRange { kind, location }
                 }
@@ -138,13 +131,25 @@ impl FetchSnapshot {
                     records.push(PlannedRecord::Object(index));
                     next = location.object_id.saturating_add(1);
                 } else {
-                    records.push(PlannedRecord::Range {
-                        kind: wire::RangeKind::NonExistent,
-                        location: wire::Location {
-                            group_id: group,
-                            object_id: end,
-                        },
-                    });
+                    let follows_object = matches!(records.last(), Some(PlannedRecord::Object(i))
+                        if self.objects[*i].object.group_id == group && self.objects[*i].object.object_id.checked_add(1) == Some(location.object_id));
+                    if follows_object {
+                        records.push(PlannedRecord::End(
+                            if stored.object.status == wire::ObjectStatus::EndOfTrack {
+                                wire::FetchRecord::EndOfTrack
+                            } else {
+                                wire::FetchRecord::EndOfGroup
+                            },
+                        ));
+                    } else {
+                        records.push(PlannedRecord::Range {
+                            kind: wire::RangeKind::NonExistent,
+                            location: wire::Location {
+                                group_id: group,
+                                object_id: end,
+                            },
+                        });
+                    }
                     next = end.saturating_add(1);
                     terminal = true;
                     break;

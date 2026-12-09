@@ -57,7 +57,7 @@ Rust 模块统一采用同名文件组织：有子模块时使用 `media.rs + me
   该 crate 不依赖 `moqcast-core`、`moqcast-transport` 或具体应用；后续基础能力按职责新增模块。
 - Rust 协议与客户端层的公共依赖方向为 `moqcast-core <- moqcast-transport <- moqcast-client <- 平台应用`。
   Signaling 和 Relay 按需直接依赖公共层；服务之间通过协议交互。
-- `moqcast-transport` 内部：`moqt/` 拥有 draft-18 控制消息、namespace、object 和
+- `moqcast-transport` 内部：`moqt/` 拥有 draft-23 控制消息、namespace、object 和
   opaque object framing；`media/object.rs` 只负责应用媒体对象与标准 object 的映射，
   以及 subgroup/datagram 转换。`moqt/` 不解释媒体头、QoE 时间戳或 codec 字节。
   共享错误、endpoint 与请求描述留在 `transport.rs`；业务 namespace 映射由上层负责。

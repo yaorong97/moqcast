@@ -26,7 +26,7 @@ const session = () => ({
   congestion_policy: { ...DEFAULT_CONGESTION_POLICY },
   selected: {
     transport: "webtransport",
-    moq_draft: "draft-18",
+    moq_draft: "draft-23",
     object_format: "opaque",
     video_codec: null,
   },
@@ -170,7 +170,7 @@ test("HTTP session creation uses the normalized contract and supplies the reques
     user_id: "publisher",
     capabilities: {
       transports: ["webtransport"],
-      moq_draft: "draft-18",
+      moq_draft: "draft-23",
       object_formats: ["opaque"],
       media_protocols: ["moqt"],
       video_codecs: [],

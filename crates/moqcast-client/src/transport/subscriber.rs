@@ -1,4 +1,4 @@
-//! MOQT subscription and stream/datagram reception, including joining FETCH.
+//! MOQT subscription and stream/datagram reception, including subscription fill streams.
 
 use anyhow::Result;
 use moqcast_core::Namespace;
@@ -46,6 +46,10 @@ pub enum SubscriberEvent {
         subgroup_id: u64,
         error_code: u64,
     },
+    FetchReset {
+        request_id: u64,
+        error_code: u64,
+    },
     PublishDone {
         track_alias: u64,
         done: standard::protocol::PublishDone,
@@ -53,7 +57,6 @@ pub enum SubscriberEvent {
 }
 
 struct Subscription {
-    request_id: u64,
     alias: u64,
     _request: wtransport::stream::SendStream,
     properties: Vec<standard::Property>,
@@ -85,9 +88,17 @@ fn receive_subscription(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = async {
-            let message = super::read_control_message(&mut response).await?;
-            let done = standard::protocol::decode_publish_done(&message)?;
-            Ok::<_, anyhow::Error>(Received::Done { alias, done })
+            loop {
+                let message = super::read_control_message(&mut response).await?;
+                if standard::protocol::decode_control_type(&message)?
+                    == standard::protocol::PUBLISH_STATE_NOTIFY
+                {
+                    standard::protocol::decode_publish_state_notify(&message)?;
+                    continue;
+                }
+                let done = standard::protocol::decode_publish_done(&message)?;
+                break Ok::<_, anyhow::Error>(Received::Done { alias, done });
+            }
         }
         .await;
         let complete = result.is_ok();
@@ -117,12 +128,12 @@ impl NativeConnection {
         self,
         namespace: Namespace,
         track: &str,
-        joining_fetch: bool,
+        initial_fill: bool,
     ) -> Result<Subscriber> {
         use standard::protocol;
         let mut ids = moqt::RequestIdAllocator::client();
         let subscribe_id = ids.next()?;
-        let fetch_id = ids.next()?;
+        let fetch_id = subscribe_id;
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
         request
             .write_all(&protocol::encode_subscribe(&protocol::Request {
@@ -130,19 +141,46 @@ impl NativeConnection {
                 namespace: protocol::business_namespace(&namespace),
                 track: track.as_bytes().to_vec(),
                 track_alias: None,
-                parameters: Vec::new(),
+                parameters: if initial_fill {
+                    vec![
+                        protocol::Parameter {
+                            kind: 33,
+                            value: protocol::ParameterValue::LocationFilter(
+                                protocol::LocationFilter::NextObject,
+                            ),
+                        },
+                        protocol::Parameter {
+                            kind: 35,
+                            value: protocol::ParameterValue::Parameters(vec![
+                                protocol::Parameter {
+                                    kind: 33,
+                                    value: protocol::ParameterValue::LocationFilter(
+                                        protocol::LocationFilter::None,
+                                    ),
+                                },
+                                protocol::Parameter {
+                                    kind: 34,
+                                    value: protocol::ParameterValue::Uint8(1),
+                                },
+                            ]),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                },
                 track_properties: Vec::new(),
             })?)
             .await?;
-        let (alias, _, properties) =
+        let (alias, parameters, properties) =
             protocol::decode_subscribe_ok(&super::read_control_message(&mut response).await?)?;
+        let initial_fill = initial_fill && parameters.iter().any(|p| p.kind == 9);
         let (sender, opaque_receiver) = mpsc::channel::<Received>(RECEIVE_CHANNEL_CAPACITY);
         let aliases = Arc::new(Mutex::new(HashSet::from([alias])));
         let connection = self.connection.clone();
         let stream_sender = sender.clone();
         let stream_aliases = aliases.clone();
         let mut contexts = HashMap::new();
-        if joining_fetch {
+        if initial_fill {
             contexts.insert(fetch_id, (standard::GroupOrder::Ascending, alias));
         }
         let fetch_contexts = Arc::new(Mutex::new(contexts));
@@ -163,50 +201,20 @@ impl NativeConnection {
                 let _ = datagram_sender.send(Received::Error(error)).await;
             }
         });
-        let mut tasks = vec![media_task, datagram_task, response_task];
+        let tasks = vec![media_task, datagram_task, response_task];
         let mut pending_fetches = HashMap::new();
-        if joining_fetch {
-            let connection = self.connection.clone();
-            let fetch_contexts_for_request = fetch_contexts.clone();
-            let fetch_sender = sender.clone();
-            let fetch_task = tokio::spawn(async move {
-                let result = async {
-                    let (mut request, mut response) = connection.open_bi().await?.await?;
-                    request
-                        .write_all(&protocol::encode_fetch(
-                            &protocol::Fetch::RelativeJoining {
-                                request_id: fetch_id,
-                                joining_request_id: subscribe_id,
-                                joining_start_groups: 0,
-                                parameters: Vec::new(),
-                            },
-                        )?)
-                        .await?;
-                    request.finish().await?;
-                    protocol::decode_fetch_ok(&super::read_control_message(&mut response).await?)?;
-                    read_all_stream(&mut response).await?;
-                    Ok::<_, anyhow::Error>(())
-                }
-                .await;
-                if let Err(error) = result {
-                    tracing::debug!(%error, "standard MOQT joining FETCH failed");
-                    let event = match lock_routing(&fetch_contexts_for_request, "FETCH routing") {
-                        Ok(mut contexts) => {
-                            contexts.remove(&fetch_id);
-                            Received::FetchFinished(fetch_id)
-                        }
-                        Err(error) => Received::Error(error),
-                    };
-                    let _ = fetch_sender.send(event).await;
-                }
-            });
-            tasks.push(fetch_task);
+        if initial_fill {
             pending_fetches.insert(fetch_id, alias);
         }
         Ok(Subscriber {
             opaque_receiver,
             sender,
             pending_fetches,
+            fill_requests: if initial_fill {
+                HashSet::from([fetch_id])
+            } else {
+                HashSet::new()
+            },
             failed: false,
             request_ids: ids,
             fetch_contexts,
@@ -215,7 +223,6 @@ impl NativeConnection {
             subscriptions: std::collections::HashMap::from([(
                 track.to_owned(),
                 Subscription {
-                    request_id: subscribe_id,
                     alias,
                     _request: request,
                     properties,
@@ -236,6 +243,7 @@ pub struct Subscriber {
     subscriptions: HashMap<String, Subscription>,
     sender: mpsc::Sender<Received>,
     pending_fetches: HashMap<u64, u64>,
+    fill_requests: HashSet<u64>,
     failed: bool,
     request_ids: moqt::RequestIdAllocator,
     fetch_contexts: FetchContexts,
@@ -371,7 +379,16 @@ impl Subscriber {
                     }
                 }
                 Received::FetchFinished(id) => {
-                    self.pending_fetches.remove(&id);
+                    if let Some(alias) = self.pending_fetches.remove(&id) {
+                        // Fill streams belong to the subscription and count in PUBLISH_DONE.
+                        if self.fill_requests.remove(&id) {
+                            if let Some(s) =
+                                self.subscriptions.values_mut().find(|s| s.alias == alias)
+                            {
+                                s.finished_streams += 1;
+                            }
+                        }
+                    }
                 }
                 Received::Error(error) => return Err(error),
             }
@@ -409,7 +426,6 @@ impl Subscriber {
         self.subscriptions.insert(
             track.to_owned(),
             Subscription {
-                request_id,
                 alias,
                 _request: request,
                 properties,
@@ -421,7 +437,7 @@ impl Subscriber {
         Ok(alias)
     }
     /// Receives standard opaque objects without applying a MoqCast media mapping.
-    /// Receives opaque objects from the standard MOQT draft-18 transport.
+    /// Receives opaque objects from the standard MOQT draft-23 transport.
     /// Issues any standard FETCH form. The adapter assigns its own collision-free
     /// client request ID and installs stream routing before writing the request.
     pub async fn request_fetch(
@@ -429,32 +445,14 @@ impl Subscriber {
         mut fetch: standard::protocol::Fetch,
         order: standard::GroupOrder,
     ) -> Result<u64> {
-        use standard::protocol::{Fetch, Parameter, ParameterValue};
+        use standard::protocol::{Parameter, ParameterValue};
         anyhow::ensure!(
             lock_routing(&self.fetch_contexts, "FETCH routing")?.len() < MAX_RECEIVE_STREAMS,
             "too many outstanding FETCH requests"
         );
         let id = self.request_ids.next()?;
-        let parameters = match &mut fetch {
-            Fetch::Standalone {
-                request_id,
-                parameters,
-                ..
-            }
-            | Fetch::RelativeJoining {
-                request_id,
-                parameters,
-                ..
-            }
-            | Fetch::AbsoluteJoining {
-                request_id,
-                parameters,
-                ..
-            } => {
-                *request_id = id;
-                parameters
-            }
-        };
+        fetch.request_id = id;
+        let parameters = &mut fetch.parameters;
         parameters.retain(|p| p.kind != 0x22);
         parameters.push(Parameter {
             kind: 0x22,
@@ -465,20 +463,7 @@ impl Subscriber {
         });
         parameters.sort_by_key(|p| p.kind);
         let bytes = standard::protocol::encode_fetch(&fetch)?;
-        let alias = match &fetch {
-            Fetch::RelativeJoining {
-                joining_request_id, ..
-            }
-            | Fetch::AbsoluteJoining {
-                joining_request_id, ..
-            } => self
-                .subscriptions
-                .values()
-                .find(|s| s.request_id == *joining_request_id)
-                .map(|s| s.alias)
-                .ok_or_else(|| anyhow::anyhow!("unknown joining subscription"))?,
-            Fetch::Standalone { .. } => 0,
-        };
+        let alias = 0;
         lock_routing(&self.fetch_contexts, "FETCH routing")?.insert(id, (order, alias));
         self.pending_fetches.insert(id, alias);
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -557,6 +542,7 @@ async fn receive_standard_stream(
     let mut prefix = Vec::new();
     let mut buffer = [0; 16 * 1024];
     let mut is_fetch = None;
+    let mut type_prefix = Vec::new();
     let mut fetch_alias = 0;
     let mut identity = None;
     loop {
@@ -576,6 +562,16 @@ async fn receive_standard_stream(
                                 .as_mut()
                                 .ok_or_else(|| anyhow::anyhow!("missing FETCH header"))?
                                 .finish()?;
+                        }
+                        Err(wtransport::error::StreamReadError::Reset(code)) => {
+                            if let Some(id) = fetch_cleanup.request_id {
+                                let _ = sender
+                                    .send(Received::Event(SubscriberEvent::FetchReset {
+                                        request_id: id,
+                                        error_code: code.into_inner(),
+                                    }))
+                                    .await;
+                            }
                         }
                         Err(error) => return Err(error.into()),
                         _ => unreachable!(),
@@ -613,19 +609,30 @@ async fn receive_standard_stream(
                 return Ok(());
             }
         };
-        let objects = if *is_fetch.get_or_insert(buffer[0] == 5) {
+        let input = if is_fetch.is_none() {
+            type_prefix.extend_from_slice(&buffer[..count]);
+            match standard::decode_varint(&type_prefix) {
+                Ok((kind, _)) => is_fetch = Some(kind == 5),
+                Err(standard::Error::Incomplete) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            std::borrow::Cow::Owned(std::mem::take(&mut type_prefix))
+        } else {
+            std::borrow::Cow::Borrowed(&buffer[..count])
+        };
+        let objects = if is_fetch == Some(true) {
             let records = if let Some(fetch) = &mut fetch {
-                fetch.push(&buffer[..count])?
+                fetch.push(&input)?
             } else {
-                prefix.extend_from_slice(&buffer[..count]);
-                let (id, _) = match standard::decode_varint(&prefix[1..]) {
+                prefix.extend_from_slice(&input);
+                let (_, type_length) = standard::decode_varint(&prefix)?;
+                let (id, _) = match standard::decode_varint(&prefix[type_length..]) {
                     Ok(value) => value,
-                    Err(standard::Error::Incomplete) if prefix.len() <= 10 => continue,
+                    Err(standard::Error::Incomplete) if prefix.len() <= 18 => continue,
                     Err(error) => return Err(error.into()),
                 };
                 let (order, alias) = lock_routing(&fetch_contexts, "FETCH routing")?
-                    .get(&id)
-                    .copied()
+                    .remove(&id)
                     .ok_or_else(|| anyhow::anyhow!("unknown FETCH request"))?;
                 fetch_cleanup.request_id = Some(id);
                 fetch_alias = alias;
@@ -639,11 +646,13 @@ async fn receive_standard_stream(
                 .into_iter()
                 .filter_map(|record| match record {
                     standard::FetchRecord::Object(object) => Some(object),
-                    standard::FetchRecord::EndOfRange { .. } => None,
+                    standard::FetchRecord::EndOfRange { .. }
+                    | standard::FetchRecord::EndOfGroup
+                    | standard::FetchRecord::EndOfTrack => None,
                 })
                 .collect::<Vec<_>>()
         } else {
-            let objects = subgroup.push(&buffer[..count])?;
+            let objects = subgroup.push(&input)?;
             if let Some(header) = subgroup.header() {
                 anyhow::ensure!(
                     lock_routing(&aliases, "track alias")?.contains(&header.track_alias),
@@ -756,6 +765,9 @@ mod tests {
     }
 
     async fn peer() -> Peer {
+        peer_with_fill(false).await
+    }
+    async fn peer_with_fill(has_history: bool) -> Peer {
         let (native, transport) = test_support::connected_pair().await.unwrap();
         let connection = &transport.connection;
         let namespace = Namespace {
@@ -770,29 +782,28 @@ mod tests {
                     .await
                     .unwrap();
                 response
-                    .write_all(&protocol::encode_subscribe_ok(7, &[], &[]).unwrap())
+                    .write_all(
+                        &protocol::encode_subscribe_ok(
+                            7,
+                            &if has_history {
+                                vec![protocol::Parameter {
+                                    kind: 9,
+                                    value: protocol::ParameterValue::Location(standard::Location {
+                                        group_id: 3,
+                                        object_id: 0,
+                                    }),
+                                }]
+                            } else {
+                                vec![]
+                            },
+                            &[],
+                        )
+                        .unwrap(),
+                    )
                     .await
                     .unwrap();
                 (response, request)
             });
-        // No cached media in this peer. Reject joining FETCH explicitly.
-        let (mut fetch_response, mut fetch_request) = connection.accept_bi().await.unwrap();
-        super::super::read_control_message(&mut fetch_request)
-            .await
-            .unwrap();
-        fetch_response
-            .write_all(
-                &protocol::encode_request_error(&protocol::RequestError {
-                    code: 1,
-                    retry_interval: 0,
-                    reason: "no snapshot".into(),
-                })
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        // The rejected request may already have been dropped by the client.
-        let _ = fetch_response.finish().await;
         Peer {
             subscriber: subscriber.unwrap(),
             transport,
@@ -827,6 +838,30 @@ mod tests {
         let mut bytes = writer.header_bytes().to_vec();
         writer.write_object(&object, &mut bytes).unwrap();
         (object, bytes)
+    }
+
+    #[tokio::test]
+    async fn initial_fill_fin_and_reset_drain_without_ending_live_subscription() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for reset in [false, true] {
+                let mut peer = peer_with_fill(true).await;
+                let (object, _) = bytes();
+                let mut writer = standard::FetchWriter::new(0, standard::GroupOrder::Ascending, standard::Limits::default());
+                let mut bytes = writer.header_bytes().to_vec();
+                writer.write_record(&standard::FetchRecord::Object(object.clone()), &mut bytes).unwrap();
+                let mut stream = peer.transport.connection.open_uni().await.unwrap().await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+                assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::Object { object: received, .. }) if received == object));
+                if reset {
+                    stream.reset(wtransport::VarInt::from_u32(2)).unwrap();
+                    assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::FetchReset { request_id: 0, error_code: 2 })));
+                } else { stream.finish().await.unwrap(); }
+                peer.response.write_all(&protocol::encode_publish_done(&protocol::PublishDone { status_code: 2, stream_count: 1, reason: String::new() }).unwrap()).await.unwrap();
+                peer.response.finish().await.unwrap();
+                assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::PublishDone { .. })));
+                assert!(peer.subscriber.next_event().await.unwrap().is_none());
+            }
+        }).await.unwrap();
     }
 
     #[tokio::test]

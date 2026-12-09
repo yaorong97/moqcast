@@ -1,4 +1,4 @@
-//! A draft-18 relay that treats tuple names, properties and payloads as opaque.
+//! A draft-23 relay that treats tuple names, properties and payloads as opaque.
 //!
 //! This module owns shared relay state, connection supervision and request dispatch.
 //! Request handlers use `control` for control streams and `storage` for track state
@@ -152,16 +152,8 @@ struct Session {
     id: uuid::Uuid,
     requests: Mutex<HashSet<u64>>,
     aliases: Mutex<HashMap<u64, publish::TrackAlias>>,
-    subscriptions: Mutex<HashMap<u64, Joining>>,
     next_alias: std::sync::atomic::AtomicU64,
     fetches: std::sync::atomic::AtomicUsize,
-}
-#[derive(Clone)]
-struct Joining {
-    key: Key,
-    generation: uuid::Uuid,
-    location: Option<wire::Location>,
-    forward: bool,
 }
 impl Session {
     fn new(
@@ -178,7 +170,6 @@ impl Session {
             id: uuid::Uuid::new_v4(),
             requests: Mutex::default(),
             aliases: Mutex::default(),
-            subscriptions: Mutex::default(),
             next_alias: std::sync::atomic::AtomicU64::new(0),
             fetches: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -202,16 +193,6 @@ impl Session {
         self.lock(&self.state.inner, "track registry")
     }
 
-    fn joining_subscriptions(
-        &self,
-    ) -> Result<MutexGuard<'_, HashMap<u64, Joining>>, StateUnavailable> {
-        self.lock(&self.subscriptions, "joining subscriptions")
-    }
-
-    fn joining_subscription(&self, request_id: u64) -> Result<Option<Joining>, StateUnavailable> {
-        Ok(self.joining_subscriptions()?.get(&request_id).cloned())
-    }
-
     fn request_id(&self, id: u64) -> anyhow::Result<()> {
         let mut ids = self.lock(&self.requests, "request IDs")?;
         if id & 1 != 0 || !ids.insert(id) {
@@ -230,12 +211,15 @@ impl Session {
         key.namespace == self.namespace && (!publish || matches!(self.role, SessionRole::Publisher))
     }
     fn close_protocol(&self, reason: &'static str) {
+        self.close_error(0x303, reason)
+    }
+    fn close_error(&self, code: u32, reason: &'static str) {
         self.connection
-            .close(VarInt::from_u32(3), reason.as_bytes())
+            .close(VarInt::from_u32(code), reason.as_bytes())
     }
 }
 
-/// Runs a MOQT session after establishing draft-18 SETUP.
+/// Runs a MOQT session after establishing draft-23 SETUP.
 pub async fn handle_moqt_connection(
     connection: Connection,
     state: Arc<MoqtRelayState>,
@@ -302,7 +286,7 @@ pub async fn handle_moqt_connection(
                             if !error.is::<wtransport::error::StreamReadError>()
                                 && !error.is::<StateUnavailable>()
                             {
-                                session.close_protocol("invalid object stream");
+                                session.close_error(error.downcast_ref::<wire::Error>().map(|e| e.session_error_code(0x201)).unwrap_or(0x201), "invalid object stream");
                             }
                             tracing::debug!(%error, "MOQT object stream failed");
                         }
@@ -336,8 +320,9 @@ async fn handle_request(
     let kind = p::decode_control_type(&first)?;
     match kind {
         p::PUBLISH | p::SUBSCRIBE => {
-            let (_, request) = p::decode_request(&first)
-                .inspect_err(|_| session.close_protocol("invalid request"))?;
+            let (_, request) = p::decode_request(&first).inspect_err(|e| {
+                session.close_error(e.session_error_code(0x300), "invalid request")
+            })?;
             session.request_id(request.request_id)?;
             let key = Key {
                 namespace: request.namespace.clone(),
@@ -349,6 +334,9 @@ async fn handle_request(
             if validate_auth_parameters(&request.parameters).is_err() {
                 return reject(&mut send, 1, "in-band credentials not configured").await;
             }
+            if has_range_filters(&request.parameters) {
+                return reject(&mut send, 0x36, "MAX_FILTER_RANGES is zero").await;
+            }
             if kind == p::PUBLISH {
                 publish::publish(session, send, recv, request, key).await
             } else {
@@ -356,11 +344,15 @@ async fn handle_request(
             }
         }
         p::FETCH => {
-            let fetch =
-                p::decode_fetch(&first).inspect_err(|_| session.close_protocol("invalid FETCH"))?;
+            let fetch = p::decode_fetch(&first).inspect_err(|e| {
+                session.close_error(e.session_error_code(0x300), "invalid FETCH")
+            })?;
             session.request_id(fetch.request_id())?;
             if validate_auth_parameters(fetch.parameters()).is_err() {
                 return reject(&mut send, 1, "in-band credentials not configured").await;
+            }
+            if has_range_filters(fetch.parameters()) {
+                return reject(&mut send, 0x36, "MAX_FILTER_RANGES is zero").await;
             }
             fetch::fetch_request(session, send, recv, fetch).await
         }
@@ -369,6 +361,13 @@ async fn handle_request(
             reject(&mut send, 3, "unsupported request type").await
         }
     }
+}
+fn has_range_filters(parameters: &[p::Parameter]) -> bool {
+    parameters.iter().any(|p| match &p.value {
+        p::ParameterValue::Bytes(v) if matches!(p.kind, 37..=41) => !v.is_empty(),
+        p::ParameterValue::Parameters(v) if p.kind == 35 => has_range_filters(v),
+        _ => false,
+    })
 }
 // Session URL credentials are the authorization source. Operation tokens cannot
 // expand those grants; unsupported in-band credentials are rejected, not ignored.

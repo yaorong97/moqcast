@@ -1,52 +1,46 @@
-# MoqCast 线协议：MOQT draft-18 + LOC-04 profile
+# MoqCast 线协议：MOQT draft-23 + LOC 时间戳
 
-MoqCast 的媒体传输是一个 profile，而不是纯 draft-18 实现：
+当前传输目标固定为正式发布的 [draft-ietf-moq-transport-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.txt)，不是编辑分支，也不是已发布的 RFC。规范原文见 [Transport draft-23](spec/moqt-draft-23/draft-ietf-moq-transport-23.txt) 和 [LOC-05](spec/moqt-draft-23/draft-ietf-moq-loc-05.txt)。本实现覆盖项目已有的单轨道发布、订阅和缓存读取流程，不声明完整实现草案所有功能。
 
-- 会话、控制消息、对象 datagram、subgroup stream 与 FETCH 完全使用 IETF MOQT draft-18（draft-ietf-moq-transport-18）；
-- 媒体对象的采集时间使用 LOC（draft-ietf-moq-loc-04）的 TIMESTAMP 属性 `0x10`，**不**采用 draft-18 临时登记表中的 `0x06`（见下文“媒体时间属性”）；
-- 其余媒体元数据使用 draft-18 应用私有区间内的 MoqCast 自定义属性。
+## 版本与消息
 
-Relay 只依赖 draft-18 语义，原样转发全部 Object Properties；只有 MoqCast 的发布端和接收端需要理解 LOC-04 与私有属性。Relay、Native client 和 Web SDK 共用同一套编解码器。
+- WebTransport 只声明、接受 `moqt-23`；信令使用 `draft-23`。不兼容 draft-18，不提供回退或旧版消息转换。
+- 控制消息为 `Type(vi64) + Length(vi64) + Payload`，默认最大 payload 为 65535 字节。
+- 使用 SETUP、PUBLISH、SUBSCRIBE、SUBSCRIBE_OK、REQUEST_OK、REQUEST_ERROR、REQUEST_UPDATE、PUBLISH_DONE；FETCH 成功也使用 REQUEST_OK，旧 `0x18` FETCH_OK 不再使用。
+- namespace、track name、properties 和 payload 按不透明字节处理；轨道名不能为空，namespace 最多 32 个非空分量，完整轨道名最多 4096 字节。
+- Relay、Native client 和 Web SDK 同时切换版本，部署时需要配套升级。
 
-## 线协议
+## 订阅与缓存
 
-- WebTransport protocol: `moqt-18`
-- SETUP、PUBLISH、SUBSCRIBE、REQUEST_OK、FETCH 和 FETCH_OK 使用 draft-18 控制消息编码。
-- namespace、track name、properties 和 payload 都按 MOQT 的 opaque bytes 处理。
-- payload 不包含 MoqCast 私有 envelope；发送端写入的字节会原样到达接收端。
-- 对象使用标准 subgroup stream 或 object datagram，解析器支持分片输入并限制缓冲区、对象数量和 payload 大小。
+Location Filter 采用 draft-23 的直接编码和类型 0～5，范围终点为包含式；绝对范围的 `EndObject=0` 只包含 Object 0。相对 Location Filter 用于独立 FETCH 时返回 INVALID_RANGE。
 
-## 应用层约定
+暂停使用 `PAUSED(0x11)`，0 为正常发送，1 为暂停；不再使用 FORWARD。Relay 对 REQUEST_UPDATE 顺序处理和应答。SETUP 默认 `MAX_REQUEST_UPDATES=0`，表示不限制未应答更新数量。
 
-应用可使用 signaling 的 `object_formats: ["opaque"]` 表示自身负责解释 payload。MOQT codec 不会从 payload 推断时间戳、帧类型、duration 或 codec 信息；MoqCast 媒体层通过下文的 Object Properties 传递时间与 duration。
+Native 默认视频订阅和浏览器订阅使用 Next Object 的实时过滤器，并在 SUBSCRIBE 中携带 FILL_PARAMETERS，请求缓存历史直到 SUBSCRIBE_OK 的 Largest Object；fill 显式使用升序。Native 的实时桥接订阅不请求 fill。初始 fill 使用 SUBSCRIBE 的 Request ID，后续 fill 使用携带它的 REQUEST_UPDATE 的 Request ID，不再发送 Joining FETCH。
 
-### 对象顺序
+Relay 仅在当前消息明确携带 FILL_PARAMETERS 且未暂停时尝试 fill；暂停期间携带它、单独恢复、无此参数的更新均不触发补发。空范围不开流；fill 失败重置对应流，订阅继续；取消订阅会重置仍在传输的 fill。PUBLISH_DONE 的 Stream Count 包含 fill 流。
 
-MOQT 没有轨道级的序号。Object ID 只在所属 Group 内有效（draft-18 §2.1），发布端在每个关键帧开启新 Group 并从 Object 0 重新编号。接收端一律按 Location `(Group ID, Object ID)` 排序和去重；新 Group 从 Object 0 开始即可继续播放，Group ID 允许跳号（§2.3.1）。
+FETCH 支持带 Location Filter 的独立缓存读取，数据流支持 Non-Existent、Unknown、Timed-Out、Gone 范围与 End of Group / End of Track 指示符。Relay 不把缓存缺口或淘汰当作 Gone 或 Non-Existent；仅转发已有对象，缺少的内容标为 Unknown。
 
-Location 缺口不等于丢包：draft-18 允许 Object ID 跳号，只有 PRIOR_OBJECT_ID_GAP 才声明对象不存在。接收端对未确认的缺口只在有界重排窗口内等待，窗口填满后跳过并记为一次 gap skip，不按缺口宽度计算丢失对象数；中途加入时从收到的首个对象开始，不视为缺口。MoqCast 发布端目前不发送 PRIOR_*_GAP，接收端也暂不解析它们。
+实现边界：Relay 当前从本地缓存生成 FETCH/fill，不会主动向上游发 FETCH 来补齐缺口；发现、SUBSCRIBE_TRACKS、原生 QUIC、重定向跟随和完整的传输超时策略仍未实现。范围过滤参数保持 `MAX_FILTER_RANGES=0`，非空范围过滤请求返回 INVALID_FILTER。以上限制不影响项目现有实时发布/订阅路径，但不构成完整草案符合性证明。
 
-### 媒体时间属性
+## 媒体属性
 
-MoqCast 媒体对象把时间信息写在 Object Properties 中（类型为偶数，值为 vi64，按类型升序写入）：
+媒体 payload 不包含私有传输 envelope。Relay 不解释音视频内容，不改写时间戳，原样转发未知属性。应用可通过信令的 `object_formats: ["opaque"]` 自行解释 payload。
 
 | 类型 | 名称 | 含义 |
 |---|---|---|
-| `0x10` | LOC TIMESTAMP | 采集时间，Unix 纪元起的墙钟微秒（draft-ietf-moq-loc-04 §2.3.1.1，不发送 TIMESCALE） |
+| `0x10` | LOC TIMESTAMP | 采集时间，Unix 墙钟微秒，不发送 TIMESCALE |
 | `0x3800` | MoqCast duration | 对象时长，微秒 |
 | `0x3802` | MoqCast encode timestamp | 编码完成时间，墙钟微秒 |
 | `0x3804` | MoqCast send timestamp | 进入发送路径的时间，墙钟微秒 |
 
-- `0x3800` 起的类型位于 draft-18 §2.5 保留给应用的区间，Relay 必须原样转发且不解释。没有使用 1 字节区间 `0x38–0x3F`，因为其中的 `0x3C`/`0x3E` 已被 PRIOR_GROUP_ID_GAP / PRIOR_OBJECT_ID_GAP 占用。
-- **与 draft-18 的偏差**：draft-18 临时登记表把 LOC TIMESTAMP 列为 `0x06`，但 `0x06` 同时是 SUBGROUP_DELIVERY_TIMEOUT，存在冲突；MoqCast 采用 LOC-04 定义的 `0x10`。纯 draft-18 的第三方接收端不会把 `0x10` 识别为时间戳（会作为未知属性忽略），登记表修订后需要重新评估。
-- 时间戳为 0 表示未知，不写入属性；接收端缺少属性时时间戳为 0、duration 为空，并忽略未知类型。
-- Relay ingest / fanout 时间不在线上传输，需要时从 Relay stats 获取。
+TIMESTAMP `0x10` 同时符合 LOC-05 §2.3.1.1 和 Transport draft-23 登记表；沿用 LOC-04 的时间语义，无需改变既有媒体属性值。draft-18 临时登记表中的 `0x06` 冲突已修正。LOC-05 的 CODEC_STRING 不在本次自动添加，codec/catalog 仍由现有应用信令表达。
 
-## 实现位置
+`0x3800/0x3802/0x3804` 位于应用保留区间；draft-23 的一字节应用保留区间为 `0x78–0x7F`。时间戳为 0 时不发送；接收端缺少时间戳时使用 0，缺少 duration 时为空。Relay ingest/fanout 时间不在线上传输。
 
-- Rust codec：[`crates/moqcast-transport/src/moqt`](../../crates/moqcast-transport/src/moqt)
-- Web codec：[`packages/web-sdk/src/moqt-standard.ts`](../../packages/web-sdk/src/moqt-standard.ts)
-- Native client：[`crates/moqcast-client/src/transport`](../../crates/moqcast-client/src/transport)
-- Relay：[`services/relay/src/moqt.rs`](../../services/relay/src/moqt.rs)
+Object ID 仅在 Group 内有序，接收端按 `(Group ID, Object ID)` 排序和去重；每个关键帧开启新 Group。Location 缺口不直接当作丢包：接收端使用有界重排等待，超时或窗口填满后跳过，按一次 gap skip 计数。
 
-仓库不再维护旧的 MoqCast 编码格式，也不在 MOQT 接收路径中识别或转换私有 payload 头。
+## 代码与验证
+
+Rust codec 位于 [`crates/moqcast-transport/src/moqt`](../../crates/moqcast-transport/src/moqt)，Web codec 位于 [`packages/web-sdk/src/moqt-standard.ts`](../../packages/web-sdk/src/moqt-standard.ts)。Relay 位于 [`services/relay/src/moqt`](../../services/relay/src/moqt)。测试使用 [draft-23 固定向量](../../tests/fixtures/moqt-standard-draft23.json)、逐字节分片、真实回环连接和本地 Relay 探针；详见 [互操作验证](../testing/moqt-interoperability.md)。

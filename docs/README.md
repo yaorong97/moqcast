@@ -1,6 +1,6 @@
 # MoqCast 文档
 
-最后更新：2026-10-18。
+最后更新：2026-12-03。
 
 本文是仓库文档入口。代码和生成 Schema 是可执行事实来源；文档用于解释边界、用法
 和验证状态。发现冲突时，先核对代码与 Schema，再修正文档。
@@ -11,7 +11,7 @@
 2. [目标架构](architecture/architecture-plan.md)：长期组件边界；
 3. [Signaling 架构](architecture/signaling.md)、[Relay 架构](architecture/relay.md)或
    [Web 架构](architecture/web-demo.md)：当前代码职责；
-4. [信令协议](protocol/signaling.md)和 [MOQT draft-18 协议](protocol/moqt-profile.md)：wire contract；
+4. [信令协议](protocol/signaling.md)和 [MOQT draft-23 协议](protocol/moqt-profile.md)：wire contract；
 5. [服务端部署](deployment/server.md)和 [Linux CLI 部署](deployment/linux-cli.md)：运行与发布方式；
 6. [Roadmap](planning/roadmap.md)：当前状态和下一步。
 
@@ -27,7 +27,7 @@
 | 架构 | [客户端架构与跨端验收](architecture/client.md) | 跨端分层和最低验收矩阵 |
 | 架构 | [拥塞控制](architecture/congestion-control.md) | 发送、队列保护与自适应机制 |
 | 协议 | [信令协议](protocol/signaling.md) | REST/WebSocket contract 与鉴权边界 |
-| 协议 | [MOQT draft-18 协议](protocol/moqt-profile.md) | 标准 control、object、namespace 和 `opaque` payload 约定 |
+| 协议 | [MOQT draft-23 协议](protocol/moqt-profile.md) | 标准 control、object、namespace 和 `opaque` payload 约定 |
 | 协议 | [MOQT 生态评估与标准化路线](protocol/moqt-ecosystem-assessment.md) | Cloudflare `moq-rs` 对照、互操作差距和标准化分阶段路线 |
 | 应用 | [MoqCast CLI](../apps/cli/README.md) | 发布、观看、配置、日志与 Web 互操作 |
 | 平台 | [Linux](platforms/linux.md) | Linux 依赖、构建、采集设备与嵌入式适配 |

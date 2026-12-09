@@ -43,5 +43,5 @@ export {
   parseServerSignalingMessage,
 } from "./protocol/decoders";
 
-/** Generic IETF MOQT draft-18 codec. */
+/** Generic IETF MOQT draft-23 codec. */
 export * as MoqtStandard from "./moqt-standard";

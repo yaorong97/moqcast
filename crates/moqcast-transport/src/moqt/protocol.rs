@@ -1,4 +1,4 @@
-//! Typed draft-18 request helpers. Names and properties remain opaque bytes.
+//! Typed draft-23 request helpers. Names and properties remain opaque bytes.
 use super::wire::Cursor;
 use super::{
     decode_properties, encode_properties, encode_varint, Error, Limits, Location, Namespace,
@@ -11,8 +11,10 @@ pub const REQUEST_UPDATE: u64 = 2;
 pub const REQUEST_ERROR: u64 = 5;
 pub const REQUEST_OK: u64 = 7;
 pub const PUBLISH_DONE: u64 = 11;
+pub const PUBLISH_STATE_NOTIFY: u64 = 0x22;
 pub const FETCH: u64 = 22;
-pub const FETCH_OK: u64 = 24;
+/// draft-23 uses REQUEST_OK for FETCH responses; 0x18 is reserved.
+pub const FETCH_OK: u64 = REQUEST_OK;
 pub const PUBLISH: u64 = 29;
 pub const SETUP: u64 = 0x2f00;
 
@@ -28,6 +30,151 @@ pub enum ParameterValue {
     Location(Location),
     Bytes(Vec<u8>),
     Namespace(Namespace),
+    LocationFilter(LocationFilter),
+    Parameters(Vec<Parameter>),
+}
+/// draft-23 §9.19.9, encoded directly after the parameter type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocationFilter {
+    None,
+    RelativeStart(u64),
+    AbsoluteStart(Location),
+    GroupRange {
+        start: Location,
+        end_group_delta: u64,
+    },
+    AbsoluteRange {
+        start: Location,
+        end_group_delta: u64,
+        end_object: u64,
+    },
+    NextObject,
+}
+impl LocationFilter {
+    pub fn resolve(
+        &self,
+        largest: Option<Location>,
+        fetch: bool,
+    ) -> Result<(Location, Option<Location>)> {
+        let (start, end) = match self {
+            Self::None => (Location::default(), None),
+            Self::RelativeStart(n) if !fetch => (
+                Location {
+                    group_id: largest
+                        .map(|l| {
+                            (u128::from(l.group_id) + 1)
+                                .saturating_sub(u128::from(*n))
+                                .min(u128::from(u64::MAX)) as u64
+                        })
+                        .unwrap_or(0),
+                    object_id: 0,
+                },
+                None,
+            ),
+            Self::NextObject if !fetch => (
+                match largest {
+                    Some(l) => Location {
+                        object_id: l
+                            .object_id
+                            .checked_add(1)
+                            .ok_or(Error::DeltaOverflow("next object overflow"))?,
+                        ..l
+                    },
+                    None => Location::default(),
+                },
+                None,
+            ),
+            Self::RelativeStart(_) | Self::NextObject => {
+                return Err(Error::Protocol("relative fetch filter"))
+            }
+            Self::AbsoluteStart(start) => (*start, None),
+            Self::GroupRange {
+                start,
+                end_group_delta,
+            } => (
+                *start,
+                Some(Location {
+                    group_id: start
+                        .group_id
+                        .checked_add(*end_group_delta)
+                        .ok_or(Error::DeltaOverflow("filter overflow"))?,
+                    object_id: u64::MAX,
+                }),
+            ),
+            Self::AbsoluteRange {
+                start,
+                end_group_delta,
+                end_object,
+            } => (
+                *start,
+                Some(Location {
+                    group_id: start
+                        .group_id
+                        .checked_add(*end_group_delta)
+                        .ok_or(Error::DeltaOverflow("filter overflow"))?,
+                    object_id: *end_object,
+                }),
+            ),
+        };
+        if end.is_some_and(|e| e < start) {
+            return Err(Error::Protocol("invalid fetch range"));
+        }
+        Ok((start, end))
+    }
+}
+fn write_filter(f: &LocationFilter, out: &mut Vec<u8>) {
+    match f {
+        LocationFilter::None => encode_varint(0, out),
+        LocationFilter::RelativeStart(n) => {
+            encode_varint(1, out);
+            encode_varint(*n, out);
+        }
+        LocationFilter::AbsoluteStart(l) => {
+            encode_varint(2, out);
+            location(*l, out);
+        }
+        LocationFilter::GroupRange {
+            start,
+            end_group_delta,
+        } => {
+            encode_varint(3, out);
+            location(*start, out);
+            encode_varint(*end_group_delta, out);
+        }
+        LocationFilter::AbsoluteRange {
+            start,
+            end_group_delta,
+            end_object,
+        } => {
+            encode_varint(4, out);
+            location(*start, out);
+            encode_varint(*end_group_delta, out);
+            encode_varint(*end_object, out);
+        }
+        LocationFilter::NextObject => encode_varint(5, out),
+    }
+}
+fn read_filter(c: &mut Cursor<'_>) -> Result<LocationFilter> {
+    let filter = match c.int()? {
+        0 => LocationFilter::None,
+        1 => LocationFilter::RelativeStart(c.int()?),
+        2 => LocationFilter::AbsoluteStart(take_location(c)?),
+        3 => LocationFilter::GroupRange {
+            start: take_location(c)?,
+            end_group_delta: c.int()?,
+        },
+        4 => LocationFilter::AbsoluteRange {
+            start: take_location(c)?,
+            end_group_delta: c.int()?,
+            end_object: c.int()?,
+        },
+        5 => LocationFilter::NextObject,
+        _ => return Err(Error::InvalidParameter("invalid location filter type")),
+    };
+    if let Err(error @ Error::DeltaOverflow(_)) = filter.resolve(None, false) {
+        return Err(error);
+    }
+    Ok(filter)
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -39,48 +186,22 @@ pub struct Request {
     pub track_properties: Vec<Property>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Fetch {
-    Standalone {
-        request_id: u64,
-        namespace: Namespace,
-        track: TrackName,
-        start: Location,
-        end: Location,
-        parameters: Vec<Parameter>,
-    },
-    RelativeJoining {
-        request_id: u64,
-        joining_request_id: u64,
-        joining_start_groups: u64,
-        parameters: Vec<Parameter>,
-    },
-    AbsoluteJoining {
-        request_id: u64,
-        joining_request_id: u64,
-        joining_start_group: u64,
-        parameters: Vec<Parameter>,
-    },
+pub struct Fetch {
+    pub request_id: u64,
+    pub namespace: Namespace,
+    pub track: TrackName,
+    pub parameters: Vec<Parameter>,
 }
 impl Fetch {
     pub fn request_id(&self) -> u64 {
-        match self {
-            Self::Standalone { request_id, .. }
-            | Self::RelativeJoining { request_id, .. }
-            | Self::AbsoluteJoining { request_id, .. } => *request_id,
-        }
+        self.request_id
     }
     pub fn parameters(&self) -> &[Parameter] {
-        match self {
-            Self::Standalone { parameters, .. }
-            | Self::RelativeJoining { parameters, .. }
-            | Self::AbsoluteJoining { parameters, .. } => parameters,
-        }
+        &self.parameters
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchOk {
-    pub end_of_track: bool,
-    pub end: Location,
     pub parameters: Vec<Parameter>,
     pub track_properties: Vec<Property>,
 }
@@ -89,6 +210,7 @@ pub struct RequestError {
     pub code: u64,
     pub retry_interval: u64,
     pub reason: String,
+    pub details: Vec<Property>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishDone {
@@ -121,9 +243,9 @@ pub(crate) fn take_bytes(c: &mut Cursor<'_>) -> Result<Vec<u8>> {
 }
 pub(crate) fn namespace(value: &Namespace, out: &mut Vec<u8>) -> Result<()> {
     if value.len() > 32 {
-        return Err(Error::Protocol("namespace exceeds 32 components"));
+        return Err(Error::InvalidNamespace("namespace exceeds 32 components"));
     }
-    validate_name(value, &[])?;
+    validate_namespace(value)?;
     encode_varint(value.len() as u64, out);
     for v in value {
         bytes(v, out)
@@ -133,15 +255,25 @@ pub(crate) fn namespace(value: &Namespace, out: &mut Vec<u8>) -> Result<()> {
 pub(crate) fn take_namespace(c: &mut Cursor<'_>) -> Result<Namespace> {
     let n = c.size(32)?;
     let fields: Namespace = (0..n).map(|_| take_bytes(c)).collect::<Result<_>>()?;
-    validate_name(&fields, &[])?;
+    validate_namespace(&fields)?;
     Ok(fields)
 }
-pub(crate) fn validate_name(namespace: &Namespace, track: &[u8]) -> Result<()> {
+fn validate_namespace(namespace: &Namespace) -> Result<()> {
     if namespace.iter().any(Vec::is_empty) {
-        return Err(Error::Protocol("empty namespace field"));
+        return Err(Error::InvalidNamespace("empty namespace field"));
+    }
+    if namespace.iter().map(Vec::len).sum::<usize>() > 4096 {
+        return Err(Error::Limit("full track name exceeds 4096 bytes"));
+    }
+    Ok(())
+}
+pub(crate) fn validate_name(namespace: &Namespace, track: &[u8]) -> Result<()> {
+    validate_namespace(namespace)?;
+    if track.is_empty() {
+        return Err(Error::InvalidField("empty track name"));
     }
     if namespace.iter().map(Vec::len).sum::<usize>() + track.len() > 4096 {
-        return Err(Error::Protocol("full track name exceeds 4096 bytes"));
+        return Err(Error::Limit("full track name exceeds 4096 bytes"));
     }
     Ok(())
 }
@@ -169,14 +301,17 @@ pub fn encode_control(kind: u64, body: &[u8]) -> Result<Vec<u8>> {
     }
     let mut out = Vec::new();
     encode_varint(kind, &mut out);
-    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    encode_varint(body.len() as u64, &mut out);
     out.extend_from_slice(body);
     Ok(out)
 }
 pub fn decode_control(input: &[u8]) -> Result<(u64, &[u8])> {
     let mut c = Cursor::new(input);
     let kind = c.int()?;
-    let length = usize::from(u16::from_be_bytes([c.byte()?, c.byte()?]));
+    let length = usize::try_from(c.int()?).map_err(|_| Error::Limit("control message"))?;
+    if length > 65535 {
+        return Err(Error::Limit("control message"));
+    }
     let body = c.take(length)?;
     done(&c)?;
     Ok((kind, body))
@@ -192,25 +327,37 @@ fn body(input: &[u8], expected: u64) -> Result<Cursor<'_>> {
     Ok(Cursor::new(body))
 }
 
+const FILL_SCOPE: u64 = u64::MAX;
 fn scope(kind: u64, message: u64) -> bool {
     match kind {
         3 => matches!(
             message,
             PUBLISH | SUBSCRIBE | FETCH | REQUEST_UPDATE | 6 | 13 | 0x50 | 0x51
         ),
-        2 | 6 => matches!(message, SUBSCRIBE | REQUEST_UPDATE | REQUEST_OK),
+        2 | 6 | 17 | 32 => {
+            matches!(message, PUBLISH | SUBSCRIBE | REQUEST_UPDATE | 0x51)
+                || kind == 17 && message == 0x22
+                || kind == 32 && matches!(message, FETCH | FILL_SCOPE)
+        }
         4 => message == SUBSCRIBE,
         8 => matches!(message, PUBLISH | SUBSCRIBE_OK | REQUEST_OK),
-        9 => matches!(message, PUBLISH | SUBSCRIBE_OK | REQUEST_OK),
-        10 => message == FETCH,
-        16 => matches!(
+        9 => matches!(message, PUBLISH | SUBSCRIBE_OK | REQUEST_OK | 0x22),
+        10 => matches!(message, FETCH | FILL_SCOPE),
+        33 => matches!(
             message,
-            PUBLISH | SUBSCRIBE | REQUEST_UPDATE | REQUEST_OK | 0x51
+            PUBLISH | SUBSCRIBE | FETCH | REQUEST_UPDATE | 0x51 | 0x22 | FILL_SCOPE
         ),
-        32 => matches!(message, SUBSCRIBE | FETCH | REQUEST_UPDATE | REQUEST_OK),
-        34 => matches!(message, SUBSCRIBE | FETCH | REQUEST_OK),
+        34 => matches!(message, PUBLISH | SUBSCRIBE | FETCH | 0x51 | FILL_SCOPE),
+        35 => matches!(message, PUBLISH | SUBSCRIBE | REQUEST_UPDATE | 0x51),
+        37..=40 => matches!(
+            message,
+            SUBSCRIBE | FETCH | REQUEST_UPDATE | 0x51 | FILL_SCOPE
+        ),
+        41 => matches!(message, FETCH | REQUEST_UPDATE | 0x51),
+        50 => matches!(message, SUBSCRIBE | REQUEST_UPDATE | 0x51),
         52 => message == REQUEST_UPDATE,
-        33 | 50 => matches!(message, SUBSCRIBE | REQUEST_UPDATE | REQUEST_OK),
+        53 => matches!(message, SUBSCRIBE | FETCH | 13 | 0x51),
+        54 => message == PUBLISH,
         _ => false,
     }
 }
@@ -219,28 +366,38 @@ pub(crate) fn parameters(values: &[Parameter], message: u64, out: &mut Vec<u8>) 
     let mut previous = 0;
     for (i, p) in values.iter().enumerate() {
         if !scope(p.kind, message) {
-            return Err(Error::Protocol("parameter scope"));
+            return Err(Error::InvalidParameter("parameter scope"));
         }
         let delta = p
             .kind
             .checked_sub(previous)
-            .ok_or(Error::Protocol("parameters not ascending"))?;
-        if i > 0 && delta == 0 && p.kind != 3 {
-            return Err(Error::Protocol("duplicate parameter"));
+            .ok_or(Error::InvalidParameter("parameters not ascending"))?;
+        if i > 0 && delta == 0 && !matches!(p.kind, 3 | 37..=41) {
+            return Err(Error::InvalidParameter("duplicate parameter"));
         }
         encode_varint(delta, out);
         match (p.kind, &p.value) {
-            (2 | 4 | 6 | 8 | 10 | 50, ParameterValue::VarInt(v)) => encode_varint(*v, out),
-            (16 | 32 | 34, ParameterValue::Uint8(v)) => {
-                if p.kind == 16 && *v > 1 || p.kind == 34 && !matches!(v, 1 | 2) {
-                    return Err(Error::Protocol("invalid parameter value"));
+            (2 | 4 | 6 | 8 | 10 | 50 | 54, ParameterValue::VarInt(v)) => encode_varint(*v, out),
+            (17 | 32 | 34 | 53, ParameterValue::Uint8(v)) => {
+                if matches!(p.kind, 17 | 53) && *v > 1 || p.kind == 34 && !matches!(v, 1 | 2) {
+                    return Err(Error::InvalidParameter("invalid parameter value"));
                 }
                 out.push(*v)
             }
             (9, ParameterValue::Location(v)) => location(*v, out),
-            (3 | 33, ParameterValue::Bytes(v)) => bytes(v, out),
+            (3 | 37..=41, ParameterValue::Bytes(v)) => bytes(v, out),
+            (33, ParameterValue::LocationFilter(f)) => {
+                f.resolve(None, false)?;
+                write_filter(f, out);
+            }
+            (35, ParameterValue::Parameters(p)) => {
+                if p.iter().any(|v| v.kind == 35) {
+                    return Err(Error::InvalidParameter("nested fill"));
+                }
+                parameters(p, FILL_SCOPE, out)?;
+            }
             (52, ParameterValue::Namespace(v)) => namespace(v, out)?,
-            _ => return Err(Error::Protocol("parameter value encoding")),
+            _ => return Err(Error::InvalidParameter("parameter value encoding")),
         }
         previous = p.kind;
     }
@@ -254,24 +411,26 @@ pub(crate) fn take_parameters(c: &mut Cursor<'_>, message: u64) -> Result<Vec<Pa
         let delta = c.int()?;
         let kind = previous
             .checked_add(delta)
-            .ok_or(Error::Protocol("parameter type overflow"))?;
+            .ok_or(Error::DeltaOverflow("parameter type overflow"))?;
         if !scope(kind, message) {
-            return Err(Error::Protocol("unknown or out of scope parameter"));
+            return Err(Error::InvalidParameter("unknown or out of scope parameter"));
         }
-        if i > 0 && delta == 0 && kind != 3 {
-            return Err(Error::Protocol("duplicate parameter"));
+        if i > 0 && delta == 0 && !matches!(kind, 3 | 37..=41) {
+            return Err(Error::InvalidParameter("duplicate parameter"));
         }
         let value = match kind {
-            2 | 4 | 6 | 8 | 10 | 50 => ParameterValue::VarInt(c.int()?),
-            16 | 32 | 34 => {
+            2 | 4 | 6 | 8 | 10 | 50 | 54 => ParameterValue::VarInt(c.int()?),
+            17 | 32 | 34 | 53 => {
                 let v = c.byte()?;
-                if kind == 16 && v > 1 || kind == 34 && !matches!(v, 1 | 2) {
-                    return Err(Error::Protocol("invalid parameter value"));
+                if matches!(kind, 17 | 53) && v > 1 || kind == 34 && !matches!(v, 1 | 2) {
+                    return Err(Error::InvalidParameter("invalid parameter value"));
                 }
                 ParameterValue::Uint8(v)
             }
             9 => ParameterValue::Location(take_location(c)?),
-            3 | 33 => ParameterValue::Bytes(take_bytes(c)?),
+            3 | 37..=41 => ParameterValue::Bytes(take_bytes(c)?),
+            33 => ParameterValue::LocationFilter(read_filter(c)?),
+            35 => ParameterValue::Parameters(take_parameters(c, FILL_SCOPE)?),
             52 => ParameterValue::Namespace(take_namespace(c)?),
             _ => unreachable!(),
         };
@@ -290,17 +449,28 @@ pub fn decode_setup(input: &[u8]) -> Result<String> {
     let c = body(input, SETUP)?;
     let props = decode_properties(c.rest(), Limits::default())?;
     let mut implementation = None;
+    let mut seen = std::collections::HashSet::new();
     for p in props {
-        if p.kind == 7 {
-            if implementation.is_some() {
-                return Err(Error::Protocol("duplicate implementation"));
+        if matches!(p.kind, 1 | 4 | 5 | 6 | 7 | 8 | 9) && !seen.insert(p.kind) {
+            return Err(Error::Protocol("duplicate setup option"));
+        }
+        match (p.kind, p.value) {
+            (1 | 5, _) => {
+                return Err(Error::Protocol(
+                    "path/authority forbidden with WebTransport",
+                ))
             }
-            if let super::PropertyValue::Bytes(v) = p.value {
-                implementation = Some(
-                    String::from_utf8(v)
-                        .map_err(|_| Error::Protocol("implementation is not UTF-8"))?,
-                )
+            (7, super::PropertyValue::Bytes(v)) => {
+                implementation = Some(String::from_utf8_lossy(&v).into_owned());
             }
+            (9, super::PropertyValue::Bytes(v)) => {
+                let mut c = Cursor::new(&v);
+                if c.int()? < 65535 {
+                    return Err(Error::Protocol("MAX_CONTROL_MESSAGE_SIZE below 65535"));
+                }
+                done(&c)?;
+            }
+            _ => {}
         }
     }
     Ok(implementation.unwrap_or_default())
@@ -409,12 +579,39 @@ pub fn decode_request_update(input: &[u8]) -> Result<(u64, Vec<Parameter>)> {
     done(&c)?;
     Ok((id, params))
 }
-pub fn encode_request_error(error: &RequestError) -> Result<Vec<u8>> {
-    if error.code == 0x34 {
-        return Err(Error::Protocol(
-            "redirect response requires redirect fields",
-        ));
+fn validate_error_details(code: u64, details: &[Property]) -> Result<()> {
+    if code != 0x34 {
+        return Ok(());
     }
+    let redirects = details.iter().filter(|p| p.kind == 1).collect::<Vec<_>>();
+    if redirects.len() != 1 {
+        return Err(Error::Protocol("redirect requires exactly one target"));
+    }
+    let super::PropertyValue::Bytes(value) = &redirects[0].value else {
+        return Err(Error::Protocol("invalid redirect detail"));
+    };
+    let mut c = Cursor::new(value);
+    let _uri = take_bytes(&mut c)?;
+    let namespace = take_namespace(&mut c)?;
+    let track = take_bytes(&mut c)?;
+    if namespace.iter().map(Vec::len).sum::<usize>() + track.len() > 4096 {
+        return Err(Error::Protocol("redirect name too long"));
+    }
+    done(&c)
+}
+pub fn encode_publish_state_notify(params: &[Parameter]) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    parameters(params, PUBLISH_STATE_NOTIFY, &mut b)?;
+    encode_control(PUBLISH_STATE_NOTIFY, &b)
+}
+pub fn decode_publish_state_notify(input: &[u8]) -> Result<Vec<Parameter>> {
+    let mut c = body(input, PUBLISH_STATE_NOTIFY)?;
+    let params = take_parameters(&mut c, PUBLISH_STATE_NOTIFY)?;
+    done(&c)?;
+    Ok(params)
+}
+pub fn encode_request_error(error: &RequestError) -> Result<Vec<u8>> {
+    validate_error_details(error.code, &error.details)?;
     if error.reason.len() > 1024 {
         return Err(Error::Protocol("reason too long"));
     }
@@ -422,27 +619,25 @@ pub fn encode_request_error(error: &RequestError) -> Result<Vec<u8>> {
     encode_varint(error.code, &mut b);
     encode_varint(error.retry_interval, &mut b);
     bytes(error.reason.as_bytes(), &mut b);
+    b.extend(encode_properties(&error.details)?);
     encode_control(REQUEST_ERROR, &b)
 }
 pub fn decode_request_error(input: &[u8]) -> Result<RequestError> {
     let mut c = body(input, REQUEST_ERROR)?;
     let code = c.int()?;
-    if code == 0x34 {
-        return Err(Error::Protocol(
-            "redirect response requires redirect fields",
-        ));
-    }
     let retry_interval = c.int()?;
     let reason = String::from_utf8(take_bytes(&mut c)?)
         .map_err(|_| Error::Protocol("reason is not UTF-8"))?;
     if reason.len() > 1024 {
         return Err(Error::Protocol("reason too long"));
     }
-    done(&c)?;
+    let details = decode_properties(c.rest(), Limits::default())?;
+    validate_error_details(code, &details)?;
     Ok(RequestError {
         code,
         retry_interval,
         reason,
+        details,
     })
 }
 pub fn encode_publish_done(value: &PublishDone) -> Result<Vec<u8>> {
@@ -472,118 +667,35 @@ pub fn decode_publish_done(input: &[u8]) -> Result<PublishDone> {
     })
 }
 pub fn encode_fetch(fetch: &Fetch) -> Result<Vec<u8>> {
+    validate_name(&fetch.namespace, &fetch.track)?;
     let mut b = Vec::new();
-    encode_varint(fetch.request_id(), &mut b);
-    match fetch {
-        Fetch::Standalone {
-            namespace: ns,
-            track,
-            start,
-            end,
-            ..
-        } => {
-            encode_varint(1, &mut b);
-            validate_name(ns, track)?;
-            namespace(ns, &mut b)?;
-            bytes(track, &mut b);
-            location(*start, &mut b);
-            location(*end, &mut b)
-        }
-        Fetch::RelativeJoining {
-            joining_request_id,
-            joining_start_groups,
-            ..
-        } => {
-            encode_varint(2, &mut b);
-            encode_varint(*joining_request_id, &mut b);
-            encode_varint(*joining_start_groups, &mut b)
-        }
-        Fetch::AbsoluteJoining {
-            joining_request_id,
-            joining_start_group,
-            ..
-        } => {
-            encode_varint(3, &mut b);
-            encode_varint(*joining_request_id, &mut b);
-            encode_varint(*joining_start_group, &mut b)
-        }
-    }
-    parameters(fetch.parameters(), FETCH, &mut b)?;
+    encode_varint(fetch.request_id, &mut b);
+    namespace(&fetch.namespace, &mut b)?;
+    bytes(&fetch.track, &mut b);
+    parameters(&fetch.parameters, FETCH, &mut b)?;
     encode_control(FETCH, &b)
 }
 pub fn decode_fetch(input: &[u8]) -> Result<Fetch> {
     let mut c = body(input, FETCH)?;
     let request_id = c.int()?;
-    let kind = c.int()?;
-    let value = match kind {
-        1 => {
-            let namespace = take_namespace(&mut c)?;
-            let track = take_bytes(&mut c)?;
-            validate_name(&namespace, &track)?;
-            let start = take_location(&mut c)?;
-            let end = take_location(&mut c)?;
-            if end.group_id < start.group_id
-                || end.group_id == start.group_id
-                    && end.object_id != 0
-                    && end.object_id <= start.object_id
-            {
-                return Err(Error::Protocol("invalid fetch range"));
-            }
-            let parameters = take_parameters(&mut c, FETCH)?;
-            Fetch::Standalone {
-                request_id,
-                namespace,
-                track,
-                start,
-                end,
-                parameters,
-            }
-        }
-        2 | 3 => {
-            let joining_request_id = c.int()?;
-            let joining_start = c.int()?;
-            let parameters = take_parameters(&mut c, FETCH)?;
-            if kind == 2 {
-                Fetch::RelativeJoining {
-                    request_id,
-                    joining_request_id,
-                    joining_start_groups: joining_start,
-                    parameters,
-                }
-            } else {
-                Fetch::AbsoluteJoining {
-                    request_id,
-                    joining_request_id,
-                    joining_start_group: joining_start,
-                    parameters,
-                }
-            }
-        }
-        _ => return Err(Error::Protocol("invalid fetch type")),
-    };
+    let namespace = take_namespace(&mut c)?;
+    let track = take_bytes(&mut c)?;
+    validate_name(&namespace, &track)?;
+    let parameters = take_parameters(&mut c, FETCH)?;
     done(&c)?;
-    Ok(value)
+    Ok(Fetch {
+        request_id,
+        namespace,
+        track,
+        parameters,
+    })
 }
 pub fn encode_fetch_ok(value: &FetchOk) -> Result<Vec<u8>> {
-    let mut b = vec![u8::from(value.end_of_track)];
-    location(value.end, &mut b);
-    parameters(&value.parameters, FETCH_OK, &mut b)?;
-    b.extend(encode_properties(&value.track_properties)?);
-    encode_control(FETCH_OK, &b)
+    encode_request_ok(&value.parameters, &value.track_properties)
 }
 pub fn decode_fetch_ok(input: &[u8]) -> Result<FetchOk> {
-    let mut c = body(input, FETCH_OK)?;
-    let end_of_track = match c.byte()? {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::Protocol("invalid end of track")),
-    };
-    let end = take_location(&mut c)?;
-    let parameters = take_parameters(&mut c, FETCH_OK)?;
-    let track_properties = decode_properties(c.rest(), Limits::default())?;
+    let (parameters, track_properties) = decode_request_ok(input)?;
     Ok(FetchOk {
-        end_of_track,
-        end,
         parameters,
         track_properties,
     })
@@ -616,8 +728,8 @@ mod tests {
         let mut request = request();
         request.namespace = vec![Vec::new()];
         assert!(encode_publish(&request).is_err());
-        request.namespace = vec![vec![1; 4096]];
-        request.track = Vec::new();
+        request.namespace = vec![vec![1; 4095]];
+        request.track = vec![1];
         assert!(encode_publish(&request).is_ok());
         request.track.push(1);
         assert!(encode_publish(&request).is_err());
@@ -636,22 +748,38 @@ mod tests {
         assert!(encode_subscribe(&request).is_err());
     }
     #[test]
-    fn standalone_end_object_zero_means_entire_group() {
-        let value = Fetch::Standalone {
-            request_id: 0,
-            namespace: vec![vec![0xff]],
-            track: Vec::new(),
+    fn fetch_end_is_inclusive_and_zero_is_not_whole_group() {
+        let filter = LocationFilter::AbsoluteRange {
             start: Location {
-                group_id: 8,
-                object_id: 90,
-            },
-            end: Location {
                 group_id: 8,
                 object_id: 0,
             },
-            parameters: Vec::new(),
+            end_group_delta: 0,
+            end_object: 0,
+        };
+        assert_eq!(
+            filter.resolve(None, true).unwrap().1,
+            Some(Location {
+                group_id: 8,
+                object_id: 0
+            })
+        );
+        let value = Fetch {
+            request_id: 0,
+            namespace: vec![vec![0xff]],
+            track: vec![1],
+            parameters: vec![Parameter {
+                kind: 33,
+                value: ParameterValue::LocationFilter(filter),
+            }],
         };
         assert_eq!(decode_fetch(&encode_fetch(&value).unwrap()).unwrap(), value);
+        assert!(LocationFilter::RelativeStart(1)
+            .resolve(Some(Location::default()), true)
+            .is_err());
+        assert!(LocationFilter::NextObject
+            .resolve(Some(Location::default()), true)
+            .is_err());
     }
     #[test]
     fn request_responses_and_done_are_length_strict() {
@@ -668,7 +796,72 @@ mod tests {
             code: 0x34,
             retry_interval: 0,
             reason: "redirect".into(),
+            details: Vec::new(),
         };
         assert!(encode_request_error(&error).is_err());
+    }
+    #[test]
+    fn draft23_literal_fill_and_fetch_frames() {
+        let subscribe = [0x03, 0x0d, 0, 1, 1, 0xff, 1, 1, 2, 0x21, 5, 2, 1, 0x21, 0];
+        let (_, value) = decode_request(&subscribe).unwrap();
+        assert_eq!(
+            value.parameters[0].value,
+            ParameterValue::LocationFilter(LocationFilter::NextObject)
+        );
+        assert_eq!(encode_subscribe(&value).unwrap(), subscribe);
+        let fetch = [
+            0x16, 0x0f, 2, 1, 1, 0xff, 1, 1, 2, 0x21, 4, 8, 0, 0, 0, 1, 2,
+        ];
+        assert_eq!(encode_fetch(&decode_fetch(&fetch).unwrap()).unwrap(), fetch);
+        // v18's uint16 length, former FETCH_OK and FORWARD parameter are not accepted.
+        assert!(decode_request(&[3, 0, 7, 0, 1, 1, 0xff, 1, 1, 0]).is_err());
+        let old_forward = [3, 9, 0, 1, 1, 0xff, 1, 1, 1, 16, 1];
+        assert!(decode_request(&old_forward).is_err());
+        assert!(super::super::ControlMessage::decode(&[0x18, 0], Limits::default()).is_err());
+    }
+    #[test]
+    fn setup_limits_known_duplicates_and_unknown_extensions() {
+        let setup = |props: Vec<Property>| {
+            encode_control(SETUP, &encode_properties(&props).unwrap()).unwrap()
+        };
+        let limit = |value| {
+            let mut bytes = Vec::new();
+            encode_varint(value, &mut bytes);
+            Property {
+                kind: 9,
+                value: super::super::PropertyValue::Bytes(bytes),
+            }
+        };
+        assert!(decode_setup(&setup(vec![limit(65535)])).is_ok());
+        assert!(decode_setup(&setup(vec![limit(65534)])).is_err());
+        assert!(decode_setup(&setup(vec![limit(65535), limit(65535)])).is_err());
+        let unknown = Property {
+            kind: 0x9d,
+            value: super::super::PropertyValue::Bytes(vec![]),
+        };
+        assert!(decode_setup(&setup(vec![unknown.clone(), unknown])).is_ok());
+        let path = Property {
+            kind: 1,
+            value: super::super::PropertyValue::Bytes(vec![]),
+        };
+        assert!(decode_setup(&setup(vec![path])).is_err());
+    }
+    #[test]
+    fn redirect_detail_is_required_and_well_formed() {
+        assert!(decode_request_error(&[5, 3, 0x34, 0, 0]).is_err());
+        assert!(decode_request_error(&[5, 5, 0x34, 0, 0, 1, 0]).is_err());
+        let error = RequestError {
+            code: 0x34,
+            retry_interval: 0,
+            reason: String::new(),
+            details: vec![Property {
+                kind: 1,
+                value: super::super::PropertyValue::Bytes(vec![0, 0, 0]),
+            }],
+        };
+        assert_eq!(
+            decode_request_error(&encode_request_error(&error).unwrap()).unwrap(),
+            error
+        );
     }
 }

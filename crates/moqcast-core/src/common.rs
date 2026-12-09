@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const MOQ_DRAFT_VERSION: &str = "draft-18";
+pub const MOQ_DRAFT_VERSION: &str = "draft-23";
 /// Capability value used by clients carrying encoded media objects.
 pub const OPAQUE_OBJECT_FORMAT: &str = "opaque";
 /// The only application media mapping this workspace currently supports.

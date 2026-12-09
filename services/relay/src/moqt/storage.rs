@@ -218,7 +218,6 @@ pub(super) struct TrackMetadata {
     pub generation: uuid::Uuid,
     pub properties: Vec<wire::Property>,
     pub largest: Option<wire::Location>,
-    pub ended: bool,
 }
 
 struct Track {
@@ -271,7 +270,6 @@ impl Track {
             generation: self.generation,
             properties: self.properties.clone(),
             largest: self.largest,
-            ended: self.ended,
         }
     }
 
@@ -666,14 +664,7 @@ impl Registry {
         if t.terminal.is_some_and(|end| location >= end) {
             anyhow::bail!("object at or after end of track")
         }
-        if stored
-            .object
-            .properties
-            .iter()
-            .any(|p| (0x4000..=0x7fff).contains(&p.kind))
-        {
-            anyhow::bail!("mandatory track property in object")
-        }
+        validate_property_scope(&stored.object.properties, true, &mut HashSet::new())?;
 
         t.largest = Some(t.largest.map(|l| l.max(location)).unwrap_or(location));
         if stored.object.status == wire::ObjectStatus::EndOfTrack {
@@ -946,27 +937,47 @@ pub(super) fn property_value(properties: &[wire::Property], kind: u64) -> Option
     }
     None
 }
+fn mandatory_property(kind: u64) -> bool {
+    (0x4000..=0x7fff).contains(&kind) && !(kind >= 0x9d && (kind - 0x9d).is_multiple_of(0x7f))
+}
 pub(super) fn validate_properties(properties: &[wire::Property]) -> anyhow::Result<()> {
+    validate_property_scope(properties, false, &mut HashSet::new())
+}
+fn validate_property_scope(
+    properties: &[wire::Property],
+    object: bool,
+    seen: &mut HashSet<u64>,
+) -> anyhow::Result<()> {
     for property in properties {
-        if (0x4000..=0x7fff).contains(&property.kind) {
-            anyhow::bail!("mandatory track extension")
+        if mandatory_property(property.kind) {
+            anyhow::bail!(if object {
+                "mandatory track property in object"
+            } else {
+                "mandatory track extension"
+            });
+        }
+        if matches!(property.kind, 2 | 4 | 6 | 11 | 14 | 34 | 48) && !seen.insert(property.kind) {
+            anyhow::bail!("duplicate supported property");
+        }
+        if object && matches!(property.kind, 14 | 34 | 48) {
+            anyhow::bail!("track-only property in object");
         }
         if property.kind == 11 {
             let wire::PropertyValue::Bytes(bytes) = &property.value else {
-                anyhow::bail!("invalid immutable properties")
+                anyhow::bail!("invalid immutable properties");
             };
             let nested = wire::decode_properties(bytes, wire::Limits::default())?;
             if nested.iter().any(|p| p.kind == 11) {
-                anyhow::bail!("nested immutable properties")
+                anyhow::bail!("nested immutable properties");
             }
-            validate_properties(&nested)?;
+            validate_property_scope(&nested, object, seen)?;
         }
-    }
-    if property_value(properties, 14).is_some_and(|v| v > 255)
-        || property_value(properties, 34).is_some_and(|v| !matches!(v, 1 | 2))
-        || property_value(properties, 48).is_some_and(|v| v > 1)
-    {
-        anyhow::bail!("invalid track property value")
+        if matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), 14) if *v > 255)
+            || matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), 34) if !matches!(*v, 1 | 2))
+            || matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), 48) if *v > 1)
+        {
+            anyhow::bail!("invalid track property value");
+        }
     }
     Ok(())
 }
@@ -1057,7 +1068,7 @@ mod tests {
         assert!(registry.ingest(&key, owner, Arc::new(conflicting)).is_err());
     }
     #[test]
-    fn fetch_end_zero_includes_whole_group_and_nonzero_is_exclusive() {
+    fn fetch_end_is_inclusive_including_object_zero() {
         let (mut registry, owner, key) = registry();
         for id in 0..4 {
             registry.ingest(&key, owner, stored(8, id)).unwrap();
@@ -1082,7 +1093,7 @@ mod tests {
                 .iter()
                 .map(|o| o.object.object_id)
                 .collect::<Vec<_>>(),
-            vec![1, 2]
+            vec![1, 2, 3]
         );
         let snapshot = registry
             .fetch_snapshot(
@@ -1097,7 +1108,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(snapshot.objects.len(), 4);
+        assert_eq!(snapshot.objects.len(), 1);
     }
     #[test]
     fn sparse_cache_never_asserts_holes_do_not_exist() {
@@ -1112,7 +1123,7 @@ mod tests {
                 },
                 Location {
                     group_id: 8,
-                    object_id: 0,
+                    object_id: u64::MAX,
                 },
             )
             .unwrap();
@@ -1197,7 +1208,7 @@ mod tests {
                 },
                 Location {
                     group_id: 1,
-                    object_id: 0,
+                    object_id: u64::MAX,
                 },
             )
             .unwrap();
@@ -1226,12 +1237,12 @@ mod tests {
 
         let metadata = registry.track_metadata(&key).unwrap();
         assert_eq!(metadata.largest, Some(initial_location));
-        assert!(!metadata.ended);
+        assert!(!registry.tracks.get(&key).unwrap().ended);
         assert!(registry.ingest(&key, owner, stored(8, 2)).unwrap());
     }
 
     #[test]
-    fn fetch_terminal_status_becomes_nonexistent_range_not_empty_payload() {
+    fn fetch_terminal_status_becomes_end_indicator_not_empty_payload() {
         let (mut registry, owner, key) = registry();
         registry.ingest(&key, owner, stored(8, 0)).unwrap();
         let mut terminal = (*stored(8, 1)).clone();
@@ -1248,22 +1259,13 @@ mod tests {
                 },
                 Location {
                     group_id: 8,
-                    object_id: 0,
+                    object_id: u64::MAX,
                 },
             )
             .unwrap();
         let records = snapshot.records(false);
         assert!(matches!(records[0], wire::FetchRecord::Object(_)));
-        assert!(matches!(
-            records[1],
-            wire::FetchRecord::EndOfRange {
-                kind: wire::RangeKind::NonExistent,
-                location: Location {
-                    group_id: 8,
-                    object_id: 1
-                }
-            }
-        ));
+        assert!(matches!(records[1], wire::FetchRecord::EndOfGroup));
     }
 
     #[test]
@@ -1380,6 +1382,28 @@ mod tests {
     // Signaling queue thresholds use payload bytes; cache accounting also includes
     // properties and overhead. Consuming the queued event must release both counts.
     #[test]
+    fn draft23_property_scope_duplicates_and_grease() {
+        let property = Property {
+            kind: 14,
+            value: PropertyValue::VarInt(60),
+        };
+        assert!(validate_properties(&[property.clone(), property.clone()]).is_err());
+        let (mut registry, owner, key) = registry();
+        let mut invalid = (*stored(4, 0)).clone();
+        invalid.object.properties = vec![property];
+        assert!(registry.ingest(&key, owner, Arc::new(invalid)).is_err());
+        let grease = (0x4000..=0x7fff).find(|v| (*v - 0x9d) % 0x7f == 0).unwrap();
+        let unknown = Property {
+            kind: grease,
+            value: if grease % 2 == 0 {
+                PropertyValue::VarInt(0)
+            } else {
+                PropertyValue::Bytes(vec![])
+            },
+        };
+        assert!(validate_properties(&[unknown.clone(), unknown]).is_ok());
+    }
+    #[test]
     fn subscriber_stats_queued_bytes_uses_payload_basis_not_cache_budget() {
         let (mut registry, owner, key) = registry();
         let (sender, mut receiver) = mpsc::channel::<Event>(64);
@@ -1389,7 +1413,7 @@ mod tests {
         stored.object.priority = 200;
         stored.object.payload = vec![0xAB; PAYLOAD_LEN].into();
         stored.object.properties.push(Property {
-            kind: 0x0E,
+            kind: 0x3800,
             value: PropertyValue::VarInt(60),
         });
         stored.header.as_mut().unwrap().priority = Some(200);

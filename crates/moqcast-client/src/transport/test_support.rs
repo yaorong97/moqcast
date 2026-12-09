@@ -32,7 +32,7 @@ pub(super) fn session(endpoint: String) -> CreateSessionResponse {
         congestion_policy: MediaCongestionPolicy::default(),
         selected: SelectedCapabilities {
             transport: "webtransport".into(),
-            moq_draft: "draft-18".into(),
+            moq_draft: "draft-23".into(),
             object_format: "opaque-test".into(),
             media_protocol: moqcast_core::MediaProtocolVersion::Moqt,
             video_codec: None,
@@ -56,7 +56,7 @@ pub(super) async fn connected_pair() -> Result<(NativeConnection, Peer)> {
         tokio::try_join!(NativeConnection::connect(&session, false, true), async {
             let request = endpoint.accept().await.await?;
             let connection = request
-                .accept_with_headers([("wt-protocol", "\"moqt-18\"")])
+                .accept_with_headers([("wt-protocol", "\"moqt-23\"")])
                 .await?;
             let control = establish_moqt_session(&connection).await?;
             Ok::<_, anyhow::Error>((connection, control))

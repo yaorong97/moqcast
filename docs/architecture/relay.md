@@ -53,7 +53,7 @@ flowchart LR
 | [`main.rs`](../../services/relay/src/main.rs) | 进程组装与连接分派 | 创建 QUIC endpoint、启动 stats 任务、接受连接、根据 token role 调用标准连接处理器。 |
 | [`config.rs`](../../services/relay/src/config.rs) | 启动配置与 TLS identity | 定义 YAML 配置；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
 | [`connection.rs`](../../services/relay/src/connection.rs) | 连接认证 | 解析 URL token 和可选 `role`，验证 `mct1` token。 |
-| [`lib.rs`](../../services/relay/src/lib.rs) | 共享 Relay 库入口 | 导出标准 draft-18 连接处理器、运行状态和准入限制；bench feature 下导出队列压测适配器。 |
+| [`lib.rs`](../../services/relay/src/lib.rs) | 共享 Relay 库入口 | 导出标准 draft-23 连接处理器、运行状态和准入限制；bench feature 下导出队列压测适配器。 |
 | [`moqt.rs`](../../services/relay/src/moqt.rs) | MOQT 会话与请求分派 | 管理共享状态和连接生命周期，将请求及对象流分派给子模块。 |
 | [`moqt/control.rs`](../../services/relay/src/moqt/control.rs) | 控制流 I/O | 建立 SETUP，读取控制帧并发送错误响应。 |
 | [`moqt/publish.rs`](../../services/relay/src/moqt/publish.rs)、[`moqt/subscribe.rs`](../../services/relay/src/moqt/subscribe.rs) | 发布与订阅 | 接收对象并校验发布代次；等待发布者，管理订阅过滤和更新。 |
@@ -254,7 +254,7 @@ curl -X DELETE http://127.0.0.1:4444/v1/forwarding/video-from-a
 - 单进程最多 256 条规则，达到上限返回 `503`；请求 JSON 最大 16 KiB。规则 ID 允许 1–128 个 ASCII 字母、数字、下划线和连字符。endpoint 必须是无 query/fragment/用户密码的 HTTPS URL，track 长度为 1–256 字节。
 - 规则只存在内存中，重启后由 Signaling 重新下发；Relay 启动时没有转发任务。静态 CLI 参数和环境变量已移除。
 
-桥接使用实时订阅，只转发每次建链后到达的对象，不自动 FETCH 历史缓存；普通客户端订阅仍保留 joining FETCH。缓存快照不携带原 subgroup 的 FIN/RESET，不能直接当作实时流重新发布。重连会恢复后续实时数据，不保证补齐中断期间的对象。
+桥接使用实时订阅，只转发每次建链后到达的对象，不自动 FETCH 历史缓存；普通客户端订阅通过 fill 获取起播缓存。缓存快照不携带原 subgroup 的 FIN/RESET，不能直接当作实时流重新发布。重连会恢复后续实时数据，不保证补齐中断期间的对象。
 
 数据面保留订阅响应中的 Track Properties，并在发送对象前向下游发布这些属性。实时 subgroup 的 FIN/RESET 通过 Native Subscriber 事件接口传递到 Publisher，结束后释放对应发送流；RESET 不转换成正常 FIN。Subscriber 持续读取订阅响应中的 `PUBLISH_DONE`，按 `stream_count` 等待媒体流结束（最长 10 s），再结束下游发布。规则继续保留并退避重试，以便同名 track 重新发布后恢复转发。下游连接关闭也会触发重连，即使上游暂时没有新对象。
 

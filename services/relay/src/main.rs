@@ -155,7 +155,7 @@ async fn serve(relay: &Relay) -> anyhow::Result<()> {
             drop(handshake_permit);
             match established {
                 Ok((connection, session)) => {
-                    info!(remote=%connection.remote_address(), ?session, "accepted draft-18 WebTransport session");
+                    info!(remote=%connection.remote_address(), ?session, "accepted draft-23 WebTransport session");
                     if let Err(error) = handle_moqt_connection(
                         connection,
                         state,
@@ -227,7 +227,7 @@ async fn accept_media_session(
             return Err(anyhow::anyhow!(error));
         }
         let connection = request
-            .accept_with_headers([("wt-protocol", "\"moqt-18\"")])
+            .accept_with_headers([("wt-protocol", "\"moqt-23\"")])
             .await?;
         Ok::<_, anyhow::Error>((connection, session))
     })

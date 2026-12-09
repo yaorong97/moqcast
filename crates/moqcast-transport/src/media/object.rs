@@ -1,16 +1,15 @@
 //! Local application records and raw MOQT object construction.
 //!
-//! MoqCast media profile: MOQT draft-18 objects carrying LOC-04 and
+//! MoqCast media profile: MOQT draft-23 objects carrying LOC-05 and
 //! MoqCast-private Object Properties (docs/protocol/moqt-profile.md).
 use crate::{moqt, TransportError};
 use moqcast_core::{MediaObjectHeader, MediaObjectTiming, ObjectPriority, PayloadKind, TrackName};
 
-/// LOC Timestamp (draft-ietf-moq-loc-04 §2.3.1.1). Without a Timescale
+/// LOC Timestamp (draft-ietf-moq-loc-05 §2.3.1.1). Without a Timescale
 /// property the value is wall-clock microseconds since the Unix epoch.
-/// Profile choice: draft-18's provisional registry lists `0x06`, which
-/// collides with SUBGROUP_DELIVERY_TIMEOUT, so MoqCast follows LOC-04.
+/// LOC-05 TIMESTAMP, also registered as 0x10 in MOQT draft-23.
 pub const LOC_TIMESTAMP_PROPERTY: u64 = 0x10;
-/// MoqCast application properties in the draft-18 §2.5 range reserved for
+/// MoqCast application properties in the draft-23 §2.5 range reserved for
 /// application use. Relays forward them unchanged without interpreting them.
 pub const MOQCAST_DURATION_PROPERTY: u64 = 0x3800;
 pub const MOQCAST_ENCODE_TIMESTAMP_PROPERTY: u64 = 0x3802;

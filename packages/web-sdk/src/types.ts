@@ -54,7 +54,7 @@ export type BrowserSendResult = {
 };
 
 export type BrowserSubscriberOptions = {
-  /** Pure draft-18 delivery; no opaque interpretation. */
+  /** Pure draft-23 delivery; no opaque interpretation. */
   onOpaqueObject?: (
     object: import("./moqt-standard").OpaqueObject & {
       trackAlias: bigint;

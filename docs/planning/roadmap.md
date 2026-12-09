@@ -15,9 +15,9 @@
 - WebTransport datagram / partial reliability 已接入；Web Demo 与 native client 的 video delta 都默认 stream-first，可配置 datagram-first 实验，正在继续做公网弱网验证和阈值校准。
 - Web Demo 已增加摄像头 / 共享屏幕发布源切换，方便做会议、屏幕推流和端到端互测。
 - 客户端产品化已启动：Web SDK 提供可嵌入的 session、信令与 WebTransport/MOQT 连接生命周期和统一错误分类，Demo 仍保持兼容。
-- Web SDK 已补齐 `BrowserPublisher` / `BrowserSubscriber`、joining FETCH 和对象收发 API，并提供独立使用说明。
+- Web SDK 已补齐 `BrowserPublisher` / `BrowserSubscriber`、订阅 fill 和对象收发 API，并提供独立使用说明。
 - macOS ARM64 CLI 首版已接入 GStreamer、Cocoa 主线程入口、采集/播放配置、媒体权限用途说明及本地构建脚本，暂不接入 macOS CI。默认使用软件 H.264 编解码；VideoToolbox 静态参数及 Annex-B 输出已接入，动态码率/FPS 未启用。已在 macOS 14 ARM64 + 官方 GStreamer 1.28.8 SDK 上通过原生构建、两个命令的 `--help`、9 项常规测试及 2 项媒体测试（测试画面 Annex-B/SPS/PPS、VideoToolbox 参数初始化）；真实设备与媒体互通仍待验收，见 [macOS 平台文档](../platforms/macos.md)。
-- MOQT draft-18 子集已经收敛到明确协议契约，覆盖 `PUBLISH` / `SUBSCRIBE` / `FETCH` / `OBJECT` / `ERROR` 边界。
+- MOQT draft-23 子集已经收敛到明确协议契约，覆盖 `PUBLISH` / `SUBSCRIBE` / `FETCH` / `OBJECT` / `ERROR` 边界。
 - 当前仍是单节点 Relay、单活跃发布者 namespace 模型，尚未进入多节点 mesh。
 
 ## 近期目标
@@ -50,12 +50,12 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 
 ### 第二阶段：MOQT 互操作与标准化（标准路径已完成）
 
-- 以 [MOQT draft-18 协议](../protocol/moqt-profile.md) 为当前 wire 契约，以 [MOQT 生态评估与标准化路线](../protocol/moqt-ecosystem-assessment.md) 为互操作路线。
+- 以 [MOQT draft-23 协议](../protocol/moqt-profile.md) 为当前 wire 契约，以 [MOQT 生态评估与标准化路线](../protocol/moqt-ecosystem-assessment.md) 为互操作路线。
 - P0 先固定目标 draft、外部实现 commit、术语和可审计 wire vectors；明确 signaling 的 draft 名称、WebTransport subprotocol 和 CLI 参数不是同一个标识。
-- P1 已完成独立 draft-18 标准路径：真实 `moqt-18` CONNECT 选择、u64 整数编码、通用 binary namespace、multi-object subgroup、properties/status、datagram 和 FETCH，以及 opaque Relay 和 Rust/Web 接入。
+- P1 已完成独立 draft-23 标准路径：真实 `moqt-23` CONNECT 选择、u64 整数编码、通用 binary namespace、multi-object subgroup、properties/status、datagram 和 FETCH，以及 opaque Relay 和 Rust/Web 接入。
 - P2 选择固定版本的第三方实现做双向 publish / subscribe / FETCH 冒烟互测，并在结果中记录实现、版本、认证、namespace、方向和已知限制。
 - 继续将 Relay 的标准 object delivery metadata 与 `opaque` 媒体语义解耦，并补齐第三方实现的双向互操作证据。
-- 把互操作用例沉淀成测试：成功响应、拒绝响应、alias 隔离、subgroup、OBJECT_DATAGRAM、FETCH joining、版本不匹配和 malformed stream。
+- 把互操作用例沉淀成测试：成功响应、拒绝响应、alias 隔离、subgroup、OBJECT_DATAGRAM、订阅 fill、版本不匹配和 malformed stream。
 - 在单节点标准闭环稳定前，不扩大 discovery、namespace subscription、relay-to-relay forwarding 或多节点 mesh。
 
 ### 第三阶段：拥塞控制二阶段
@@ -67,7 +67,7 @@ MoqCast 的长期核心不是单独的客户端或服务端，而是“端到端
 
 ### 第四阶段：客户端产品化（进行中）
 
-- Web Client：已完成 SDK 收口。Web Demo 已通过 `MoqCastBrowserSession`、`BrowserPublisher` 和 `BrowserSubscriber` 处理信令、WebTransport、MOQT 发布 / 订阅、joining FETCH 与对象收发；页面保留采集、WebCodecs、渲染和高级观测面板。尚待真实浏览器端到端与弱网回归。
+- Web Client：已完成 SDK 收口。Web Demo 已通过 `MoqCastBrowserSession`、`BrowserPublisher` 和 `BrowserSubscriber` 处理信令、WebTransport、MOQT 发布 / 订阅、订阅 fill 与对象收发；页面保留采集、WebCodecs、渲染和高级观测面板。尚待真实浏览器端到端与弱网回归。
 - Linux Client：关键帧请求、QoE 上报、退避重连和基础 A/V 时钟已接入。下一优先级是实机长稳和与 Web 连续双向互测，而不是再复制一套协议逻辑。
   - 在软件和目标硬件 encoder 上验证 force-key-unit，并扩展 fps/profile 重配。
   - 用实机长稳与弱网样本校准重排 buffer、A/V 时钟、退避重连和 QoE 指标。

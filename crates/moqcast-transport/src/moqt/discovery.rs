@@ -1,12 +1,12 @@
-//! Generic control syntax for core GOAWAY and PUBLISH_BLOCKED lifecycle.
+//! Generic control syntax for core GOAWAY and PUBLISH_SKIPPED lifecycle.
 use super::{protocol as p, wire::Cursor, *};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublishBlocked {
+pub struct PublishSkipped {
     pub suffix: Namespace,
     pub track: TrackName,
 }
-impl PublishBlocked {
+impl PublishSkipped {
     pub fn encode(&self) -> Result<Vec<u8>> {
         p::validate_name(&self.suffix, &self.track)?;
         let mut out = Vec::new();
@@ -17,7 +17,7 @@ impl PublishBlocked {
     pub fn decode(input: &[u8]) -> Result<Self> {
         let (kind, body) = p::decode_control(input)?;
         if kind != 0xf {
-            return Err(Error::Protocol("invalid PUBLISH_BLOCKED type"));
+            return Err(Error::Protocol("invalid PUBLISH_SKIPPED type"));
         }
         let mut c = Cursor::new(body);
         let suffix = p::take_namespace(&mut c)?;
@@ -31,7 +31,6 @@ impl PublishBlocked {
 pub struct GoAway {
     pub uri: Vec<u8>,
     pub timeout: u64,
-    pub request_id: Option<u64>,
 }
 impl GoAway {
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -41,13 +40,9 @@ impl GoAway {
         let mut out = Vec::new();
         p::bytes(&self.uri, &mut out);
         encode_varint(self.timeout, &mut out);
-        if let Some(id) = self.request_id {
-            encode_varint(id, &mut out)
-        }
         p::encode_control(0x10, &out)
     }
-    /// `control_stream` determines whether Request ID must be present (§10.4).
-    pub fn decode(input: &[u8], control_stream: bool) -> Result<Self> {
+    pub fn decode(input: &[u8]) -> Result<Self> {
         let (kind, body) = p::decode_control(input)?;
         if kind != 0x10 {
             return Err(Error::Protocol("invalid GOAWAY type"));
@@ -56,12 +51,7 @@ impl GoAway {
         let n = c.size(8192)?;
         let uri = c.take(n)?.to_vec();
         let timeout = c.int()?;
-        let request_id = if control_stream { Some(c.int()?) } else { None };
         p::done(&c)?;
-        Ok(Self {
-            uri,
-            timeout,
-            request_id,
-        })
+        Ok(Self { uri, timeout })
     }
 }

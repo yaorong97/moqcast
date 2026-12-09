@@ -158,6 +158,12 @@ async fn bridge_once(
                     .0
                     .reset_subgroup(&track, group_id, subgroup_id, error_code)?;
             }
+            SubscriberEvent::FetchReset {
+                request_id,
+                error_code,
+            } => {
+                tracing::debug!(request_id, error_code, "upstream history fill reset");
+            }
             SubscriberEvent::PublishDone { .. } => break,
         }
     }
@@ -224,7 +230,7 @@ fn peer_session(
         .to_string();
     let selected = SelectedCapabilities {
         transport: "webtransport".into(),
-        moq_draft: "draft-18".into(),
+        moq_draft: "draft-23".into(),
         object_format: "opaque".into(),
         media_protocol: MediaProtocolVersion::Moqt,
         video_codec: None,

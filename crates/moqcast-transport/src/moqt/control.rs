@@ -1,6 +1,6 @@
 use super::wire::*;
 
-/// Generic draft-18 §10 control frame. Typed request syntax is in `protocol`.
+/// Generic draft-23 §9 control frame. Typed request syntax is in `protocol`.
 /// Cancellation is QUIC request-stream reset/FIN, not a control message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlMessage {
@@ -15,10 +15,9 @@ pub fn is_control_type(kind: u64) -> bool {
             | 3
             | 4
             | 0x1d
-            | 0x1e
+            | 0x22
             | 0xb
             | 0x16
-            | 0x18
             | 0xd
             | 6
             | 0x50
@@ -36,10 +35,12 @@ impl ControlMessage {
         if !is_control_type(self.kind) {
             return Err(Error::Protocol("unknown control type"));
         }
-        let len = u16::try_from(self.payload.len()).map_err(|_| Error::Limit("control payload"))?;
+        if self.payload.len() > 65535 {
+            return Err(Error::Limit("control payload"));
+        }
         let mut out = Vec::new();
         encode_varint(self.kind, &mut out);
-        out.extend_from_slice(&len.to_be_bytes());
+        encode_varint(self.payload.len() as u64, &mut out);
         out.extend_from_slice(&self.payload);
         Ok(out)
     }
@@ -57,8 +58,10 @@ fn parse(c: &mut Cursor<'_>, limits: Limits) -> Result<ControlMessage> {
     if !is_control_type(kind) {
         return Err(Error::Protocol("unknown control type"));
     }
-    let bytes = c.take(2)?;
-    let n = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    let n = usize::try_from(c.int()?).map_err(|_| Error::Limit("control payload"))?;
+    if n > 65535 {
+        return Err(Error::Limit("control payload"));
+    }
     if n > limits.max_buffer {
         return Err(Error::Limit("control payload"));
     }

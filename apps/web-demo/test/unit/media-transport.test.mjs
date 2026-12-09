@@ -268,7 +268,6 @@ test("retiring a video connection cannot schedule a second reconnect", async (t)
   browserSession.connectMedia = async () => ({ transport: replacement });
   browserSession.openSubscriber = async () => ({
     subscribeTrack: async () => 0,
-    fetchJoining: async () => {},
     close: noop,
   });
   await controller.connectSubscriberTransport();

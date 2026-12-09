@@ -25,7 +25,7 @@ flowchart LR
 | `GET /v1/catalog?tenant_id=…&room_id=…` | HTTP → Signaling | 返回 `{revision, tracks}`，没有 WebSocket envelope；不创建 session、不返回 token。当前 handler 不要求 session 凭证。 |
 | `POST /v1/session` | HTTP → Signaling | 返回 session UUID、endpoint、namespace、媒体 token、一次性 ticket、能力和拥塞策略；可选可信网关认证。 |
 | `GET /v1/ws?session_id=…&ticket=…` | HTTP Upgrade → Signaling | 消费一次性 ticket；升级后发送 `room.snapshot`。 |
-| WebTransport CONNECT + MOQT `SETUP` | 客户端 ↔ Relay | CONNECT 携带媒体 token，协商 `moqt-18`；`SETUP` 建立 MOQT 控制会话。 |
+| WebTransport CONNECT + MOQT `SETUP` | 客户端 ↔ Relay | CONNECT 携带媒体 token，协商 `moqt-23`；`SETUP` 建立 MOQT 控制会话。 |
 | MOQT `PUBLISH` / `SUBSCRIBE` / `FETCH` | 客户端 ↔ Relay | 每个请求使用独立的双向流；成功响应后的流所有权影响请求生命周期。 |
 | `DELETE /v1/session/{session_id}` | HTTP → Signaling | `Authorization: Bearer <媒体 token>`；同一有效 token 的重复删除返回 `200 OK`。 |
 
@@ -51,7 +51,7 @@ sequenceDiagram
         S-->>P: WS room.snapshot（revision、tracks）
         Note over P: 应用快照后触发 SignalingChannel.onOpen
     and 建立媒体连接
-        P->>R: WebTransport CONNECT（token、moqt-18）
+        P->>R: WebTransport CONNECT（token、moqt-23）
         R-->>P: 接受连接并选择协议
         P->>R: MOQT SETUP
         R-->>P: MOQT SETUP
@@ -105,18 +105,17 @@ sequenceDiagram
     Note over V: 应用目录，onOpen 在首个快照后触发
     V->>S: WS video.keyframe.request（subscriber_join）
     S->>P: WS video.keyframe.request（定向转发）
-    V->>R: WebTransport CONNECT（subscriber token、moqt-18）
+    V->>R: WebTransport CONNECT（subscriber token、moqt-23）
     R-->>V: 接受连接
     V->>R: MOQT SETUP
     R-->>V: MOQT SETUP
-    V->>R: MOQT SUBSCRIBE（视频 track）
+    V->>R: MOQT SUBSCRIBE（视频 track，Next Object + FILL_PARAMETERS）
     R-->>V: MOQT SUBSCRIBE_OK（视频 alias）
     par 获取起播缓存
-        V->>R: MOQT 相对 joining FETCH（关联视频 SUBSCRIBE ID）
         alt 缓存可用
-            R-->>V: MOQT FETCH_OK 和 FETCH 对象流
+            R-->>V: MOQT fill 对象流（关联 SUBSCRIBE ID）
         else 无可用缓存
-            R-->>V: MOQT 请求错误
+            R-->>V: 空范围不开流；失败重置 fill 流
             Note over V: 保留实时 SUBSCRIBE，等待后续对象
         end
     and 配对音频
@@ -148,7 +147,7 @@ HTTP catalog 是一次读取，不能保证创建 session 时目录仍然相同�
 | 行为 | 当前实现 |
 |---|---|
 | Native publisher 启动 | `POST /v1/session` 后并行连接 WebTransport/MOQT 和 WebSocket；连接完成后批量通告所有配置的 tracks。MOQT `PUBLISH` 在该 track 首次发送对象时执行，目录通告可能先于 `PUBLISH` 确认。 |
-| Native subscriber 启动 | 配置中明确给出 publisher；创建 session 后并行建立视频订阅与 WebSocket，再在同一媒体连接添加可选音频订阅。视频 joining FETCH 在后台执行。 |
+| Native subscriber 启动 | 配置中明确给出 publisher；创建 session 后并行建立视频订阅与 WebSocket，再在同一媒体连接添加可选音频订阅。视频初始 fill 随 SUBSCRIBE 请求。 |
 | Native WebSocket 就绪 | `connect_signaling()` 在 Upgrade 成功后返回；初始快照由后续 `next_text()` / 事件读取 API 消费，启动函数没有等待快照。 |
 | Web SDK WebSocket 就绪 | `ready` 表示 socket 打开，`snapshotReady` 表示首次有效目录快照到达；`connectSignaling()` 只等待 `ready`，Web Demo 的 `SignalingChannel.onOpen` 等待两者。 |
 | Web SDK 多轨订阅 | 同一个 `BrowserSubscriber` 可多次 `subscribeTrack()`；它拥有该媒体连接的接收读取器，按 alias 接收多条 track。`openIndependentSubscriber()` 仍显式建立独立连接。 |
@@ -198,7 +197,7 @@ Native publisher 会先结束媒体发布，再撤销目录并关闭 WebSocket�
 恢复分为两种情况：
 
 - **媒体连接中断，信令 session 仍有效**：Web Demo 观看端会按配置延迟重连 Relay，重新
-  `SETUP`、视频 `SUBSCRIBE` 和 joining `FETCH`；音频也需要在新连接重新订阅，旧连接
+  `SETUP`、视频 `SUBSCRIBE` 与初始 fill；音频也需要在新连接重新订阅，旧连接
   的 alias 不能沿用。无视频进展时先请求关键帧，再升级到媒体重连。该路径无需重新创建
   signaling session。
 - **WebSocket 或 signaling session 已结束**：原 ticket 已被消费，不能直接复用；完整恢复

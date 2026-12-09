@@ -138,7 +138,7 @@ impl NativeClient {
     }
 
     /// Subscribe only to new live objects. Use this for transparent forwarding:
-    /// a joining FETCH snapshot does not carry the original subgroup FIN/RESET
+    /// a subscription fill snapshot does not carry the original subgroup FIN/RESET
     /// and cannot safely be republished as if it were a live subgroup stream.
     pub async fn connect_live_subscriber(
         &self,
@@ -180,7 +180,7 @@ impl NativeClient {
 
 pub(crate) fn ensure_supported_media_protocol(session: &CreateSessionResponse) -> Result<()> {
     anyhow::ensure!(
-        session.selected.transport == "webtransport" && session.selected.moq_draft == "draft-18",
+        session.selected.transport == "webtransport" && session.selected.moq_draft == "draft-23",
         "unsupported MOQT draft or transport"
     );
     Ok(())
@@ -205,7 +205,7 @@ mod tests {
             target_publisher_id: Some("camera-01".to_string()),
             capabilities: ClientCapabilities {
                 transports: vec!["webtransport".to_string()],
-                moq_draft: "draft-18".to_string(),
+                moq_draft: "draft-23".to_string(),
                 object_formats: vec![OPAQUE_OBJECT_FORMAT.to_string()],
                 media_protocols: vec![CURRENT_MEDIA_PROTOCOL],
                 video_codecs: Vec::new(),
@@ -292,7 +292,7 @@ mod tests {
             congestion_policy: MediaCongestionPolicy::default(),
             selected: moqcast_core::SelectedCapabilities {
                 transport: "webtransport".to_string(),
-                moq_draft: "draft-18".to_string(),
+                moq_draft: "draft-23".to_string(),
                 object_format: OPAQUE_OBJECT_FORMAT.to_string(),
                 media_protocol: moqcast_core::MediaProtocolVersion::Moqt,
                 video_codec: None,

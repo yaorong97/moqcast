@@ -25,12 +25,11 @@ export function standardTrack(session: SessionResponse, track: string): FullTrac
 }
 
 /**
- * LOC Timestamp (draft-ietf-moq-loc-04 §2.3.1.1): wall-clock µs without a Timescale.
- * MoqCast profile choice: draft-18's provisional registry lists 0x06, which collides
- * with SUBGROUP_DELIVERY_TIMEOUT, so this follows LOC-04 (docs/protocol/moqt-profile.md).
+ * LOC Timestamp (draft-ietf-moq-loc-05 §2.3.1.1): wall-clock µs without a Timescale.
+ * Registered as 0x10 by MOQT draft-23 (docs/protocol/moqt-profile.md).
  */
 export const LOC_TIMESTAMP_PROPERTY = 0x10n;
-/** MoqCast properties in the draft-18 §2.5 application range; relays forward them unchanged. */
+/** MoqCast properties in the draft-23 §2.5 application range; relays forward them unchanged. */
 export const MOQCAST_DURATION_PROPERTY = 0x3800n;
 export const MOQCAST_ENCODE_TIMESTAMP_PROPERTY = 0x3802n;
 export const MOQCAST_SEND_TIMESTAMP_PROPERTY = 0x3804n;
