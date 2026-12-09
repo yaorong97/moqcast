@@ -34,7 +34,7 @@ pub struct GoAway {
 }
 impl GoAway {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.uri.len() > 8192 {
+        if self.uri.len() > wire_limits::MAX_GOAWAY_URI_BYTES {
             return Err(Error::Protocol("GOAWAY URI exceeds 8192"));
         }
         let mut out = Vec::new();
@@ -48,7 +48,7 @@ impl GoAway {
             return Err(Error::Protocol("invalid GOAWAY type"));
         }
         let mut c = Cursor::new(body);
-        let n = c.size(8192)?;
+        let n = c.size(wire_limits::MAX_GOAWAY_URI_BYTES)?;
         let uri = c.take(n)?.to_vec();
         let timeout = c.int()?;
         p::done(&c)?;

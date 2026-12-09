@@ -104,7 +104,10 @@ pub(super) async fn read_control(stream: &mut RecvStream) -> anyhow::Result<Vec<
     }
     let (n, _) = wire::decode_varint(&length)?;
     let n = usize::try_from(n).map_err(|_| anyhow::anyhow!("control message too large"))?;
-    anyhow::ensure!(n <= 65535, "control message too large");
+    anyhow::ensure!(
+        n <= wire::wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT,
+        "control message too large"
+    );
     out.extend(length);
     let mut body = vec![0; n];
     stream.read_exact(&mut body).await?;

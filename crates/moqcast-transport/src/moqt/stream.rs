@@ -1,5 +1,5 @@
 use super::wire::*;
-use super::{fetch_flags, subgroup_type, StreamPayload, FETCH_STREAM_TYPE};
+use super::{fetch_flags, priority, subgroup_type, StreamPayload, FETCH_STREAM_TYPE};
 use bytes::{Buf, Bytes, BytesMut};
 
 // Only framing fields use this cursor. The payload itself never passes through it.
@@ -223,7 +223,7 @@ impl SubgroupReader {
             backing_capacity: 0,
             share_payload: false,
             state: SubgroupState::default(),
-            default_priority: 128,
+            default_priority: priority::DEFAULT_PUBLISHER,
             closed: false,
             failed: false,
         }
@@ -450,10 +450,12 @@ impl ChunkedSubgroupReader {
                 if self.state.terminal {
                     return Err(Error::Protocol("object after terminal status"));
                 }
-                match self
-                    .state
-                    .parse_object(header, &mut fields, self.limits, 128)
-                {
+                match self.state.parse_object(
+                    header,
+                    &mut fields,
+                    self.limits,
+                    priority::DEFAULT_PUBLISHER,
+                ) {
                     Ok((object, n)) => {
                         let prefix_len = self.prefix.len() + input.len() - fields.0.remaining();
                         input.advance(prefix_len - self.prefix.len());

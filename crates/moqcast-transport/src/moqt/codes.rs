@@ -85,6 +85,31 @@ pub mod group_order {
     pub const DESCENDING: u8 = 2;
 }
 
+/// Default priority values (§9.19.7 and §10.4).
+pub mod priority {
+    pub const DEFAULT_PUBLISHER: u8 = 128;
+    pub const DEFAULT_SUBSCRIBER: u8 = 128;
+}
+
+/// Limits for draft-23 wire fields.
+pub mod wire_limits {
+    /// Track Namespace and Full Track Name (§8.7).
+    pub const MAX_NAMESPACE_FIELDS: usize = 32;
+    pub const MAX_FULL_TRACK_NAME_BYTES: usize = 4096;
+
+    /// Default control message size limit (§9.1.8).
+    pub const DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT: usize = 65535;
+    /// Smallest `MAX_CONTROL_MESSAGE_SIZE` a peer can advertise in SETUP (§9.1.8).
+    pub const MIN_CONTROL_MESSAGE_SIZE_LIMIT: usize = 65535;
+
+    /// Maximum length of a byte-string Key-Value-Pair value (§8.3).
+    pub const MAX_PROPERTY_VALUE_BYTES: usize = u16::MAX as usize;
+    /// Reason Phrase length (§8.5).
+    pub const MAX_REASON_PHRASE_BYTES: usize = 1024;
+    /// New Session URI length in GOAWAY (§9.2).
+    pub const MAX_GOAWAY_URI_BYTES: usize = 8192;
+}
+
 /// Session termination error codes (§16.12.1).
 pub mod session_error {
     pub const NO_ERROR: u32 = 0x00;

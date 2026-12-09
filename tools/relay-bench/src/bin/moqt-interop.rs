@@ -249,7 +249,10 @@ async fn read_control(recv: &mut RecvStream) -> Result<Vec<u8>> {
                 Err(error) => return Err(error.into()),
             }
         };
-        anyhow::ensure!(size <= 65535, "control message too large");
+        anyhow::ensure!(
+            size <= wire::wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT as u64,
+            "control message too large"
+        );
         let mut body = vec![0; size as usize];
         recv.read_exact(&mut body).await?;
         out.extend(length);

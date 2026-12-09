@@ -1,5 +1,6 @@
 use super::protocol::*;
 use super::wire::*;
+use super::wire_limits;
 
 /// Generic draft-23 §9 control frame. Typed request syntax is in `protocol`.
 /// Cancellation is QUIC request-stream reset/FIN, not a control message.
@@ -36,7 +37,7 @@ impl ControlMessage {
         if !is_control_type(self.kind) {
             return Err(Error::Protocol("unknown control type"));
         }
-        if self.payload.len() > 65535 {
+        if self.payload.len() > wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT {
             return Err(Error::Limit("control payload"));
         }
         let mut out = Vec::new();
@@ -60,7 +61,7 @@ fn parse(c: &mut Cursor<'_>, limits: Limits) -> Result<ControlMessage> {
         return Err(Error::Protocol("unknown control type"));
     }
     let n = usize::try_from(c.int()?).map_err(|_| Error::Limit("control payload"))?;
-    if n > 65535 {
+    if n > wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT {
         return Err(Error::Limit("control payload"));
     }
     if n > limits.max_buffer {

@@ -202,7 +202,10 @@ pub(super) async fn read_control_message(
     let (length, _) = moqt::decode_varint(&length)?;
     let length =
         usize::try_from(length).map_err(|_| anyhow::anyhow!("control message too large"))?;
-    anyhow::ensure!(length <= 65535, "control message too large");
+    anyhow::ensure!(
+        length <= moqt::wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT,
+        "control message too large"
+    );
 
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await?;

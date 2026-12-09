@@ -43,6 +43,12 @@ pub fn export() -> Value {
             MOQCAST_SEND_TIMESTAMP_PROPERTY,
         ),
         "groupOrder": number_values!(moqt::group_order; ASCENDING, DESCENDING),
+        "priority": number_values!(moqt::priority; DEFAULT_PUBLISHER, DEFAULT_SUBSCRIBER),
+        "wireLimits": number_values!(moqt::wire_limits;
+            MAX_NAMESPACE_FIELDS, MAX_FULL_TRACK_NAME_BYTES, DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT,
+            MIN_CONTROL_MESSAGE_SIZE_LIMIT, MAX_PROPERTY_VALUE_BYTES, MAX_REASON_PHRASE_BYTES,
+            MAX_GOAWAY_URI_BYTES,
+        ),
         "setupOption": wire_values!(moqt::setup_option;
             PATH, MAX_AUTH_TOKEN_CACHE_SIZE, AUTHORITY, MAX_FILTER_RANGES, MOQT_IMPLEMENTATION,
             MAX_REQUEST_UPDATES, MAX_CONTROL_MESSAGE_SIZE,

@@ -75,7 +75,7 @@ impl Filter {
     fn parse(params: &[p::Parameter], largest: Option<wire::Location>) -> anyhow::Result<Self> {
         let mut filter = Self {
             forward: true,
-            priority: 128,
+            priority: wire::priority::DEFAULT_SUBSCRIBER,
             group_order: group_order::ASCENDING,
             ..Self::default()
         };

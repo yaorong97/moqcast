@@ -112,7 +112,7 @@ pub(super) async fn fetch_request(
                 None
             }
         })
-        .unwrap_or(128);
+        .unwrap_or(wire::priority::DEFAULT_SUBSCRIBER);
     let response = p::encode_fetch_ok(&p::FetchOk {
         parameters: snapshot
             .track

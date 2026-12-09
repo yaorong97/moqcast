@@ -454,7 +454,7 @@ fn publisher_priority(registry: &Registry, key: &Key) -> anyhow::Result<u8> {
     {
         return u8::try_from(v).map_err(|_| anyhow::anyhow!("invalid publisher priority"));
     }
-    Ok(128)
+    Ok(wire::priority::DEFAULT_PUBLISHER)
 }
 
 #[cfg(test)]

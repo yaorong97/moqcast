@@ -11,10 +11,12 @@ import {
   locationFilterType,
   objectStatus,
   parameter,
+  priority,
   requestError,
   setupOption,
   streamType,
   subgroupType,
+  wireLimits,
 } from "./generated/moqt-constants";
 
 export const DRAFT23 = "draft-ietf-moq-transport-23";
@@ -152,9 +154,9 @@ function complete<T>(bytes: Uint8Array, parse: (r: Reader) => T): T {
 }
 function validateNamespace(namespace: Namespace) {
   if (
-    namespace.length > 32 ||
+    namespace.length > wireLimits.MAX_NAMESPACE_FIELDS ||
     namespace.some((c) => !c.length) ||
-    namespace.reduce((n, c) => n + c.length, 0) > 4096
+    namespace.reduce((n, c) => n + c.length, 0) > wireLimits.MAX_FULL_TRACK_NAME_BYTES
   )
     fail("invalid namespace");
 }
@@ -164,11 +166,11 @@ function writeNamespace(w: Writer, namespace: Namespace) {
   for (const c of namespace) w.blob(c);
 }
 function parseNamespace(r: Reader): Uint8Array[] {
-  const count = size(r.vi(), 32);
+  const count = size(r.vi(), wireLimits.MAX_NAMESPACE_FIELDS);
   const namespace: Uint8Array[] = [];
   let total = 0;
   for (let i = 0; i < count; i++) {
-    const c = r.blob(4096 - total);
+    const c = r.blob(wireLimits.MAX_FULL_TRACK_NAME_BYTES - total);
     if (!c.length) fail("empty namespace component");
     total += c.length;
     namespace.push(c);
@@ -177,14 +179,19 @@ function parseNamespace(r: Reader): Uint8Array[] {
 }
 function writeTrack(w: Writer, track: FullTrackName) {
   if (!track.name.length) fail("empty track name");
-  if (track.namespace.reduce((n, c) => n + c.length, 0) + track.name.length > 4096)
+  if (
+    track.namespace.reduce((n, c) => n + c.length, 0) + track.name.length >
+    wireLimits.MAX_FULL_TRACK_NAME_BYTES
+  )
     fail("full track name too long");
   writeNamespace(w, track.namespace);
   w.blob(track.name);
 }
 function parseTrack(r: Reader): FullTrackName {
   const namespace = parseNamespace(r);
-  const name = r.blob(4096 - namespace.reduce((n, c) => n + c.length, 0));
+  const name = r.blob(
+    wireLimits.MAX_FULL_TRACK_NAME_BYTES - namespace.reduce((n, c) => n + c.length, 0),
+  );
   if (!name.length) fail("empty track name");
   return { namespace, name };
 }
@@ -214,7 +221,8 @@ export function encodeProperties(properties: readonly Property[]): Uint8Array {
     w.vi(p.type - previous);
     previous = p.type;
     if (p.type & 1n) {
-      if (!(p.value instanceof Uint8Array) || p.value.length > 65535) fail("invalid byte property");
+      if (!(p.value instanceof Uint8Array) || p.value.length > wireLimits.MAX_PROPERTY_VALUE_BYTES)
+        fail("invalid byte property");
       w.blob(p.value);
     } else {
       if (typeof p.value !== "bigint") fail("invalid integer property");
@@ -232,7 +240,10 @@ export function decodeProperties(bytes: Uint8Array, maxItems = 4096): Property[]
       if (properties.length >= maxItems) fail("property item limit exceeded");
       const type = u64(previous + r.vi());
       previous = type;
-      properties.push({ type, value: type & 1n ? r.blob(65535) : r.vi() });
+      properties.push({
+        type,
+        value: type & 1n ? r.blob(wireLimits.MAX_PROPERTY_VALUE_BYTES) : r.vi(),
+      });
     }
     return properties;
   });
@@ -411,7 +422,7 @@ export class SubgroupDecoder extends Incremental<SubgroupEvent> {
   private subgroupId?: bigint;
   private terminal = false;
   constructor(
-    readonly defaultPriority = 128,
+    readonly defaultPriority: number = priority.DEFAULT_PUBLISHER,
     maxBufferedBytes?: number,
     maxItemsPerPush?: number,
   ) {
@@ -484,7 +495,10 @@ export function encodeDatagram(object: Datagram): Uint8Array {
   else w.bytes(object.payload);
   return w.finish();
 }
-export function decodeDatagram(bytes: Uint8Array, defaultPriority = 128): Datagram {
+export function decodeDatagram(
+  bytes: Uint8Array,
+  defaultPriority: number = priority.DEFAULT_PUBLISHER,
+): Datagram {
   byte(defaultPriority);
   return complete(bytes, (r) => {
     const t = size(r.vi(), datagramType.TYPE_MASK);
@@ -743,7 +757,8 @@ export const ControlType = {
 const CONTROL_TYPES = new Set<bigint>(Object.values(controlType));
 export function encodeControlFrame(frame: ControlFrame): Uint8Array {
   if (!CONTROL_TYPES.has(frame.type)) fail("unknown control type");
-  if (frame.payload.length > 65535) fail("control payload exceeds MAX_CONTROL_MESSAGE_SIZE");
+  if (frame.payload.length > wireLimits.DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT)
+    fail("control payload exceeds MAX_CONTROL_MESSAGE_SIZE");
   return concatBytes(
     encodeVarint(frame.type),
     encodeVarint(BigInt(frame.payload.length)),
@@ -753,7 +768,10 @@ export function encodeControlFrame(frame: ControlFrame): Uint8Array {
 function parseControlFrame(r: Reader): ControlFrame {
   const type = r.vi();
   if (!CONTROL_TYPES.has(type)) fail("unknown control type");
-  const length = size(r.vi(), Math.min(65535, r.maxBlobBytes));
+  const length = size(
+    r.vi(),
+    Math.min(wireLimits.DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT, r.maxBlobBytes),
+  );
   if (length > r.maxBlobBytes) fail("control payload limit exceeded");
   return { type, payload: r.take(length) };
 }
@@ -1145,7 +1163,7 @@ export type StandardControl =
     };
 function writeReason(w: Writer, reason: string) {
   const bytes = new TextEncoder().encode(reason);
-  if (bytes.length > 1024) fail("reason exceeds 1024 bytes");
+  if (bytes.length > wireLimits.MAX_REASON_PHRASE_BYTES) fail("reason exceeds 1024 bytes");
   w.blob(bytes);
 }
 function readUtf8(bytes: Uint8Array): string {
@@ -1177,7 +1195,8 @@ function validateSetup(options: Property[]) {
     if (option.type === setupOption.MAX_CONTROL_MESSAGE_SIZE) {
       if (!(option.value instanceof Uint8Array)) fail("invalid MAX_CONTROL_MESSAGE_SIZE");
       complete(option.value, (r) => {
-        if (r.vi() < 65535n) fail("MAX_CONTROL_MESSAGE_SIZE below 65535");
+        if (r.vi() < BigInt(wireLimits.MIN_CONTROL_MESSAGE_SIZE_LIMIT))
+          fail("MAX_CONTROL_MESSAGE_SIZE below 65535");
       });
     }
   }
@@ -1191,7 +1210,10 @@ function validateErrorDetails(code: bigint, details: Property[]) {
     r.blob();
     const namespace = parseNamespace(r),
       track = r.blob();
-    if (namespace.reduce((n, field) => n + field.length, 0) + track.length > 4096)
+    if (
+      namespace.reduce((n, field) => n + field.length, 0) + track.length >
+      wireLimits.MAX_FULL_TRACK_NAME_BYTES
+    )
       fail("redirect name too long");
   });
 }
@@ -1326,12 +1348,12 @@ export function decodeStandardControl(frame: ControlFrame): StandardControl {
           kind: "publish-done",
           statusCode: r.vi(),
           streamCount: r.vi(),
-          reason: readUtf8(r.blob(1024)),
+          reason: readUtf8(r.blob(wireLimits.MAX_REASON_PHRASE_BYTES)),
         };
       case ControlType.RequestError: {
         const errorCode = r.vi(),
           retryInterval = r.vi(),
-          reason = readUtf8(r.blob(1024));
+          reason = readUtf8(r.blob(wireLimits.MAX_REASON_PHRASE_BYTES));
         const details = remainingProperties();
         validateErrorDetails(errorCode, details);
         return {

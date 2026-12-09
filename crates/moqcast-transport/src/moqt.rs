@@ -11,8 +11,8 @@ mod stream;
 mod wire;
 pub use codes::{
     datagram_type, error_detail, fetch_flags, group_order, location_filter_type, parameter,
-    property, publish_done, request_error, session_error, setup_option, stream_error,
-    subgroup_type, FETCH_STREAM_TYPE, PADDING_STREAM_TYPE,
+    priority, property, publish_done, request_error, session_error, setup_option, stream_error,
+    subgroup_type, wire_limits, FETCH_STREAM_TYPE, PADDING_STREAM_TYPE,
 };
 pub use control::*;
 pub use discovery::*;

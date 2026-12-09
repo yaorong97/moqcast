@@ -2,8 +2,8 @@
 use super::wire::Cursor;
 use super::{
     decode_properties, encode_properties, encode_varint, error_detail, group_order,
-    location_filter_type, parameter, request_error, setup_option, Error, Limits, Location,
-    Namespace, Property, Result, TrackName,
+    location_filter_type, parameter, request_error, setup_option, wire_limits, Error, Limits,
+    Location, Namespace, Property, Result, TrackName,
 };
 
 pub use super::codes::control_type::*;
@@ -228,11 +228,11 @@ pub(crate) fn bytes(value: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(value)
 }
 pub(crate) fn take_bytes(c: &mut Cursor<'_>) -> Result<Vec<u8>> {
-    let n = c.size(65535)?;
+    let n = c.size(wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT)?;
     Ok(c.take(n)?.to_vec())
 }
 pub(crate) fn namespace(value: &Namespace, out: &mut Vec<u8>) -> Result<()> {
-    if value.len() > 32 {
+    if value.len() > wire_limits::MAX_NAMESPACE_FIELDS {
         return Err(Error::InvalidNamespace("namespace exceeds 32 components"));
     }
     validate_namespace(value)?;
@@ -243,7 +243,7 @@ pub(crate) fn namespace(value: &Namespace, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 pub(crate) fn take_namespace(c: &mut Cursor<'_>) -> Result<Namespace> {
-    let n = c.size(32)?;
+    let n = c.size(wire_limits::MAX_NAMESPACE_FIELDS)?;
     let fields: Namespace = (0..n).map(|_| take_bytes(c)).collect::<Result<_>>()?;
     validate_namespace(&fields)?;
     Ok(fields)
@@ -252,7 +252,7 @@ fn validate_namespace(namespace: &Namespace) -> Result<()> {
     if namespace.iter().any(Vec::is_empty) {
         return Err(Error::InvalidNamespace("empty namespace field"));
     }
-    if namespace.iter().map(Vec::len).sum::<usize>() > 4096 {
+    if namespace.iter().map(Vec::len).sum::<usize>() > wire_limits::MAX_FULL_TRACK_NAME_BYTES {
         return Err(Error::Limit("full track name exceeds 4096 bytes"));
     }
     Ok(())
@@ -262,7 +262,9 @@ pub(crate) fn validate_name(namespace: &Namespace, track: &[u8]) -> Result<()> {
     if track.is_empty() {
         return Err(Error::InvalidField("empty track name"));
     }
-    if namespace.iter().map(Vec::len).sum::<usize>() + track.len() > 4096 {
+    if namespace.iter().map(Vec::len).sum::<usize>() + track.len()
+        > wire_limits::MAX_FULL_TRACK_NAME_BYTES
+    {
         return Err(Error::Limit("full track name exceeds 4096 bytes"));
     }
     Ok(())
@@ -286,7 +288,7 @@ pub(crate) fn done(c: &Cursor<'_>) -> Result<()> {
 }
 
 pub fn encode_control(kind: u64, body: &[u8]) -> Result<Vec<u8>> {
-    if body.len() > 65535 {
+    if body.len() > wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT {
         return Err(Error::Limit("control message"));
     }
     let mut out = Vec::new();
@@ -299,7 +301,7 @@ pub fn decode_control(input: &[u8]) -> Result<(u64, &[u8])> {
     let mut c = Cursor::new(input);
     let kind = c.int()?;
     let length = usize::try_from(c.int()?).map_err(|_| Error::Limit("control message"))?;
-    if length > 65535 {
+    if length > wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT {
         return Err(Error::Limit("control message"));
     }
     let body = c.take(length)?;
@@ -545,7 +547,7 @@ pub fn decode_setup(input: &[u8]) -> Result<String> {
             }
             (setup_option::MAX_CONTROL_MESSAGE_SIZE, super::PropertyValue::Bytes(v)) => {
                 let mut c = Cursor::new(&v);
-                if c.int()? < 65535 {
+                if c.int()? < wire_limits::MIN_CONTROL_MESSAGE_SIZE_LIMIT as u64 {
                     return Err(Error::Protocol("MAX_CONTROL_MESSAGE_SIZE below 65535"));
                 }
                 done(&c)?;
@@ -677,7 +679,9 @@ fn validate_error_details(code: u64, details: &[Property]) -> Result<()> {
     let _uri = take_bytes(&mut c)?;
     let namespace = take_namespace(&mut c)?;
     let track = take_bytes(&mut c)?;
-    if namespace.iter().map(Vec::len).sum::<usize>() + track.len() > 4096 {
+    if namespace.iter().map(Vec::len).sum::<usize>() + track.len()
+        > wire_limits::MAX_FULL_TRACK_NAME_BYTES
+    {
         return Err(Error::Protocol("redirect name too long"));
     }
     done(&c)
@@ -695,7 +699,7 @@ pub fn decode_publish_state_notify(input: &[u8]) -> Result<Vec<Parameter>> {
 }
 pub fn encode_request_error(error: &RequestError) -> Result<Vec<u8>> {
     validate_error_details(error.code, &error.details)?;
-    if error.reason.len() > 1024 {
+    if error.reason.len() > wire_limits::MAX_REASON_PHRASE_BYTES {
         return Err(Error::Protocol("reason too long"));
     }
     let mut b = Vec::new();
@@ -711,7 +715,7 @@ pub fn decode_request_error(input: &[u8]) -> Result<RequestError> {
     let retry_interval = c.int()?;
     let reason = String::from_utf8(take_bytes(&mut c)?)
         .map_err(|_| Error::Protocol("reason is not UTF-8"))?;
-    if reason.len() > 1024 {
+    if reason.len() > wire_limits::MAX_REASON_PHRASE_BYTES {
         return Err(Error::Protocol("reason too long"));
     }
     let details = decode_properties(c.rest(), Limits::default())?;
@@ -724,7 +728,7 @@ pub fn decode_request_error(input: &[u8]) -> Result<RequestError> {
     })
 }
 pub fn encode_publish_done(value: &PublishDone) -> Result<Vec<u8>> {
-    if value.reason.len() > 1024 {
+    if value.reason.len() > wire_limits::MAX_REASON_PHRASE_BYTES {
         return Err(Error::Protocol("reason too long"));
     }
     let mut b = Vec::new();
@@ -739,7 +743,7 @@ pub fn decode_publish_done(input: &[u8]) -> Result<PublishDone> {
     let stream_count = c.int()?;
     let reason = String::from_utf8(take_bytes(&mut c)?)
         .map_err(|_| Error::Protocol("reason is not UTF-8"))?;
-    if reason.len() > 1024 {
+    if reason.len() > wire_limits::MAX_REASON_PHRASE_BYTES {
         return Err(Error::Protocol("reason too long"));
     }
     done(&c)?;

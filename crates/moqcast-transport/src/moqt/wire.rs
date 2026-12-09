@@ -1,4 +1,4 @@
-use super::{datagram_type, session_error, StreamPayload};
+use super::{datagram_type, priority, session_error, wire_limits, StreamPayload};
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -214,7 +214,7 @@ pub fn encode_properties(properties: &[Property]) -> Result<Vec<u8>> {
         match (&property.value, property.kind & 1) {
             (PropertyValue::VarInt(v), 0) => encode_varint(*v, &mut out),
             (PropertyValue::Bytes(v), 1) => {
-                if v.len() > 65535 {
+                if v.len() > wire_limits::MAX_PROPERTY_VALUE_BYTES {
                     return Err(Error::Protocol("property value exceeds 65535"));
                 }
                 encode_varint(v.len() as u64, &mut out);
@@ -244,7 +244,7 @@ pub fn decode_properties(input: &[u8], limits: Limits) -> Result<Vec<Property>> 
             PropertyValue::VarInt(c.int()?)
         } else {
             let n = c.int()?;
-            if n > 65535 {
+            if n > wire_limits::MAX_PROPERTY_VALUE_BYTES as u64 {
                 return Err(Error::Protocol("property value exceeds 65535"));
             }
             let n = usize::try_from(n).map_err(|_| Error::Limit("property length"))?;
@@ -357,7 +357,7 @@ impl Datagram {
     /// Decode with the default publisher priority of 128. Applications that
     /// established a different priority must use `decode_with_priority`.
     pub fn decode(input: &[u8], limits: Limits) -> Result<Self> {
-        Self::decode_with_priority(input, limits, 128)
+        Self::decode_with_priority(input, limits, priority::DEFAULT_PUBLISHER)
     }
     pub fn decode_with_priority(
         input: &[u8],
@@ -369,7 +369,12 @@ impl Datagram {
 
     /// Decode a datagram for caching, with the default publisher priority of 128.
     pub fn decode_for_storage(input: &[u8], limits: Limits) -> Result<Datagram<StreamPayload>> {
-        Self::decode_payload(input, limits, 128, StreamPayload::copy_from_slice)
+        Self::decode_payload(
+            input,
+            limits,
+            priority::DEFAULT_PUBLISHER,
+            StreamPayload::copy_from_slice,
+        )
     }
 
     fn decode_payload<P>(
