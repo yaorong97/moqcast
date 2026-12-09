@@ -65,8 +65,11 @@ impl LiveOutput {
         stored: &Stored,
         properties: &[wire::Property],
     ) -> anyhow::Result<()> {
-        let ttl = storage::property_value(&stored.object.properties, 4)
-            .or_else(|| storage::property_value(properties, 4));
+        let ttl = storage::property_value(
+            &stored.object.properties,
+            wire::property::MAX_CACHE_DURATION,
+        )
+        .or_else(|| storage::property_value(properties, wire::property::MAX_CACHE_DURATION));
         let remaining =
             ttl.map(|ms| Duration::from_millis(ms).saturating_sub(stored.received.elapsed()));
         let subgroup = stored.object.subgroup_id;
@@ -193,7 +196,7 @@ impl LiveOutput {
     }
     pub(super) fn reset(&mut self, group: u64, subgroup: u64) {
         if let Some((mut send, _)) = self.streams.remove(&(group, subgroup)) {
-            let _ = send.reset(VarInt::from_u32(1));
+            let _ = send.reset(VarInt::from_u32(wire::stream_error::CANCELLED));
         }
         self.pending_fin.remove(&(group, subgroup));
         self.deadlines.remove(&(group, subgroup));
@@ -255,14 +258,16 @@ struct OutgoingFin {
 }
 impl Drop for OutgoingFin {
     fn drop(&mut self) {
-        let _ = self.send.reset(VarInt::from_u32(1));
+        let _ = self
+            .send
+            .reset(VarInt::from_u32(wire::stream_error::CANCELLED));
         self.handle.abort();
     }
 }
 impl Drop for LiveOutput {
     fn drop(&mut self) {
         for (send, _) in self.streams.values_mut() {
-            let _ = send.reset(VarInt::from_u32(1));
+            let _ = send.reset(VarInt::from_u32(wire::stream_error::CANCELLED));
         }
     }
 }
@@ -299,7 +304,7 @@ mod tests {
                 priority: 32,
                 status: wire::ObjectStatus::Normal,
                 properties: vec![wire::Property {
-                    kind: 2,
+                    kind: wire::property::OBJECT_DELIVERY_TIMEOUT,
                     value: wire::PropertyValue::VarInt(7),
                 }],
                 payload: (0..120_000)

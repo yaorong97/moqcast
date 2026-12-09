@@ -17,7 +17,9 @@ pub use storage::bench;
 use crate::state::RelayLimits;
 use control::{establish_control, read_control, reject, ControlReader};
 use moqcast_core::{protocol::RelayStatsResponse, Namespace, SessionRole};
-use moqcast_transport::moqt::{self as wire, protocol as p};
+use moqcast_transport::moqt::{
+    self as wire, parameter, protocol as p, request_error, session_error, stream_error,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -34,7 +36,6 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SESSION_REQUESTS: usize = 4096;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
 const MAX_OBJECT_STREAMS: usize = 128;
-const SESSION_INTERNAL_ERROR: u32 = 1;
 
 pub struct MoqtRelayState {
     inner: Mutex<Registry>,
@@ -183,7 +184,7 @@ impl Session {
         lock_state(state, name).inspect_err(|error| {
             tracing::error!(%error, session_id = %self.id, "closing relay session");
             self.connection.close(
-                VarInt::from_u32(SESSION_INTERNAL_ERROR),
+                VarInt::from_u32(session_error::INTERNAL_ERROR),
                 b"relay state unavailable",
             );
         })
@@ -196,13 +197,17 @@ impl Session {
     fn request_id(&self, id: u64) -> anyhow::Result<()> {
         let mut ids = self.lock(&self.requests, "request IDs")?;
         if id & 1 != 0 || !ids.insert(id) {
-            self.connection
-                .close(VarInt::from_u32(4), b"invalid request ID");
+            self.connection.close(
+                VarInt::from_u32(session_error::INVALID_REQUEST_ID),
+                b"invalid request ID",
+            );
             anyhow::bail!("invalid request ID")
         }
         if ids.len() > MAX_SESSION_REQUESTS {
-            self.connection
-                .close(VarInt::from_u32(3), b"request ID budget exhausted");
+            self.connection.close(
+                VarInt::from_u32(session_error::PROTOCOL_VIOLATION),
+                b"request ID budget exhausted",
+            );
             anyhow::bail!("request ID budget exhausted")
         }
         Ok(())
@@ -211,7 +216,7 @@ impl Session {
         key.namespace == self.namespace && (!publish || matches!(self.role, SessionRole::Publisher))
     }
     fn close_protocol(&self, reason: &'static str) {
-        self.close_error(0x303, reason)
+        self.close_error(session_error::UNEXPECTED_MESSAGE, reason)
     }
     fn close_error(&self, code: u32, reason: &'static str) {
         self.connection
@@ -248,7 +253,7 @@ pub async fn handle_moqt_connection(
                 extra = control_messages.next() => {
                     match extra {
                         Ok(bytes) => {
-                            if p::decode_control_type(&bytes)? == 0x132b3e28 {
+                            if p::decode_control_type(&bytes)? == wire::PADDING_STREAM_TYPE {
                                 continue;
                             }
                             session.close_protocol("unsupported control stream message");
@@ -262,8 +267,8 @@ pub async fn handle_moqt_connection(
                     let (send, recv) = stream?;
                     if requests.len() >= MAX_CONCURRENT_REQUESTS {
                         let mut send = send;
-                        let _ = send.reset(VarInt::from_u32(9));
-                        recv.stop(VarInt::from_u32(9));
+                        let _ = send.reset(VarInt::from_u32(stream_error::EXCESSIVE_LOAD));
+                        recv.stop(VarInt::from_u32(stream_error::EXCESSIVE_LOAD));
                         continue;
                     }
                     let session = session.clone();
@@ -277,7 +282,7 @@ pub async fn handle_moqt_connection(
                     // Read media objects sent by a publisher on a subgroup stream.
                     let recv = stream?;
                     if objects.len() >= MAX_OBJECT_STREAMS {
-                        recv.stop(VarInt::from_u32(9));
+                        recv.stop(VarInt::from_u32(stream_error::EXCESSIVE_LOAD));
                         continue;
                     }
                     let session = session.clone();
@@ -286,7 +291,7 @@ pub async fn handle_moqt_connection(
                             if !error.is::<wtransport::error::StreamReadError>()
                                 && !error.is::<StateUnavailable>()
                             {
-                                session.close_error(error.downcast_ref::<wire::Error>().map(|e| e.session_error_code(0x201)).unwrap_or(0x201), "invalid object stream");
+                                session.close_error(error.downcast_ref::<wire::Error>().map(|e| e.session_error_code(session_error::MALFORMED_OBJECT)).unwrap_or(session_error::MALFORMED_OBJECT), "invalid object stream");
                             }
                             tracing::debug!(%error, "MOQT object stream failed");
                         }
@@ -307,7 +312,10 @@ pub async fn handle_moqt_connection(
     while requests.join_next().await.is_some() {}
     while objects.join_next().await.is_some() {}
     // Cancellation guards in each request remove owned publications/subscriptions.
-    connection.close(VarInt::from_u32(0), b"MOQT session ended");
+    connection.close(
+        VarInt::from_u32(session_error::NO_ERROR),
+        b"MOQT session ended",
+    );
     result
 }
 
@@ -321,7 +329,10 @@ async fn handle_request(
     match kind {
         p::PUBLISH | p::SUBSCRIBE => {
             let (_, request) = p::decode_request(&first).inspect_err(|e| {
-                session.close_error(e.session_error_code(0x300), "invalid request")
+                session.close_error(
+                    e.session_error_code(session_error::MALFORMED_MESSAGE),
+                    "invalid request",
+                )
             })?;
             session.request_id(request.request_id)?;
             let key = Key {
@@ -329,13 +340,28 @@ async fn handle_request(
                 track: request.track.clone(),
             };
             if !session.authorize(&key, kind == p::PUBLISH) {
-                return reject(&mut send, 1, "operation not authorized").await;
+                return reject(
+                    &mut send,
+                    request_error::UNAUTHORIZED,
+                    "operation not authorized",
+                )
+                .await;
             }
             if validate_auth_parameters(&request.parameters).is_err() {
-                return reject(&mut send, 1, "in-band credentials not configured").await;
+                return reject(
+                    &mut send,
+                    request_error::UNAUTHORIZED,
+                    "in-band credentials not configured",
+                )
+                .await;
             }
             if has_range_filters(&request.parameters) {
-                return reject(&mut send, 0x36, "MAX_FILTER_RANGES is zero").await;
+                return reject(
+                    &mut send,
+                    request_error::INVALID_FILTER,
+                    "MAX_FILTER_RANGES is zero",
+                )
+                .await;
             }
             if kind == p::PUBLISH {
                 publish::publish(session, send, recv, request, key).await
@@ -345,34 +371,57 @@ async fn handle_request(
         }
         p::FETCH => {
             let fetch = p::decode_fetch(&first).inspect_err(|e| {
-                session.close_error(e.session_error_code(0x300), "invalid FETCH")
+                session.close_error(
+                    e.session_error_code(session_error::MALFORMED_MESSAGE),
+                    "invalid FETCH",
+                )
             })?;
             session.request_id(fetch.request_id())?;
             if validate_auth_parameters(fetch.parameters()).is_err() {
-                return reject(&mut send, 1, "in-band credentials not configured").await;
+                return reject(
+                    &mut send,
+                    request_error::UNAUTHORIZED,
+                    "in-band credentials not configured",
+                )
+                .await;
             }
             if has_range_filters(fetch.parameters()) {
-                return reject(&mut send, 0x36, "MAX_FILTER_RANGES is zero").await;
+                return reject(
+                    &mut send,
+                    request_error::INVALID_FILTER,
+                    "MAX_FILTER_RANGES is zero",
+                )
+                .await;
             }
             fetch::fetch_request(session, send, recv, fetch).await
         }
         _ => {
             session.close_protocol("unsupported request type");
-            reject(&mut send, 3, "unsupported request type").await
+            reject(
+                &mut send,
+                request_error::NOT_SUPPORTED,
+                "unsupported request type",
+            )
+            .await
         }
     }
 }
 fn has_range_filters(parameters: &[p::Parameter]) -> bool {
     parameters.iter().any(|p| match &p.value {
-        p::ParameterValue::Bytes(v) if matches!(p.kind, 37..=41) => !v.is_empty(),
-        p::ParameterValue::Parameters(v) if p.kind == 35 => has_range_filters(v),
+        p::ParameterValue::Bytes(v) if parameter::is_range_filter(p.kind) => !v.is_empty(),
+        p::ParameterValue::Parameters(v) if p.kind == parameter::FILL_PARAMETERS => {
+            has_range_filters(v)
+        }
         _ => false,
     })
 }
 // Session URL credentials are the authorization source. Operation tokens cannot
 // expand those grants; unsupported in-band credentials are rejected, not ignored.
 fn validate_auth_parameters(parameters: &[p::Parameter]) -> anyhow::Result<()> {
-    if parameters.iter().any(|p| p.kind == 3) {
+    if parameters
+        .iter()
+        .any(|p| p.kind == parameter::AUTHORIZATION_TOKEN)
+    {
         anyhow::bail!("in-band authorization tokens are not configured; use authenticated session credentials")
     }
     Ok(())

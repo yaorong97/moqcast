@@ -1,5 +1,5 @@
 use crate::state::RelayLimits;
-use moqcast_transport::moqt as wire;
+use moqcast_transport::moqt::{self as wire, group_order, property, request_error};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Deref,
@@ -335,7 +335,7 @@ impl Registry {
     ) -> Result<(), u64> {
         if let Some(t) = self.tracks.get(key) {
             if t.owner.is_some() {
-                return Err(0x19);
+                return Err(request_error::MOQCAST_DUPLICATE_TRACK_REQUEST);
             }
         }
         let namespace_tracks = self
@@ -344,7 +344,7 @@ impl Registry {
             .filter(|k| k.namespace == key.namespace)
             .count();
         if !self.tracks.contains_key(key) && namespace_tracks >= limits.max_tracks_per_namespace {
-            return Err(0);
+            return Err(request_error::INTERNAL_ERROR);
         }
         if !self.tracks.contains_key(key) && self.tracks.len() >= limits.max_tracks {
             let unused = self
@@ -358,7 +358,7 @@ impl Registry {
                     self.eviction_order.retain(|k| k != &unused);
                 }
             } else {
-                return Err(0);
+                return Err(request_error::INTERNAL_ERROR);
             }
         }
         if let Some(previous) = self.tracks.get_mut(key) {
@@ -446,18 +446,21 @@ impl Registry {
         max_subscribers: usize,
     ) -> Result<(mpsc::Receiver<Event>, TrackMetadata, Arc<TrackCounters>), u64> {
         if self.subscribers >= max_subscribers {
-            return Err(0);
+            return Err(request_error::INTERNAL_ERROR);
         }
-        let track = self.tracks.get_mut(key).ok_or(0x10u64)?;
+        let track = self
+            .tracks
+            .get_mut(key)
+            .ok_or(request_error::DOES_NOT_EXIST)?;
         if track.owner.is_none() {
-            return Err(0x10);
+            return Err(request_error::DOES_NOT_EXIST);
         }
         if track
             .subscribers
             .iter()
             .any(|subscriber| subscriber.session == session_id)
         {
-            return Err(0x19);
+            return Err(request_error::MOQCAST_DUPLICATE_TRACK_REQUEST);
         }
         let metadata = track.metadata();
         let (sender, receiver) = mpsc::channel(QUEUE_OBJECTS);
@@ -892,7 +895,7 @@ pub(super) fn property_value(properties: &[wire::Property], kind: u64) -> Option
                 return Some(value);
             }
         }
-        if property.kind == 11 {
+        if property.kind == property::IMMUTABLE_PROPERTIES {
             if let wire::PropertyValue::Bytes(bytes) = &property.value {
                 if let Ok(nested) = wire::decode_properties(bytes, wire::Limits::default()) {
                     if let Some(value) = nested.iter().find_map(|p| {
@@ -914,9 +917,6 @@ pub(super) fn property_value(properties: &[wire::Property], kind: u64) -> Option
     }
     None
 }
-fn mandatory_property(kind: u64) -> bool {
-    (0x4000..=0x7fff).contains(&kind) && !(kind >= 0x9d && (kind - 0x9d).is_multiple_of(0x7f))
-}
 pub(super) fn validate_properties(properties: &[wire::Property]) -> anyhow::Result<()> {
     validate_property_scope(properties, false, &mut HashSet::new())
 }
@@ -926,32 +926,52 @@ fn validate_property_scope(
     seen: &mut HashSet<u64>,
 ) -> anyhow::Result<()> {
     for property in properties {
-        if mandatory_property(property.kind) {
+        if property::is_mandatory(property.kind) {
             anyhow::bail!(if object {
                 "mandatory track property in object"
             } else {
                 "mandatory track extension"
             });
         }
-        if matches!(property.kind, 2 | 4 | 6 | 11 | 14 | 34 | 48) && !seen.insert(property.kind) {
+        if matches!(
+            property.kind,
+            property::OBJECT_DELIVERY_TIMEOUT
+                | property::MAX_CACHE_DURATION
+                | property::SUBGROUP_DELIVERY_TIMEOUT
+                | property::IMMUTABLE_PROPERTIES
+                | property::DEFAULT_PUBLISHER_PRIORITY
+                | property::DEFAULT_PUBLISHER_GROUP_ORDER
+                | property::DYNAMIC_GROUPS
+        ) && !seen.insert(property.kind)
+        {
             anyhow::bail!("duplicate supported property");
         }
-        if object && matches!(property.kind, 14 | 34 | 48) {
+        if object
+            && matches!(
+                property.kind,
+                property::DEFAULT_PUBLISHER_PRIORITY
+                    | property::DEFAULT_PUBLISHER_GROUP_ORDER
+                    | property::DYNAMIC_GROUPS
+            )
+        {
             anyhow::bail!("track-only property in object");
         }
-        if property.kind == 11 {
+        if property.kind == property::IMMUTABLE_PROPERTIES {
             let wire::PropertyValue::Bytes(bytes) = &property.value else {
                 anyhow::bail!("invalid immutable properties");
             };
             let nested = wire::decode_properties(bytes, wire::Limits::default())?;
-            if nested.iter().any(|p| p.kind == 11) {
+            if nested
+                .iter()
+                .any(|p| p.kind == property::IMMUTABLE_PROPERTIES)
+            {
                 anyhow::bail!("nested immutable properties");
             }
             validate_property_scope(&nested, object, seen)?;
         }
-        if matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), 14) if *v > 255)
-            || matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), 34) if !matches!(*v, 1 | 2))
-            || matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), 48) if *v > 1)
+        if matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), property::DEFAULT_PUBLISHER_PRIORITY) if *v > u64::from(u8::MAX))
+            || matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), property::DEFAULT_PUBLISHER_GROUP_ORDER) if *v != u64::from(group_order::ASCENDING) && *v != u64::from(group_order::DESCENDING))
+            || matches!((&property.value, property.kind), (wire::PropertyValue::VarInt(v), property::DYNAMIC_GROUPS) if *v > 1)
         {
             anyhow::bail!("invalid track property value");
         }
@@ -959,8 +979,8 @@ fn validate_property_scope(
     Ok(())
 }
 pub(super) fn expired(stored: &Stored, properties: &[wire::Property]) -> bool {
-    property_value(&stored.object.properties, 4)
-        .or_else(|| property_value(properties, 4))
+    property_value(&stored.object.properties, property::MAX_CACHE_DURATION)
+        .or_else(|| property_value(properties, property::MAX_CACHE_DURATION))
         .is_some_and(|ms| stored.received.elapsed() > std::time::Duration::from_millis(ms))
 }
 
@@ -1005,7 +1025,7 @@ struct CumulativeCounters {
 
 #[cfg(test)]
 mod tests {
-    use super::{property_value, validate_properties, Event, Key, Registry};
+    use super::{property, property_value, validate_properties, Event, Key, Registry};
     use crate::moqt::tests::support::{key, object, stored};
     use moqcast_transport::moqt::{self as wire, Location, ObjectStatus, Property, PropertyValue};
     use std::{sync::Arc, time::Duration};
@@ -1254,7 +1274,7 @@ mod tests {
         registry.test_properties(
             &key,
             vec![Property {
-                kind: 4,
+                kind: property::MAX_CACHE_DURATION,
                 value: PropertyValue::VarInt(10),
             }],
         );
@@ -1283,18 +1303,21 @@ mod tests {
     #[test]
     fn inherited_priority_inside_immutable_properties_and_invalid_values() {
         let nested = wire::encode_properties(&[Property {
-            kind: 14,
+            kind: property::DEFAULT_PUBLISHER_PRIORITY,
             value: PropertyValue::VarInt(17),
         }])
         .unwrap();
         let properties = vec![Property {
-            kind: 11,
+            kind: property::IMMUTABLE_PROPERTIES,
             value: PropertyValue::Bytes(nested),
         }];
         validate_properties(&properties).unwrap();
-        assert_eq!(property_value(&properties, 14), Some(17));
+        assert_eq!(
+            property_value(&properties, property::DEFAULT_PUBLISHER_PRIORITY),
+            Some(17)
+        );
         assert!(validate_properties(&[Property {
-            kind: 14,
+            kind: property::DEFAULT_PUBLISHER_PRIORITY,
             value: PropertyValue::VarInt(256)
         }])
         .is_err());
@@ -1361,7 +1384,7 @@ mod tests {
     #[test]
     fn draft23_property_scope_duplicates_and_grease() {
         let property = Property {
-            kind: 14,
+            kind: property::DEFAULT_PUBLISHER_PRIORITY,
             value: PropertyValue::VarInt(60),
         };
         assert!(validate_properties(&[property.clone(), property.clone()]).is_err());
@@ -1390,7 +1413,7 @@ mod tests {
         stored.object.priority = 200;
         stored.object.payload = vec![0xAB; PAYLOAD_LEN].into();
         stored.object.properties.push(Property {
-            kind: 0x3800,
+            kind: moqcast_transport::media::MOQCAST_DURATION_PROPERTY,
             value: PropertyValue::VarInt(60),
         });
         stored.header.as_mut().unwrap().priority = Some(200);

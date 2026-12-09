@@ -64,8 +64,10 @@ struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        self.connection
-            .close(VarInt::from_u32(0), b"local probe complete");
+        self.connection.close(
+            VarInt::from_u32(wire::session_error::NO_ERROR),
+            b"local probe complete",
+        );
     }
 }
 struct Request {
@@ -77,9 +79,11 @@ impl Request {
         self.recv.as_mut().context("request was cancelled")
     }
     fn cancel(&mut self) {
-        let _ = self.send.reset(VarInt::from_u32(1));
+        let _ = self
+            .send
+            .reset(VarInt::from_u32(wire::stream_error::CANCELLED));
         if let Some(recv) = self.recv.take() {
-            recv.stop(VarInt::from_u32(1));
+            recv.stop(VarInt::from_u32(wire::stream_error::CANCELLED));
         }
     }
 }
@@ -436,7 +440,7 @@ async fn fetch(
         .parameters
         .iter()
         .find_map(|p| match &p.value {
-            p::ParameterValue::LocationFilter(f) if p.kind == 33 => {
+            p::ParameterValue::LocationFilter(f) if p.kind == wire::parameter::LOCATION_FILTER => {
                 f.resolve(None, true).ok().map(|(s, _)| s.object_id)
             }
             _ => None,
@@ -532,7 +536,10 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         match timeout(DEADLINE, ep.connect(options.build())).await? {
             Err(wtransport::error::ConnectingError::SessionRejected) => {}
             Ok(c) => {
-                c.close(VarInt::from_u32(0), b"unexpected selection");
+                c.close(
+                    VarInt::from_u32(wire::session_error::NO_ERROR),
+                    b"unexpected selection",
+                );
                 anyhow::bail!("{label}: offer was accepted");
             }
             Err(_) => anyhow::bail!("{label}: failed without explicit CONNECT rejection"),
@@ -550,7 +557,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     p::decode_request_ok(&read_control(publication.recv()?).await?)?;
     let mut live_desc = descriptor(args, 0, &track, None);
     live_desc.parameters.push(p::Parameter {
-        kind: 33,
+        kind: wire::parameter::LOCATION_FILTER,
         value: p::ParameterValue::LocationFilter(p::LocationFilter::AbsoluteStart(
             wire::Location {
                 group_id: 7,
@@ -601,7 +608,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
         namespace: p::business_namespace(&namespace(args)),
         track: track.to_vec(),
         parameters: vec![p::Parameter {
-            kind: 33,
+            kind: wire::parameter::LOCATION_FILTER,
             value: p::ParameterValue::LocationFilter(p::LocationFilter::AbsoluteRange {
                 start: wire::Location {
                     group_id: 7,
@@ -618,11 +625,11 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     let mut fill_desc = descriptor(args, 4, &track, None);
     fill_desc.parameters = vec![
         p::Parameter {
-            kind: 33,
+            kind: wire::parameter::LOCATION_FILTER,
             value: p::ParameterValue::LocationFilter(p::LocationFilter::NextObject),
         },
         p::Parameter {
-            kind: 35,
+            kind: wire::parameter::FILL_PARAMETERS,
             value: p::ParameterValue::Parameters(standalone(0).parameters),
         },
     ];
@@ -663,7 +670,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     p::decode_fetch_ok(&read_control(cancel_fetch.recv()?).await?)?;
     cancel_fetch.cancel();
     let recv = timeout(DEADLINE, subscriber.connection.accept_uni()).await??;
-    recv.stop(VarInt::from_u32(1));
+    recv.stop(VarInt::from_u32(wire::stream_error::CANCELLED));
     fetch(&subscriber, &standalone(38), &objects, &props).await?;
     summary.pass("subscription_and_FETCH_cancellation_session_remains_usable");
     // Request concurrency admission is 128, independent of codec limits. Hold
@@ -673,7 +680,7 @@ async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     for id in 0..129 {
         let mut desc = descriptor(args, id * 2, b"absent-rendezvous-track", None);
         desc.parameters.push(p::Parameter {
-            kind: 4,
+            kind: wire::parameter::RENDEZVOUS_TIMEOUT,
             value: p::ParameterValue::VarInt(15000),
         });
         pending.push(request(&bounded, &p::encode_subscribe(&desc)?).await?);

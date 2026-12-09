@@ -162,7 +162,7 @@ async fn establish_moqt_session(connection: &Connection) -> Result<MoqtControlSt
         // a session-level failure, not a normal media-stream FIN.
         let _ = read_control_message(&mut peer_control).await;
         monitored_connection.close(
-            wtransport::VarInt::from_u32(0x10),
+            wtransport::VarInt::from_u32(moqt::session_error::MOQCAST_SESSION_ABORT),
             b"standard MOQT control stream ended or unsupported control message",
         );
     });

@@ -77,7 +77,7 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
             namespace: key.namespace.clone(),
             track: key.track.clone(),
             parameters: vec![p::Parameter {
-                kind: 33,
+                kind: wire::parameter::LOCATION_FILTER,
                 value: p::ParameterValue::LocationFilter(p::LocationFilter::GroupRange {
                     start: Location {
                         group_id: 3,
@@ -92,12 +92,15 @@ async fn actual_loopback_publish_multiframe_fetch_without_initial_subscribe() {
             .await
             .unwrap();
         let ok = p::decode_fetch_ok(&read_control(&mut fetch_recv).await.unwrap()).unwrap();
-        assert!(ok.parameters.iter().any(|p| p.kind == 9
-            && p.value
-                == p::ParameterValue::Location(Location {
-                    group_id: 3,
-                    object_id: 2
-                })));
+        assert!(ok
+            .parameters
+            .iter()
+            .any(|p| p.kind == wire::parameter::LARGEST_OBJECT
+                && p.value
+                    == p::ParameterValue::Location(Location {
+                        group_id: 3,
+                        object_id: 2
+                    })));
         assert_eq!(ok.track_properties, publish.track_properties);
         let mut stream = client.accept_uni().await.unwrap();
         let mut reader =
@@ -367,7 +370,10 @@ async fn trickle_byte_attack_does_not_pin_object_stream_slot() {
         let wtransport::error::ConnectionError::ApplicationClosed(close) = error else {
             panic!("expected application protocol close, got {error:?}");
         };
-        assert_eq!(close.code(), VarInt::from_u32(0x201));
+        assert_eq!(
+            close.code(),
+            VarInt::from_u32(wire::session_error::MALFORMED_OBJECT)
+        );
         assert_eq!(close.reason(), b"invalid object stream");
 
         // Clean up.

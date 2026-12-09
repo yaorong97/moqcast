@@ -402,8 +402,14 @@ fn encode_object(object: &MediaObject, delivery_timeout_ms: Option<u64>) -> Resu
     };
     let mut object = object.to_object();
     if timeout_ms == 0 {
-        object.properties.retain(|property| property.kind != 4);
-    } else if let Some(property) = object.properties.iter_mut().find(|p| p.kind == 4) {
+        object
+            .properties
+            .retain(|property| property.kind != moqt::property::MAX_CACHE_DURATION);
+    } else if let Some(property) = object
+        .properties
+        .iter_mut()
+        .find(|p| p.kind == moqt::property::MAX_CACHE_DURATION)
+    {
         property.value = moqt::PropertyValue::VarInt(timeout_ms);
     }
     let mut writer = moqt::SubgroupWriter::new(

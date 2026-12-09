@@ -146,11 +146,13 @@ struct OpaqueWriteGuard<'a> {
 impl Drop for OpaqueWriteGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.stream.reset(wtransport::VarInt::from_u32(0x4d43));
+            let _ = self.stream.reset(wtransport::VarInt::from_u32(
+                standard::stream_error::MOQCAST_ABANDONED_STREAM,
+            ));
             // A cancelled partial record cannot be resumed. Fail the session,
             // rather than allow an ambiguous subgroup identity to be reopened.
             self.connection.close(
-                wtransport::VarInt::from_u32(0x10),
+                wtransport::VarInt::from_u32(standard::session_error::MOQCAST_SESSION_ABORT),
                 b"cancelled standard object write",
             );
         }
@@ -718,7 +720,7 @@ impl Publisher {
         for (track, request) in &mut self.requests {
             let stream_count = self.subgroup_stream_counts.get(track).copied().unwrap_or(0);
             let done = protocol::encode_publish_done(&protocol::PublishDone {
-                status_code: 2,
+                status_code: standard::publish_done::TRACK_ENDED,
                 stream_count,
                 reason: "publisher finished".into(),
             })?;
@@ -780,7 +782,9 @@ impl Publisher {
             .collect();
         for key in keys {
             if let Some((_, mut stream)) = self.opaque_streams.remove(&key) {
-                let _ = stream.reset(wtransport::VarInt::from_u32(0x4d43));
+                let _ = stream.reset(wtransport::VarInt::from_u32(
+                    standard::stream_error::MOQCAST_ABANDONED_STREAM,
+                ));
             }
         }
         self.awaiting_keyframe.arm(track.clone());
@@ -865,7 +869,9 @@ struct FinTask {
 
 impl Drop for FinTask {
     fn drop(&mut self) {
-        let _ = self.stream.reset(wtransport::VarInt::from_u32(0x4d43));
+        let _ = self.stream.reset(wtransport::VarInt::from_u32(
+            standard::stream_error::MOQCAST_ABANDONED_STREAM,
+        ));
         self.handle.abort();
     }
 }

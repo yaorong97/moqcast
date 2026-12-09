@@ -6,9 +6,9 @@ use wtransport::{stream::RecvStream, VarInt};
 
 fn fill() -> p::Parameter {
     p::Parameter {
-        kind: 35,
+        kind: wire::parameter::FILL_PARAMETERS,
         value: p::ParameterValue::Parameters(vec![p::Parameter {
-            kind: 33,
+            kind: wire::parameter::LOCATION_FILTER,
             value: p::ParameterValue::LocationFilter(p::LocationFilter::None),
         }]),
     }
@@ -60,7 +60,7 @@ async fn fill_initial_update_pause_resume_and_publish_done_count() {
                 track_alias: None,
                 parameters: vec![
                     p::Parameter {
-                        kind: 33,
+                        kind: wire::parameter::LOCATION_FILTER,
                         value: p::ParameterValue::LocationFilter(p::LocationFilter::NextObject),
                     },
                     fill(),
@@ -78,7 +78,7 @@ async fn fill_initial_update_pause_resume_and_publish_done_count() {
         // A paused request with FILL_PARAMETERS opens no stream; resuming alone also opens none.
         for (id, paused, with_fill) in [(2, 1, true), (4, 0, false)] {
             let mut parameters = vec![p::Parameter {
-                kind: 17,
+                kind: wire::parameter::PAUSED,
                 value: p::ParameterValue::Uint8(paused),
             }];
             if with_fill {
@@ -105,7 +105,7 @@ async fn fill_initial_update_pause_resume_and_publish_done_count() {
             &p::encode_request_update(
                 8,
                 &[p::Parameter {
-                    kind: 35,
+                    kind: wire::parameter::FILL_PARAMETERS,
                     value: p::ParameterValue::Parameters(vec![]),
                 }],
             )
@@ -124,9 +124,9 @@ async fn fill_initial_update_pause_resume_and_publish_done_count() {
             &p::encode_request_update(
                 10,
                 &[p::Parameter {
-                    kind: 35,
+                    kind: wire::parameter::FILL_PARAMETERS,
                     value: p::ParameterValue::Parameters(vec![p::Parameter {
-                        kind: 33,
+                        kind: wire::parameter::LOCATION_FILTER,
                         value: p::ParameterValue::LocationFilter(p::LocationFilter::RelativeStart(
                             1,
                         )),
@@ -159,7 +159,7 @@ async fn fill_initial_update_pause_resume_and_publish_done_count() {
             &p::encode_request_update(
                 16,
                 &[p::Parameter {
-                    kind: 37,
+                    kind: wire::parameter::SUBGROUP_FILTER,
                     value: p::ParameterValue::Bytes(vec![0, 0]),
                 }],
             )
@@ -177,7 +177,7 @@ async fn fill_initial_update_pause_resume_and_publish_done_count() {
             &p::encode_request_update(
                 18,
                 &[p::Parameter {
-                    kind: 32,
+                    kind: wire::parameter::SUBSCRIBER_PRIORITY,
                     value: p::ParameterValue::Uint8(9),
                 }],
             )
@@ -285,11 +285,11 @@ async fn resumed_fill_inherits_the_resolved_subscription_start() {
                 track_alias: None,
                 parameters: vec![
                     p::Parameter {
-                        kind: 17,
+                        kind: wire::parameter::PAUSED,
                         value: p::ParameterValue::Uint8(1),
                     },
                     p::Parameter {
-                        kind: 33,
+                        kind: wire::parameter::LOCATION_FILTER,
                         value: p::ParameterValue::LocationFilter(p::LocationFilter::NextObject),
                     },
                     fill(),
@@ -320,11 +320,11 @@ async fn resumed_fill_inherits_the_resolved_subscription_start() {
                 2,
                 &[
                     p::Parameter {
-                        kind: 17,
+                        kind: wire::parameter::PAUSED,
                         value: p::ParameterValue::Uint8(0),
                     },
                     p::Parameter {
-                        kind: 35,
+                        kind: wire::parameter::FILL_PARAMETERS,
                         value: p::ParameterValue::Parameters(vec![]),
                     },
                 ],

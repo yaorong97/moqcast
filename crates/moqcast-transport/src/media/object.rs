@@ -106,9 +106,9 @@ impl MediaObject {
 fn media_properties(header: &MediaObjectHeader) -> Vec<moqt::Property> {
     let timing = header.timing;
     [
-        // Standard DELIVERY_TIMEOUT, milliseconds from Relay reception.
+        // The relay uses this value as the media object's lifetime in milliseconds.
         (
-            4,
+            moqt::property::MAX_CACHE_DURATION,
             Some(match header.priority {
                 ObjectPriority::Audio => 200,
                 ObjectPriority::VideoDelta => 350,

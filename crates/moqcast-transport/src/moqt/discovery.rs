@@ -12,11 +12,11 @@ impl PublishSkipped {
         let mut out = Vec::new();
         p::namespace(&self.suffix, &mut out)?;
         p::bytes(&self.track, &mut out);
-        p::encode_control(0xf, &out)
+        p::encode_control(p::PUBLISH_SKIPPED, &out)
     }
     pub fn decode(input: &[u8]) -> Result<Self> {
         let (kind, body) = p::decode_control(input)?;
-        if kind != 0xf {
+        if kind != p::PUBLISH_SKIPPED {
             return Err(Error::Protocol("invalid PUBLISH_SKIPPED type"));
         }
         let mut c = Cursor::new(body);
@@ -40,11 +40,11 @@ impl GoAway {
         let mut out = Vec::new();
         p::bytes(&self.uri, &mut out);
         encode_varint(self.timeout, &mut out);
-        p::encode_control(0x10, &out)
+        p::encode_control(p::GOAWAY, &out)
     }
     pub fn decode(input: &[u8]) -> Result<Self> {
         let (kind, body) = p::decode_control(input)?;
-        if kind != 0x10 {
+        if kind != p::GOAWAY {
             return Err(Error::Protocol("invalid GOAWAY type"));
         }
         let mut c = Cursor::new(body);

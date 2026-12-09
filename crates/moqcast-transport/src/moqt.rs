@@ -1,6 +1,7 @@
 //! Generic, application-independent IETF MOQT draft-23 wire codec.
 //! Binary names, properties and payloads are opaque. Parsers are incremental
 //! and bounded; authorization and stream lifecycle belong to endpoints.
+mod codes;
 mod control;
 mod discovery;
 mod negotiation;
@@ -8,6 +9,11 @@ mod payload;
 pub mod protocol;
 mod stream;
 mod wire;
+pub(crate) use codes::{error_detail, setup_option};
+pub use codes::{
+    group_order, parameter, property, publish_done, request_error, session_error, stream_error,
+    FETCH_STREAM_TYPE, PADDING_STREAM_TYPE,
+};
 pub use control::*;
 pub use discovery::*;
 pub use negotiation::*;

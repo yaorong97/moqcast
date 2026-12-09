@@ -1,22 +1,11 @@
 //! Typed draft-23 request helpers. Names and properties remain opaque bytes.
 use super::wire::Cursor;
 use super::{
-    decode_properties, encode_properties, encode_varint, Error, Limits, Location, Namespace,
-    Property, Result, TrackName,
+    decode_properties, encode_properties, encode_varint, error_detail, group_order, parameter,
+    request_error, setup_option, Error, Limits, Location, Namespace, Property, Result, TrackName,
 };
 
-pub const SUBSCRIBE: u64 = 3;
-pub const SUBSCRIBE_OK: u64 = 4;
-pub const REQUEST_UPDATE: u64 = 2;
-pub const REQUEST_ERROR: u64 = 5;
-pub const REQUEST_OK: u64 = 7;
-pub const PUBLISH_DONE: u64 = 11;
-pub const PUBLISH_STATE_NOTIFY: u64 = 0x22;
-pub const FETCH: u64 = 22;
-/// draft-23 uses REQUEST_OK for FETCH responses; 0x18 is reserved.
-pub const FETCH_OK: u64 = REQUEST_OK;
-pub const PUBLISH: u64 = 29;
-pub const SETUP: u64 = 0x2f00;
+pub use super::codes::control_type::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parameter {
@@ -122,22 +111,30 @@ impl LocationFilter {
         Ok((start, end))
     }
 }
+// LOCATION_FILTER subtypes (§9.19.9).
+const NO_LOCATION_FILTER: u64 = 0;
+const RELATIVE_START: u64 = 1;
+const ABSOLUTE_START: u64 = 2;
+const GROUP_RANGE: u64 = 3;
+const ABSOLUTE_RANGE: u64 = 4;
+const NEXT_OBJECT: u64 = 5;
+
 fn write_filter(f: &LocationFilter, out: &mut Vec<u8>) {
     match f {
-        LocationFilter::None => encode_varint(0, out),
+        LocationFilter::None => encode_varint(NO_LOCATION_FILTER, out),
         LocationFilter::RelativeStart(n) => {
-            encode_varint(1, out);
+            encode_varint(RELATIVE_START, out);
             encode_varint(*n, out);
         }
         LocationFilter::AbsoluteStart(l) => {
-            encode_varint(2, out);
+            encode_varint(ABSOLUTE_START, out);
             location(*l, out);
         }
         LocationFilter::GroupRange {
             start,
             end_group_delta,
         } => {
-            encode_varint(3, out);
+            encode_varint(GROUP_RANGE, out);
             location(*start, out);
             encode_varint(*end_group_delta, out);
         }
@@ -146,29 +143,29 @@ fn write_filter(f: &LocationFilter, out: &mut Vec<u8>) {
             end_group_delta,
             end_object,
         } => {
-            encode_varint(4, out);
+            encode_varint(ABSOLUTE_RANGE, out);
             location(*start, out);
             encode_varint(*end_group_delta, out);
             encode_varint(*end_object, out);
         }
-        LocationFilter::NextObject => encode_varint(5, out),
+        LocationFilter::NextObject => encode_varint(NEXT_OBJECT, out),
     }
 }
 fn read_filter(c: &mut Cursor<'_>) -> Result<LocationFilter> {
     let filter = match c.int()? {
-        0 => LocationFilter::None,
-        1 => LocationFilter::RelativeStart(c.int()?),
-        2 => LocationFilter::AbsoluteStart(take_location(c)?),
-        3 => LocationFilter::GroupRange {
+        NO_LOCATION_FILTER => LocationFilter::None,
+        RELATIVE_START => LocationFilter::RelativeStart(c.int()?),
+        ABSOLUTE_START => LocationFilter::AbsoluteStart(take_location(c)?),
+        GROUP_RANGE => LocationFilter::GroupRange {
             start: take_location(c)?,
             end_group_delta: c.int()?,
         },
-        4 => LocationFilter::AbsoluteRange {
+        ABSOLUTE_RANGE => LocationFilter::AbsoluteRange {
             start: take_location(c)?,
             end_group_delta: c.int()?,
             end_object: c.int()?,
         },
-        5 => LocationFilter::NextObject,
+        NEXT_OBJECT => LocationFilter::NextObject,
         _ => return Err(Error::InvalidParameter("invalid location filter type")),
     };
     if let Err(error @ Error::DeltaOverflow(_)) = filter.resolve(None, false) {
@@ -330,34 +327,70 @@ fn body(input: &[u8], expected: u64) -> Result<Cursor<'_>> {
 const FILL_SCOPE: u64 = u64::MAX;
 fn scope(kind: u64, message: u64) -> bool {
     match kind {
-        3 => matches!(
+        parameter::AUTHORIZATION_TOKEN => matches!(
             message,
-            PUBLISH | SUBSCRIBE | FETCH | REQUEST_UPDATE | 6 | 13 | 0x50 | 0x51
+            PUBLISH
+                | SUBSCRIBE
+                | FETCH
+                | REQUEST_UPDATE
+                | PUBLISH_NAMESPACE
+                | TRACK_STATUS
+                | SUBSCRIBE_NAMESPACE
+                | SUBSCRIBE_TRACKS
         ),
-        2 | 6 | 17 | 32 => {
-            matches!(message, PUBLISH | SUBSCRIBE | REQUEST_UPDATE | 0x51)
-                || kind == 17 && message == 0x22
-                || kind == 32 && matches!(message, FETCH | FILL_SCOPE)
+        parameter::OBJECT_DELIVERY_TIMEOUT
+        | parameter::SUBGROUP_DELIVERY_TIMEOUT
+        | parameter::PAUSED
+        | parameter::SUBSCRIBER_PRIORITY => {
+            matches!(
+                message,
+                PUBLISH | SUBSCRIBE | REQUEST_UPDATE | SUBSCRIBE_TRACKS
+            ) || kind == parameter::PAUSED && message == PUBLISH_STATE_NOTIFY
+                || kind == parameter::SUBSCRIBER_PRIORITY && matches!(message, FETCH | FILL_SCOPE)
         }
-        4 => message == SUBSCRIBE,
-        8 => matches!(message, PUBLISH | SUBSCRIBE_OK | REQUEST_OK),
-        9 => matches!(message, PUBLISH | SUBSCRIBE_OK | REQUEST_OK | 0x22),
-        10 => matches!(message, FETCH | FILL_SCOPE),
-        33 => matches!(
+        parameter::RENDEZVOUS_TIMEOUT => message == SUBSCRIBE,
+        parameter::EXPIRES => matches!(message, PUBLISH | SUBSCRIBE_OK | REQUEST_OK),
+        parameter::LARGEST_OBJECT => matches!(
             message,
-            PUBLISH | SUBSCRIBE | FETCH | REQUEST_UPDATE | 0x51 | 0x22 | FILL_SCOPE
+            PUBLISH | SUBSCRIBE_OK | REQUEST_OK | PUBLISH_STATE_NOTIFY
         ),
-        34 => matches!(message, PUBLISH | SUBSCRIBE | FETCH | 0x51 | FILL_SCOPE),
-        35 => matches!(message, PUBLISH | SUBSCRIBE | REQUEST_UPDATE | 0x51),
-        37..=40 => matches!(
+        parameter::FILL_TIMEOUT => matches!(message, FETCH | FILL_SCOPE),
+        parameter::LOCATION_FILTER => matches!(
             message,
-            SUBSCRIBE | FETCH | REQUEST_UPDATE | 0x51 | FILL_SCOPE
+            PUBLISH
+                | SUBSCRIBE
+                | FETCH
+                | REQUEST_UPDATE
+                | SUBSCRIBE_TRACKS
+                | PUBLISH_STATE_NOTIFY
+                | FILL_SCOPE
         ),
-        41 => matches!(message, FETCH | REQUEST_UPDATE | 0x51),
-        50 => matches!(message, SUBSCRIBE | REQUEST_UPDATE | 0x51),
-        52 => message == REQUEST_UPDATE,
-        53 => matches!(message, SUBSCRIBE | FETCH | 13 | 0x51),
-        54 => message == PUBLISH,
+        parameter::GROUP_ORDER => matches!(
+            message,
+            PUBLISH | SUBSCRIBE | FETCH | SUBSCRIBE_TRACKS | FILL_SCOPE
+        ),
+        parameter::FILL_PARAMETERS => matches!(
+            message,
+            PUBLISH | SUBSCRIBE | REQUEST_UPDATE | SUBSCRIBE_TRACKS
+        ),
+        parameter::SUBGROUP_FILTER
+        | parameter::OBJECTID_FILTER
+        | parameter::PRIORITY_FILTER
+        | parameter::OBJECT_PROPERTY_FILTER => matches!(
+            message,
+            SUBSCRIBE | FETCH | REQUEST_UPDATE | SUBSCRIBE_TRACKS | FILL_SCOPE
+        ),
+        parameter::TRACK_PROPERTY_FILTER => {
+            matches!(message, FETCH | REQUEST_UPDATE | SUBSCRIBE_TRACKS)
+        }
+        parameter::NEW_GROUP_REQUEST => {
+            matches!(message, SUBSCRIBE | REQUEST_UPDATE | SUBSCRIBE_TRACKS)
+        }
+        parameter::TRACK_NAMESPACE_PREFIX => message == REQUEST_UPDATE,
+        parameter::INCLUDE_PROPERTIES => {
+            matches!(message, SUBSCRIBE | FETCH | TRACK_STATUS | SUBSCRIBE_TRACKS)
+        }
+        parameter::SUBSCRIBE_TRACKS_ID => message == PUBLISH,
         _ => false,
     }
 }
@@ -372,31 +405,56 @@ pub(crate) fn parameters(values: &[Parameter], message: u64, out: &mut Vec<u8>) 
             .kind
             .checked_sub(previous)
             .ok_or(Error::InvalidParameter("parameters not ascending"))?;
-        if i > 0 && delta == 0 && !matches!(p.kind, 3 | 37..=41) {
+        if i > 0
+            && delta == 0
+            && !(p.kind == parameter::AUTHORIZATION_TOKEN || parameter::is_range_filter(p.kind))
+        {
             return Err(Error::InvalidParameter("duplicate parameter"));
         }
         encode_varint(delta, out);
         match (p.kind, &p.value) {
-            (2 | 4 | 6 | 8 | 10 | 50 | 54, ParameterValue::VarInt(v)) => encode_varint(*v, out),
-            (17 | 32 | 34 | 53, ParameterValue::Uint8(v)) => {
-                if matches!(p.kind, 17 | 53) && *v > 1 || p.kind == 34 && !matches!(v, 1 | 2) {
+            (
+                parameter::OBJECT_DELIVERY_TIMEOUT
+                | parameter::RENDEZVOUS_TIMEOUT
+                | parameter::SUBGROUP_DELIVERY_TIMEOUT
+                | parameter::EXPIRES
+                | parameter::FILL_TIMEOUT
+                | parameter::NEW_GROUP_REQUEST
+                | parameter::SUBSCRIBE_TRACKS_ID,
+                ParameterValue::VarInt(v),
+            ) => encode_varint(*v, out),
+            (
+                parameter::PAUSED
+                | parameter::SUBSCRIBER_PRIORITY
+                | parameter::GROUP_ORDER
+                | parameter::INCLUDE_PROPERTIES,
+                ParameterValue::Uint8(v),
+            ) => {
+                if matches!(p.kind, parameter::PAUSED | parameter::INCLUDE_PROPERTIES) && *v > 1
+                    || p.kind == parameter::GROUP_ORDER
+                        && !matches!(*v, group_order::ASCENDING | group_order::DESCENDING)
+                {
                     return Err(Error::InvalidParameter("invalid parameter value"));
                 }
                 out.push(*v)
             }
-            (9, ParameterValue::Location(v)) => location(*v, out),
-            (3 | 37..=41, ParameterValue::Bytes(v)) => bytes(v, out),
-            (33, ParameterValue::LocationFilter(f)) => {
+            (parameter::LARGEST_OBJECT, ParameterValue::Location(v)) => location(*v, out),
+            (kind, ParameterValue::Bytes(v))
+                if kind == parameter::AUTHORIZATION_TOKEN || parameter::is_range_filter(kind) =>
+            {
+                bytes(v, out)
+            }
+            (parameter::LOCATION_FILTER, ParameterValue::LocationFilter(f)) => {
                 f.resolve(None, false)?;
                 write_filter(f, out);
             }
-            (35, ParameterValue::Parameters(p)) => {
-                if p.iter().any(|v| v.kind == 35) {
+            (parameter::FILL_PARAMETERS, ParameterValue::Parameters(p)) => {
+                if p.iter().any(|v| v.kind == parameter::FILL_PARAMETERS) {
                     return Err(Error::InvalidParameter("nested fill"));
                 }
                 parameters(p, FILL_SCOPE, out)?;
             }
-            (52, ParameterValue::Namespace(v)) => namespace(v, out)?,
+            (parameter::TRACK_NAMESPACE_PREFIX, ParameterValue::Namespace(v)) => namespace(v, out)?,
             _ => return Err(Error::InvalidParameter("parameter value encoding")),
         }
         previous = p.kind;
@@ -415,23 +473,42 @@ pub(crate) fn take_parameters(c: &mut Cursor<'_>, message: u64) -> Result<Vec<Pa
         if !scope(kind, message) {
             return Err(Error::InvalidParameter("unknown or out of scope parameter"));
         }
-        if i > 0 && delta == 0 && !matches!(kind, 3 | 37..=41) {
+        if i > 0
+            && delta == 0
+            && !(kind == parameter::AUTHORIZATION_TOKEN || parameter::is_range_filter(kind))
+        {
             return Err(Error::InvalidParameter("duplicate parameter"));
         }
         let value = match kind {
-            2 | 4 | 6 | 8 | 10 | 50 | 54 => ParameterValue::VarInt(c.int()?),
-            17 | 32 | 34 | 53 => {
+            parameter::OBJECT_DELIVERY_TIMEOUT
+            | parameter::RENDEZVOUS_TIMEOUT
+            | parameter::SUBGROUP_DELIVERY_TIMEOUT
+            | parameter::EXPIRES
+            | parameter::FILL_TIMEOUT
+            | parameter::NEW_GROUP_REQUEST
+            | parameter::SUBSCRIBE_TRACKS_ID => ParameterValue::VarInt(c.int()?),
+            parameter::PAUSED
+            | parameter::SUBSCRIBER_PRIORITY
+            | parameter::GROUP_ORDER
+            | parameter::INCLUDE_PROPERTIES => {
                 let v = c.byte()?;
-                if matches!(kind, 17 | 53) && v > 1 || kind == 34 && !matches!(v, 1 | 2) {
+                if matches!(kind, parameter::PAUSED | parameter::INCLUDE_PROPERTIES) && v > 1
+                    || kind == parameter::GROUP_ORDER
+                        && !matches!(v, group_order::ASCENDING | group_order::DESCENDING)
+                {
                     return Err(Error::InvalidParameter("invalid parameter value"));
                 }
                 ParameterValue::Uint8(v)
             }
-            9 => ParameterValue::Location(take_location(c)?),
-            3 | 37..=41 => ParameterValue::Bytes(take_bytes(c)?),
-            33 => ParameterValue::LocationFilter(read_filter(c)?),
-            35 => ParameterValue::Parameters(take_parameters(c, FILL_SCOPE)?),
-            52 => ParameterValue::Namespace(take_namespace(c)?),
+            parameter::LARGEST_OBJECT => ParameterValue::Location(take_location(c)?),
+            kind if kind == parameter::AUTHORIZATION_TOKEN || parameter::is_range_filter(kind) => {
+                ParameterValue::Bytes(take_bytes(c)?)
+            }
+            parameter::LOCATION_FILTER => ParameterValue::LocationFilter(read_filter(c)?),
+            parameter::FILL_PARAMETERS => {
+                ParameterValue::Parameters(take_parameters(c, FILL_SCOPE)?)
+            }
+            parameter::TRACK_NAMESPACE_PREFIX => ParameterValue::Namespace(take_namespace(c)?),
             _ => unreachable!(),
         };
         out.push(Parameter { kind, value });
@@ -441,7 +518,7 @@ pub(crate) fn take_parameters(c: &mut Cursor<'_>, message: u64) -> Result<Vec<Pa
 }
 pub fn encode_setup(implementation: &str) -> Result<Vec<u8>> {
     let mut b = Vec::new();
-    encode_varint(7, &mut b);
+    encode_varint(setup_option::MOQT_IMPLEMENTATION, &mut b);
     bytes(implementation.as_bytes(), &mut b);
     encode_control(SETUP, &b)
 }
@@ -451,19 +528,29 @@ pub fn decode_setup(input: &[u8]) -> Result<String> {
     let mut implementation = None;
     let mut seen = std::collections::HashSet::new();
     for p in props {
-        if matches!(p.kind, 1 | 4 | 5 | 6 | 7 | 8 | 9) && !seen.insert(p.kind) {
+        if matches!(
+            p.kind,
+            setup_option::PATH
+                | setup_option::MAX_AUTH_TOKEN_CACHE_SIZE
+                | setup_option::AUTHORITY
+                | setup_option::MAX_FILTER_RANGES
+                | setup_option::MOQT_IMPLEMENTATION
+                | setup_option::MAX_REQUEST_UPDATES
+                | setup_option::MAX_CONTROL_MESSAGE_SIZE
+        ) && !seen.insert(p.kind)
+        {
             return Err(Error::Protocol("duplicate setup option"));
         }
         match (p.kind, p.value) {
-            (1 | 5, _) => {
+            (setup_option::PATH | setup_option::AUTHORITY, _) => {
                 return Err(Error::Protocol(
                     "path/authority forbidden with WebTransport",
                 ))
             }
-            (7, super::PropertyValue::Bytes(v)) => {
+            (setup_option::MOQT_IMPLEMENTATION, super::PropertyValue::Bytes(v)) => {
                 implementation = Some(String::from_utf8_lossy(&v).into_owned());
             }
-            (9, super::PropertyValue::Bytes(v)) => {
+            (setup_option::MAX_CONTROL_MESSAGE_SIZE, super::PropertyValue::Bytes(v)) => {
                 let mut c = Cursor::new(&v);
                 if c.int()? < 65535 {
                     return Err(Error::Protocol("MAX_CONTROL_MESSAGE_SIZE below 65535"));
@@ -580,10 +667,13 @@ pub fn decode_request_update(input: &[u8]) -> Result<(u64, Vec<Parameter>)> {
     Ok((id, params))
 }
 fn validate_error_details(code: u64, details: &[Property]) -> Result<()> {
-    if code != 0x34 {
+    if code != request_error::REDIRECT {
         return Ok(());
     }
-    let redirects = details.iter().filter(|p| p.kind == 1).collect::<Vec<_>>();
+    let redirects = details
+        .iter()
+        .filter(|p| p.kind == error_detail::REDIRECT)
+        .collect::<Vec<_>>();
     if redirects.len() != 1 {
         return Err(Error::Protocol("redirect requires exactly one target"));
     }

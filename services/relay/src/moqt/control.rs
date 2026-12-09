@@ -25,11 +25,17 @@ pub(super) async fn establish_control(
     match setup {
         Ok(Ok(streams)) => Ok(streams),
         Ok(Err(error)) => {
-            connection.close(VarInt::from_u32(3), b"MOQT setup failed");
+            connection.close(
+                VarInt::from_u32(wire::session_error::PROTOCOL_VIOLATION),
+                b"MOQT setup failed",
+            );
             Err(error)
         }
         Err(error) => {
-            connection.close(VarInt::from_u32(3), b"MOQT setup timed out");
+            connection.close(
+                VarInt::from_u32(wire::session_error::PROTOCOL_VIOLATION),
+                b"MOQT setup timed out",
+            );
             Err(error.into())
         }
     }

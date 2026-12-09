@@ -144,23 +144,25 @@ impl NativeConnection {
                 parameters: if initial_fill {
                     vec![
                         protocol::Parameter {
-                            kind: 33,
+                            kind: standard::parameter::LOCATION_FILTER,
                             value: protocol::ParameterValue::LocationFilter(
                                 protocol::LocationFilter::NextObject,
                             ),
                         },
                         protocol::Parameter {
-                            kind: 35,
+                            kind: standard::parameter::FILL_PARAMETERS,
                             value: protocol::ParameterValue::Parameters(vec![
                                 protocol::Parameter {
-                                    kind: 33,
+                                    kind: standard::parameter::LOCATION_FILTER,
                                     value: protocol::ParameterValue::LocationFilter(
                                         protocol::LocationFilter::None,
                                     ),
                                 },
                                 protocol::Parameter {
-                                    kind: 34,
-                                    value: protocol::ParameterValue::Uint8(1),
+                                    kind: standard::parameter::GROUP_ORDER,
+                                    value: protocol::ParameterValue::Uint8(
+                                        standard::group_order::ASCENDING,
+                                    ),
                                 },
                             ]),
                         },
@@ -173,7 +175,10 @@ impl NativeConnection {
             .await?;
         let (alias, parameters, properties) =
             protocol::decode_subscribe_ok(&super::read_control_message(&mut response).await?)?;
-        let initial_fill = initial_fill && parameters.iter().any(|p| p.kind == 9);
+        let initial_fill = initial_fill
+            && parameters
+                .iter()
+                .any(|p| p.kind == standard::parameter::LARGEST_OBJECT);
         let (sender, opaque_receiver) = mpsc::channel::<Received>(RECEIVE_CHANNEL_CAPACITY);
         let aliases = Arc::new(Mutex::new(HashSet::from([alias])));
         let connection = self.connection.clone();
@@ -258,8 +263,10 @@ pub struct Subscriber {
 
 impl Drop for Subscriber {
     fn drop(&mut self) {
-        self.connection
-            .close(wtransport::VarInt::from_u32(0), b"subscriber dropped");
+        self.connection.close(
+            wtransport::VarInt::from_u32(standard::session_error::NO_ERROR),
+            b"subscriber dropped",
+        );
         for task in &self.tasks {
             task.abort();
         }
@@ -304,7 +311,7 @@ impl Subscriber {
         if result.is_err() {
             self.failed = true;
             self.connection.close(
-                wtransport::VarInt::from_u32(1),
+                wtransport::VarInt::from_u32(standard::session_error::INTERNAL_ERROR),
                 b"subscriber receive failed",
             );
         }
@@ -453,12 +460,12 @@ impl Subscriber {
         let id = self.request_ids.next()?;
         fetch.request_id = id;
         let parameters = &mut fetch.parameters;
-        parameters.retain(|p| p.kind != 0x22);
+        parameters.retain(|p| p.kind != standard::parameter::GROUP_ORDER);
         parameters.push(Parameter {
-            kind: 0x22,
+            kind: standard::parameter::GROUP_ORDER,
             value: ParameterValue::Uint8(match order {
-                standard::GroupOrder::Ascending => 1,
-                standard::GroupOrder::Descending => 2,
+                standard::GroupOrder::Ascending => standard::group_order::ASCENDING,
+                standard::GroupOrder::Descending => standard::group_order::DESCENDING,
             }),
         });
         parameters.sort_by_key(|p| p.kind);
@@ -612,7 +619,7 @@ async fn receive_standard_stream(
         let input = if is_fetch.is_none() {
             type_prefix.extend_from_slice(&buffer[..count]);
             match standard::decode_varint(&type_prefix) {
-                Ok((kind, _)) => is_fetch = Some(kind == 5),
+                Ok((kind, _)) => is_fetch = Some(kind == standard::FETCH_STREAM_TYPE),
                 Err(standard::Error::Incomplete) => continue,
                 Err(error) => return Err(error.into()),
             }
@@ -787,7 +794,7 @@ mod tests {
                             7,
                             &if has_history {
                                 vec![protocol::Parameter {
-                                    kind: 9,
+                                    kind: standard::parameter::LARGEST_OBJECT,
                                     value: protocol::ParameterValue::Location(standard::Location {
                                         group_id: 3,
                                         object_id: 0,
@@ -853,10 +860,10 @@ mod tests {
                 stream.write_all(&bytes).await.unwrap();
                 assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::Object { object: received, .. }) if received == object));
                 if reset {
-                    stream.reset(wtransport::VarInt::from_u32(2)).unwrap();
+                    stream.reset(wtransport::VarInt::from_u32(standard::stream_error::DELIVERY_TIMEOUT)).unwrap();
                     assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::FetchReset { request_id: 0, error_code: 2 })));
                 } else { stream.finish().await.unwrap(); }
-                peer.response.write_all(&protocol::encode_publish_done(&protocol::PublishDone { status_code: 2, stream_count: 1, reason: String::new() }).unwrap()).await.unwrap();
+                peer.response.write_all(&protocol::encode_publish_done(&protocol::PublishDone { status_code: standard::publish_done::TRACK_ENDED, stream_count: 1, reason: String::new() }).unwrap()).await.unwrap();
                 peer.response.finish().await.unwrap();
                 assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::PublishDone { .. })));
                 assert!(peer.subscriber.next_event().await.unwrap().is_none());
@@ -902,7 +909,7 @@ mod tests {
         peer.response
             .write_all(
                 &protocol::encode_publish_done(&protocol::PublishDone {
-                    status_code: 2,
+                    status_code: standard::publish_done::TRACK_ENDED,
                     stream_count: 1,
                     reason: "finished".into(),
                 })

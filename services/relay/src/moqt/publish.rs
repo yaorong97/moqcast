@@ -4,7 +4,9 @@ use super::{
     RegisterError, Session, StateUnavailable, IO_TIMEOUT,
 };
 use bytes::Bytes;
-use moqcast_transport::moqt::{self as wire, protocol as p};
+use moqcast_transport::moqt::{
+    self as wire, parameter, property, protocol as p, request_error, session_error, stream_error,
+};
 use std::sync::Arc;
 use wtransport::{
     stream::{RecvStream, SendStream},
@@ -36,7 +38,8 @@ impl Publication {
         request: &p::Request,
     ) -> Result<Self, RegisterError> {
         let largest = request.parameters.iter().find_map(|p| {
-            if let (9, p::ParameterValue::Location(l)) = (p.kind, &p.value) {
+            if let (parameter::LARGEST_OBJECT, p::ParameterValue::Location(l)) = (p.kind, &p.value)
+            {
                 Some(*l)
             } else {
                 None
@@ -96,7 +99,12 @@ pub(super) async fn publish(
     key: Key,
 ) -> anyhow::Result<()> {
     if storage::validate_properties(&request.track_properties).is_err() {
-        return reject(&mut send, 0x14, "track extension not supported or invalid").await;
+        return reject(
+            &mut send,
+            request_error::MOQCAST_INVALID_TRACK_PROPERTIES,
+            "track extension not supported or invalid",
+        )
+        .await;
     }
     let generation = uuid::Uuid::new_v4();
     let alias = request
@@ -105,9 +113,10 @@ pub(super) async fn publish(
     let registered = {
         let mut aliases = session.lock(&session.aliases, "track aliases")?;
         if aliases.contains_key(&alias) {
-            session
-                .connection
-                .close(VarInt::from_u32(5), b"duplicate track alias");
+            session.connection.close(
+                VarInt::from_u32(session_error::DUPLICATE_TRACK_ALIAS),
+                b"duplicate track alias",
+            );
             anyhow::bail!("duplicate track alias")
         }
         // Wrap the per-publish `Key` in an `Arc` exactly once and share
@@ -224,7 +233,7 @@ pub(super) async fn receive_objects(
                     // complete SubgroupHeader. Treat as a
                     // protocol violation — the spawn
                     // supervisor will call close_protocol.
-                    recv.stop(VarInt::from_u32(1));
+                    recv.stop(VarInt::from_u32(stream_error::CANCELLED));
                     return Err(anyhow::anyhow!(
                         "object stream header did not complete within {IO_TIMEOUT:?}"
                     ));
@@ -248,7 +257,7 @@ pub(super) async fn receive_objects(
                 slot => match resolve_alias(&session, alias)? {
                     Some(TrackAlias::Active { key, generation }) => slot.insert((key, generation)),
                     Some(TrackAlias::Retired) => {
-                        recv.stop(VarInt::from_u32(1));
+                        recv.stop(VarInt::from_u32(stream_error::CANCELLED));
                         return Ok(());
                     }
                     None => anyhow::bail!("unknown incoming track alias"),
@@ -260,7 +269,7 @@ pub(super) async fn receive_objects(
                 // without letting its cleanup path affect the replacement.
                 let k_ref: &Key = k.as_ref();
                 if !publication_is_current(&session, alias, k_ref, *generation)? {
-                    recv.stop(VarInt::from_u32(1));
+                    recv.stop(VarInt::from_u32(stream_error::CANCELLED));
                     return Ok(());
                 }
                 if header.priority.is_none() {
@@ -278,7 +287,7 @@ pub(super) async fn receive_objects(
                     );
                     if let Err(error) = opened {
                         if !publication_is_current(&session, alias, k_ref, *generation)? {
-                            recv.stop(VarInt::from_u32(1));
+                            recv.stop(VarInt::from_u32(stream_error::CANCELLED));
                             return Ok(());
                         }
                         return Err(error);
@@ -307,7 +316,7 @@ pub(super) async fn receive_objects(
                     Ok(accepted) => accepted,
                     Err(error) => {
                         if !publication_is_current(&session, alias, k_ref, *generation)? {
-                            recv.stop(VarInt::from_u32(1));
+                            recv.stop(VarInt::from_u32(stream_error::CANCELLED));
                             return Ok(());
                         }
                         return Err(error);
@@ -440,7 +449,9 @@ fn publisher_priority(registry: &Registry, key: &Key) -> anyhow::Result<u8> {
     let metadata = registry
         .track_metadata(key)
         .ok_or_else(|| anyhow::anyhow!("unpublished priority"))?;
-    if let Some(v) = storage::property_value(&metadata.properties, 14) {
+    if let Some(v) =
+        storage::property_value(&metadata.properties, property::DEFAULT_PUBLISHER_PRIORITY)
+    {
         return u8::try_from(v).map_err(|_| anyhow::anyhow!("invalid publisher priority"));
     }
     Ok(128)
@@ -486,7 +497,10 @@ mod tests {
         let wtransport::error::ConnectionError::ApplicationClosed(close) = error else {
             panic!("expected application close, got {error:?}");
         };
-        assert_eq!(close.code(), VarInt::from_u32(1));
+        assert_eq!(
+            close.code(),
+            VarInt::from_u32(wire::session_error::INTERNAL_ERROR)
+        );
         assert_eq!(state.snapshot().unwrap().active_publishers, 0);
     }
 

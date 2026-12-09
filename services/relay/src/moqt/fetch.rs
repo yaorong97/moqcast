@@ -3,7 +3,9 @@ use super::{
     storage::{FetchSnapshot, Key, PlannedRecord},
     MoqtRelayState, Session, IO_TIMEOUT,
 };
-use moqcast_transport::moqt::{self as wire, protocol as p};
+use moqcast_transport::moqt::{
+    self as wire, group_order, parameter, protocol as p, request_error, stream_error,
+};
 use std::{sync::Arc, time::Duration};
 use wtransport::{
     stream::{RecvStream, SendStream},
@@ -18,7 +20,14 @@ pub(super) async fn fetch_request(
 ) -> anyhow::Result<()> {
     let _permit = match FetchPermit::new(session.clone()) {
         Some(p) => p,
-        None => return reject(&mut send, 0, "FETCH concurrency limit").await,
+        None => {
+            return reject(
+                &mut send,
+                request_error::INTERNAL_ERROR,
+                "FETCH concurrency limit",
+            )
+            .await
+        }
     };
     let key = Key {
         namespace: fetch.namespace.clone(),
@@ -32,22 +41,41 @@ pub(super) async fn fetch_request(
         .parameters
         .iter()
         .find_map(|p| match &p.value {
-            p::ParameterValue::LocationFilter(f) if p.kind == 33 => Some(f),
+            p::ParameterValue::LocationFilter(f) if p.kind == parameter::LOCATION_FILTER => Some(f),
             _ => None,
         })
         .cloned()
         .unwrap_or(p::LocationFilter::None);
     let (start, end) = match filter.resolve(largest, true) {
         Ok(v) => v,
-        Err(_) => return reject(&mut send, 0x11, "invalid FETCH range").await,
+        Err(_) => {
+            return reject(
+                &mut send,
+                request_error::INVALID_RANGE,
+                "invalid FETCH range",
+            )
+            .await
+        }
     };
     let end = end.unwrap_or(largest.unwrap_or_default());
     if !session.authorize(&key, false) {
-        return reject(&mut send, 1, "FETCH not authorized").await;
+        return reject(
+            &mut send,
+            request_error::UNAUTHORIZED,
+            "FETCH not authorized",
+        )
+        .await;
     }
     let _global_slot = match session.state.fetch_slots.clone().try_acquire_owned() {
         Ok(slot) => slot,
-        Err(_) => return reject(&mut send, 0, "relay FETCH capacity exhausted").await,
+        Err(_) => {
+            return reject(
+                &mut send,
+                request_error::INTERNAL_ERROR,
+                "relay FETCH capacity exhausted",
+            )
+            .await
+        }
     };
     let snapshot = {
         let registry = session.registry()?;
@@ -61,7 +89,7 @@ pub(super) async fn fetch_request(
         .parameters()
         .iter()
         .find_map(|p| {
-            if p.kind == 34 {
+            if p.kind == parameter::GROUP_ORDER {
                 if let p::ParameterValue::Uint8(v) = p.value {
                     Some(v)
                 } else {
@@ -71,12 +99,14 @@ pub(super) async fn fetch_request(
                 None
             }
         })
-        .unwrap_or(1);
+        .unwrap_or(group_order::ASCENDING);
     let priority = fetch
         .parameters()
         .iter()
         .find_map(|p| {
-            if let (32, p::ParameterValue::Uint8(v)) = (p.kind, &p.value) {
+            if let (parameter::SUBSCRIBER_PRIORITY, p::ParameterValue::Uint8(v)) =
+                (p.kind, &p.value)
+            {
                 Some(*v)
             } else {
                 None
@@ -90,7 +120,7 @@ pub(super) async fn fetch_request(
             .filter(|l| *l >= start && *l <= end)
             .map(|l| {
                 vec![p::Parameter {
-                    kind: 9,
+                    kind: parameter::LARGEST_OBJECT,
                     value: p::ParameterValue::Location(l),
                 }]
             })
@@ -110,7 +140,7 @@ pub(super) async fn fetch_request(
                 output,
                 fetch.request_id(),
                 snapshot,
-                order == 2,
+                order == group_order::DESCENDING,
                 &session.state,
             )
             .await?;
@@ -129,9 +159,9 @@ pub(super) async fn fetch_request(
     };
     if !matches!(result, Ok(true)) {
         if let Some(output) = output.as_mut() {
-            let _ = output.reset(VarInt::from_u32(1));
+            let _ = output.reset(VarInt::from_u32(stream_error::CANCELLED));
         }
-        let _ = send.reset(VarInt::from_u32(1));
+        let _ = send.reset(VarInt::from_u32(stream_error::CANCELLED));
     }
     result.map(|_| ())
 }
@@ -183,7 +213,7 @@ struct FillStream {
 impl Drop for FillStream {
     fn drop(&mut self) {
         if !self.complete {
-            let _ = self.stream.reset(VarInt::from_u32(1));
+            let _ = self.stream.reset(VarInt::from_u32(stream_error::CANCELLED));
         }
     }
 }
@@ -198,7 +228,7 @@ pub(super) fn spawn_fill(
     context: FillContext,
 ) -> anyhow::Result<()> {
     let Some(fill) = parameters.iter().find_map(|p| match &p.value {
-        p::ParameterValue::Parameters(v) if p.kind == 35 => Some(v),
+        p::ParameterValue::Parameters(v) if p.kind == parameter::FILL_PARAMETERS => Some(v),
         _ => None,
     }) else {
         return Ok(());
@@ -212,7 +242,9 @@ pub(super) fn spawn_fill(
     let filter = fill
         .iter()
         .find_map(|p| match &p.value {
-            p::ParameterValue::LocationFilter(f) if p.kind == 33 => Some(f.clone()),
+            p::ParameterValue::LocationFilter(f) if p.kind == parameter::LOCATION_FILTER => {
+                Some(f.clone())
+            }
             _ => None,
         })
         .or(context.filter)
@@ -234,31 +266,33 @@ pub(super) fn spawn_fill(
                 if s.track.generation == context.generation {
                     Ok(s)
                 } else {
-                    Err(0x10)
+                    Err(request_error::DOES_NOT_EXIST)
                 }
             })
         }
-        Err(_) => Err(0x11),
+        Err(_) => Err(request_error::INVALID_RANGE),
     };
     let descending = fill
         .iter()
         .find_map(|p| match (p.kind, &p.value) {
-            (34, p::ParameterValue::Uint8(v)) => Some(*v),
+            (parameter::GROUP_ORDER, p::ParameterValue::Uint8(v)) => Some(*v),
             _ => None,
         })
         .unwrap_or(context.group_order)
-        == 2;
+        == group_order::DESCENDING;
     let priority = fill
         .iter()
         .find_map(|p| match (p.kind, &p.value) {
-            (32, p::ParameterValue::Uint8(v)) => Some(*v),
+            (parameter::SUBSCRIBER_PRIORITY, p::ParameterValue::Uint8(v)) => Some(*v),
             _ => None,
         })
         .unwrap_or(context.priority);
     let timeout = fill
         .iter()
         .find_map(|p| match (p.kind, &p.value) {
-            (10, p::ParameterValue::VarInt(v)) if *v > 0 => Some(Duration::from_millis(*v)),
+            (parameter::FILL_TIMEOUT, p::ParameterValue::VarInt(v)) if *v > 0 => {
+                Some(Duration::from_millis(*v))
+            }
             _ => None,
         })
         .unwrap_or(IO_TIMEOUT)
@@ -283,7 +317,9 @@ pub(super) fn spawn_fill(
                     wire::Limits::default(),
                 );
                 output.stream.write_all(header.header_bytes()).await?;
-                let _ = output.stream.reset(VarInt::from_u32(0));
+                let _ = output
+                    .stream
+                    .reset(VarInt::from_u32(stream_error::INTERNAL_ERROR));
             }
             output.complete = true;
             Ok::<_, anyhow::Error>(())

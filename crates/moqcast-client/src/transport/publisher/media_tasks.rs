@@ -30,7 +30,9 @@ impl Drop for MediaTask {
 struct StreamGuard(wtransport::stream::SendStream);
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        let _ = self.0.reset(wtransport::VarInt::from_u32(0x4d43));
+        let _ = self.0.reset(wtransport::VarInt::from_u32(
+            moqcast_transport::moqt::stream_error::MOQCAST_ABANDONED_STREAM,
+        ));
     }
 }
 impl Publisher {

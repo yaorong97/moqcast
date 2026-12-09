@@ -1,6 +1,6 @@
 //! Cache snapshots for FETCH and the records needed to describe a requested range.
 use super::{expired, Key, Registry, Stored, TrackMetadata};
-use moqcast_transport::moqt as wire;
+use moqcast_transport::moqt::{self as wire, request_error};
 use std::{collections::BTreeMap, sync::Arc};
 
 impl Registry {
@@ -10,13 +10,13 @@ impl Registry {
         start: wire::Location,
         end: wire::Location,
     ) -> Result<FetchSnapshot, u64> {
-        let t = self.tracks.get(key).ok_or(0x10u64)?;
-        let largest = t.largest.ok_or(0x11u64)?;
+        let t = self.tracks.get(key).ok_or(request_error::DOES_NOT_EXIST)?;
+        let largest = t.largest.ok_or(request_error::INVALID_RANGE)?;
         if start > largest
             || end.group_id < start.group_id
             || end.group_id == start.group_id && end.object_id < start.object_id
         {
-            return Err(0x11);
+            return Err(request_error::INVALID_RANGE);
         }
         let requested_end = end;
         let actual = requested_end.min(largest);

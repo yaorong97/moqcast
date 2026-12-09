@@ -1,3 +1,4 @@
+use super::session_error;
 use super::StreamPayload;
 use bytes::Bytes;
 use thiserror::Error;
@@ -27,11 +28,11 @@ impl Error {
     /// Draft-23 session error code; callers supply the control/data parse category.
     pub fn session_error_code(&self, malformed: u32) -> u32 {
         match self {
-            Self::InvalidParameter(_) => 0x305,
-            Self::DeltaOverflow(_) => 0x400,
-            Self::InvalidNamespace(_) => 0x302,
-            Self::InvalidField(_) => 0x301,
-            Self::Limit(_) => 0x401,
+            Self::InvalidParameter(_) => session_error::INVALID_PARAMETER,
+            Self::DeltaOverflow(_) => session_error::DELTA_ENCODING_OVERFLOW,
+            Self::InvalidNamespace(_) => session_error::INVALID_TRACK_NAMESPACE,
+            Self::InvalidField(_) => session_error::INVALID_FIELD,
+            Self::Limit(_) => session_error::FIELD_LENGTH_EXCEEDED,
             Self::Incomplete | Self::Protocol(_) => malformed,
         }
     }
@@ -58,6 +59,7 @@ pub struct Location {
     pub group_id: u64,
     pub object_id: u64,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropertyValue {
     VarInt(u64),
@@ -291,6 +293,19 @@ pub struct Datagram<P = Bytes> {
     pub end_of_group: bool,
     pub status_present: bool,
 }
+// OBJECT_DATAGRAM type bits (§11.2).
+const DATAGRAM_PROPERTIES: u64 = 0x01;
+const DATAGRAM_END_OF_GROUP: u64 = 0x02;
+const DATAGRAM_ZERO_OBJECT_ID: u64 = 0x04;
+const DATAGRAM_OMIT_PRIORITY: u64 = 0x08;
+const DATAGRAM_STATUS: u64 = 0x20;
+const DATAGRAM_TYPE_MASK: u64 = DATAGRAM_PROPERTIES
+    | DATAGRAM_END_OF_GROUP
+    | DATAGRAM_ZERO_OBJECT_ID
+    | DATAGRAM_OMIT_PRIORITY
+    | DATAGRAM_STATUS;
+const DATAGRAM_CONFLICTING_FLAGS: u64 = DATAGRAM_END_OF_GROUP | DATAGRAM_STATUS;
+
 impl Datagram {
     pub fn encode(&self, limits: Limits) -> Result<Vec<u8>> {
         validate_object(&self.object, limits)?;
@@ -312,11 +327,27 @@ impl Datagram {
         if !self.status_present && self.object.status != ObjectStatus::Normal {
             return Err(Error::Protocol("missing datagram status"));
         }
-        let kind = (!self.object.properties.is_empty() as u64)
-            | ((self.end_of_group as u64) << 1)
-            | ((self.zero_object_id as u64) << 2)
-            | ((self.priority.is_none() as u64) << 3)
-            | ((self.status_present as u64) << 5);
+        let kind = if self.object.properties.is_empty() {
+            0
+        } else {
+            DATAGRAM_PROPERTIES
+        } | if self.end_of_group {
+            DATAGRAM_END_OF_GROUP
+        } else {
+            0
+        } | if self.zero_object_id {
+            DATAGRAM_ZERO_OBJECT_ID
+        } else {
+            0
+        } | if self.priority.is_none() {
+            DATAGRAM_OMIT_PRIORITY
+        } else {
+            0
+        } | if self.status_present {
+            DATAGRAM_STATUS
+        } else {
+            0
+        };
         let mut out = Vec::new();
         encode_varint(kind, &mut out);
         encode_varint(self.track_alias, &mut out);
@@ -327,7 +358,7 @@ impl Datagram {
         if let Some(p) = self.priority {
             out.push(p)
         }
-        if kind & 1 != 0 {
+        if kind & DATAGRAM_PROPERTIES != 0 {
             write_properties(&self.object.properties, limits, &mut out)?
         }
         if self.status_present {
@@ -366,14 +397,24 @@ impl Datagram {
         }
         let mut c = Cursor::new(input);
         let kind = c.int()?;
-        if kind & !0x2f != 0 || kind & 0x22 == 0x22 {
+        if kind & !DATAGRAM_TYPE_MASK != 0
+            || kind & DATAGRAM_CONFLICTING_FLAGS == DATAGRAM_CONFLICTING_FLAGS
+        {
             return Err(Error::Protocol("invalid datagram type"));
         }
         let track_alias = c.int()?;
         let group_id = c.int()?;
-        let object_id = if kind & 4 != 0 { 0 } else { c.int()? };
-        let priority = if kind & 8 != 0 { None } else { Some(c.byte()?) };
-        let properties = if kind & 1 != 0 {
+        let object_id = if kind & DATAGRAM_ZERO_OBJECT_ID != 0 {
+            0
+        } else {
+            c.int()?
+        };
+        let priority = if kind & DATAGRAM_OMIT_PRIORITY != 0 {
+            None
+        } else {
+            Some(c.byte()?)
+        };
+        let properties = if kind & DATAGRAM_PROPERTIES != 0 {
             let p = c.properties(limits)?;
             if p.is_empty() {
                 return Err(Error::Protocol("empty datagram properties"));
@@ -382,12 +423,12 @@ impl Datagram {
         } else {
             Vec::new()
         };
-        let status = if kind & 0x20 != 0 {
+        let status = if kind & DATAGRAM_STATUS != 0 {
             ObjectStatus::from_value(c.int()?)?
         } else {
             ObjectStatus::Normal
         };
-        let payload: &[u8] = if kind & 0x20 != 0 {
+        let payload: &[u8] = if kind & DATAGRAM_STATUS != 0 {
             if !c.rest().is_empty() {
                 return Err(Error::Protocol("trailing status datagram bytes"));
             }
@@ -409,9 +450,9 @@ impl Datagram {
             track_alias,
             object: object.map_payload(copy_payload),
             priority,
-            zero_object_id: kind & 4 != 0,
-            end_of_group: kind & 2 != 0,
-            status_present: kind & 0x20 != 0,
+            zero_object_id: kind & DATAGRAM_ZERO_OBJECT_ID != 0,
+            end_of_group: kind & DATAGRAM_END_OF_GROUP != 0,
+            status_present: kind & DATAGRAM_STATUS != 0,
         })
     }
 }

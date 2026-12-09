@@ -1,3 +1,4 @@
+use super::protocol::*;
 use super::wire::*;
 
 /// Generic draft-23 §9 control frame. Typed request syntax is in `protocol`.
@@ -10,24 +11,24 @@ pub struct ControlMessage {
 pub fn is_control_type(kind: u64) -> bool {
     matches!(
         kind,
-        0x2f00
-            | 0x10
-            | 3
-            | 4
-            | 0x1d
-            | 0x22
-            | 0xb
-            | 0x16
-            | 0xd
-            | 6
-            | 0x50
-            | 0x51
-            | 8
-            | 0xe
-            | 0xf
-            | 2
-            | 7
-            | 5
+        SETUP
+            | GOAWAY
+            | SUBSCRIBE
+            | SUBSCRIBE_OK
+            | PUBLISH
+            | PUBLISH_STATE_NOTIFY
+            | PUBLISH_DONE
+            | FETCH
+            | TRACK_STATUS
+            | PUBLISH_NAMESPACE
+            | SUBSCRIBE_NAMESPACE
+            | SUBSCRIBE_TRACKS
+            | NAMESPACE
+            | NAMESPACE_DONE
+            | PUBLISH_SKIPPED
+            | REQUEST_UPDATE
+            | REQUEST_OK
+            | REQUEST_ERROR
     )
 }
 impl ControlMessage {

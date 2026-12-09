@@ -62,7 +62,7 @@ async fn actual_loopback_self_subscribe_fragmented_update_and_cancel() {
         let update = p::encode_request_update(
             4,
             &[p::Parameter {
-                kind: 32,
+                kind: wire::parameter::SUBSCRIBER_PRIORITY,
                 value: p::ParameterValue::Uint8(12),
             }],
         )
@@ -167,7 +167,7 @@ async fn subscriber_rendezvouses_when_publisher_late_to_register() {
             namespace: key.namespace.clone(),
             track: key.track.clone(),
             parameters: vec![p::Parameter {
-                kind: 4,
+                kind: wire::parameter::RENDEZVOUS_TIMEOUT,
                 value: p::ParameterValue::VarInt(5_000),
             }],
             track_properties: Vec::new(),
@@ -296,7 +296,7 @@ async fn subscriber_disconnect_during_rendezvous_is_clean_exit() {
                     namespace: key.namespace.clone(),
                     track: key.track.clone(),
                     parameters: vec![p::Parameter {
-                        kind: 4,
+                        kind: wire::parameter::RENDEZVOUS_TIMEOUT,
                         value: p::ParameterValue::VarInt(10_000),
                     }],
                     track_properties: Vec::new(),
