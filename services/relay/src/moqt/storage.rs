@@ -63,43 +63,42 @@ impl Stored {
         self.object.payload.estimated_storage_bytes() + self.object_overhead()
     }
 }
-pub(super) struct Queued {
+
+#[derive(Default)]
+struct PendingCounters {
+    // The byte limit includes object overhead, while pressure stats use payload bytes.
+    bytes: AtomicU64,
+    payload_bytes: AtomicU64,
+    objects: AtomicU64,
+}
+
+pub(super) struct TrackedObject {
     stored: Arc<Stored>,
-    // Two parallel depth atomics so the per-subscriber accounting can be
-    // reported on the basis the consumer expects:
-    // - `queued_bytes` includes payload, properties, and fixed object overhead,
-    //   independent of the storage layout. It gates QUEUE_BYTES.
-    // - `queued_payload_bytes` uses only `object.payload.len()` and is
-    //   what `subscriber_stats.queued_bytes` exposes. The signaling
-    //   `relay_pressure_policy` reads this field and compares it
-    //   directly against 262_144 (Congested) / 786_432 (Severe), so
-    //   any over-counting here would trip pressure prematurely.
-    queued_bytes: Arc<AtomicU64>,
-    queued_payload_bytes: Arc<AtomicU64>,
-    queued_objects: Arc<AtomicU64>,
+    // Pending objects can outlive the subscriber's registry entry.
+    pending: Arc<PendingCounters>,
+    // This object's payload length plus estimated overhead for the byte limit.
     bytes: usize,
     payload_bytes: u64,
 }
-impl Deref for Queued {
+impl Deref for TrackedObject {
     type Target = Stored;
     fn deref(&self) -> &Stored {
         &self.stored
     }
 }
-impl Drop for Queued {
+impl Drop for TrackedObject {
     fn drop(&mut self) {
-        // Mirror the broadcast's `fetch_add` so a locally-dropped Queued
-        // (channel closed before the receiver took it) leaves the depth
-        // atomics at exactly the value they had before the add.
-        self.queued_bytes
+        self.pending
+            .bytes
             .fetch_sub(self.bytes as u64, Ordering::Relaxed);
-        self.queued_payload_bytes
+        self.pending
+            .payload_bytes
             .fetch_sub(self.payload_bytes, Ordering::Relaxed);
-        self.queued_objects.fetch_sub(1, Ordering::Relaxed);
+        self.pending.objects.fetch_sub(1, Ordering::Relaxed);
     }
 }
 pub(super) enum Event {
-    Object(Queued),
+    Object(TrackedObject),
     Fin { group: u64, subgroup: u64 },
     Reset { group: u64, subgroup: u64 },
     Done,
@@ -108,17 +107,9 @@ struct TrackSubscriber {
     session: uuid::Uuid,
     request: u64,
     sender: mpsc::Sender<Event>,
-    // Per-subscriber queue depth — decremented when the consumer drops the Queued.
-    // `queued_bytes` uses the logical object size and gates the
-    // QUEUE_BYTES overflow check. `subscriber_stats.queued_bytes` exposes the
-    // payload-only basis via `queued_payload_bytes` so the signaling
-    // pressure controller compares a sensible number against
-    // 262_144 / 786_432 byte thresholds.
-    queued_bytes: Arc<AtomicU64>,
-    queued_payload_bytes: Arc<AtomicU64>,
-    queued_objects: Arc<AtomicU64>,
+    pending: Arc<PendingCounters>,
     // Cumulative counters — read at snapshot time.
-    total_queued_objects: AtomicU64,
+    total_enqueued_objects: AtomicU64,
     dropped_delta: AtomicU64,
     dropped_non_delta: AtomicU64,
     slow_strikes: AtomicU32,
@@ -175,7 +166,7 @@ pub(super) struct TrackCounters {
     pub(super) fanout_datagram_objects: AtomicU64,
     pub(super) fanout_datagram_send_failures: AtomicU64,
     pub(super) fanout_stream_objects: AtomicU64,
-    pub(super) queued_fanout_objects: AtomicU64,
+    pub(super) total_enqueued_fanout_objects: AtomicU64,
     pub(super) subscriber_queue_dropped_delta: AtomicU64,
     pub(super) subscriber_queue_dropped_non_delta: AtomicU64,
     /// Cumulative number of times a subscriber on this track went slow —
@@ -205,7 +196,7 @@ impl Default for TrackCounters {
             fanout_datagram_objects: AtomicU64::new(0),
             fanout_datagram_send_failures: AtomicU64::new(0),
             fanout_stream_objects: AtomicU64::new(0),
-            queued_fanout_objects: AtomicU64::new(0),
+            total_enqueued_fanout_objects: AtomicU64::new(0),
             subscriber_queue_dropped_delta: AtomicU64::new(0),
             subscriber_queue_dropped_non_delta: AtomicU64::new(0),
             slow_subscribers: AtomicU64::new(0),
@@ -475,10 +466,8 @@ impl Registry {
             session: session_id,
             request,
             sender,
-            queued_bytes: Arc::new(AtomicU64::new(0)),
-            queued_payload_bytes: Arc::new(AtomicU64::new(0)),
-            queued_objects: Arc::new(AtomicU64::new(0)),
-            total_queued_objects: AtomicU64::new(0),
+            pending: Arc::new(PendingCounters::default()),
+            total_enqueued_objects: AtomicU64::new(0),
             dropped_delta: AtomicU64::new(0),
             dropped_non_delta: AtomicU64::new(0),
             slow_strikes: AtomicU32::new(0),
@@ -549,10 +538,8 @@ impl Registry {
             session,
             request,
             sender,
-            queued_bytes: Arc::new(AtomicU64::new(0)),
-            queued_payload_bytes: Arc::new(AtomicU64::new(0)),
-            queued_objects: Arc::new(AtomicU64::new(0)),
-            total_queued_objects: AtomicU64::new(0),
+            pending: Arc::new(PendingCounters::default()),
+            total_enqueued_objects: AtomicU64::new(0),
             dropped_delta: AtomicU64::new(0),
             dropped_non_delta: AtomicU64::new(0),
             slow_strikes: AtomicU32::new(0),
@@ -734,13 +721,15 @@ impl Registry {
                 continue;
             }
             // Apply the same queue policy regardless of payload fragmentation.
-            let queued = subscriber
-                .queued_bytes
+            let pending_bytes = subscriber
+                .pending
+                .bytes
                 .fetch_add(queue_bytes as u64, Ordering::Relaxed)
                 + queue_bytes as u64;
-            if queued > QUEUE_BYTES as u64 {
+            if pending_bytes > QUEUE_BYTES as u64 {
                 subscriber
-                    .queued_bytes
+                    .pending
+                    .bytes
                     .fetch_sub(queue_bytes as u64, Ordering::Relaxed);
                 if is_delta {
                     subscriber.dropped_delta.fetch_add(1, Ordering::Relaxed);
@@ -781,45 +770,33 @@ impl Registry {
                 subscriber.closed = true;
                 continue;
             }
-            subscriber.queued_objects.fetch_add(1, Ordering::Relaxed);
-            // Payload-only basis — this is the depth the signaling
-            // pressure controller reads from `subscriber_stats` and
-            // compares against 262_144/786_432 byte thresholds. Bumping
-            // it from the same single source as `queued_bytes` keeps
-            // the two views in lockstep without a second accounting pass.
+            subscriber.pending.objects.fetch_add(1, Ordering::Relaxed);
             subscriber
-                .queued_payload_bytes
+                .pending
+                .payload_bytes
                 .fetch_add(payload_bytes, Ordering::Relaxed);
             subscriber
-                .total_queued_objects
+                .total_enqueued_objects
                 .fetch_add(1, Ordering::Relaxed);
-            let queued = Queued {
+            let tracked_object = TrackedObject {
                 stored: stored.clone(),
-                queued_bytes: subscriber.queued_bytes.clone(),
-                queued_payload_bytes: subscriber.queued_payload_bytes.clone(),
-                queued_objects: subscriber.queued_objects.clone(),
+                pending: Arc::clone(&subscriber.pending),
                 bytes: queue_bytes,
                 payload_bytes,
             };
-            match subscriber.sender.try_send(Event::Object(queued)) {
+            match subscriber.sender.try_send(Event::Object(tracked_object)) {
                 Ok(()) => {
                     t.counters
-                        .queued_fanout_objects
+                        .total_enqueued_fanout_objects
                         .fetch_add(1, Ordering::Relaxed);
-                    self.cumulative.queued_fanout_objects += 1;
+                    self.cumulative.total_enqueued_fanout_objects += 1;
                     keep.push(subscriber);
                 }
                 Err(_) => {
-                    // The unsent `queued` is dropped locally, which
-                    // already ran `fetch_sub` on `queued_objects`,
-                    // `queued_bytes`, and `queued_payload_bytes` via
-                    // `Queued::drop`. Rolling those back again would
-                    // drive the atomics below zero. Only
-                    // `total_queued_objects` — never touched by
-                    // `Queued::drop` — needs an explicit rollback
-                    // because the object never reached the consumer.
+                    // Dropping the unsent object rolls back the pending counts.
+                    // Roll back the cumulative count separately.
                     subscriber
-                        .total_queued_objects
+                        .total_enqueued_objects
                         .fetch_sub(1, Ordering::Relaxed);
                     if is_delta {
                         subscriber.dropped_delta.fetch_add(1, Ordering::Relaxed);
@@ -1018,7 +995,7 @@ fn broadcast(
 /// track is evicted.
 #[derive(Default, Clone, Copy)]
 struct CumulativeCounters {
-    queued_fanout_objects: u64,
+    total_enqueued_fanout_objects: u64,
     subscriber_queue_dropped_delta: u64,
     subscriber_queue_dropped_non_delta: u64,
     slow_subscribers: u64,
@@ -1367,7 +1344,7 @@ mod tests {
         assert_eq!(sums.slow_subscribers, 1);
         assert_eq!(sums.slow_subscriber_disconnects, 1);
         assert_eq!(sums.dropped_subscribers, 1);
-        assert_eq!(sums.queued_fanout_objects, 0);
+        assert_eq!(sums.total_enqueued_fanout_objects, 0);
         assert_eq!(sums.subscriber_queue_dropped_delta, 1);
 
         registry.test_remove_track(&key);
@@ -1450,10 +1427,11 @@ mod tests {
         assert!(large.object.payload.estimated_storage_bytes() > LIMIT);
         registry.ingest(&key, owner, Arc::new(large)).unwrap();
 
-        let Event::Object(queued) = receiver.try_recv().expect("large frame enqueued") else {
+        let Event::Object(tracked_object) = receiver.try_recv().expect("large frame enqueued")
+        else {
             panic!("expected object");
         };
-        assert_eq!(queued.object.payload.len(), LIMIT - 1024);
+        assert_eq!(tracked_object.object.payload.len(), LIMIT - 1024);
         assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 0);
 
         let mut next = (*stored(4, 1)).clone();
@@ -1461,7 +1439,7 @@ mod tests {
         registry.ingest(&key, owner, Arc::new(next)).unwrap();
         assert_eq!(registry.test_subscriber_count(&key), 0);
         assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
-        drop(queued);
+        drop(tracked_object);
     }
 
     #[test]

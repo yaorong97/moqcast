@@ -117,7 +117,7 @@ impl QueueBench {
         let totals = registry.aggregate_sums();
         Snapshot {
             active_listeners: track.subscribers.len(),
-            enqueued_objects: totals.queued_fanout_objects,
+            enqueued_objects: totals.total_enqueued_fanout_objects,
             dropped_delta: totals.subscriber_queue_dropped_delta,
             dropped_non_delta: totals.subscriber_queue_dropped_non_delta,
             disconnected_subscribers: totals.slow_subscriber_disconnects,

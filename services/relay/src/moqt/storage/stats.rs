@@ -71,7 +71,7 @@ impl Registry {
                     ingested_bytes: snap.ingested_bytes,
                     fanout_objects: snap.fanout_objects,
                     fanout_bytes: snap.fanout_bytes,
-                    queued_fanout_objects: snap.queued_fanout_objects,
+                    queued_fanout_objects: snap.total_enqueued_fanout_objects,
                     subscriber_queue_dropped_delta: snap.subscriber_queue_dropped_delta,
                     subscriber_queue_dropped_non_delta: snap.subscriber_queue_dropped_non_delta,
                     // Cumulative on the track itself, NOT a sum of live
@@ -112,14 +112,14 @@ impl Registry {
                     namespace: namespace.clone(),
                     track: track_name.clone(),
                     connected_seconds,
-                    queued_objects: subscriber.queued_objects.load(Ordering::Relaxed),
+                    queued_objects: subscriber.pending.objects.load(Ordering::Relaxed),
                     // Payload-only basis — the signaling
                     // `relay_track_pressure` compares this against
                     // 262_144 / 786_432 byte thresholds. Exclude the
                     // properties and fixed object overhead used for admission.
-                    queued_bytes: subscriber.queued_payload_bytes.load(Ordering::Relaxed),
+                    queued_bytes: subscriber.pending.payload_bytes.load(Ordering::Relaxed),
                     slow_strikes: subscriber.slow_strikes.load(Ordering::Relaxed),
-                    total_queued_objects: subscriber.total_queued_objects.load(Ordering::Relaxed),
+                    total_queued_objects: subscriber.total_enqueued_objects.load(Ordering::Relaxed),
                     dropped_delta: subscriber.dropped_delta.load(Ordering::Relaxed),
                     dropped_non_delta: subscriber.dropped_non_delta.load(Ordering::Relaxed),
                     slow_events: subscriber.slow_events.load(Ordering::Relaxed),
@@ -148,7 +148,7 @@ impl Registry {
     /// non-decreasing across evictions.
     pub(in crate::moqt) fn aggregate_sums(&self) -> AggregateSums {
         AggregateSums {
-            queued_fanout_objects: self.cumulative.queued_fanout_objects,
+            total_enqueued_fanout_objects: self.cumulative.total_enqueued_fanout_objects,
             subscriber_queue_dropped_delta: self.cumulative.subscriber_queue_dropped_delta,
             subscriber_queue_dropped_non_delta: self.cumulative.subscriber_queue_dropped_non_delta,
             slow_subscribers: self.cumulative.slow_subscribers,
@@ -160,7 +160,7 @@ impl Registry {
 
 #[derive(Default, Clone, Copy)]
 pub(in crate::moqt) struct AggregateSums {
-    pub(in crate::moqt) queued_fanout_objects: u64,
+    pub(in crate::moqt) total_enqueued_fanout_objects: u64,
     pub(in crate::moqt) subscriber_queue_dropped_delta: u64,
     pub(in crate::moqt) subscriber_queue_dropped_non_delta: u64,
     pub(in crate::moqt) slow_subscribers: u64,
@@ -195,7 +195,9 @@ impl TrackCounters {
                 .fanout_datagram_send_failures
                 .load(Ordering::Relaxed),
             fanout_stream_objects: self.fanout_stream_objects.load(Ordering::Relaxed),
-            queued_fanout_objects: self.queued_fanout_objects.load(Ordering::Relaxed),
+            total_enqueued_fanout_objects: self
+                .total_enqueued_fanout_objects
+                .load(Ordering::Relaxed),
             subscriber_queue_dropped_delta: self
                 .subscriber_queue_dropped_delta
                 .load(Ordering::Relaxed),
@@ -222,7 +224,7 @@ struct RelayTrackCountersSnapshot {
     fanout_datagram_objects: u64,
     fanout_datagram_send_failures: u64,
     fanout_stream_objects: u64,
-    queued_fanout_objects: u64,
+    total_enqueued_fanout_objects: u64,
     subscriber_queue_dropped_delta: u64,
     subscriber_queue_dropped_non_delta: u64,
     slow_subscribers: u64,

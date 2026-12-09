@@ -83,7 +83,7 @@ impl MoqtRelayState {
         // byte-budget overflow and delivery-channel-closed paths in
         // `Registry::ingest`).
         let sums = registry.aggregate_sums();
-        result.queued_fanout_objects = sums.queued_fanout_objects;
+        result.queued_fanout_objects = sums.total_enqueued_fanout_objects;
         result.subscriber_queue_dropped_delta = sums.subscriber_queue_dropped_delta;
         result.subscriber_queue_dropped_non_delta = sums.subscriber_queue_dropped_non_delta;
         result.slow_subscribers = sums.slow_subscribers;

@@ -144,8 +144,8 @@ Subscriber C: [event 101] [event 102]
 
 `Registry::ingest()` 在锁内完成缓存维护和 fanout。每个 listener 的队列同时受对象数
 （默认 256）和估算字节数（默认 1 MiB）限制。对象入队失败或 listener 已关闭时，Relay
-记录丢弃与慢订阅者计数，并移除该 listener；其他订阅者继续接收后续对象。`Queued` 的
-`Drop` 会回收队列深度计数，因此 `/stats` 看到的是实际尚未消费的对象。
+记录丢弃与慢订阅者计数，并移除该 listener；其他订阅者继续接收后续对象。
+`TrackedObject` 的 `Drop` 会回收队列深度计数，因此 `/stats` 看到的是实际尚未消费的对象。
 
 订阅结束时，`Subscription` 的清理路径会从 `Registry` 移除对应 listener。没有 listener
 的 track 仍可保留其有限对象缓存，供后续 `FETCH` 使用。
