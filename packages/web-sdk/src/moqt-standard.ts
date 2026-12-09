@@ -2,13 +2,28 @@
  * Normative source: https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.txt
  * §§1.4, 2.4–2.5, 10, 11.2–11.4. No endpoint or media-payload interpretation.
  */
+import {
+  controlType,
+  datagramType,
+  errorDetail,
+  fetchFlags,
+  groupOrder,
+  locationFilterType,
+  objectStatus,
+  parameter,
+  requestError,
+  setupOption,
+  streamType,
+  subgroupType,
+} from "./generated/moqt-constants";
+
 export const DRAFT23 = "draft-ietf-moq-transport-23";
 export const MAX_U64 = (1n << 64n) - 1n;
 export type Namespace = readonly Uint8Array[];
 export type FullTrackName = { namespace: Namespace; name: Uint8Array };
 export type Location = { groupId: bigint; objectId: bigint };
 export type Property = { type: bigint; value: bigint | Uint8Array };
-export type ObjectStatus = 0 | 3 | 4;
+export type ObjectStatus = (typeof objectStatus)[keyof typeof objectStatus];
 export type OpaqueObject = Location & {
   subgroupId?: bigint;
   priority: number;
@@ -229,12 +244,18 @@ function parseObjectProperties(r: Reader): Property[] {
   return decodeProperties(r.blob());
 }
 function status(value: bigint): ObjectStatus {
-  if (value !== 0n && value !== 3n && value !== 4n) fail("invalid object status");
-  return Number(value) as ObjectStatus;
+  const code = Number(value);
+  if (
+    code === objectStatus.NORMAL ||
+    code === objectStatus.END_OF_GROUP ||
+    code === objectStatus.END_OF_TRACK
+  )
+    return code;
+  return fail("invalid object status");
 }
 function validateObject(object: Pick<OpaqueObject, "status" | "payload" | "properties">) {
   status(BigInt(object.status));
-  if (object.status && (object.payload.length || object.properties.length))
+  if (object.status !== objectStatus.NORMAL && (object.payload.length || object.properties.length))
     fail("non-normal status has payload or properties");
 }
 export type SubgroupHeader = {
@@ -247,19 +268,23 @@ export type SubgroupHeader = {
   endOfGroup: boolean;
   firstObject: boolean;
 };
-function subgroupType(h: SubgroupHeader): number {
+function subgroupHeaderType(h: SubgroupHeader): number {
   return (
-    0x10 |
-    (h.properties ? 1 : 0) |
-    (h.subgroupMode === "explicit" ? 4 : h.subgroupMode === "first-object" ? 2 : 0) |
-    (h.endOfGroup ? 8 : 0) |
-    (h.priority === undefined ? 0x20 : 0) |
-    (h.firstObject ? 0x40 : 0)
+    subgroupType.HEADER |
+    (h.properties ? subgroupType.PROPERTIES : 0) |
+    (h.subgroupMode === "explicit"
+      ? subgroupType.ID_EXPLICIT
+      : h.subgroupMode === "first-object"
+        ? subgroupType.ID_FIRST_OBJECT
+        : subgroupType.ID_ZERO) |
+    (h.endOfGroup ? subgroupType.END_OF_GROUP : 0) |
+    (h.priority === undefined ? subgroupType.OMIT_PRIORITY : 0) |
+    (h.firstObject ? subgroupType.FIRST_OBJECT : 0)
   );
 }
 export function encodeSubgroupHeader(h: SubgroupHeader): Uint8Array {
   const w = new Writer();
-  w.vi(BigInt(subgroupType(h)));
+  w.vi(BigInt(subgroupHeaderType(h)));
   w.vi(h.trackAlias);
   w.vi(h.groupId);
   if (h.subgroupMode === "explicit") {
@@ -270,22 +295,28 @@ export function encodeSubgroupHeader(h: SubgroupHeader): Uint8Array {
   return w.finish();
 }
 function parseSubgroupHeader(r: Reader): SubgroupHeader {
-  const t = size(r.vi(), 127);
-  if (!(t & 0x10) || (t & 6) === 6) fail("invalid subgroup type");
+  const t = size(r.vi(), subgroupType.TYPE_MASK);
+  if (!(t & subgroupType.HEADER) || (t & subgroupType.ID_MASK) === subgroupType.ID_MASK)
+    fail("invalid subgroup type");
   const trackAlias = r.vi(),
     groupId = r.vi();
-  const subgroupMode = (t & 6) === 4 ? "explicit" : (t & 6) === 2 ? "first-object" : "zero";
+  const subgroupMode =
+    (t & subgroupType.ID_MASK) === subgroupType.ID_EXPLICIT
+      ? "explicit"
+      : (t & subgroupType.ID_MASK) === subgroupType.ID_FIRST_OBJECT
+        ? "first-object"
+        : "zero";
   const subgroupId = subgroupMode === "explicit" ? r.vi() : undefined;
-  const priority = t & 0x20 ? undefined : r.u8();
+  const priority = t & subgroupType.OMIT_PRIORITY ? undefined : r.u8();
   return {
     trackAlias,
     groupId,
     subgroupMode,
     subgroupId,
     priority,
-    properties: !!(t & 1),
-    endOfGroup: !!(t & 8),
-    firstObject: !!(t & 0x40),
+    properties: !!(t & subgroupType.PROPERTIES),
+    endOfGroup: !!(t & subgroupType.END_OF_GROUP),
+    firstObject: !!(t & subgroupType.FIRST_OBJECT),
   };
 }
 export function decodeSubgroupHeader(bytes: Uint8Array) {
@@ -314,7 +345,7 @@ export class SubgroupEncoder {
     if (!object.payload.length) w.vi(BigInt(object.status));
     const result = w.finish();
     this.previous = object.objectId;
-    this.terminal = object.status !== 0;
+    this.terminal = object.status !== objectStatus.NORMAL;
     return result;
   }
 }
@@ -394,14 +425,14 @@ export class SubgroupDecoder extends Incremental<SubgroupEvent> {
       objectId = u64(this.previous === undefined ? delta : this.previous + delta + 1n);
     const properties = this.header.properties ? parseObjectProperties(r) : [];
     const payload = r.blob();
-    const objectStatus = payload.length ? 0 : status(r.vi());
+    const code = payload.length ? objectStatus.NORMAL : status(r.vi());
     const object: OpaqueObject = {
       groupId: this.header.groupId,
       objectId,
       subgroupId: this.subgroupId ?? objectId,
       priority: this.header.priority ?? this.defaultPriority,
       properties,
-      status: objectStatus,
+      status: code,
       payload,
     };
     validateObject(object);
@@ -414,7 +445,7 @@ export class SubgroupDecoder extends Incremental<SubgroupEvent> {
     } else {
       this.previous = event.object.objectId;
       this.subgroupId = event.object.subgroupId;
-      this.terminal = event.object.status !== 0;
+      this.terminal = event.object.status !== objectStatus.NORMAL;
     }
   }
   protected checkFinished() {
@@ -433,14 +464,15 @@ export function encodeDatagram(object: Datagram): Uint8Array {
   validateObject(object);
   if (object.zeroObjectId && object.objectId !== 0n) fail("ZERO_OBJECT_ID with nonzero ID");
   if (object.statusOnly && object.endOfGroup) fail("STATUS with END_OF_GROUP");
-  if (!object.statusOnly && object.status !== 0) fail("status requires STATUS flag");
+  if (!object.statusOnly && object.status !== objectStatus.NORMAL)
+    fail("status requires STATUS flag");
   if (object.statusOnly && object.payload.length) fail("status datagram has payload");
   const t =
-    (object.properties.length ? 1 : 0) |
-    (object.endOfGroup ? 2 : 0) |
-    (object.zeroObjectId ? 4 : 0) |
-    (object.defaultPriority ? 8 : 0) |
-    (object.statusOnly ? 0x20 : 0);
+    (object.properties.length ? datagramType.PROPERTIES : 0) |
+    (object.endOfGroup ? datagramType.END_OF_GROUP : 0) |
+    (object.zeroObjectId ? datagramType.ZERO_OBJECT_ID : 0) |
+    (object.defaultPriority ? datagramType.OMIT_PRIORITY : 0) |
+    (object.statusOnly ? datagramType.STATUS : 0);
   const w = new Writer();
   w.vi(BigInt(t));
   w.vi(object.trackAlias);
@@ -455,28 +487,32 @@ export function encodeDatagram(object: Datagram): Uint8Array {
 export function decodeDatagram(bytes: Uint8Array, defaultPriority = 128): Datagram {
   byte(defaultPriority);
   return complete(bytes, (r) => {
-    const t = size(r.vi(), 47);
-    if (t & 0x10 || (t & 0x22) === 0x22) fail("invalid datagram type");
+    const t = size(r.vi(), datagramType.TYPE_MASK);
+    if (
+      t & ~datagramType.TYPE_MASK ||
+      (t & datagramType.CONFLICTING_FLAGS) === datagramType.CONFLICTING_FLAGS
+    )
+      fail("invalid datagram type");
     const trackAlias = r.vi(),
       groupId = r.vi(),
-      objectId = t & 4 ? 0n : r.vi(),
-      priority = t & 8 ? defaultPriority : r.u8();
-    const properties = t & 1 ? parseObjectProperties(r) : [];
-    if (t & 1 && !properties.length) fail("empty datagram properties");
-    const objectStatus = t & 0x20 ? status(r.vi()) : 0;
-    const payload = t & 0x20 ? new Uint8Array(0) : r.take(bytes.length - r.offset);
+      objectId = t & datagramType.ZERO_OBJECT_ID ? 0n : r.vi(),
+      priority = t & datagramType.OMIT_PRIORITY ? defaultPriority : r.u8();
+    const properties = t & datagramType.PROPERTIES ? parseObjectProperties(r) : [];
+    if (t & datagramType.PROPERTIES && !properties.length) fail("empty datagram properties");
+    const code = t & datagramType.STATUS ? status(r.vi()) : objectStatus.NORMAL;
+    const payload = t & datagramType.STATUS ? new Uint8Array(0) : r.take(bytes.length - r.offset);
     const object: Datagram = {
       trackAlias,
       groupId,
       objectId,
       priority,
       properties,
-      status: objectStatus,
+      status: code,
       payload,
-      endOfGroup: !!(t & 2),
-      defaultPriority: !!(t & 8),
-      zeroObjectId: !!(t & 4),
-      statusOnly: !!(t & 0x20),
+      endOfGroup: !!(t & datagramType.END_OF_GROUP),
+      defaultPriority: !!(t & datagramType.OMIT_PRIORITY),
+      zeroObjectId: !!(t & datagramType.ZERO_OBJECT_ID),
+      statusOnly: !!(t & datagramType.STATUS),
     };
     validateObject(object);
     return object;
@@ -490,8 +526,14 @@ export type FetchEvent =
   | { kind: "range"; range: FetchRange }
   | { kind: "end-group" | "end-track" };
 export function encodeFetchHeader(requestId: bigint) {
-  return concatBytes(encodeVarint(5n), encodeVarint(requestId));
+  return concatBytes(encodeVarint(streamType.FETCH_STREAM_TYPE), encodeVarint(requestId));
 }
+const FETCH_RANGE_FLAGS = new Set<bigint>([
+  fetchFlags.RANGE_NON_EXISTENT,
+  fetchFlags.RANGE_UNKNOWN,
+  fetchFlags.RANGE_TIMED_OUT,
+  fetchFlags.RANGE_GONE,
+]);
 export class FetchDecoder extends Incremental<FetchEvent> {
   requestId?: bigint;
   private location?: Location;
@@ -506,15 +548,15 @@ export class FetchDecoder extends Incremental<FetchEvent> {
   }
   protected parse(r: Reader): FetchEvent {
     if (this.requestId === undefined) {
-      if (r.vi() !== 5n) fail("invalid FETCH_HEADER");
+      if (r.vi() !== streamType.FETCH_STREAM_TYPE) fail("invalid FETCH_HEADER");
       return { kind: "header", requestId: r.vi() };
     }
     const flags = r.vi();
-    if (flags === 0x80n || flags === 0x81n) {
+    if (flags === fetchFlags.END_OF_GROUP || flags === fetchFlags.END_OF_TRACK) {
       if (!this.location) fail("end without prior object");
-      return { kind: flags === 0x80n ? "end-group" : "end-track" };
+      return { kind: flags === fetchFlags.END_OF_GROUP ? "end-group" : "end-track" };
     }
-    if ([0x8cn, 0x10cn, 0x20cn, 0x40cn].includes(flags)) {
+    if (FETCH_RANGE_FLAGS.has(flags)) {
       const group = r.vi(),
         object = r.vi();
       const groupId = !this.location
@@ -532,47 +574,54 @@ export class FetchDecoder extends Incremental<FetchEvent> {
           groupId,
           objectId,
           kind:
-            flags === 0x8cn
+            flags === fetchFlags.RANGE_NON_EXISTENT
               ? "nonexistent"
-              : flags === 0x10cn
+              : flags === fetchFlags.RANGE_UNKNOWN
                 ? "unknown"
-                : flags === 0x20cn
+                : flags === fetchFlags.RANGE_TIMED_OUT
                   ? "timed-out"
                   : "gone",
         },
       };
     }
-    if (flags >= 128n) fail("invalid fetch flags");
-    const f = Number(flags),
-      mode = f & 3;
-    if (!this.location && (f & 12) !== 12)
+    if (flags >= fetchFlags.END_OF_GROUP) fail("invalid fetch flags");
+    const mode = flags & fetchFlags.SUBGROUP_MASK;
+    if (!this.location && (flags & fetchFlags.LOCATION) !== fetchFlags.LOCATION)
       fail("first fetch record needs absolute group and object IDs");
     let groupId = this.location?.groupId ?? 0n;
-    if (f & 8) {
+    if (flags & fetchFlags.GROUP_DELTA) {
       const delta = r.vi();
       groupId = !this.location
         ? delta
         : u64(this.order === "ascending" ? groupId + delta + 1n : groupId - delta - 1n);
     }
     let subgroupId: bigint | undefined;
-    if (!(f & 0x40)) {
-      if (mode === 0) subgroupId = 0n;
-      else if (mode === 3) subgroupId = r.vi();
+    if (!(flags & fetchFlags.NO_SUBGROUP)) {
+      if (mode === fetchFlags.SUBGROUP_ZERO) subgroupId = 0n;
+      else if (mode === fetchFlags.SUBGROUP_EXPLICIT) subgroupId = r.vi();
       else {
         if (this.subgroupId === undefined) fail("missing prior subgroup ID");
-        subgroupId = u64(this.subgroupId + (mode === 2 ? 1n : 0n));
+        subgroupId = u64(this.subgroupId + (mode === fetchFlags.SUBGROUP_INCREMENT ? 1n : 0n));
       }
     }
     const objectId =
-      f & 4
-        ? u64((f & 8 ? 0n : this.location!.objectId + 2n) + r.vi())
+      flags & fetchFlags.OBJECT_DELTA
+        ? u64((flags & fetchFlags.GROUP_DELTA ? 0n : this.location!.objectId + 2n) + r.vi())
         : u64(this.location!.objectId + 1n);
-    const priority = f & 0x10 ? r.u8() : this.priority;
+    const priority = flags & fetchFlags.PRIORITY ? r.u8() : this.priority;
     if (priority === undefined) fail("missing prior priority");
-    const properties = f & 0x20 ? parseObjectProperties(r) : [];
+    const properties = flags & fetchFlags.PROPERTIES ? parseObjectProperties(r) : [];
     return {
       kind: "object",
-      object: { groupId, objectId, subgroupId, priority, properties, status: 0, payload: r.blob() },
+      object: {
+        groupId,
+        objectId,
+        subgroupId,
+        priority,
+        properties,
+        status: objectStatus.NORMAL,
+        payload: r.blob(),
+      },
     };
   }
   protected commit(event: FetchEvent) {
@@ -605,12 +654,12 @@ export class FetchEncoder {
     const w = new Writer();
     w.vi(
       range.kind === "nonexistent"
-        ? 0x8cn
+        ? fetchFlags.RANGE_NON_EXISTENT
         : range.kind === "unknown"
-          ? 0x10cn
+          ? fetchFlags.RANGE_UNKNOWN
           : range.kind === "timed-out"
-            ? 0x20cn
-            : 0x40cn,
+            ? fetchFlags.RANGE_TIMED_OUT
+            : fetchFlags.RANGE_GONE,
     );
     const group = !this.location
       ? range.groupId
@@ -632,33 +681,33 @@ export class FetchEncoder {
   encodeEnd(endOfTrack = false): Uint8Array {
     if (!this.location) fail("end without prior object");
     this.location = { groupId: this.location.groupId, objectId: MAX_U64 };
-    return encodeVarint(endOfTrack ? 0x81n : 0x80n);
+    return encodeVarint(endOfTrack ? fetchFlags.END_OF_TRACK : fetchFlags.END_OF_GROUP);
   }
   encodeObject(object: OpaqueObject): Uint8Array {
     validateObject(object);
-    if (object.status !== 0) fail("FETCH cannot carry status");
+    if (object.status !== objectStatus.NORMAL) fail("FETCH cannot carry status");
     u64(object.groupId);
     u64(object.objectId);
     byte(object.priority);
     const changedGroup = !this.location || object.groupId !== this.location.groupId;
     const explicitObject = changedGroup || object.objectId !== this.location!.objectId + 1n;
-    let mode = 0;
+    let mode: bigint = fetchFlags.SUBGROUP_ZERO;
     if (object.subgroupId !== undefined && object.subgroupId !== 0n)
       mode =
         this.subgroupId === object.subgroupId
-          ? 1
+          ? fetchFlags.SUBGROUP_PREVIOUS
           : this.subgroupId !== undefined && this.subgroupId + 1n === object.subgroupId
-            ? 2
-            : 3;
+            ? fetchFlags.SUBGROUP_INCREMENT
+            : fetchFlags.SUBGROUP_EXPLICIT;
     const flags =
       mode |
-      (explicitObject ? 4 : 0) |
-      (changedGroup ? 8 : 0) |
-      (this.priority !== object.priority ? 0x10 : 0) |
-      (object.properties.length ? 0x20 : 0) |
-      (object.subgroupId === undefined ? 0x40 : 0);
+      (explicitObject ? fetchFlags.OBJECT_DELTA : 0n) |
+      (changedGroup ? fetchFlags.GROUP_DELTA : 0n) |
+      (this.priority !== object.priority ? fetchFlags.PRIORITY : 0n) |
+      (object.properties.length ? fetchFlags.PROPERTIES : 0n) |
+      (object.subgroupId === undefined ? fetchFlags.NO_SUBGROUP : 0n);
     const w = new Writer();
-    w.vi(BigInt(flags));
+    w.vi(flags);
     if (changedGroup)
       w.vi(
         !this.location
@@ -667,11 +716,11 @@ export class FetchEncoder {
             ? object.groupId - this.location.groupId - 1n
             : this.location.groupId - object.groupId - 1n,
       );
-    if (mode === 3) w.vi(object.subgroupId!);
+    if (mode === fetchFlags.SUBGROUP_EXPLICIT) w.vi(object.subgroupId!);
     if (explicitObject)
       w.vi(changedGroup ? object.objectId : object.objectId - this.location!.objectId - 2n);
-    if (flags & 0x10) w.u8(object.priority);
-    if (flags & 0x20) writeObjectProperties(w, object.properties);
+    if (flags & fetchFlags.PRIORITY) w.u8(object.priority);
+    if (flags & fetchFlags.PROPERTIES) writeObjectProperties(w, object.properties);
     w.blob(object.payload);
     const result = w.finish();
     this.location = { groupId: object.groupId, objectId: object.objectId };
@@ -682,35 +731,16 @@ export class FetchEncoder {
 }
 export type ControlFrame = { type: bigint; payload: Uint8Array };
 export const ControlType = {
-  Setup: 0x2f00n,
-  Subscribe: 3n,
-  SubscribeOk: 4n,
-  Publish: 0x1dn,
-  PublishDone: 11n,
-  Fetch: 0x16n,
-  RequestOk: 7n,
-  RequestError: 5n,
+  Setup: controlType.SETUP,
+  Subscribe: controlType.SUBSCRIBE,
+  SubscribeOk: controlType.SUBSCRIBE_OK,
+  Publish: controlType.PUBLISH,
+  PublishDone: controlType.PUBLISH_DONE,
+  Fetch: controlType.FETCH,
+  RequestOk: controlType.REQUEST_OK,
+  RequestError: controlType.REQUEST_ERROR,
 } as const;
-const CONTROL_TYPES = new Set([
-  0x2f00n,
-  0x10n,
-  3n,
-  4n,
-  0x1dn,
-  11n,
-  0x16n,
-  0x22n,
-  13n,
-  6n,
-  0x50n,
-  0x51n,
-  8n,
-  14n,
-  15n,
-  2n,
-  7n,
-  5n,
-]);
+const CONTROL_TYPES = new Set<bigint>(Object.values(controlType));
 export function encodeControlFrame(frame: ControlFrame): Uint8Array {
   if (!CONTROL_TYPES.has(frame.type)) fail("unknown control type");
   if (frame.payload.length > 65535) fail("control payload exceeds MAX_CONTROL_MESSAGE_SIZE");
@@ -767,52 +797,187 @@ export type Parameter = {
   type: bigint;
   value: bigint | number | Uint8Array | Location | Namespace | LocationFilter | Parameter[];
 };
-const VARINT_PARAMS = new Set([2n, 4n, 6n, 8n, 10n, 50n, 54n]);
-const BYTE_PARAMS = new Set([17n, 32n, 34n, 53n]);
+const VARINT_PARAMS = new Set<bigint>([
+  parameter.OBJECT_DELIVERY_TIMEOUT,
+  parameter.RENDEZVOUS_TIMEOUT,
+  parameter.SUBGROUP_DELIVERY_TIMEOUT,
+  parameter.EXPIRES,
+  parameter.FILL_TIMEOUT,
+  parameter.NEW_GROUP_REQUEST,
+  parameter.SUBSCRIBE_TRACKS_ID,
+]);
+const BYTE_PARAMS = new Set<bigint>([
+  parameter.PAUSED,
+  parameter.SUBSCRIBER_PRIORITY,
+  parameter.GROUP_ORDER,
+  parameter.INCLUDE_PROPERTIES,
+]);
+const BLOB_PARAMS = new Set<bigint>([
+  parameter.AUTHORIZATION_TOKEN,
+  parameter.SUBGROUP_FILTER,
+  parameter.OBJECTID_FILTER,
+  parameter.PRIORITY_FILTER,
+  parameter.OBJECT_PROPERTY_FILTER,
+  parameter.TRACK_PROPERTY_FILTER,
+]);
+const FILL_SCOPE = -1n;
+const FILL_PARAMS = new Set<bigint>([
+  parameter.FILL_TIMEOUT,
+  parameter.SUBSCRIBER_PRIORITY,
+  parameter.LOCATION_FILTER,
+  parameter.GROUP_ORDER,
+  parameter.SUBGROUP_FILTER,
+  parameter.OBJECTID_FILTER,
+  parameter.PRIORITY_FILTER,
+  parameter.OBJECT_PROPERTY_FILTER,
+]);
+const PARAMETER_SCOPES = new Map<bigint, readonly bigint[]>([
+  [
+    parameter.AUTHORIZATION_TOKEN,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.REQUEST_UPDATE,
+      controlType.PUBLISH_NAMESPACE,
+      controlType.TRACK_STATUS,
+      controlType.SUBSCRIBE_NAMESPACE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.OBJECT_DELIVERY_TIMEOUT,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.SUBGROUP_DELIVERY_TIMEOUT,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.PAUSED,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+      controlType.PUBLISH_STATE_NOTIFY,
+    ],
+  ],
+  [parameter.RENDEZVOUS_TIMEOUT, [controlType.SUBSCRIBE]],
+  [parameter.EXPIRES, [controlType.PUBLISH, controlType.SUBSCRIBE_OK, controlType.REQUEST_OK]],
+  [
+    parameter.LARGEST_OBJECT,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE_OK,
+      controlType.REQUEST_OK,
+      controlType.PUBLISH_STATE_NOTIFY,
+    ],
+  ],
+  [parameter.FILL_TIMEOUT, [controlType.FETCH]],
+  [
+    parameter.SUBSCRIBER_PRIORITY,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.LOCATION_FILTER,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+      controlType.PUBLISH_STATE_NOTIFY,
+    ],
+  ],
+  [
+    parameter.GROUP_ORDER,
+    [controlType.PUBLISH, controlType.SUBSCRIBE, controlType.FETCH, controlType.SUBSCRIBE_TRACKS],
+  ],
+  [
+    parameter.FILL_PARAMETERS,
+    [
+      controlType.PUBLISH,
+      controlType.SUBSCRIBE,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.SUBGROUP_FILTER,
+    [
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.OBJECTID_FILTER,
+    [
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.PRIORITY_FILTER,
+    [
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.OBJECT_PROPERTY_FILTER,
+    [
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.REQUEST_UPDATE,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [
+    parameter.TRACK_PROPERTY_FILTER,
+    [controlType.FETCH, controlType.REQUEST_UPDATE, controlType.SUBSCRIBE_TRACKS],
+  ],
+  [
+    parameter.NEW_GROUP_REQUEST,
+    [controlType.SUBSCRIBE, controlType.REQUEST_UPDATE, controlType.SUBSCRIBE_TRACKS],
+  ],
+  [parameter.TRACK_NAMESPACE_PREFIX, [controlType.REQUEST_UPDATE]],
+  [
+    parameter.INCLUDE_PROPERTIES,
+    [
+      controlType.SUBSCRIBE,
+      controlType.FETCH,
+      controlType.TRACK_STATUS,
+      controlType.SUBSCRIBE_TRACKS,
+    ],
+  ],
+  [parameter.SUBSCRIBE_TRACKS_ID, [controlType.PUBLISH]],
+]);
 function parameterScope(type: bigint, message: bigint): boolean {
-  if (message === -1n) return [10n, 32n, 33n, 34n, 37n, 38n, 39n, 40n].includes(type);
-  switch (type) {
-    case 3n:
-      return [29n, 3n, 22n, 2n, 6n, 13n, 80n, 81n].includes(message);
-    case 2n:
-    case 6n:
-      return [29n, 3n, 2n, 81n].includes(message);
-    case 17n:
-      return [29n, 3n, 2n, 81n, 34n].includes(message);
-    case 4n:
-      return message === 3n;
-    case 8n:
-      return [29n, 4n, 7n].includes(message);
-    case 9n:
-      return [29n, 4n, 7n, 34n].includes(message);
-    case 10n:
-      return message === 22n;
-    case 32n:
-      return [29n, 3n, 22n, 2n, 81n].includes(message);
-    case 33n:
-      return [29n, 3n, 22n, 2n, 81n, 34n].includes(message);
-    case 34n:
-      return [29n, 3n, 22n, 81n].includes(message);
-    case 35n:
-      return [29n, 3n, 2n, 81n].includes(message);
-    case 37n:
-    case 38n:
-    case 39n:
-    case 40n:
-      return [3n, 22n, 2n, 81n].includes(message);
-    case 41n:
-      return [22n, 2n, 81n].includes(message);
-    case 50n:
-      return [3n, 2n, 81n].includes(message);
-    case 52n:
-      return message === 2n;
-    case 53n:
-      return [3n, 22n, 13n, 81n].includes(message);
-    case 54n:
-      return message === 29n;
-    default:
-      return false;
-  }
+  if (message === FILL_SCOPE) return FILL_PARAMS.has(type);
+  return PARAMETER_SCOPES.get(type)?.includes(message) ?? false;
 }
 function validateFilter(filter: LocationFilter) {
   if (filter.kind === "group-range" || filter.kind === "absolute-range") {
@@ -823,29 +988,29 @@ function writeFilter(w: Writer, f: LocationFilter) {
   validateFilter(f);
   switch (f.kind) {
     case "none":
-      w.vi(0n);
+      w.vi(locationFilterType.NO_LOCATION_FILTER);
       break;
     case "relative-start":
-      w.vi(1n);
+      w.vi(locationFilterType.RELATIVE_START);
       w.vi(f.groups);
       break;
     case "absolute-start":
-      w.vi(2n);
+      w.vi(locationFilterType.ABSOLUTE_START);
       w.location(f.start);
       break;
     case "group-range":
-      w.vi(3n);
+      w.vi(locationFilterType.GROUP_RANGE);
       w.location(f.start);
       w.vi(f.endGroupDelta);
       break;
     case "absolute-range":
-      w.vi(4n);
+      w.vi(locationFilterType.ABSOLUTE_RANGE);
       w.location(f.start);
       w.vi(f.endGroupDelta);
       w.vi(f.endObject);
       break;
     case "next-object":
-      w.vi(5n);
+      w.vi(locationFilterType.NEXT_OBJECT);
       break;
     default:
       fail("invalid location filter");
@@ -853,22 +1018,22 @@ function writeFilter(w: Writer, f: LocationFilter) {
 }
 function parseFilter(r: Reader): LocationFilter {
   switch (r.vi()) {
-    case 0n:
+    case locationFilterType.NO_LOCATION_FILTER:
       return { kind: "none" };
-    case 1n:
+    case locationFilterType.RELATIVE_START:
       return { kind: "relative-start", groups: r.vi() };
-    case 2n:
+    case locationFilterType.ABSOLUTE_START:
       return { kind: "absolute-start", start: r.location() };
-    case 3n:
+    case locationFilterType.GROUP_RANGE:
       return { kind: "group-range", start: r.location(), endGroupDelta: r.vi() };
-    case 4n:
+    case locationFilterType.ABSOLUTE_RANGE:
       return {
         kind: "absolute-range",
         start: r.location(),
         endGroupDelta: r.vi(),
         endObject: r.vi(),
       };
-    case 5n:
+    case locationFilterType.NEXT_OBJECT:
       return { kind: "next-object" };
     default:
       return fail("invalid location filter type");
@@ -881,10 +1046,7 @@ function writeParameters(w: Writer, parameters: readonly Parameter[], message: b
     const p = parameters[i];
     u64(p.type);
     if (!parameterScope(p.type, message)) fail("unknown or out of scope parameter");
-    if (
-      p.type < previous ||
-      (i > 0 && p.type === previous && ![3n, 37n, 38n, 39n, 40n, 41n].includes(p.type))
-    )
+    if (p.type < previous || (i > 0 && p.type === previous && !BLOB_PARAMS.has(p.type)))
       fail("unordered or duplicate parameter");
     w.vi(p.type - previous);
     previous = p.type;
@@ -894,25 +1056,27 @@ function writeParameters(w: Writer, parameters: readonly Parameter[], message: b
     } else if (BYTE_PARAMS.has(p.type)) {
       if (typeof p.value !== "number") fail("invalid uint8 parameter");
       if (
-        ([17n, 53n].includes(p.type) && p.value > 1) ||
-        (p.type === 34n && p.value !== 1 && p.value !== 2)
+        ((p.type === parameter.PAUSED || p.type === parameter.INCLUDE_PROPERTIES) && p.value > 1) ||
+        (p.type === parameter.GROUP_ORDER &&
+          p.value !== groupOrder.ASCENDING &&
+          p.value !== groupOrder.DESCENDING)
       )
         fail("invalid parameter value");
       w.u8(p.value);
-    } else if ([3n, 37n, 38n, 39n, 40n, 41n].includes(p.type)) {
+    } else if (BLOB_PARAMS.has(p.type)) {
       if (!(p.value instanceof Uint8Array)) fail("invalid blob parameter");
       w.blob(p.value);
-    } else if (p.type === 9n) {
+    } else if (p.type === parameter.LARGEST_OBJECT) {
       if (typeof p.value !== "object" || !("groupId" in p.value))
         fail("invalid location parameter");
       w.location(p.value);
-    } else if (p.type === 33n) {
+    } else if (p.type === parameter.LOCATION_FILTER) {
       if (typeof p.value !== "object" || !("kind" in p.value)) fail("invalid filter parameter");
       writeFilter(w, p.value);
-    } else if (p.type === 35n) {
+    } else if (p.type === parameter.FILL_PARAMETERS) {
       if (!Array.isArray(p.value)) fail("invalid fill parameters");
-      writeParameters(w, p.value, -1n);
-    } else if (p.type === 52n) {
+      writeParameters(w, p.value, FILL_SCOPE);
+    } else if (p.type === parameter.TRACK_NAMESPACE_PREFIX) {
       if (!Array.isArray(p.value)) fail("invalid namespace parameter");
       writeNamespace(w, p.value as unknown as Namespace);
     } else fail("unknown message parameter");
@@ -924,23 +1088,27 @@ function parseParameters(r: Reader, message: bigint): Parameter[] {
   let previous = 0n;
   for (let i = 0; i < count; i++) {
     const type = u64(previous + r.vi());
-    if (i > 0 && type === previous && ![3n, 37n, 38n, 39n, 40n, 41n].includes(type))
-      fail("duplicate parameter");
+    if (i > 0 && type === previous && !BLOB_PARAMS.has(type)) fail("duplicate parameter");
     previous = type;
     if (!parameterScope(type, message)) fail("unknown or out of scope parameter");
     let value: Parameter["value"];
     if (VARINT_PARAMS.has(type)) value = r.vi();
     else if (BYTE_PARAMS.has(type)) {
       value = r.u8();
-      if (([17n, 53n].includes(type) && value > 1) || (type === 34n && value !== 1 && value !== 2))
+      if (
+        ((type === parameter.PAUSED || type === parameter.INCLUDE_PROPERTIES) && value > 1) ||
+        (type === parameter.GROUP_ORDER &&
+          value !== groupOrder.ASCENDING &&
+          value !== groupOrder.DESCENDING)
+      )
         fail("invalid parameter value");
-    } else if ([3n, 37n, 38n, 39n, 40n, 41n].includes(type)) value = r.blob();
-    else if (type === 9n) value = r.location();
-    else if (type === 33n) {
+    } else if (BLOB_PARAMS.has(type)) value = r.blob();
+    else if (type === parameter.LARGEST_OBJECT) value = r.location();
+    else if (type === parameter.LOCATION_FILTER) {
       value = parseFilter(r);
       validateFilter(value);
-    } else if (type === 35n) value = parseParameters(r, -1n);
-    else if (type === 52n) value = parseNamespace(r);
+    } else if (type === parameter.FILL_PARAMETERS) value = parseParameters(r, FILL_SCOPE);
+    else if (type === parameter.TRACK_NAMESPACE_PREFIX) value = parseNamespace(r);
     else fail("unknown message parameter");
     parameters.push({ type, value });
   }
@@ -987,17 +1155,26 @@ function readUtf8(bytes: Uint8Array): string {
     return fail("invalid UTF-8");
   }
 }
+const UNIQUE_SETUP_OPTIONS = new Set<bigint>([
+  setupOption.PATH,
+  setupOption.MAX_AUTH_TOKEN_CACHE_SIZE,
+  setupOption.AUTHORITY,
+  setupOption.MAX_FILTER_RANGES,
+  setupOption.MOQT_IMPLEMENTATION,
+  setupOption.MAX_REQUEST_UPDATES,
+  setupOption.MAX_CONTROL_MESSAGE_SIZE,
+]);
 // This implementation uses WebTransport; PATH and AUTHORITY belong to native QUIC.
 function validateSetup(options: Property[]) {
   const seen = new Set<bigint>();
   for (const option of options) {
-    if ([1n, 4n, 5n, 6n, 7n, 8n, 9n].includes(option.type)) {
+    if (UNIQUE_SETUP_OPTIONS.has(option.type)) {
       if (seen.has(option.type)) fail("duplicate setup option");
       seen.add(option.type);
     }
-    if (option.type === 1n || option.type === 5n)
+    if (option.type === setupOption.PATH || option.type === setupOption.AUTHORITY)
       fail("PATH/AUTHORITY forbidden with WebTransport");
-    if (option.type === 9n) {
+    if (option.type === setupOption.MAX_CONTROL_MESSAGE_SIZE) {
       if (!(option.value instanceof Uint8Array)) fail("invalid MAX_CONTROL_MESSAGE_SIZE");
       complete(option.value, (r) => {
         if (r.vi() < 65535n) fail("MAX_CONTROL_MESSAGE_SIZE below 65535");
@@ -1006,8 +1183,8 @@ function validateSetup(options: Property[]) {
   }
 }
 function validateErrorDetails(code: bigint, details: Property[]) {
-  if (code !== 0x34n) return;
-  const redirects = details.filter((p) => p.type === 1n);
+  if (code !== requestError.REDIRECT) return;
+  const redirects = details.filter((p) => p.type === errorDetail.REDIRECT);
   if (redirects.length !== 1 || !(redirects[0].value instanceof Uint8Array))
     fail("redirect requires exactly one target");
   complete(redirects[0].value, (r) => {
@@ -1053,20 +1230,21 @@ export function encodeStandardControl(message: StandardControl): Uint8Array {
       writeTrack(w, message.fetch.track);
       const parameters = [...message.parameters];
       if (message.fetch.filter) {
-        if (parameters.some((p) => p.type === 33n)) fail("duplicate location filter");
-        parameters.push({ type: 33n, value: message.fetch.filter });
+        if (parameters.some((p) => p.type === parameter.LOCATION_FILTER))
+          fail("duplicate location filter");
+        parameters.push({ type: parameter.LOCATION_FILTER, value: message.fetch.filter });
         parameters.sort((a, b) => (a.type < b.type ? -1 : 1));
       }
       writeParameters(w, parameters, type);
       break;
     }
     case "request-update":
-      type = 2n;
+      type = controlType.REQUEST_UPDATE;
       w.vi(message.requestId);
       writeParameters(w, message.parameters, type);
       break;
     case "publish-state-notify":
-      type = 34n;
+      type = controlType.PUBLISH_STATE_NOTIFY;
       writeParameters(w, message.parameters, type);
       break;
     case "request-ok":
@@ -1129,13 +1307,13 @@ export function decodeStandardControl(frame: ControlFrame): StandardControl {
           parameters = parseParameters(r, frame.type);
         return { kind: "fetch", requestId, fetch: { track }, parameters };
       }
-      case 2n:
+      case controlType.REQUEST_UPDATE:
         return {
           kind: "request-update",
           requestId: r.vi(),
           parameters: parseParameters(r, frame.type),
         };
-      case 34n:
+      case controlType.PUBLISH_STATE_NOTIFY:
         return { kind: "publish-state-notify", parameters: parseParameters(r, frame.type) };
       case ControlType.RequestOk:
         return {

@@ -9,6 +9,8 @@ use schemars::{schema_for, JsonSchema};
 use serde::Serialize;
 use std::{env, error::Error, fs, io, path::Path};
 
+mod moqt_constants;
+
 fn write_schema<T: JsonSchema>(output: &Path, file_name: &str) -> Result<(), Box<dyn Error>> {
     let mut schema = serde_json::to_value(schema_for!(T))?;
     let version = schema
@@ -67,5 +69,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "congestion-policy.default.json",
         &MediaCongestionPolicy::default(),
     )?;
+    write_json(output, "moqt-constants.json", &moqt_constants::export())?;
     Ok(())
 }

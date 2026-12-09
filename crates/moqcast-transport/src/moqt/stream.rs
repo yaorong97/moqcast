@@ -1,5 +1,5 @@
 use super::wire::*;
-use super::{StreamPayload, FETCH_STREAM_TYPE};
+use super::{fetch_flags, subgroup_type, StreamPayload, FETCH_STREAM_TYPE};
 use bytes::{Buf, Bytes, BytesMut};
 
 // Only framing fields use this cursor. The payload itself never passes through it.
@@ -53,23 +53,6 @@ impl<B: Buf> Fields<B> {
     }
 }
 
-// SUBGROUP_HEADER type bits (§11.3.1).
-const SUBGROUP_HEADER: u64 = 0x10;
-const SUBGROUP_PROPERTIES: u64 = 0x01;
-const SUBGROUP_ID_ZERO: u64 = 0x00;
-const SUBGROUP_ID_FIRST_OBJECT: u64 = 0x02;
-const SUBGROUP_ID_EXPLICIT: u64 = 0x04;
-const SUBGROUP_ID_MASK: u64 = SUBGROUP_ID_FIRST_OBJECT | SUBGROUP_ID_EXPLICIT;
-const SUBGROUP_END_OF_GROUP: u64 = 0x08;
-const SUBGROUP_OMIT_PRIORITY: u64 = 0x20;
-const SUBGROUP_FIRST_OBJECT: u64 = 0x40;
-const SUBGROUP_TYPE_MASK: u64 = SUBGROUP_HEADER
-    | SUBGROUP_PROPERTIES
-    | SUBGROUP_ID_MASK
-    | SUBGROUP_END_OF_GROUP
-    | SUBGROUP_OMIT_PRIORITY
-    | SUBGROUP_FIRST_OBJECT;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubgroupIdMode {
     Zero,
@@ -89,29 +72,29 @@ pub struct SubgroupHeader {
 impl SubgroupHeader {
     pub fn encode(&self) -> Vec<u8> {
         let mode = match self.subgroup_id {
-            SubgroupIdMode::Zero => SUBGROUP_ID_ZERO,
-            SubgroupIdMode::FirstObject => SUBGROUP_ID_FIRST_OBJECT,
-            SubgroupIdMode::Explicit(_) => SUBGROUP_ID_EXPLICIT,
+            SubgroupIdMode::Zero => subgroup_type::ID_ZERO,
+            SubgroupIdMode::FirstObject => subgroup_type::ID_FIRST_OBJECT,
+            SubgroupIdMode::Explicit(_) => subgroup_type::ID_EXPLICIT,
         };
-        let kind = SUBGROUP_HEADER
+        let kind = subgroup_type::HEADER
             | mode
             | if self.properties {
-                SUBGROUP_PROPERTIES
+                subgroup_type::PROPERTIES
             } else {
                 0
             }
             | if self.end_of_group {
-                SUBGROUP_END_OF_GROUP
+                subgroup_type::END_OF_GROUP
             } else {
                 0
             }
             | if self.priority.is_none() {
-                SUBGROUP_OMIT_PRIORITY
+                subgroup_type::OMIT_PRIORITY
             } else {
                 0
             }
             | if self.first_object {
-                SUBGROUP_FIRST_OBJECT
+                subgroup_type::FIRST_OBJECT
             } else {
                 0
             };
@@ -129,21 +112,21 @@ impl SubgroupHeader {
     }
     fn parse(c: &mut Fields<impl Buf>) -> Result<Self> {
         let kind = c.int()?;
-        if kind & !SUBGROUP_TYPE_MASK != 0
-            || kind & SUBGROUP_HEADER == 0
-            || kind & SUBGROUP_ID_MASK == SUBGROUP_ID_MASK
+        if kind & !subgroup_type::TYPE_MASK != 0
+            || kind & subgroup_type::HEADER == 0
+            || kind & subgroup_type::ID_MASK == subgroup_type::ID_MASK
         {
             return Err(Error::Protocol("invalid subgroup type"));
         }
         let track_alias = c.int()?;
         let group_id = c.int()?;
-        let subgroup_id = match kind & SUBGROUP_ID_MASK {
-            SUBGROUP_ID_ZERO => SubgroupIdMode::Zero,
-            SUBGROUP_ID_FIRST_OBJECT => SubgroupIdMode::FirstObject,
-            SUBGROUP_ID_EXPLICIT => SubgroupIdMode::Explicit(c.int()?),
+        let subgroup_id = match kind & subgroup_type::ID_MASK {
+            subgroup_type::ID_ZERO => SubgroupIdMode::Zero,
+            subgroup_type::ID_FIRST_OBJECT => SubgroupIdMode::FirstObject,
+            subgroup_type::ID_EXPLICIT => SubgroupIdMode::Explicit(c.int()?),
             _ => unreachable!(),
         };
-        let priority = if kind & SUBGROUP_OMIT_PRIORITY != 0 {
+        let priority = if kind & subgroup_type::OMIT_PRIORITY != 0 {
             None
         } else {
             Some(c.byte()?)
@@ -153,9 +136,9 @@ impl SubgroupHeader {
             group_id,
             subgroup_id,
             priority,
-            properties: kind & SUBGROUP_PROPERTIES != 0,
-            end_of_group: kind & SUBGROUP_END_OF_GROUP != 0,
-            first_object: kind & SUBGROUP_FIRST_OBJECT != 0,
+            properties: kind & subgroup_type::PROPERTIES != 0,
+            end_of_group: kind & subgroup_type::END_OF_GROUP != 0,
+            first_object: kind & subgroup_type::FIRST_OBJECT != 0,
         })
     }
 }
@@ -612,25 +595,6 @@ impl SubgroupWriter {
         Ok(())
     }
 }
-// FETCH object flags and end indicators (§11.4.1.1 and §11.4.2).
-const FETCH_SUBGROUP_ZERO: u64 = 0x00;
-const FETCH_SUBGROUP_PREVIOUS: u64 = 0x01;
-const FETCH_SUBGROUP_INCREMENT: u64 = 0x02;
-const FETCH_SUBGROUP_EXPLICIT: u64 = 0x03;
-const FETCH_SUBGROUP_MASK: u64 = FETCH_SUBGROUP_EXPLICIT;
-const FETCH_OBJECT_DELTA: u64 = 0x04;
-const FETCH_GROUP_DELTA: u64 = 0x08;
-const FETCH_LOCATION: u64 = FETCH_GROUP_DELTA | FETCH_OBJECT_DELTA;
-const FETCH_PRIORITY: u64 = 0x10;
-const FETCH_PROPERTIES: u64 = 0x20;
-const FETCH_NO_SUBGROUP: u64 = 0x40;
-const FETCH_END_OF_GROUP: u64 = 0x80;
-const FETCH_END_OF_TRACK: u64 = 0x81;
-const FETCH_RANGE_NON_EXISTENT: u64 = 0x8c;
-const FETCH_RANGE_UNKNOWN: u64 = 0x10c;
-const FETCH_RANGE_TIMED_OUT: u64 = 0x20c;
-const FETCH_RANGE_GONE: u64 = 0x40c;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupOrder {
     Ascending,
@@ -663,7 +627,7 @@ fn fetch_record(
     limits: Limits,
 ) -> Result<(FetchRecord, FetchState)> {
     let flags = c.int()?;
-    if matches!(flags, FETCH_END_OF_GROUP | FETCH_END_OF_TRACK) {
+    if matches!(flags, fetch_flags::END_OF_GROUP | fetch_flags::END_OF_TRACK) {
         let mut next = state.clone();
         let prior = next
             .location
@@ -671,7 +635,7 @@ fn fetch_record(
             .ok_or(Error::Protocol("end without prior object"))?;
         prior.object_id = u64::MAX;
         return Ok((
-            if flags == FETCH_END_OF_GROUP {
+            if flags == fetch_flags::END_OF_GROUP {
                 FetchRecord::EndOfGroup
             } else {
                 FetchRecord::EndOfTrack
@@ -681,7 +645,10 @@ fn fetch_record(
     }
     if matches!(
         flags,
-        FETCH_RANGE_NON_EXISTENT | FETCH_RANGE_UNKNOWN | FETCH_RANGE_TIMED_OUT | FETCH_RANGE_GONE
+        fetch_flags::RANGE_NON_EXISTENT
+            | fetch_flags::RANGE_UNKNOWN
+            | fetch_flags::RANGE_TIMED_OUT
+            | fetch_flags::RANGE_GONE
     ) {
         let group = c.int()?;
         let object = c.int()?;
@@ -711,9 +678,9 @@ fn fetch_record(
         return Ok((
             FetchRecord::EndOfRange {
                 kind: match flags {
-                    FETCH_RANGE_NON_EXISTENT => RangeKind::NonExistent,
-                    FETCH_RANGE_UNKNOWN => RangeKind::Unknown,
-                    FETCH_RANGE_TIMED_OUT => RangeKind::TimedOut,
+                    fetch_flags::RANGE_NON_EXISTENT => RangeKind::NonExistent,
+                    fetch_flags::RANGE_UNKNOWN => RangeKind::Unknown,
+                    fetch_flags::RANGE_TIMED_OUT => RangeKind::TimedOut,
                     _ => RangeKind::Gone,
                 },
                 location,
@@ -721,14 +688,14 @@ fn fetch_record(
             next,
         ));
     }
-    if flags >= FETCH_END_OF_GROUP {
+    if flags >= fetch_flags::END_OF_GROUP {
         return Err(Error::Protocol("invalid fetch flags"));
     }
     let prior = state.location;
-    if prior.is_none() && flags & FETCH_LOCATION != FETCH_LOCATION {
+    if prior.is_none() && flags & fetch_flags::LOCATION != fetch_flags::LOCATION {
         return Err(Error::Protocol("first fetch object needs group/object"));
     }
-    let group_id = if flags & FETCH_GROUP_DELTA != 0 {
+    let group_id = if flags & fetch_flags::GROUP_DELTA != 0 {
         let delta = c.int()?;
         match prior {
             None => delta,
@@ -748,26 +715,26 @@ fn fetch_record(
             .ok_or(Error::Protocol("missing prior group"))?
             .group_id
     };
-    let subgroup_id = if flags & FETCH_NO_SUBGROUP != 0 {
+    let subgroup_id = if flags & fetch_flags::NO_SUBGROUP != 0 {
         None
     } else {
-        Some(match flags & FETCH_SUBGROUP_MASK {
-            FETCH_SUBGROUP_ZERO => 0,
-            FETCH_SUBGROUP_PREVIOUS => state
+        Some(match flags & fetch_flags::SUBGROUP_MASK {
+            fetch_flags::SUBGROUP_ZERO => 0,
+            fetch_flags::SUBGROUP_PREVIOUS => state
                 .subgroup
                 .ok_or(Error::Protocol("missing prior subgroup"))?,
-            FETCH_SUBGROUP_INCREMENT => state
+            fetch_flags::SUBGROUP_INCREMENT => state
                 .subgroup
                 .ok_or(Error::Protocol("missing prior subgroup"))?
                 .checked_add(1)
                 .ok_or(Error::DeltaOverflow("subgroup overflow"))?,
-            FETCH_SUBGROUP_EXPLICIT => c.int()?,
+            fetch_flags::SUBGROUP_EXPLICIT => c.int()?,
             _ => unreachable!(),
         })
     };
-    let object_id = if flags & FETCH_OBJECT_DELTA != 0 {
+    let object_id = if flags & fetch_flags::OBJECT_DELTA != 0 {
         let delta = c.int()?;
-        if flags & FETCH_GROUP_DELTA != 0 {
+        if flags & fetch_flags::GROUP_DELTA != 0 {
             delta
         } else {
             prior
@@ -784,14 +751,14 @@ fn fetch_record(
             .checked_add(1)
             .ok_or(Error::DeltaOverflow("object overflow"))?
     };
-    let priority = if flags & FETCH_PRIORITY != 0 {
+    let priority = if flags & fetch_flags::PRIORITY != 0 {
         c.byte()?
     } else {
         state
             .priority
             .ok_or(Error::Protocol("missing prior priority"))?
     };
-    let properties = if flags & FETCH_PROPERTIES != 0 {
+    let properties = if flags & fetch_flags::PROPERTIES != 0 {
         c.properties(limits)?
     } else {
         Vec::new()
@@ -939,9 +906,9 @@ impl FetchWriter {
                 .ok_or(Error::Protocol("end without prior object"))?;
             encode_varint(
                 if matches!(record, FetchRecord::EndOfGroup) {
-                    FETCH_END_OF_GROUP
+                    fetch_flags::END_OF_GROUP
                 } else {
-                    FETCH_END_OF_TRACK
+                    fetch_flags::END_OF_TRACK
                 },
                 out,
             );
@@ -953,10 +920,10 @@ impl FetchWriter {
             let mut bytes = Vec::new();
             encode_varint(
                 match kind {
-                    RangeKind::NonExistent => FETCH_RANGE_NON_EXISTENT,
-                    RangeKind::Unknown => FETCH_RANGE_UNKNOWN,
-                    RangeKind::TimedOut => FETCH_RANGE_TIMED_OUT,
-                    RangeKind::Gone => FETCH_RANGE_GONE,
+                    RangeKind::NonExistent => fetch_flags::RANGE_NON_EXISTENT,
+                    RangeKind::Unknown => fetch_flags::RANGE_UNKNOWN,
+                    RangeKind::TimedOut => fetch_flags::RANGE_TIMED_OUT,
+                    RangeKind::Gone => fetch_flags::RANGE_GONE,
                 },
                 &mut bytes,
             );
@@ -1036,20 +1003,20 @@ impl FetchWriter {
             }
         };
         let (mode, subgroup) = match object.subgroup_id {
-            None => (FETCH_NO_SUBGROUP, None),
-            Some(0) => (FETCH_SUBGROUP_ZERO, None),
-            Some(id) if self.state.subgroup == Some(id) => (FETCH_SUBGROUP_PREVIOUS, None),
+            None => (fetch_flags::NO_SUBGROUP, None),
+            Some(0) => (fetch_flags::SUBGROUP_ZERO, None),
+            Some(id) if self.state.subgroup == Some(id) => (fetch_flags::SUBGROUP_PREVIOUS, None),
             Some(id) if self.state.subgroup.and_then(|p| p.checked_add(1)) == Some(id) => {
-                (FETCH_SUBGROUP_INCREMENT, None)
+                (fetch_flags::SUBGROUP_INCREMENT, None)
             }
-            Some(id) => (FETCH_SUBGROUP_EXPLICIT, Some(id)),
+            Some(id) => (fetch_flags::SUBGROUP_EXPLICIT, Some(id)),
         };
         let priority = self.state.priority != Some(object.priority);
         let flags = mode
-            | (u64::from(group_delta.is_some()) * FETCH_GROUP_DELTA)
-            | (u64::from(object_delta.is_some()) * FETCH_OBJECT_DELTA)
-            | (u64::from(priority) * FETCH_PRIORITY)
-            | (u64::from(!object.properties.is_empty()) * FETCH_PROPERTIES);
+            | (u64::from(group_delta.is_some()) * fetch_flags::GROUP_DELTA)
+            | (u64::from(object_delta.is_some()) * fetch_flags::OBJECT_DELTA)
+            | (u64::from(priority) * fetch_flags::PRIORITY)
+            | (u64::from(!object.properties.is_empty()) * fetch_flags::PROPERTIES);
         let start = out.len();
         encode_varint(flags, out);
         if let Some(delta) = group_delta {
@@ -1064,7 +1031,7 @@ impl FetchWriter {
         if priority {
             out.push(object.priority);
         }
-        if flags & FETCH_PROPERTIES != 0 {
+        if flags & fetch_flags::PROPERTIES != 0 {
             if let Err(error) = write_properties(&object.properties, self.limits, out) {
                 out.truncate(start);
                 return Err(error);

@@ -1,3 +1,9 @@
+import {
+  groupOrder as groupOrderValue,
+  parameter,
+  streamError,
+  streamType,
+} from "../generated/moqt-constants";
 import type { DecodedMoqtObject } from "../moqt";
 import type { BrowserBidirectionalStream } from "../transport/browser-webtransport";
 import type { BrowserMediaConnection } from "../transport/connection";
@@ -88,12 +94,12 @@ export class BrowserSubscriber {
           requestId: BigInt(subscribeRequestId),
           track: opaqueTrack ?? standardTrack(this.connection.session, track),
           parameters: [
-            { type: 33n, value: { kind: "next-object" } },
+            { type: parameter.LOCATION_FILTER, value: { kind: "next-object" } },
             {
-              type: 35n,
+              type: parameter.FILL_PARAMETERS,
               value: [
-                { type: 33n, value: { kind: "none" } },
-                { type: 34n, value: 1 },
+                { type: parameter.LOCATION_FILTER, value: { kind: "none" } },
+                { type: parameter.GROUP_ORDER, value: groupOrderValue.ASCENDING },
               ],
             },
           ],
@@ -114,7 +120,7 @@ export class BrowserSubscriber {
         (!this.opaque && response.trackAlias > BigInt(Number.MAX_SAFE_INTEGER))
       )
         throw new MoqCastClientError("protocol", "invalid SUBSCRIBE_OK");
-      hasFill = response.parameters.some((p) => p.type === 9n);
+      hasFill = response.parameters.some((p) => p.type === parameter.LARGEST_OBJECT);
       this.wireAlias = response.trackAlias;
       this.wireAliases.add(response.trackAlias);
       alias = Number(response.trackAlias);
@@ -173,7 +179,13 @@ export class BrowserSubscriber {
       kind: "fetch",
       requestId: BigInt(id),
       fetch,
-      parameters: [{ type: 34n, value: groupOrder === "ascending" ? 1 : 2 }],
+      parameters: [
+        {
+          type: parameter.GROUP_ORDER,
+          value:
+            groupOrder === "ascending" ? groupOrderValue.ASCENDING : groupOrderValue.DESCENDING,
+        },
+      ],
     });
     this.pendingFetches.set(BigInt(id), {
       alias: trackAlias,
@@ -277,7 +289,8 @@ export class BrowserSubscriber {
               } | null;
               if (
                 reset?.source === "stream" &&
-                (reset.streamErrorCode === 0x4d43 || reset.streamErrorCode === 0)
+                (reset.streamErrorCode === streamError.MOQCAST_ABANDONED_STREAM ||
+                  reset.streamErrorCode === streamError.INTERNAL_ERROR)
               )
                 return;
               if (!this.stopped) this.onError?.(error);
@@ -321,7 +334,10 @@ export class BrowserSubscriber {
             typePrefix = value;
             continue;
           }
-          decoder = readVarint(value).value === 5n ? new FetchDecoder() : new SubgroupDecoder();
+          decoder =
+            readVarint(value).value === streamType.FETCH_STREAM_TYPE
+              ? new FetchDecoder()
+              : new SubgroupDecoder();
           typePrefix = new Uint8Array(0);
         }
         // Feed bounded pieces so arbitrarily long multi-object streams retain

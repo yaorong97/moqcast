@@ -27,6 +27,28 @@ function stripRustFormats(value) {
   return result;
 }
 
+async function writeMoqtConstants() {
+  const groups = JSON.parse(
+    await fs.readFile(path.join(schemaRoot, "moqt-constants.json"), "utf8"),
+  );
+  const exports = Object.entries(groups).map(([group, constants]) => {
+    const entries = Object.entries(constants).map(([name, value]) => {
+      if (typeof value === "string" && /^[0-9]+$/.test(value)) {
+        return `  ${name}: ${BigInt(value)}n,`;
+      }
+      if (Number.isSafeInteger(value) && value >= 0) {
+        return `  ${name}: ${value},`;
+      }
+      throw new Error(`Invalid MOQT constant ${group}.${name}`);
+    });
+    return `export const ${group} = {\n${entries.join("\n")}\n} as const;`;
+  });
+  await fs.writeFile(
+    path.join(outputRoot, "moqt-constants.ts"),
+    `// Generated from moqcast-transport constants. Do not edit.\n${exports.join("\n\n")}\n`,
+  );
+}
+
 async function main() {
   await fs.rm(outputRoot, { recursive: true, force: true });
   await fs.mkdir(outputRoot, { recursive: true });
@@ -85,6 +107,7 @@ async function main() {
     path.join(outputRoot, "defaults.ts"),
     `// Generated from Rust protocol defaults. Do not edit.\nexport const PROTOCOL_SCHEMA_VERSION = ${schemaVersion} as const;\nexport const GENERATED_CONGESTION_POLICY = ${JSON.stringify(congestionPolicy, null, 2)} as const;\n`,
   );
+  await writeMoqtConstants();
 
   await fs.writeFile(
     path.join(outputRoot, "index.ts"),

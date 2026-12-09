@@ -1,0 +1,155 @@
+{
+  "controlType": {
+    "FETCH": "22",
+    "GOAWAY": "16",
+    "NAMESPACE": "8",
+    "NAMESPACE_DONE": "14",
+    "PUBLISH": "29",
+    "PUBLISH_DONE": "11",
+    "PUBLISH_NAMESPACE": "6",
+    "PUBLISH_SKIPPED": "15",
+    "PUBLISH_STATE_NOTIFY": "34",
+    "REQUEST_ERROR": "5",
+    "REQUEST_OK": "7",
+    "REQUEST_UPDATE": "2",
+    "SETUP": "12032",
+    "SUBSCRIBE": "3",
+    "SUBSCRIBE_NAMESPACE": "80",
+    "SUBSCRIBE_OK": "4",
+    "SUBSCRIBE_TRACKS": "81",
+    "TRACK_STATUS": "13"
+  },
+  "datagramType": {
+    "CONFLICTING_FLAGS": 34,
+    "END_OF_GROUP": 2,
+    "OMIT_PRIORITY": 8,
+    "PROPERTIES": 1,
+    "STATUS": 32,
+    "TYPE_MASK": 47,
+    "ZERO_OBJECT_ID": 4
+  },
+  "errorDetail": {
+    "REDIRECT": "1"
+  },
+  "fetchFlags": {
+    "END_OF_GROUP": "128",
+    "END_OF_TRACK": "129",
+    "GROUP_DELTA": "8",
+    "LOCATION": "12",
+    "NO_SUBGROUP": "64",
+    "OBJECT_DELTA": "4",
+    "PRIORITY": "16",
+    "PROPERTIES": "32",
+    "RANGE_GONE": "1036",
+    "RANGE_NON_EXISTENT": "140",
+    "RANGE_TIMED_OUT": "524",
+    "RANGE_UNKNOWN": "268",
+    "SUBGROUP_EXPLICIT": "3",
+    "SUBGROUP_INCREMENT": "2",
+    "SUBGROUP_MASK": "3",
+    "SUBGROUP_PREVIOUS": "1",
+    "SUBGROUP_ZERO": "0"
+  },
+  "groupOrder": {
+    "ASCENDING": 1,
+    "DESCENDING": 2
+  },
+  "locationFilterType": {
+    "ABSOLUTE_RANGE": "4",
+    "ABSOLUTE_START": "2",
+    "GROUP_RANGE": "3",
+    "NEXT_OBJECT": "5",
+    "NO_LOCATION_FILTER": "0",
+    "RELATIVE_START": "1"
+  },
+  "mediaProperty": {
+    "LOC_TIMESTAMP_PROPERTY": "16",
+    "MOQCAST_DURATION_PROPERTY": "14336",
+    "MOQCAST_ENCODE_TIMESTAMP_PROPERTY": "14338",
+    "MOQCAST_SEND_TIMESTAMP_PROPERTY": "14340"
+  },
+  "objectStatus": {
+    "END_OF_GROUP": 3,
+    "END_OF_TRACK": 4,
+    "NORMAL": 0
+  },
+  "parameter": {
+    "AUTHORIZATION_TOKEN": "3",
+    "EXPIRES": "8",
+    "FILL_PARAMETERS": "35",
+    "FILL_TIMEOUT": "10",
+    "GROUP_ORDER": "34",
+    "INCLUDE_PROPERTIES": "53",
+    "LARGEST_OBJECT": "9",
+    "LOCATION_FILTER": "33",
+    "NEW_GROUP_REQUEST": "50",
+    "OBJECTID_FILTER": "38",
+    "OBJECT_DELIVERY_TIMEOUT": "2",
+    "OBJECT_PROPERTY_FILTER": "40",
+    "PAUSED": "17",
+    "PRIORITY_FILTER": "39",
+    "RENDEZVOUS_TIMEOUT": "4",
+    "SUBGROUP_DELIVERY_TIMEOUT": "6",
+    "SUBGROUP_FILTER": "37",
+    "SUBSCRIBER_PRIORITY": "32",
+    "SUBSCRIBE_TRACKS_ID": "54",
+    "TRACK_NAMESPACE_PREFIX": "52",
+    "TRACK_PROPERTY_FILTER": "41"
+  },
+  "property": {
+    "DEFAULT_PUBLISHER_GROUP_ORDER": "34",
+    "DEFAULT_PUBLISHER_PRIORITY": "14",
+    "DYNAMIC_GROUPS": "48",
+    "IMMUTABLE_PROPERTIES": "11",
+    "MAX_CACHE_DURATION": "4",
+    "OBJECT_DELIVERY_TIMEOUT": "2",
+    "SUBGROUP_DELIVERY_TIMEOUT": "6"
+  },
+  "publishDone": {
+    "TRACK_ENDED": "2"
+  },
+  "requestError": {
+    "DOES_NOT_EXIST": "16",
+    "INTERNAL_ERROR": "0",
+    "INVALID_FILTER": "54",
+    "INVALID_RANGE": "17",
+    "MOQCAST_DUPLICATE_TRACK_REQUEST": "25",
+    "MOQCAST_INVALID_TRACK_PROPERTIES": "20",
+    "NOT_SUPPORTED": "3",
+    "REDIRECT": "52",
+    "TIMEOUT": "2",
+    "UNAUTHORIZED": "1"
+  },
+  "setupOption": {
+    "AUTHORITY": "5",
+    "MAX_AUTH_TOKEN_CACHE_SIZE": "4",
+    "MAX_CONTROL_MESSAGE_SIZE": "9",
+    "MAX_FILTER_RANGES": "6",
+    "MAX_REQUEST_UPDATES": "8",
+    "MOQT_IMPLEMENTATION": "7",
+    "PATH": "1"
+  },
+  "streamError": {
+    "CANCELLED": 1,
+    "DELIVERY_TIMEOUT": 2,
+    "EXCESSIVE_LOAD": 9,
+    "INTERNAL_ERROR": 0,
+    "MOQCAST_ABANDONED_STREAM": 19779
+  },
+  "streamType": {
+    "FETCH_STREAM_TYPE": "5",
+    "PADDING_STREAM_TYPE": "321601064"
+  },
+  "subgroupType": {
+    "END_OF_GROUP": 8,
+    "FIRST_OBJECT": 64,
+    "HEADER": 16,
+    "ID_EXPLICIT": 4,
+    "ID_FIRST_OBJECT": 2,
+    "ID_MASK": 6,
+    "ID_ZERO": 0,
+    "OMIT_PRIORITY": 32,
+    "PROPERTIES": 1,
+    "TYPE_MASK": 127
+  }
+}

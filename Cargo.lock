@@ -1202,6 +1202,7 @@ name = "moqcast-protocol-schema"
 version = "0.2.18"
 dependencies = [
  "moqcast-core",
+ "moqcast-transport",
  "schemars",
  "serde",
  "serde_json",

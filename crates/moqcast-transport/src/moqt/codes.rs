@@ -144,7 +144,8 @@ pub const FETCH_STREAM_TYPE: u64 = 0x05;
 /// Unidirectional padding stream type (§11.5.1).
 pub const PADDING_STREAM_TYPE: u64 = 0x132b3e28;
 
-pub(crate) mod setup_option {
+/// SETUP option types (§16.4).
+pub mod setup_option {
     pub const PATH: u64 = 0x01;
     pub const MAX_AUTH_TOKEN_CACHE_SIZE: u64 = 0x04;
     pub const AUTHORITY: u64 = 0x05;
@@ -154,6 +155,64 @@ pub(crate) mod setup_option {
     pub const MAX_CONTROL_MESSAGE_SIZE: u64 = 0x09;
 }
 
-pub(crate) mod error_detail {
+/// REQUEST_ERROR detail types (§16.11).
+pub mod error_detail {
     pub const REDIRECT: u64 = 0x01;
+}
+
+/// SUBGROUP_HEADER type bits (§11.3.1).
+pub mod subgroup_type {
+    pub const HEADER: u64 = 0x10;
+    pub const PROPERTIES: u64 = 0x01;
+    pub const ID_ZERO: u64 = 0x00;
+    pub const ID_FIRST_OBJECT: u64 = 0x02;
+    pub const ID_EXPLICIT: u64 = 0x04;
+    pub const ID_MASK: u64 = ID_FIRST_OBJECT | ID_EXPLICIT;
+    pub const END_OF_GROUP: u64 = 0x08;
+    pub const OMIT_PRIORITY: u64 = 0x20;
+    pub const FIRST_OBJECT: u64 = 0x40;
+    pub const TYPE_MASK: u64 =
+        HEADER | PROPERTIES | ID_MASK | END_OF_GROUP | OMIT_PRIORITY | FIRST_OBJECT;
+}
+
+/// FETCH object flags and end indicators (§11.4.1.1 and §11.4.2).
+pub mod fetch_flags {
+    pub const SUBGROUP_ZERO: u64 = 0x00;
+    pub const SUBGROUP_PREVIOUS: u64 = 0x01;
+    pub const SUBGROUP_INCREMENT: u64 = 0x02;
+    pub const SUBGROUP_EXPLICIT: u64 = 0x03;
+    pub const SUBGROUP_MASK: u64 = SUBGROUP_EXPLICIT;
+    pub const OBJECT_DELTA: u64 = 0x04;
+    pub const GROUP_DELTA: u64 = 0x08;
+    pub const LOCATION: u64 = GROUP_DELTA | OBJECT_DELTA;
+    pub const PRIORITY: u64 = 0x10;
+    pub const PROPERTIES: u64 = 0x20;
+    pub const NO_SUBGROUP: u64 = 0x40;
+    pub const END_OF_GROUP: u64 = 0x80;
+    pub const END_OF_TRACK: u64 = 0x81;
+    pub const RANGE_NON_EXISTENT: u64 = 0x8c;
+    pub const RANGE_UNKNOWN: u64 = 0x10c;
+    pub const RANGE_TIMED_OUT: u64 = 0x20c;
+    pub const RANGE_GONE: u64 = 0x40c;
+}
+
+/// OBJECT_DATAGRAM type bits (§11.2.1).
+pub mod datagram_type {
+    pub const PROPERTIES: u64 = 0x01;
+    pub const END_OF_GROUP: u64 = 0x02;
+    pub const ZERO_OBJECT_ID: u64 = 0x04;
+    pub const OMIT_PRIORITY: u64 = 0x08;
+    pub const STATUS: u64 = 0x20;
+    pub const TYPE_MASK: u64 = PROPERTIES | END_OF_GROUP | ZERO_OBJECT_ID | OMIT_PRIORITY | STATUS;
+    pub const CONFLICTING_FLAGS: u64 = END_OF_GROUP | STATUS;
+}
+
+/// LOCATION_FILTER subtypes (§9.19.9).
+pub mod location_filter_type {
+    pub const NO_LOCATION_FILTER: u64 = 0;
+    pub const RELATIVE_START: u64 = 1;
+    pub const ABSOLUTE_START: u64 = 2;
+    pub const GROUP_RANGE: u64 = 3;
+    pub const ABSOLUTE_RANGE: u64 = 4;
+    pub const NEXT_OBJECT: u64 = 5;
 }

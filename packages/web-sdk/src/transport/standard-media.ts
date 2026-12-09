@@ -1,4 +1,11 @@
 import {
+  mediaProperty,
+  objectStatus,
+  property,
+  publishDone,
+  setupOption,
+} from "../generated/moqt-constants";
+import {
   ControlDecoder,
   ControlType,
   decodeStandardControl,
@@ -24,16 +31,6 @@ export function standardTrack(session: SessionResponse, track: string): FullTrac
   };
 }
 
-/**
- * LOC Timestamp (draft-ietf-moq-loc-05 §2.3.1.1): wall-clock µs without a Timescale.
- * Registered as 0x10 by MOQT draft-23 (docs/protocol/moqt-profile.md).
- */
-export const LOC_TIMESTAMP_PROPERTY = 0x10n;
-/** MoqCast properties in the draft-23 §2.5 application range; relays forward them unchanged. */
-export const MOQCAST_DURATION_PROPERTY = 0x3800n;
-export const MOQCAST_ENCODE_TIMESTAMP_PROPERTY = 0x3802n;
-export const MOQCAST_SEND_TIMESTAMP_PROPERTY = 0x3804n;
-
 /** Converts the caller's bytes into one standard MOQT object; timing travels as properties. */
 export function encodeStandardMedia(
   header: EncodedObjectHeader,
@@ -45,18 +42,21 @@ export function encodeStandardMedia(
     subgroupId: header.objectId,
     priority: priorityToMoq(header.priority),
     properties: mediaProperties(header),
-    status: 0,
+    status: objectStatus.NORMAL,
     payload: new Uint8Array(payload),
   };
 }
 /** Key-Value-Pair delta encoding needs ascending types; zero timestamps mean unknown. */
 function mediaProperties(header: EncodedObjectHeader): Property[] {
   const entries: [bigint, bigint | undefined][] = [
-    [4n, header.priority === "audio" ? 200n : header.priority === "video_delta" ? 350n : 1_000n],
-    [LOC_TIMESTAMP_PROPERTY, nonzero(header.captureTimestampUs)],
-    [MOQCAST_DURATION_PROPERTY, header.durationUs],
-    [MOQCAST_ENCODE_TIMESTAMP_PROPERTY, nonzero(header.encodeTimestampUs)],
-    [MOQCAST_SEND_TIMESTAMP_PROPERTY, nonzero(header.sendTimestampUs)],
+    [
+      property.MAX_CACHE_DURATION,
+      header.priority === "audio" ? 200n : header.priority === "video_delta" ? 350n : 1_000n,
+    ],
+    [mediaProperty.LOC_TIMESTAMP_PROPERTY, nonzero(header.captureTimestampUs)],
+    [mediaProperty.MOQCAST_DURATION_PROPERTY, header.durationUs],
+    [mediaProperty.MOQCAST_ENCODE_TIMESTAMP_PROPERTY, nonzero(header.encodeTimestampUs)],
+    [mediaProperty.MOQCAST_SEND_TIMESTAMP_PROPERTY, nonzero(header.sendTimestampUs)],
   ];
   return entries.flatMap(([type, value]) => (value === undefined ? [] : [{ type, value }]));
 }
@@ -71,7 +71,7 @@ function propertyNumber(properties: Property[], type: bigint) {
   return Number(value);
 }
 export function decodeStandardMedia(object: OpaqueObject, alias: bigint) {
-  if (object.status !== 0) return undefined;
+  if (object.status !== objectStatus.NORMAL) return undefined;
   if (alias > BigInt(Number.MAX_SAFE_INTEGER))
     throw new Error("media track alias exceeds safe integer range");
   const priority = priorityFromMoq(object.priority);
@@ -82,13 +82,13 @@ export function decodeStandardMedia(object: OpaqueObject, alias: bigint) {
     objectId: object.objectId,
     priority,
     payloadKind: priority === "audio" ? "encoded_audio_batch" : "encoded_video_chunk",
-    captureTimestampUs: property(LOC_TIMESTAMP_PROPERTY) ?? 0,
-    encodeTimestampUs: property(MOQCAST_ENCODE_TIMESTAMP_PROPERTY) ?? 0,
-    sendTimestampUs: property(MOQCAST_SEND_TIMESTAMP_PROPERTY) ?? 0,
+    captureTimestampUs: property(mediaProperty.LOC_TIMESTAMP_PROPERTY) ?? 0,
+    encodeTimestampUs: property(mediaProperty.MOQCAST_ENCODE_TIMESTAMP_PROPERTY) ?? 0,
+    sendTimestampUs: property(mediaProperty.MOQCAST_SEND_TIMESTAMP_PROPERTY) ?? 0,
     // Relay timing is not carried on the wire.
     relayIngestTimestampUs: 0,
     relayFanoutTimestampUs: 0,
-    durationUs: property(MOQCAST_DURATION_PROPERTY),
+    durationUs: property(mediaProperty.MOQCAST_DURATION_PROPERTY),
     payloadLen: object.payload.byteLength,
     payload: object.payload,
   } satisfies DecodedMoqtObject;
@@ -113,7 +113,7 @@ export function encodeOpaqueDatagram(object: OpaqueObject, alias: bigint) {
     endOfGroup: false,
     defaultPriority: false,
     zeroObjectId: false,
-    statusOnly: object.status !== 0,
+    statusOnly: object.status !== objectStatus.NORMAL,
   });
 }
 
@@ -175,7 +175,12 @@ export async function initializeStandardSession(transport: BrowserWebTransport) 
     await writer.write(
       encodeStandardControl({
         kind: "setup",
-        options: [{ type: 7n, value: new TextEncoder().encode("moqcast-web/0.1") }],
+        options: [
+          {
+            type: setupOption.MOQT_IMPLEMENTATION,
+            value: new TextEncoder().encode("moqcast-web/0.1"),
+          },
+        ],
       }),
     );
     const streams = transport.incomingUnidirectionalStreams.getReader();
@@ -213,7 +218,7 @@ export async function initializeStandardSession(transport: BrowserWebTransport) 
 export function encodeStandardPublishDone(streamCount: number) {
   return encodeStandardControl({
     kind: "publish-done",
-    statusCode: 2n,
+    statusCode: publishDone.TRACK_ENDED,
     streamCount: BigInt(streamCount),
     reason: "publisher finished",
   });

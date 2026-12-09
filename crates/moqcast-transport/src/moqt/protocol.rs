@@ -1,8 +1,9 @@
 //! Typed draft-23 request helpers. Names and properties remain opaque bytes.
 use super::wire::Cursor;
 use super::{
-    decode_properties, encode_properties, encode_varint, error_detail, group_order, parameter,
-    request_error, setup_option, Error, Limits, Location, Namespace, Property, Result, TrackName,
+    decode_properties, encode_properties, encode_varint, error_detail, group_order,
+    location_filter_type, parameter, request_error, setup_option, Error, Limits, Location,
+    Namespace, Property, Result, TrackName,
 };
 
 pub use super::codes::control_type::*;
@@ -111,30 +112,22 @@ impl LocationFilter {
         Ok((start, end))
     }
 }
-// LOCATION_FILTER subtypes (§9.19.9).
-const NO_LOCATION_FILTER: u64 = 0;
-const RELATIVE_START: u64 = 1;
-const ABSOLUTE_START: u64 = 2;
-const GROUP_RANGE: u64 = 3;
-const ABSOLUTE_RANGE: u64 = 4;
-const NEXT_OBJECT: u64 = 5;
-
 fn write_filter(f: &LocationFilter, out: &mut Vec<u8>) {
     match f {
-        LocationFilter::None => encode_varint(NO_LOCATION_FILTER, out),
+        LocationFilter::None => encode_varint(location_filter_type::NO_LOCATION_FILTER, out),
         LocationFilter::RelativeStart(n) => {
-            encode_varint(RELATIVE_START, out);
+            encode_varint(location_filter_type::RELATIVE_START, out);
             encode_varint(*n, out);
         }
         LocationFilter::AbsoluteStart(l) => {
-            encode_varint(ABSOLUTE_START, out);
+            encode_varint(location_filter_type::ABSOLUTE_START, out);
             location(*l, out);
         }
         LocationFilter::GroupRange {
             start,
             end_group_delta,
         } => {
-            encode_varint(GROUP_RANGE, out);
+            encode_varint(location_filter_type::GROUP_RANGE, out);
             location(*start, out);
             encode_varint(*end_group_delta, out);
         }
@@ -143,29 +136,29 @@ fn write_filter(f: &LocationFilter, out: &mut Vec<u8>) {
             end_group_delta,
             end_object,
         } => {
-            encode_varint(ABSOLUTE_RANGE, out);
+            encode_varint(location_filter_type::ABSOLUTE_RANGE, out);
             location(*start, out);
             encode_varint(*end_group_delta, out);
             encode_varint(*end_object, out);
         }
-        LocationFilter::NextObject => encode_varint(NEXT_OBJECT, out),
+        LocationFilter::NextObject => encode_varint(location_filter_type::NEXT_OBJECT, out),
     }
 }
 fn read_filter(c: &mut Cursor<'_>) -> Result<LocationFilter> {
     let filter = match c.int()? {
-        NO_LOCATION_FILTER => LocationFilter::None,
-        RELATIVE_START => LocationFilter::RelativeStart(c.int()?),
-        ABSOLUTE_START => LocationFilter::AbsoluteStart(take_location(c)?),
-        GROUP_RANGE => LocationFilter::GroupRange {
+        location_filter_type::NO_LOCATION_FILTER => LocationFilter::None,
+        location_filter_type::RELATIVE_START => LocationFilter::RelativeStart(c.int()?),
+        location_filter_type::ABSOLUTE_START => LocationFilter::AbsoluteStart(take_location(c)?),
+        location_filter_type::GROUP_RANGE => LocationFilter::GroupRange {
             start: take_location(c)?,
             end_group_delta: c.int()?,
         },
-        ABSOLUTE_RANGE => LocationFilter::AbsoluteRange {
+        location_filter_type::ABSOLUTE_RANGE => LocationFilter::AbsoluteRange {
             start: take_location(c)?,
             end_group_delta: c.int()?,
             end_object: c.int()?,
         },
-        NEXT_OBJECT => LocationFilter::NextObject,
+        location_filter_type::NEXT_OBJECT => LocationFilter::NextObject,
         _ => return Err(Error::InvalidParameter("invalid location filter type")),
     };
     if let Err(error @ Error::DeltaOverflow(_)) = filter.resolve(None, false) {

@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 moqcast-core = { path = "../../crates/moqcast-core" }
+moqcast-transport = { path = "../../crates/moqcast-transport" }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
