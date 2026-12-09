@@ -443,6 +443,7 @@ impl Subscriber {
         );
         Ok(alias)
     }
+
     /// Receives standard opaque objects without applying a MoqCast media mapping.
     /// Receives opaque objects from the standard MOQT draft-23 transport.
     /// Issues any standard FETCH form. The adapter assigns its own collision-free
@@ -497,6 +498,7 @@ impl Subscriber {
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
+
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
         &self.endpoint
     }
@@ -774,6 +776,7 @@ mod tests {
     async fn peer() -> Peer {
         peer_with_fill(false).await
     }
+
     async fn peer_with_fill(has_history: bool) -> Peer {
         let (native, transport) = test_support::connected_pair().await.unwrap();
         let connection = &transport.connection;

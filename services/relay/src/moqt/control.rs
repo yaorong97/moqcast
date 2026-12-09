@@ -64,6 +64,7 @@ impl ControlReader {
             task: task.abort_handle(),
         }
     }
+
     pub(super) async fn next(&mut self) -> anyhow::Result<Vec<u8>> {
         self.messages
             .recv()
@@ -89,6 +90,7 @@ async fn read_int(stream: &mut RecvStream) -> anyhow::Result<(u64, Vec<u8>)> {
     }
     Ok((wire::decode_varint(&bytes)?.0, bytes))
 }
+
 pub(super) async fn read_control(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
     let (_, mut out) = read_int(stream).await?;
     let mut length = Vec::new();
@@ -114,6 +116,7 @@ pub(super) async fn read_control(stream: &mut RecvStream) -> anyhow::Result<Vec<
     out.extend(body);
     Ok(out)
 }
+
 pub(super) async fn reject(send: &mut SendStream, code: u64, reason: &str) -> anyhow::Result<()> {
     send.write_all(&p::encode_request_error(&p::RequestError {
         code,

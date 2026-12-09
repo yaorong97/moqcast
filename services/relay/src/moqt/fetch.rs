@@ -165,6 +165,7 @@ pub(super) async fn fetch_request(
     }
     result.map(|_| ())
 }
+
 async fn monitor_fetch_request(recv: &mut RecvStream) {
     let mut b = [0; 1];
     if let Ok(None) = recv.read(&mut b).await {
@@ -329,6 +330,7 @@ pub(super) fn spawn_fill(
     });
     Ok(())
 }
+
 async fn send_fetch(
     output: &mut SendStream,
     id: u64,

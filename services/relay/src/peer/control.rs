@@ -225,6 +225,7 @@ type ApiError = (StatusCode, Json<ErrorBody>);
 fn api_error(code: StatusCode, error: &'static str) -> ApiError {
     (code, Json(ErrorBody { error }))
 }
+
 fn bad_request(error: &'static str) -> ApiError {
     api_error(StatusCode::BAD_REQUEST, error)
 }
@@ -251,6 +252,7 @@ async fn list(State(manager): State<Arc<PeerManager>>) -> Json<Vec<RuleStatus>> 
             .collect(),
     )
 }
+
 async fn get_rule(
     State(manager): State<Arc<PeerManager>>,
     Path(id): Path<String>,
@@ -263,6 +265,7 @@ async fn get_rule(
         .map(|e| Json(e.status(&id)))
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "forwarding rule not found"))
 }
+
 async fn put_rule(
     State(manager): State<Arc<PeerManager>>,
     Path(id): Path<String>,
@@ -270,6 +273,7 @@ async fn put_rule(
 ) -> Result<(StatusCode, Json<RuleStatus>), ApiError> {
     manager.put(id, spec).await
 }
+
 async fn delete_rule(
     State(manager): State<Arc<PeerManager>>,
     Path(id): Path<String>,

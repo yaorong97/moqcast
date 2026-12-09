@@ -144,6 +144,7 @@ fn write_filter(f: &LocationFilter, out: &mut Vec<u8>) {
         LocationFilter::NextObject => encode_varint(location_filter_type::NEXT_OBJECT, out),
     }
 }
+
 fn read_filter(c: &mut Cursor<'_>) -> Result<LocationFilter> {
     let filter = match c.int()? {
         location_filter_type::NO_LOCATION_FILTER => LocationFilter::None,
@@ -186,6 +187,7 @@ impl Fetch {
     pub fn request_id(&self) -> u64 {
         self.request_id
     }
+
     pub fn parameters(&self) -> &[Parameter] {
         &self.parameters
     }
@@ -223,14 +225,17 @@ pub fn business_namespace(namespace: &moqcast_core::Namespace) -> Namespace {
     .map(<[u8]>::to_vec)
     .collect()
 }
+
 pub(crate) fn bytes(value: &[u8], out: &mut Vec<u8>) {
     encode_varint(value.len() as u64, out);
     out.extend_from_slice(value)
 }
+
 pub(crate) fn take_bytes(c: &mut Cursor<'_>) -> Result<Vec<u8>> {
     let n = c.size(wire_limits::DEFAULT_CONTROL_MESSAGE_SIZE_LIMIT)?;
     Ok(c.take(n)?.to_vec())
 }
+
 pub(crate) fn namespace(value: &Namespace, out: &mut Vec<u8>) -> Result<()> {
     if value.len() > wire_limits::MAX_NAMESPACE_FIELDS {
         return Err(Error::InvalidNamespace("namespace exceeds 32 components"));
@@ -242,12 +247,14 @@ pub(crate) fn namespace(value: &Namespace, out: &mut Vec<u8>) -> Result<()> {
     }
     Ok(())
 }
+
 pub(crate) fn take_namespace(c: &mut Cursor<'_>) -> Result<Namespace> {
     let n = c.size(wire_limits::MAX_NAMESPACE_FIELDS)?;
     let fields: Namespace = (0..n).map(|_| take_bytes(c)).collect::<Result<_>>()?;
     validate_namespace(&fields)?;
     Ok(fields)
 }
+
 fn validate_namespace(namespace: &Namespace) -> Result<()> {
     if namespace.iter().any(Vec::is_empty) {
         return Err(Error::InvalidNamespace("empty namespace field"));
@@ -257,6 +264,7 @@ fn validate_namespace(namespace: &Namespace) -> Result<()> {
     }
     Ok(())
 }
+
 pub(crate) fn validate_name(namespace: &Namespace, track: &[u8]) -> Result<()> {
     validate_namespace(namespace)?;
     if track.is_empty() {
@@ -269,16 +277,19 @@ pub(crate) fn validate_name(namespace: &Namespace, track: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+
 pub(crate) fn location(value: Location, out: &mut Vec<u8>) {
     encode_varint(value.group_id, out);
     encode_varint(value.object_id, out)
 }
+
 pub(crate) fn take_location(c: &mut Cursor<'_>) -> Result<Location> {
     Ok(Location {
         group_id: c.int()?,
         object_id: c.int()?,
     })
 }
+
 pub(crate) fn done(c: &Cursor<'_>) -> Result<()> {
     if c.rest().is_empty() {
         Ok(())
@@ -297,6 +308,7 @@ pub fn encode_control(kind: u64, body: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(body);
     Ok(out)
 }
+
 pub fn decode_control(input: &[u8]) -> Result<(u64, &[u8])> {
     let mut c = Cursor::new(input);
     let kind = c.int()?;
@@ -308,9 +320,11 @@ pub fn decode_control(input: &[u8]) -> Result<(u64, &[u8])> {
     done(&c)?;
     Ok((kind, body))
 }
+
 pub fn decode_control_type(input: &[u8]) -> Result<u64> {
     Ok(decode_control(input)?.0)
 }
+
 fn body(input: &[u8], expected: u64) -> Result<Cursor<'_>> {
     let (kind, body) = decode_control(input)?;
     if kind != expected {
@@ -389,6 +403,7 @@ fn scope(kind: u64, message: u64) -> bool {
         _ => false,
     }
 }
+
 pub(crate) fn parameters(values: &[Parameter], message: u64, out: &mut Vec<u8>) -> Result<()> {
     encode_varint(values.len() as u64, out);
     let mut previous = 0;
@@ -456,6 +471,7 @@ pub(crate) fn parameters(values: &[Parameter], message: u64, out: &mut Vec<u8>) 
     }
     Ok(())
 }
+
 pub(crate) fn take_parameters(c: &mut Cursor<'_>, message: u64) -> Result<Vec<Parameter>> {
     let n = c.size(4096)?;
     let mut out = Vec::new();
@@ -511,12 +527,14 @@ pub(crate) fn take_parameters(c: &mut Cursor<'_>, message: u64) -> Result<Vec<Pa
     }
     Ok(out)
 }
+
 pub fn encode_setup(implementation: &str) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     encode_varint(setup_option::MOQT_IMPLEMENTATION, &mut b);
     bytes(implementation.as_bytes(), &mut b);
     encode_control(SETUP, &b)
 }
+
 pub fn decode_setup(input: &[u8]) -> Result<String> {
     let c = body(input, SETUP)?;
     let props = decode_properties(c.rest(), Limits::default())?;
@@ -557,6 +575,7 @@ pub fn decode_setup(input: &[u8]) -> Result<String> {
     }
     Ok(implementation.unwrap_or_default())
 }
+
 fn encode_request(request: &Request, kind: u64) -> Result<Vec<u8>> {
     validate_name(&request.namespace, &request.track)?;
     let mut b = Vec::new();
@@ -579,12 +598,15 @@ fn encode_request(request: &Request, kind: u64) -> Result<Vec<u8>> {
     }
     encode_control(kind, &b)
 }
+
 pub fn encode_publish(request: &Request) -> Result<Vec<u8>> {
     encode_request(request, PUBLISH)
 }
+
 pub fn encode_subscribe(request: &Request) -> Result<Vec<u8>> {
     encode_request(request, SUBSCRIBE)
 }
+
 pub fn decode_request(input: &[u8]) -> Result<(u64, Request)> {
     let (kind, b) = decode_control(input)?;
     if !matches!(kind, PUBLISH | SUBSCRIBE) {
@@ -619,6 +641,7 @@ pub fn decode_request(input: &[u8]) -> Result<(u64, Request)> {
         },
     ))
 }
+
 pub fn encode_subscribe_ok(
     alias: u64,
     params: &[Parameter],
@@ -630,6 +653,7 @@ pub fn encode_subscribe_ok(
     b.extend(encode_properties(props)?);
     encode_control(SUBSCRIBE_OK, &b)
 }
+
 pub fn decode_subscribe_ok(input: &[u8]) -> Result<(u64, Vec<Parameter>, Vec<Property>)> {
     let mut c = body(input, SUBSCRIBE_OK)?;
     let alias = c.int()?;
@@ -637,23 +661,27 @@ pub fn decode_subscribe_ok(input: &[u8]) -> Result<(u64, Vec<Parameter>, Vec<Pro
     let props = decode_properties(c.rest(), Limits::default())?;
     Ok((alias, p, props))
 }
+
 pub fn encode_request_ok(params: &[Parameter], props: &[Property]) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     parameters(params, REQUEST_OK, &mut b)?;
     b.extend(encode_properties(props)?);
     encode_control(REQUEST_OK, &b)
 }
+
 pub fn decode_request_ok(input: &[u8]) -> Result<(Vec<Parameter>, Vec<Property>)> {
     let mut c = body(input, REQUEST_OK)?;
     let params = take_parameters(&mut c, REQUEST_OK)?;
     Ok((params, decode_properties(c.rest(), Limits::default())?))
 }
+
 pub fn encode_request_update(id: u64, params: &[Parameter]) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     encode_varint(id, &mut b);
     parameters(params, REQUEST_UPDATE, &mut b)?;
     encode_control(REQUEST_UPDATE, &b)
 }
+
 pub fn decode_request_update(input: &[u8]) -> Result<(u64, Vec<Parameter>)> {
     let mut c = body(input, REQUEST_UPDATE)?;
     let id = c.int()?;
@@ -661,6 +689,7 @@ pub fn decode_request_update(input: &[u8]) -> Result<(u64, Vec<Parameter>)> {
     done(&c)?;
     Ok((id, params))
 }
+
 fn validate_error_details(code: u64, details: &[Property]) -> Result<()> {
     if code != request_error::REDIRECT {
         return Ok(());
@@ -686,17 +715,20 @@ fn validate_error_details(code: u64, details: &[Property]) -> Result<()> {
     }
     done(&c)
 }
+
 pub fn encode_publish_state_notify(params: &[Parameter]) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     parameters(params, PUBLISH_STATE_NOTIFY, &mut b)?;
     encode_control(PUBLISH_STATE_NOTIFY, &b)
 }
+
 pub fn decode_publish_state_notify(input: &[u8]) -> Result<Vec<Parameter>> {
     let mut c = body(input, PUBLISH_STATE_NOTIFY)?;
     let params = take_parameters(&mut c, PUBLISH_STATE_NOTIFY)?;
     done(&c)?;
     Ok(params)
 }
+
 pub fn encode_request_error(error: &RequestError) -> Result<Vec<u8>> {
     validate_error_details(error.code, &error.details)?;
     if error.reason.len() > wire_limits::MAX_REASON_PHRASE_BYTES {
@@ -709,6 +741,7 @@ pub fn encode_request_error(error: &RequestError) -> Result<Vec<u8>> {
     b.extend(encode_properties(&error.details)?);
     encode_control(REQUEST_ERROR, &b)
 }
+
 pub fn decode_request_error(input: &[u8]) -> Result<RequestError> {
     let mut c = body(input, REQUEST_ERROR)?;
     let code = c.int()?;
@@ -727,6 +760,7 @@ pub fn decode_request_error(input: &[u8]) -> Result<RequestError> {
         details,
     })
 }
+
 pub fn encode_publish_done(value: &PublishDone) -> Result<Vec<u8>> {
     if value.reason.len() > wire_limits::MAX_REASON_PHRASE_BYTES {
         return Err(Error::Protocol("reason too long"));
@@ -737,6 +771,7 @@ pub fn encode_publish_done(value: &PublishDone) -> Result<Vec<u8>> {
     bytes(value.reason.as_bytes(), &mut b);
     encode_control(PUBLISH_DONE, &b)
 }
+
 pub fn decode_publish_done(input: &[u8]) -> Result<PublishDone> {
     let mut c = body(input, PUBLISH_DONE)?;
     let status_code = c.int()?;
@@ -753,6 +788,7 @@ pub fn decode_publish_done(input: &[u8]) -> Result<PublishDone> {
         reason,
     })
 }
+
 pub fn encode_fetch(fetch: &Fetch) -> Result<Vec<u8>> {
     validate_name(&fetch.namespace, &fetch.track)?;
     let mut b = Vec::new();
@@ -762,6 +798,7 @@ pub fn encode_fetch(fetch: &Fetch) -> Result<Vec<u8>> {
     parameters(&fetch.parameters, FETCH, &mut b)?;
     encode_control(FETCH, &b)
 }
+
 pub fn decode_fetch(input: &[u8]) -> Result<Fetch> {
     let mut c = body(input, FETCH)?;
     let request_id = c.int()?;
@@ -777,9 +814,11 @@ pub fn decode_fetch(input: &[u8]) -> Result<Fetch> {
         parameters,
     })
 }
+
 pub fn encode_fetch_ok(value: &FetchOk) -> Result<Vec<u8>> {
     encode_request_ok(&value.parameters, &value.track_properties)
 }
+
 pub fn decode_fetch_ok(input: &[u8]) -> Result<FetchOk> {
     let (parameters, track_properties) = decode_request_ok(input)?;
     Ok(FetchOk {
@@ -804,12 +843,14 @@ mod tests {
             }],
         }
     }
+
     #[test]
     fn binary_names_full_u64_and_properties_roundtrip() {
         let request = request();
         let bytes = encode_publish(&request).unwrap();
         assert_eq!(decode_request(&bytes).unwrap(), (PUBLISH, request));
     }
+
     #[test]
     fn namespace_and_fullname_limits_are_normative() {
         let mut request = request();
@@ -823,6 +864,7 @@ mod tests {
         request.namespace = vec![vec![1]; 33];
         assert!(encode_publish(&request).is_err());
     }
+
     #[test]
     fn parameter_scope_and_duplicate_rejection() {
         let parameter = Parameter {
@@ -834,6 +876,7 @@ mod tests {
         request.parameters = vec![parameter.clone(), parameter];
         assert!(encode_subscribe(&request).is_err());
     }
+
     #[test]
     fn fetch_end_is_inclusive_and_zero_is_not_whole_group() {
         let filter = LocationFilter::AbsoluteRange {
@@ -868,6 +911,7 @@ mod tests {
             .resolve(Some(Location::default()), true)
             .is_err());
     }
+
     #[test]
     fn request_responses_and_done_are_length_strict() {
         let done = PublishDone {
@@ -887,6 +931,7 @@ mod tests {
         };
         assert!(encode_request_error(&error).is_err());
     }
+
     #[test]
     fn draft23_literal_fill_and_fetch_frames() {
         let subscribe = [0x03, 0x0d, 0, 1, 1, 0xff, 1, 1, 2, 0x21, 5, 2, 1, 0x21, 0];
@@ -906,6 +951,7 @@ mod tests {
         assert!(decode_request(&old_forward).is_err());
         assert!(super::super::ControlMessage::decode(&[0x18, 0], Limits::default()).is_err());
     }
+
     #[test]
     fn setup_limits_known_duplicates_and_unknown_extensions() {
         let setup = |props: Vec<Property>| {
@@ -933,6 +979,7 @@ mod tests {
         };
         assert!(decode_setup(&setup(vec![path])).is_err());
     }
+
     #[test]
     fn redirect_detail_is_required_and_well_formed() {
         assert!(decode_request_error(&[5, 3, 0x34, 0, 0]).is_err());

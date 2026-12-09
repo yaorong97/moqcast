@@ -11,6 +11,7 @@ pub fn validate_protocol_offer(offer: Option<&str>) -> Result<(), &'static str> 
         Err("no supported WebTransport protocol offered")
     }
 }
+
 pub fn validate_selected_protocol(selected: Option<&str>) -> Result<(), &'static str> {
     if parse_single_protocol(selected.ok_or("missing WebTransport protocol selection")?)?
         == STANDARD_PROTOCOL
@@ -20,6 +21,7 @@ pub fn validate_selected_protocol(selected: Option<&str>) -> Result<(), &'static
         Err("unsupported WebTransport protocol selection")
     }
 }
+
 fn parse_protocols(header: &str) -> Result<Vec<String>, &'static str> {
     let bytes = bounded_header(header)?;
     let mut cursor = 0;
@@ -300,6 +302,7 @@ mod tests {
         }
         assert!(validate_protocol_offer(Some("\"other\", \"moqt-23\";test=?1")).is_ok());
     }
+
     #[test]
     fn selection_must_be_single_standard_protocol() {
         assert!(validate_selected_protocol(Some("\"moqt-23\";test=?1")).is_ok());

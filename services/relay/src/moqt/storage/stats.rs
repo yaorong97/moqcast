@@ -11,9 +11,11 @@ fn namespace_string(namespace: &wire::Namespace) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
+
 fn track_string(track: &wire::TrackName) -> String {
     String::from_utf8_lossy(track).into_owned()
 }
+
 fn subscriber_id(session: uuid::Uuid, request: u64) -> u64 {
     let id = session.to_u128_le();
     let lo = id as u64;
@@ -27,6 +29,7 @@ impl Registry {
     pub(in crate::moqt) fn active_publishers(&self) -> u64 {
         self.tracks.values().filter(|t| t.owner.is_some()).count() as u64
     }
+
     pub(in crate::moqt) fn active_subscribers(&self) -> u64 {
         self.subscribers as u64
     }
@@ -91,6 +94,7 @@ impl Registry {
             })
             .collect()
     }
+
     /// Per-subscriber counters as exposed to the signaling/admin consumers.
     /// Includes every subscriber still attached to a track — both the open
     /// ones and the recently-closed ones (whose budget overflowed or whose

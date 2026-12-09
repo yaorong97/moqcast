@@ -13,6 +13,7 @@ fn fill() -> p::Parameter {
         }]),
     }
 }
+
 async fn read_fill(connection: &wtransport::Connection, id: u64) {
     let mut stream = connection.accept_uni().await.unwrap();
     let mut reader = wire::FetchReader::new(wire::GroupOrder::Ascending, wire::Limits::default());
@@ -32,6 +33,7 @@ async fn read_fill(connection: &wtransport::Connection, id: u64) {
         .collect::<Vec<_>>();
     assert_eq!(objects, vec![object(5, 0), object(5, 1)]);
 }
+
 async fn ack(recv: &mut RecvStream) {
     p::decode_request_ok(&read_control(recv).await.unwrap()).unwrap();
 }

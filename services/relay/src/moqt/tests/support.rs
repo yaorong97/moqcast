@@ -24,12 +24,14 @@ pub(in crate::moqt) fn namespace() -> Namespace {
         publisher_id: moqcast_core::UserId("publisher".into()),
     }
 }
+
 pub(in crate::moqt) fn key() -> Key {
     Key {
         namespace: p::business_namespace(&namespace()),
         track: vec![0xff, 0, 0x80],
     }
 }
+
 pub(in crate::moqt) fn object(group: u64, id: u64) -> Object {
     Object {
         group_id: group,
@@ -44,6 +46,7 @@ pub(in crate::moqt) fn object(group: u64, id: u64) -> Object {
         payload: vec![0xde, 0xad, 0, 0xff, id as u8].into(),
     }
 }
+
 pub(in crate::moqt) fn stored(group: u64, id: u64) -> Arc<Stored> {
     Arc::new(Stored {
         object: object(group, id)

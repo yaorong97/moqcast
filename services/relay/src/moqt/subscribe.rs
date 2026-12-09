@@ -96,6 +96,7 @@ impl Filter {
         }
         Ok(filter)
     }
+
     fn location_filter(&self) -> p::LocationFilter {
         match self.end {
             None => p::LocationFilter::AbsoluteStart(self.start),
@@ -106,6 +107,7 @@ impl Filter {
             },
         }
     }
+
     fn accepts<P>(&self, obj: &wire::Object<P>) -> bool {
         self.forward
             && obj.location() >= self.start

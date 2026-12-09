@@ -99,6 +99,7 @@ mod tests {
             Err(Error::Limit("payload"))
         );
     }
+
     fn header() -> SubgroupHeader {
         SubgroupHeader {
             track_alias: 1,
@@ -110,6 +111,7 @@ mod tests {
             first_object: false,
         }
     }
+
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)
@@ -162,6 +164,7 @@ mod tests {
             assert_eq!(decode_varint(&out), Ok((value, out.len())))
         }
     }
+
     #[test]
     fn opaque_properties_vectors_duplicates_and_overflow() {
         // Derived directly from §1.4.3 Figure 2: type2=int9,type5=bytes ff00.
@@ -208,6 +211,7 @@ mod tests {
         encode_varint(65536, &mut b);
         assert!(decode_properties(&b, Limits::default()).is_err());
     }
+
     #[test]
     fn subgroup_shared_vector_every_split() {
         // Derived §11.4.2 Figures 24-25. Shared independently with Web codec.
@@ -250,6 +254,7 @@ mod tests {
         reader.finish().unwrap();
         assert_eq!(objects.len(), 2);
     }
+
     #[test]
     fn chunked_subgroup_releases_input_and_replays_owned_blocks() {
         use bytes::Bytes;
@@ -324,6 +329,7 @@ mod tests {
         assert_eq!(reader.push(&fetch).unwrap(), [FetchRecord::Object(first)]);
         reader.finish().unwrap();
     }
+
     #[test]
     fn chunked_subgroup_compacts_tiny_fragments_and_requires_complete_payload() {
         use bytes::Bytes;
@@ -345,6 +351,7 @@ mod tests {
         assert_eq!(result, [first.map_payload(copy_stream_payload)]);
         reader.finish().unwrap();
     }
+
     #[test]
     fn shared_subgroup_payload_survives_later_pushes_and_reader_drop() {
         let mut writer = SubgroupWriter::new(header(), Limits::default()).unwrap();
@@ -373,6 +380,7 @@ mod tests {
         assert_eq!(cached, first);
         assert_eq!(decoded, vec![second]);
     }
+
     #[test]
     fn subgroup_property_error_preserves_output_and_delta_state() {
         let mut writer = SubgroupWriter::new(header(), Limits::default()).unwrap();
@@ -392,6 +400,7 @@ mod tests {
         assert_eq!(reader.push(&encoded).unwrap(), vec![object(4), retry]);
         reader.finish().unwrap();
     }
+
     #[test]
     fn every_subgroup_header_variant() {
         for properties in [false, true] {
@@ -442,6 +451,7 @@ mod tests {
                 .is_err())
         }
     }
+
     #[test]
     fn subgroup_status_deltas_malformed_and_limits() {
         let mut w = SubgroupWriter::new(header(), Limits::default()).unwrap();
@@ -493,6 +503,7 @@ mod tests {
         };
         assert!(SubgroupReader::new(limits).push(&[0; 3]).is_err());
     }
+
     #[test]
     fn every_datagram_variant_status_properties() {
         for status_present in [false, true] {
@@ -555,6 +566,7 @@ mod tests {
             assert!(Datagram::decode(&bytes, Limits::default()).is_err())
         }
     }
+
     #[test]
     fn fetch_state_ranges_descending_every_split() {
         for order in [GroupOrder::Ascending, GroupOrder::Descending] {
@@ -605,6 +617,7 @@ mod tests {
             assert_eq!(decoded, records);
         }
     }
+
     #[test]
     fn all_fetch_flag_variants_and_range_state() {
         for flags in 0u64..128 {
@@ -702,6 +715,7 @@ mod tests {
             panic!()
         }
     }
+
     #[test]
     fn fetch_malformed_overflow_and_transactional_writer() {
         for flags in [0, 4, 8, 0x0c, 0x0d, 0x0e, 0x80, 0x8d, 0x10d] {
@@ -743,6 +757,7 @@ mod tests {
         w.write_record(&FetchRecord::Object(o), &mut out).unwrap();
         assert_eq!(out[1], 0x1c);
     }
+
     #[test]
     fn control_full_u64_framing_every_split_and_limits() {
         let messages = vec![
@@ -1009,6 +1024,7 @@ mod tests {
             .push(&vector("fetch-missing-first-identifiers"))
             .is_err());
     }
+
     #[test]
     fn draft23_literal_fetch_deltas_ranges_and_end_indicators() {
         let bytes = [

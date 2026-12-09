@@ -57,9 +57,11 @@ impl Stored {
             .sum::<usize>()
             + 256
     }
+
     fn queue_bytes(&self) -> usize {
         self.object.payload.len() + self.object_overhead()
     }
+
     fn cache_bytes(&self) -> usize {
         self.object.payload.estimated_storage_bytes() + self.object_overhead()
     }
@@ -514,20 +516,24 @@ impl Registry {
             .streams
             .contains(&(group, subgroup))
     }
+
     #[cfg(test)]
     pub fn test_properties(&mut self, key: &Key, properties: Vec<wire::Property>) {
         self.tracks.get_mut(key).unwrap().properties = properties;
     }
+
     #[cfg(test)]
     pub fn test_subscribers(&self) -> usize {
         self.subscribers
     }
+
     #[cfg(test)]
     pub fn test_publish(&mut self, key: Key, owner: uuid::Uuid) {
         let track = self.tracks.entry(key).or_insert_with(Track::empty);
         track.owner = Some(owner);
         track.generation = owner;
     }
+
     #[cfg(test)]
     pub fn test_add_subscriber(
         &mut self,
@@ -553,6 +559,7 @@ impl Registry {
             closed: false,
         });
     }
+
     #[cfg(test)]
     pub fn test_subscriber_count(&self, key: &Key) -> usize {
         self.tracks
@@ -560,6 +567,7 @@ impl Registry {
             .map(|t| t.subscribers.len())
             .unwrap_or(0)
     }
+
     #[cfg(test)]
     pub fn test_remove_track(&mut self, key: &Key) {
         if let Some(track) = self.tracks.remove(key) {
@@ -567,9 +575,11 @@ impl Registry {
             self.eviction_order.retain(|k| k != key);
         }
     }
+
     pub(super) fn track_metadata(&self, key: &Key) -> Option<TrackMetadata> {
         self.tracks.get(key).map(Track::metadata)
     }
+
     pub fn open_stream(
         &mut self,
         key: &Key,
@@ -595,6 +605,7 @@ impl Registry {
         track.streams.insert((group, subgroup));
         Ok(())
     }
+
     pub fn finish_stream(&mut self, key: &Key, owner: uuid::Uuid, group: u64, subgroup: u64) {
         if let Some(t) = self.tracks.get_mut(key) {
             if t.owner != Some(owner) {
@@ -623,6 +634,7 @@ impl Registry {
             t.notify.notify_waiters();
         }
     }
+
     pub fn reset_stream(&mut self, key: &Key, owner: uuid::Uuid, group: u64, subgroup: u64) {
         if let Some(t) = self.tracks.get_mut(key) {
             if t.owner == Some(owner) && t.streams.remove(&(group, subgroup)) {
@@ -632,6 +644,7 @@ impl Registry {
             }
         }
     }
+
     pub fn ingest(
         &mut self,
         key: &Key,
@@ -918,9 +931,11 @@ pub(super) fn property_value(properties: &[wire::Property], kind: u64) -> Option
     }
     None
 }
+
 pub(super) fn validate_properties(properties: &[wire::Property]) -> anyhow::Result<()> {
     validate_property_scope(properties, false, &mut HashSet::new())
 }
+
 fn validate_property_scope(
     properties: &[wire::Property],
     object: bool,
@@ -979,6 +994,7 @@ fn validate_property_scope(
     }
     Ok(())
 }
+
 pub(super) fn expired(stored: &Stored, properties: &[wire::Property]) -> bool {
     property_value(&stored.object.properties, property::MAX_CACHE_DURATION)
         .or_else(|| property_value(properties, property::MAX_CACHE_DURATION))
@@ -1065,6 +1081,7 @@ mod tests {
         conflicting.object.payload = payload.into();
         assert!(registry.ingest(&key, owner, Arc::new(conflicting)).is_err());
     }
+
     #[test]
     fn fetch_end_is_inclusive_including_object_zero() {
         let (mut registry, owner, key) = registry();
@@ -1108,6 +1125,7 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.objects.len(), 1);
     }
+
     #[test]
     fn sparse_cache_never_asserts_holes_do_not_exist() {
         let (mut registry, owner, key) = registry();
@@ -1140,6 +1158,7 @@ mod tests {
             matches!(&records[1],wire::FetchRecord::Object(o) if o.payload==object(8,2).payload)
         );
     }
+
     #[test]
     fn ascending_and_descending_fetch_keep_properties_and_subgroups() {
         let (mut registry, owner, key) = registry();
@@ -1191,6 +1210,7 @@ mod tests {
             assert_eq!(objects, expected);
         }
     }
+
     #[test]
     fn per_track_cache_is_bounded() {
         let (mut registry, owner, key) = registry();
@@ -1301,6 +1321,7 @@ mod tests {
             }
         ));
     }
+
     #[test]
     fn inherited_priority_inside_immutable_properties_and_invalid_values() {
         let nested = wire::encode_properties(&[Property {
@@ -1404,6 +1425,7 @@ mod tests {
         };
         assert!(validate_properties(&[unknown.clone(), unknown]).is_ok());
     }
+
     #[test]
     fn subscriber_stats_pending_bytes_use_payload_basis() {
         let (mut registry, owner, key) = registry();

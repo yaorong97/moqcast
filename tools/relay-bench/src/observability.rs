@@ -36,6 +36,7 @@ impl Histogram {
         self.sum += us as u128;
         self.max = self.max.max(us);
     }
+
     fn percentile(&self, percent: u64) -> Option<u64> {
         if self.count == 0 {
             return None;
@@ -54,6 +55,7 @@ impl Histogram {
         }
         None
     }
+
     pub fn report(&self) -> Value {
         json!({
             "samples": self.count, "p50_upper_us": self.percentile(50),
@@ -97,6 +99,7 @@ fn process(pid: u32) -> Option<Process> {
         rss_bytes,
     })
 }
+
 fn network(interface: &str) -> Option<[u64; 6]> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -104,6 +107,7 @@ fn network(interface: &str) -> Option<[u64; 6]> {
     let data = fs::read_to_string("/proc/net/dev").ok()?;
     parse_network(&data, interface)
 }
+
 fn parse_network(data: &str, interface: &str) -> Option<[u64; 6]> {
     for line in data.lines() {
         let Some((name, fields)) = line.split_once(':') else {
@@ -124,6 +128,7 @@ fn parse_network(data: &str, interface: &str) -> Option<[u64; 6]> {
     }
     None
 }
+
 fn udp_counters() -> Option<std::collections::BTreeMap<String, u64>> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -131,6 +136,7 @@ fn udp_counters() -> Option<std::collections::BTreeMap<String, u64>> {
     let data = fs::read_to_string("/proc/net/snmp").ok()?;
     parse_udp_counters(&data)
 }
+
 fn parse_udp_counters(data: &str) -> Option<std::collections::BTreeMap<String, u64>> {
     let mut lines = data.lines().filter(|line| line.starts_with("Udp:"));
     let keys: Vec<_> = lines.next()?.split_whitespace().skip(1).collect();
@@ -264,6 +270,7 @@ impl Monitor {
         });
         Self { stop, worker }
     }
+
     pub fn finish(self) -> Value {
         let _ = self.stop.send(());
         self.worker
@@ -289,6 +296,7 @@ impl ThreadCpu {
         result.sample(pid);
         result
     }
+
     fn sample(&mut self, pid: u32) {
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
             self.errors += 1;
@@ -323,6 +331,7 @@ impl ThreadCpu {
             }
         }
     }
+
     fn report(&self, hz: Option<f64>, seconds: f64) -> Value {
         let mut threads: Vec<_> = self.totals.iter().collect();
         threads.sort_by_key(|(_, (_, ticks))| std::cmp::Reverse(*ticks));

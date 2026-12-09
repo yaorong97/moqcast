@@ -212,12 +212,15 @@ impl Session {
         }
         Ok(())
     }
+
     fn authorize(&self, key: &Key, publish: bool) -> bool {
         key.namespace == self.namespace && (!publish || matches!(self.role, SessionRole::Publisher))
     }
+
     fn close_protocol(&self, reason: &'static str) {
         self.close_error(session_error::UNEXPECTED_MESSAGE, reason)
     }
+
     fn close_error(&self, code: u32, reason: &'static str) {
         self.connection
             .close(VarInt::from_u32(code), reason.as_bytes())
@@ -406,6 +409,7 @@ async fn handle_request(
         }
     }
 }
+
 fn has_range_filters(parameters: &[p::Parameter]) -> bool {
     parameters.iter().any(|p| match &p.value {
         p::ParameterValue::Bytes(v) if parameter::is_range_filter(p.kind) => !v.is_empty(),
@@ -415,6 +419,7 @@ fn has_range_filters(parameters: &[p::Parameter]) -> bool {
         _ => false,
     })
 }
+
 // Session URL credentials are the authorization source. Operation tokens cannot
 // expand those grants; unsupported in-band credentials are rejected, not ignored.
 fn validate_auth_parameters(parameters: &[p::Parameter]) -> anyhow::Result<()> {

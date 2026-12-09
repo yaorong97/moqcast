@@ -63,12 +63,15 @@ impl NativeMediaJitterBuffer {
             ..Self::new(reorder_window)
         }
     }
+
     pub fn waiting_for_keyframe(&self) -> bool {
         self.waiting_for_keyframe
     }
+
     pub fn push(&mut self, object: MediaObject) -> Vec<MediaObject> {
         self.push_at(object, Instant::now())
     }
+
     pub fn push_at(&mut self, object: MediaObject, now: Instant) -> Vec<MediaObject> {
         let location = object.header.location();
         if self.last_released.is_some_and(|last| location <= last) {

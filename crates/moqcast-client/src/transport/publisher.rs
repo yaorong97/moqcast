@@ -219,19 +219,24 @@ impl Publisher {
     pub fn transport_signals(&mut self) -> moqcast_core::MediaTransportSignals {
         self.transport_metrics().congestion_signals()
     }
+
     pub fn set_current_video_bitrate_bps(&mut self, bitrate_bps: u32) {
         self.current_video_bitrate_bps = bitrate_bps.max(1);
     }
+
     pub fn set_pending_media(&mut self, pending: NativePendingMedia) {
         self.pending_media = pending;
     }
+
     pub fn pending_media(&self) -> NativePendingMedia {
         self.media_pending()
     }
+
     pub fn set_transport_feedback(&mut self, feedback: NativeTransportFeedback) {
         self.transport_feedback = feedback;
         self.transport_metrics_sample_at = None;
     }
+
     pub fn set_media_rate_control_mode(&mut self, mode: MediaRateControlMode) {
         self.media_rate_control_mode = mode;
         if mode == MediaRateControlMode::Off {
@@ -239,6 +244,7 @@ impl Publisher {
             self.last_media_rate_observation_at = None;
         }
     }
+
     pub fn set_media_rate_policy(&mut self, policy: MediaRatePolicy) {
         self.current_video_bitrate_bps = self
             .current_video_bitrate_bps
@@ -247,23 +253,28 @@ impl Publisher {
         self.latest_media_rate_estimate = None;
         self.last_media_rate_observation_at = None;
     }
+
     pub fn media_rate_estimate(&self) -> Option<&MediaRateEstimate> {
         self.latest_media_rate_estimate.as_ref()
     }
+
     pub fn congestion_state(&self) -> MediaCongestionState {
         self.congestion_tracker.state()
     }
+
     pub fn congestion_decision(&self) -> MediaCongestionDecision {
         self.controller
             .policy()
             .decision_for_state(self.congestion_tracker.state())
     }
+
     pub fn congestion_decision_for_state(
         &self,
         state: MediaCongestionState,
     ) -> MediaCongestionDecision {
         self.controller.policy().decision_for_state(state)
     }
+
     pub fn congestion_policy(&self) -> MediaCongestionPolicy {
         self.controller.policy()
     }
@@ -624,6 +635,7 @@ impl Publisher {
             self.promote_severe_after_writer_stall();
         }
     }
+
     /// Explicitly register a track before sending objects, retaining its opaque
     /// track properties. An existing publication cannot change properties.
     pub async fn publish(
@@ -691,6 +703,7 @@ impl Publisher {
         self.requests.insert(track, request);
         Ok(())
     }
+
     pub async fn finish(&mut self) -> Result<()> {
         self.finish_media().await;
         let subgroups: Vec<_> = self.opaque_streams.keys().cloned().collect();

@@ -51,6 +51,7 @@ impl Recording {
             },
         }
     }
+
     pub fn finish(mut self) -> Value {
         let mut status = None;
         if let Some(mut child) = self.child.take() {

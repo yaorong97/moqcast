@@ -78,6 +78,7 @@ impl Request {
     fn recv(&mut self) -> Result<&mut RecvStream> {
         self.recv.as_mut().context("request was cancelled")
     }
+
     fn cancel(&mut self) {
         let _ = self
             .send
@@ -133,6 +134,7 @@ fn local_url(args: &Args, subscriber: bool) -> Result<reqwest::Url> {
     }
     Ok(url)
 }
+
 fn namespace(args: &Args) -> Namespace {
     Namespace {
         tenant_id: args.tenant.clone(),
@@ -220,6 +222,7 @@ async fn native_client_roundtrip(args: &Args, summary: &mut Summary) -> Result<(
     summary.pass("actual_relay_native_client_publish_subscribe_after_ack");
     Ok(())
 }
+
 fn endpoint(args: &Args) -> Result<Arc<Endpoint<Client>>> {
     let builder = ClientConfig::builder().with_bind_default();
     let config = if args.insecure {
@@ -229,6 +232,7 @@ fn endpoint(args: &Args) -> Result<Arc<Endpoint<Client>>> {
     };
     Ok(Arc::new(Endpoint::client(config)?))
 }
+
 async fn read_control(recv: &mut RecvStream) -> Result<Vec<u8>> {
     timeout(DEADLINE, async {
         let mut first = [0];
@@ -262,6 +266,7 @@ async fn read_control(recv: &mut RecvStream) -> Result<Vec<u8>> {
     .await
     .context("control read deadline")?
 }
+
 async fn connect(args: &Args, subscriber: bool) -> Result<Session> {
     let endpoint = endpoint(args)?;
     let url = local_url(args, subscriber)?;
@@ -290,6 +295,7 @@ async fn connect(args: &Args, subscriber: bool) -> Result<Session> {
         _control_recv: control_recv,
     })
 }
+
 async fn request(session: &Session, bytes: &[u8]) -> Result<Request> {
     let (mut send, recv) = timeout(DEADLINE, async {
         Ok::<_, anyhow::Error>(session.connection.open_bi().await?.await?)
@@ -301,6 +307,7 @@ async fn request(session: &Session, bytes: &[u8]) -> Result<Request> {
         recv: Some(recv),
     })
 }
+
 fn descriptor(args: &Args, id: u64, track: &[u8], alias: Option<u64>) -> p::Request {
     p::Request {
         request_id: id,
@@ -311,6 +318,7 @@ fn descriptor(args: &Args, id: u64, track: &[u8], alias: Option<u64>) -> p::Requ
         track_properties: Vec::new(),
     }
 }
+
 fn properties() -> Vec<wire::Property> {
     vec![
         wire::Property {
@@ -323,6 +331,7 @@ fn properties() -> Vec<wire::Property> {
         },
     ]
 }
+
 fn fixtures() -> Vec<wire::Object> {
     vec![
         wire::Object {
@@ -354,6 +363,7 @@ fn fixtures() -> Vec<wire::Object> {
         },
     ]
 }
+
 async fn publish_objects(session: &Session, objects: &[wire::Object]) -> Result<()> {
     let header = wire::SubgroupHeader {
         track_alias: 19,
@@ -380,6 +390,7 @@ async fn publish_objects(session: &Session, objects: &[wire::Object]) -> Result<
     timeout(DEADLINE, send.finish()).await??;
     Ok(())
 }
+
 async fn receive_live(session: &Session, alias: u64) -> Result<Vec<wire::Object>> {
     timeout(DEADLINE, async {
         let mut recv = session.connection.accept_uni().await?;
@@ -405,6 +416,7 @@ async fn receive_live(session: &Session, alias: u64) -> Result<Vec<wire::Object>
     .await
     .context("live object deadline")?
 }
+
 async fn receive_fetch(session: &Session, id: u64) -> Result<Vec<wire::FetchRecord>> {
     timeout(DEADLINE, async {
         let mut recv = session.connection.accept_uni().await?;
@@ -425,6 +437,7 @@ async fn receive_fetch(session: &Session, id: u64) -> Result<Vec<wire::FetchReco
     .await
     .context("FETCH object deadline")?
 }
+
 async fn fetch(
     session: &Session,
     value: &p::Fetch,
@@ -503,6 +516,7 @@ async fn fetch(
     );
     Ok(())
 }
+
 async fn rejected(session: &Session, bytes: &[u8], code: u64) -> Result<()> {
     let mut req = request(session, bytes).await?;
     ensure!(
@@ -511,6 +525,7 @@ async fn rejected(session: &Session, bytes: &[u8], code: u64) -> Result<()> {
     );
     Ok(())
 }
+
 async fn suite(args: &Args, summary: &mut Summary) -> Result<()> {
     // Validate before creating even an endpoint.
     local_url(args, false)?;

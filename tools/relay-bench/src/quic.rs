@@ -53,6 +53,7 @@ impl Counters {
             s.path.current_mtu,
         )
     }
+
     fn delta(&self, start: &Self) -> Self {
         macro_rules! subtract {
             ($($field:ident),*) => {
@@ -80,6 +81,7 @@ impl Counters {
             rx_acks
         )
     }
+
     fn add(&mut self, other: &Self) {
         macro_rules! sum {
             ($($field:ident),*) => {
@@ -105,6 +107,7 @@ impl Counters {
             rx_acks
         );
     }
+
     fn report(&self) -> Value {
         let ratio = |n: u64, d: u64| (d > 0).then(|| n as f64 / d as f64);
         json!({
@@ -156,6 +159,7 @@ impl Sample {
             mtu_end: mtu,
         }
     }
+
     fn sample(&mut self) {
         let (end, rtt, cwnd, mtu) = Counters::read(&self.connection);
         self.end = end;
@@ -168,6 +172,7 @@ impl Sample {
         self.cwnd_end = cwnd;
         self.mtu_end = mtu;
     }
+
     fn report(&self) -> Value {
         json!({ "label": self.label, "counters": self.end.delta(&self.start).report(),
             "samples": self.samples, "rtt_end_ms": self.rtt_end,
@@ -218,6 +223,7 @@ impl QuicMonitor {
         });
         Self { stop, worker }
     }
+
     pub fn finish(self) -> Value {
         let _ = self.stop.send(());
         self.worker

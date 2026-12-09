@@ -67,6 +67,7 @@ impl FetchSnapshot {
             })
             .collect()
     }
+
     pub(in crate::moqt) fn plan(&self, descending: bool) -> Vec<PlannedRecord> {
         let mut groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for (index, object) in self.objects.iter().enumerate() {

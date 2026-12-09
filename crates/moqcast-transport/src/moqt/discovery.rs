@@ -14,6 +14,7 @@ impl PublishSkipped {
         p::bytes(&self.track, &mut out);
         p::encode_control(p::PUBLISH_SKIPPED, &out)
     }
+
     pub fn decode(input: &[u8]) -> Result<Self> {
         let (kind, body) = p::decode_control(input)?;
         if kind != p::PUBLISH_SKIPPED {
@@ -42,6 +43,7 @@ impl GoAway {
         encode_varint(self.timeout, &mut out);
         p::encode_control(p::GOAWAY, &out)
     }
+
     pub fn decode(input: &[u8]) -> Result<Self> {
         let (kind, body) = p::decode_control(input)?;
         if kind != p::GOAWAY {

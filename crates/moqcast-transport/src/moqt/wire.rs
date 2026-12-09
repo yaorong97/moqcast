@@ -83,6 +83,7 @@ impl ObjectStatus {
             Self::EndOfTrack => 4,
         }
     }
+
     pub fn from_value(value: u64) -> Result<Self> {
         match value {
             0 => Ok(Self::Normal),
@@ -109,6 +110,7 @@ impl<P> Object<P> {
             object_id: self.object_id,
         }
     }
+
     pub fn map_payload<T>(self, map: impl FnOnce(P) -> T) -> Object<T> {
         Object {
             group_id: self.group_id,
@@ -134,6 +136,7 @@ pub fn encode_varint(value: u64, out: &mut Vec<u8>) {
     out.push(prefix | ((value >> (8 * (len - 1))) as u8));
     out.extend_from_slice(&value.to_be_bytes()[9 - len..]);
 }
+
 pub fn decode_varint(input: &[u8]) -> Result<(u64, usize)> {
     let first = *input.first().ok_or(Error::Incomplete)?;
     let ones = first.leading_ones() as usize;
@@ -159,9 +162,11 @@ impl<'a> Cursor<'a> {
     pub fn new(input: &'a [u8]) -> Self {
         Self { input, pos: 0 }
     }
+
     pub fn rest(&self) -> &'a [u8] {
         &self.input[self.pos..]
     }
+
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
@@ -174,14 +179,17 @@ impl<'a> Cursor<'a> {
         self.pos = end;
         Ok(bytes)
     }
+
     pub fn byte(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
+
     pub fn int(&mut self) -> Result<u64> {
         let (v, n) = decode_varint(self.rest())?;
         self.pos += n;
         Ok(v)
     }
+
     pub fn size(&mut self, max: usize) -> Result<usize> {
         let n = self.int()?;
         if n > max as u64 {
@@ -189,6 +197,7 @@ impl<'a> Cursor<'a> {
         }
         usize::try_from(n).map_err(|_| Error::Limit("length overflow"))
     }
+
     pub fn properties(&mut self, limits: Limits) -> Result<Vec<Property>> {
         let n = self.size(limits.max_properties)?;
         decode_properties(self.take(n)?, limits).map_err(|e| {
@@ -226,6 +235,7 @@ pub fn encode_properties(properties: &[Property]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
 pub fn decode_properties(input: &[u8], limits: Limits) -> Result<Vec<Property>> {
     if input.len() > limits.max_properties {
         return Err(Error::Limit("properties"));
@@ -255,6 +265,7 @@ pub fn decode_properties(input: &[u8], limits: Limits) -> Result<Vec<Property>> 
     }
     Ok(out)
 }
+
 pub(crate) fn write_properties(
     properties: &[Property],
     limits: Limits,
@@ -271,9 +282,11 @@ pub(crate) fn write_properties(
     out.extend(bytes);
     Ok(())
 }
+
 pub(crate) fn validate_object(object: &Object, limits: Limits) -> Result<()> {
     validate_object_len(object, object.payload.len(), limits)
 }
+
 pub(crate) fn validate_object_len<P>(object: &Object<P>, len: usize, limits: Limits) -> Result<()> {
     if len > limits.max_payload {
         return Err(Error::Limit("payload"));
@@ -354,11 +367,13 @@ impl Datagram {
         }
         Ok(out)
     }
+
     /// Decode with the default publisher priority of 128. Applications that
     /// established a different priority must use `decode_with_priority`.
     pub fn decode(input: &[u8], limits: Limits) -> Result<Self> {
         Self::decode_with_priority(input, limits, priority::DEFAULT_PUBLISHER)
     }
+
     pub fn decode_with_priority(
         input: &[u8],
         limits: Limits,

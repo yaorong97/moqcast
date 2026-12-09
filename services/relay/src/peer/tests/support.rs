@@ -76,6 +76,7 @@ impl Relay {
             stop: Some(stop),
         }
     }
+
     pub(super) async fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -95,6 +96,7 @@ pub(super) fn namespace() -> Namespace {
         publisher_id: UserId("camera".into()),
     }
 }
+
 pub(super) fn spec(direction: Direction, endpoint: String) -> PeerSpec {
     PeerSpec {
         direction,
@@ -103,6 +105,7 @@ pub(super) fn spec(direction: Direction, endpoint: String) -> PeerSpec {
         track: "video".into(),
     }
 }
+
 pub(super) async fn api(manager: Arc<PeerManager>) -> (String, Task) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/forwarding", listener.local_addr().unwrap());
@@ -111,6 +114,7 @@ pub(super) async fn api(manager: Arc<PeerManager>) -> (String, Task) {
     });
     (url, Task(task))
 }
+
 pub(super) async fn until(mut predicate: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !predicate() {
@@ -120,6 +124,7 @@ pub(super) async fn until(mut predicate: impl FnMut() -> bool) {
     .await
     .expect("state transition within deadline");
 }
+
 pub(super) async fn bounded(future: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(15), future)
         .await

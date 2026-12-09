@@ -98,6 +98,7 @@ impl Publisher {
             self.media_ack_sample_at = Instant::now();
         }
     }
+
     pub(super) fn media_pending(&self) -> NativePendingMedia {
         NativePendingMedia {
             objects: self.pending_media.objects
@@ -118,6 +119,7 @@ impl Publisher {
             ),
         }
     }
+
     pub(super) fn cancel_media(&mut self, track: &TrackName, keep_group: Option<u64>) {
         for task in &mut self.media_tasks {
             if &task.track == track && Some(task.group) != keep_group {
@@ -127,6 +129,7 @@ impl Publisher {
             }
         }
     }
+
     pub(super) fn reset_media_subgroup(&mut self, track: &TrackName, group: u64, subgroup: u64) {
         for task in &mut self.media_tasks {
             if &task.track == track && task.group == group && task.subgroup == subgroup {
@@ -136,6 +139,7 @@ impl Publisher {
             }
         }
     }
+
     pub(super) fn queue_media(&mut self, object: &MediaObject, bytes: Vec<u8>) -> Result<()> {
         anyhow::ensure!(
             self.media_tasks.len() < 128,
@@ -216,6 +220,7 @@ impl Publisher {
         });
         Ok(())
     }
+
     pub(super) async fn finish_media(&mut self) {
         for task in &mut self.media_tasks {
             // Keep completed results in place so cancelling shutdown cannot

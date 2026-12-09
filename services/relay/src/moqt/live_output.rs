@@ -52,6 +52,7 @@ impl LiveOutput {
             track_counters,
         }
     }
+
     pub(super) fn set_priority(&mut self, priority: u8) {
         self.priority = priority;
     }
@@ -96,6 +97,7 @@ impl LiveOutput {
             Err(error) => Err(error.into()),
         }
     }
+
     async fn send(&mut self, stored: &Stored) -> anyhow::Result<()> {
         self.reap_finished().await?;
         let payload_bytes = stored.object.payload.len() as u64;
@@ -194,6 +196,7 @@ impl LiveOutput {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
     pub(super) fn reset(&mut self, group: u64, subgroup: u64) {
         if let Some((mut send, _)) = self.streams.remove(&(group, subgroup)) {
             let _ = send.reset(VarInt::from_u32(wire::stream_error::CANCELLED));
@@ -201,6 +204,7 @@ impl LiveOutput {
         self.pending_fin.remove(&(group, subgroup));
         self.deadlines.remove(&(group, subgroup));
     }
+
     pub(super) async fn reap_finished(&mut self) -> anyhow::Result<()> {
         let ready: Vec<_> = self
             .pending_fin
@@ -215,6 +219,7 @@ impl LiveOutput {
         }
         Ok(())
     }
+
     pub(super) async fn finish(&mut self, group: u64, subgroup: u64) -> anyhow::Result<()> {
         self.reap_finished().await?;
         if let Some((mut send, _)) = self.streams.remove(&(group, subgroup)) {
@@ -239,6 +244,7 @@ impl LiveOutput {
         }
         Ok(())
     }
+
     pub(super) async fn finish_all(&mut self) -> anyhow::Result<()> {
         let keys = self.streams.keys().copied().collect::<Vec<_>>();
         for (g, s) in keys {

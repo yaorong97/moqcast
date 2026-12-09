@@ -21,12 +21,14 @@ impl<B: Buf> Fields<B> {
             Err(Error::Incomplete)
         }
     }
+
     fn byte(&mut self) -> Result<u8> {
         if !self.0.has_remaining() {
             return Err(Error::Incomplete);
         }
         Ok(self.0.get_u8())
     }
+
     fn size(&mut self, max: usize) -> Result<usize> {
         let n = self.int()?;
         if n > max as u64 {
@@ -34,6 +36,7 @@ impl<B: Buf> Fields<B> {
         }
         Ok(n as usize)
     }
+
     fn properties(&mut self, limits: Limits) -> Result<Vec<Property>> {
         let n = self.size(limits.max_properties)?;
         if self.0.remaining() < n {
@@ -110,6 +113,7 @@ impl SubgroupHeader {
         }
         out
     }
+
     fn parse(c: &mut Fields<impl Buf>) -> Result<Self> {
         let kind = c.int()?;
         if kind & !subgroup_type::TYPE_MASK != 0
@@ -159,6 +163,7 @@ impl SubgroupState {
         };
         self.header = Some(header);
     }
+
     fn parse_object(
         &self,
         header: &SubgroupHeader,
@@ -197,6 +202,7 @@ impl SubgroupState {
         validate_object_len(&object, len, limits)?;
         Ok((object, len))
     }
+
     fn commit<P>(&mut self, object: &Object<P>) {
         self.previous = Some(object.object_id);
         self.subgroup = object.subgroup_id;
@@ -228,6 +234,7 @@ impl SubgroupReader {
             failed: false,
         }
     }
+
     /// Share the receive allocation with large payloads that are kept as `Bytes`.
     /// Use `new` if the consumer needs to convert each payload into an owned vector.
     pub fn new_shared(limits: Limits) -> Self {
@@ -236,14 +243,17 @@ impl SubgroupReader {
             ..Self::new(limits)
         }
     }
+
     pub fn header(&self) -> Option<&SubgroupHeader> {
         self.state.header.as_ref()
     }
+
     /// Resolve a DEFAULT_PRIORITY header using the establishing control message.
     /// Set before decoding objects (the header may already have been parsed).
     pub fn set_default_priority(&mut self, priority: u8) {
         self.default_priority = priority;
     }
+
     pub fn push(&mut self, input: &[u8]) -> Result<Vec<Object>> {
         if self.closed || self.failed {
             return Err(Error::Protocol("reader closed"));
@@ -254,6 +264,7 @@ impl SubgroupReader {
         }
         result
     }
+
     fn push_inner(&mut self, input: &[u8]) -> Result<Vec<Object>> {
         let Some(needed) = self
             .buffer
@@ -332,6 +343,7 @@ impl SubgroupReader {
         }
         Ok(out)
     }
+
     pub fn finish(&mut self) -> Result<()> {
         if self.failed || self.closed {
             return Err(Error::Protocol("reader closed"));
@@ -407,9 +419,11 @@ impl ChunkedSubgroupReader {
             closed: false,
         }
     }
+
     pub fn header(&self) -> Option<&SubgroupHeader> {
         self.state.header.as_ref()
     }
+
     pub fn push(&mut self, input: Bytes) -> Result<Vec<Object<StreamPayload>>> {
         if self.closed {
             return Err(Error::Protocol("reader closed"));
@@ -420,6 +434,7 @@ impl ChunkedSubgroupReader {
         }
         result
     }
+
     fn push_inner(&mut self, mut input: Bytes) -> Result<Vec<Object<StreamPayload>>> {
         let buffered = self
             .pending
@@ -496,6 +511,7 @@ impl ChunkedSubgroupReader {
         }
         Ok(out)
     }
+
     pub fn finish(&mut self) -> Result<()> {
         if std::mem::replace(&mut self.closed, true) {
             return Err(Error::Protocol("reader closed"));
@@ -535,14 +551,17 @@ impl SubgroupWriter {
             terminal: false,
         })
     }
+
     pub fn header_bytes(&self) -> &[u8] {
         &self.bytes
     }
+
     pub fn write_object(&mut self, object: &Object, out: &mut Vec<u8>) -> Result<()> {
         self.write_object_header(object, object.payload.len(), out)?;
         out.extend_from_slice(&object.payload);
         Ok(())
     }
+
     /// Encode an object as its wire fields followed by its shared payload.
     /// The subgroup header is separate and must already have been sent.
     pub fn write_object_chunks(&mut self, object: &Object<StreamPayload>) -> Result<Vec<Bytes>> {
@@ -550,6 +569,7 @@ impl SubgroupWriter {
         self.write_object_header(object, object.payload.len(), &mut header)?;
         Ok(object.payload.with_header(header.into()))
     }
+
     fn write_object_header<P>(
         &mut self,
         object: &Object<P>,
@@ -804,9 +824,11 @@ impl FetchReader {
             failed: false,
         }
     }
+
     pub fn request_id(&self) -> Option<u64> {
         self.request_id
     }
+
     pub fn push(&mut self, input: &[u8]) -> Result<Vec<FetchRecord>> {
         if self.closed || self.failed {
             return Err(Error::Protocol("reader closed"));
@@ -817,6 +839,7 @@ impl FetchReader {
         }
         result
     }
+
     fn push_inner(&mut self, input: &[u8]) -> Result<Vec<FetchRecord>> {
         if self
             .buffer
@@ -868,6 +891,7 @@ impl FetchReader {
         self.buffer.drain(..used);
         Ok(out)
     }
+
     pub fn finish(&mut self) -> Result<()> {
         if self.closed || self.failed {
             return Err(Error::Protocol("reader closed"));
@@ -897,9 +921,11 @@ impl FetchWriter {
             state: FetchState::default(),
         }
     }
+
     pub fn header_bytes(&self) -> &[u8] {
         &self.bytes
     }
+
     pub fn write_record(&mut self, record: &FetchRecord, out: &mut Vec<u8>) -> Result<()> {
         if matches!(record, FetchRecord::EndOfGroup | FetchRecord::EndOfTrack) {
             let mut location = self
@@ -962,12 +988,14 @@ impl FetchWriter {
         out.extend_from_slice(&object.payload);
         Ok(())
     }
+
     /// Encode a FETCH object's fields and borrow its media bytes by reference.
     pub fn write_object_chunks(&mut self, object: &Object<StreamPayload>) -> Result<Vec<Bytes>> {
         let mut header = Vec::new();
         self.write_object_header(object, object.payload.len(), &mut header)?;
         Ok(object.payload.with_header(header.into()))
     }
+
     fn write_object_header<P>(
         &mut self,
         object: &Object<P>,
@@ -1047,6 +1075,7 @@ impl FetchWriter {
         };
         Ok(())
     }
+
     /// Append a caller-selected header variant (§11.4.4), validating the
     /// complete serialized record and returning its decoded fields before
     /// committing writer state. This supports all noncanonical legal flags.

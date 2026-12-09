@@ -46,6 +46,7 @@ impl ControlMessage {
         out.extend_from_slice(&self.payload);
         Ok(out)
     }
+
     pub fn decode(input: &[u8], limits: Limits) -> Result<Self> {
         let mut c = Cursor::new(input);
         let message = parse(&mut c, limits)?;
@@ -87,6 +88,7 @@ impl ControlReader {
             failed: false,
         }
     }
+
     pub fn push(&mut self, input: &[u8]) -> Result<Vec<ControlMessage>> {
         if self.closed || self.failed {
             return Err(Error::Protocol("reader closed"));
@@ -97,6 +99,7 @@ impl ControlReader {
         }
         result
     }
+
     fn push_inner(&mut self, input: &[u8]) -> Result<Vec<ControlMessage>> {
         if self
             .buffer
@@ -127,6 +130,7 @@ impl ControlReader {
         self.buffer.drain(..used);
         Ok(out)
     }
+
     pub fn finish(&mut self) -> Result<()> {
         if self.closed || self.failed {
             return Err(Error::Protocol("reader closed"));
@@ -155,9 +159,11 @@ impl RequestIdAllocator {
     pub fn client() -> Self {
         Self { next: 0 }
     }
+
     pub fn server() -> Self {
         Self { next: 1 }
     }
+
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<u64> {
         let id = self.next;
@@ -167,6 +173,7 @@ impl RequestIdAllocator {
             .ok_or(Error::Protocol("request ID overflow"))?;
         Ok(id)
     }
+
     pub fn validate_peer(&self, id: u64) -> Result<()> {
         validate_request_id(id, self.next & 1 == 0)
     }

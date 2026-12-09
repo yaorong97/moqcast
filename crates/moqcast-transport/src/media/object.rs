@@ -34,6 +34,7 @@ impl MediaObject {
             payload: self.payload.clone().into(),
         }
     }
+
     /// Local application projection. Relay timing is not carried on the wire
     /// and stays zero; absent media properties decode as zero/None.
     pub fn from_object(track: TrackName, object: moqt::Object) -> Self {
@@ -62,6 +63,7 @@ impl MediaObject {
             payload: object.payload.into(),
         }
     }
+
     pub fn encode_subgroup(&self, alias: u64) -> Result<Vec<u8>, TransportError> {
         let object = self.to_object();
         let mut writer = moqt::SubgroupWriter::new(
@@ -83,6 +85,7 @@ impl MediaObject {
             .map_err(|e| TransportError::Protocol(e.to_string()))?;
         Ok(bytes)
     }
+
     pub fn encode_object_datagram(&self, alias: u64) -> Result<Vec<u8>, TransportError> {
         let mut object = self.to_object();
         object.subgroup_id = None;
@@ -136,9 +139,11 @@ fn media_properties(header: &MediaObjectHeader) -> Vec<moqt::Property> {
     })
     .collect()
 }
+
 fn nonzero(value: u64) -> Option<u64> {
     (value > 0).then_some(value)
 }
+
 fn property_varint(properties: &[moqt::Property], kind: u64) -> Option<u64> {
     properties
         .iter()
@@ -148,6 +153,7 @@ fn property_varint(properties: &[moqt::Property], kind: u64) -> Option<u64> {
             moqt::PropertyValue::Bytes(_) => None,
         })
 }
+
 pub fn priority_to_moq(priority: ObjectPriority) -> u8 {
     match priority {
         ObjectPriority::Audio => object_priority::AUDIO,
@@ -156,6 +162,7 @@ pub fn priority_to_moq(priority: ObjectPriority) -> u8 {
         ObjectPriority::Metadata => object_priority::METADATA,
     }
 }
+
 pub fn priority_from_moq(priority: u8) -> ObjectPriority {
     if priority <= object_priority::AUDIO_MAX {
         ObjectPriority::Audio
