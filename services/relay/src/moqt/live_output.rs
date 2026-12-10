@@ -1,5 +1,5 @@
 use super::{
-    storage::{self, Stored, TrackCounters},
+    storage::{self, DatagramFlags, Stored, TrackCounters},
     MoqtRelayState, IO_TIMEOUT, MAX_OBJECT_STREAMS,
 };
 use moqcast_transport::moqt as wire;
@@ -20,14 +20,14 @@ pub(super) struct LiveOutput {
     deadlines: HashMap<(u64, u64), tokio::time::Instant>,
     stream_count: u64,
     /// Shared per-track `TrackCounters` stashed here at
-    /// `LiveOutput::new` time. Lets `send` bump
+    /// `LiveOutput::new` time. Lets `send_object` bump
     /// `fanout_objects` / `fanout_bytes` /
     /// `fanout_datagram_*` / `fanout_stream_objects` /
     /// `fanout_datagram_send_failures` with a single
     /// `Relaxed` fetch_add — no registry lock. The same
     /// `Arc` lives on `Track::counters`, so a slow-drop
     /// branch in `Registry::ingest` and a fanout
-    /// success/failure branch in `LiveOutput::send`
+    /// success/failure branch in `LiveOutput::send_object`
     /// coordinate through plain atomic increments on a
     /// shared allocation, not a Mutex.
     track_counters: Arc<TrackCounters>,
@@ -66,13 +66,14 @@ impl LiveOutput {
         stored: &Stored,
         properties: &[wire::Property],
     ) -> anyhow::Result<()> {
-        let ttl = storage::property_value(
-            &stored.object.properties,
-            wire::property::MAX_CACHE_DURATION,
-        )
-        .or_else(|| storage::property_value(properties, wire::property::MAX_CACHE_DURATION));
-        let remaining =
-            ttl.map(|ms| Duration::from_millis(ms).saturating_sub(stored.received.elapsed()));
+        let remaining = if let Some(ttl) = storage::max_cache_duration(stored, properties) {
+            let Some(remaining) = ttl.checked_sub(stored.received.elapsed()) else {
+                return Ok(());
+            };
+            Some(remaining)
+        } else {
+            None
+        };
         let subgroup = stored.object.subgroup_id;
         if let (Some(remaining), Some(subgroup)) = (remaining, subgroup) {
             // Allow one ACK flight, capped independently of congestion. An
@@ -86,9 +87,10 @@ impl LiveOutput {
                 .entry((stored.object.group_id, subgroup))
                 .or_insert(tokio::time::Instant::now() + remaining + ack_grace);
         }
-        match tokio::time::timeout(remaining.unwrap_or(IO_TIMEOUT), self.send(stored)).await {
+        let timeout = remaining.unwrap_or(IO_TIMEOUT);
+        match tokio::time::timeout(timeout, self.send_object(stored)).await {
             Ok(result) => result,
-            Err(_) if ttl.is_some() => {
+            Err(_) if remaining.is_some() => {
                 if let Some(subgroup) = subgroup {
                     self.reset(stored.object.group_id, subgroup);
                 }
@@ -98,52 +100,56 @@ impl LiveOutput {
         }
     }
 
-    async fn send(&mut self, stored: &Stored) -> anyhow::Result<()> {
+    async fn send_object(&mut self, stored: &Stored) -> anyhow::Result<()> {
         self.reap_finished().await?;
-        let payload_bytes = stored.object.payload.len() as u64;
-        if let Some(flags) = stored.datagram {
-            let d = wire::Datagram {
-                track_alias: self.alias,
-                object: stored.object.clone().map_payload(|p| p.to_bytes()),
-                priority: Some(stored.object.priority),
-                zero_object_id: flags.zero_object_id,
-                end_of_group: flags.end_of_group,
-                status_present: flags.status_present,
-            };
-            // Attribute the send failure to the source track before
-            // short-circuiting, so the per-track counter reflects the
-            // attempt even when the wire call fails. Lock-free
-            // fetch_add on the shared `Arc<TrackCounters>` —
-            // previously this took `state.inner.lock()` per
-            // subscriber per object.
-            if self
-                .connection
-                .send_datagram(d.encode(wire::Limits::default())?)
-                .is_err()
-            {
-                self.track_counters
-                    .fanout_datagram_send_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.state.counters().fanout_datagram_send_failures += 1;
-                anyhow::bail!("datagram send failed");
-            }
-            {
-                let mut stats = self.state.counters();
-                stats.fanout_objects += 1;
-                stats.fanout_bytes += payload_bytes;
-                stats.fanout_datagram_objects += 1;
-            }
-            self.track_counters
-                .fanout_objects
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.track_counters
-                .fanout_bytes
-                .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
-            self.track_counters
-                .fanout_datagram_objects
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(());
+        match stored.datagram {
+            Some(flags) => self.send_datagram(stored, flags),
+            None => self.send_stream(stored).await,
         }
+    }
+
+    fn send_datagram(&self, stored: &Stored, flags: DatagramFlags) -> anyhow::Result<()> {
+        let payload_bytes = stored.object.payload.len() as u64;
+        let datagram = wire::Datagram {
+            track_alias: self.alias,
+            object: stored.object.clone().map_payload(|p| p.to_bytes()),
+            priority: Some(stored.object.priority),
+            zero_object_id: flags.zero_object_id,
+            end_of_group: flags.end_of_group,
+            status_present: flags.status_present,
+        };
+        // Attribute a transport send failure to the source track before returning.
+        if self
+            .connection
+            .send_datagram(datagram.encode(wire::Limits::default())?)
+            .is_err()
+        {
+            self.track_counters
+                .fanout_datagram_send_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.state.counters().fanout_datagram_send_failures += 1;
+            anyhow::bail!("datagram send failed");
+        }
+        {
+            let mut stats = self.state.counters();
+            stats.fanout_objects += 1;
+            stats.fanout_bytes += payload_bytes;
+            stats.fanout_datagram_objects += 1;
+        }
+        self.track_counters
+            .fanout_objects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.track_counters
+            .fanout_bytes
+            .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.track_counters
+            .fanout_datagram_objects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn send_stream(&mut self, stored: &Stored) -> anyhow::Result<()> {
+        let payload_bytes = stored.object.payload.len() as u64;
         let subgroup = stored
             .object
             .subgroup_id
@@ -328,7 +334,7 @@ mod tests {
             let send = async {
                 for object in [&first, &terminal] {
                     output
-                        .send(&Stored {
+                        .send_object(&Stored {
                             object: object.clone(),
                             header: Some(header.clone()),
                             datagram: None,

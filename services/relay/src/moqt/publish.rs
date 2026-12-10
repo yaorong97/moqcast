@@ -120,7 +120,7 @@ pub(super) async fn publish(
             anyhow::bail!("duplicate track alias")
         }
         // Wrap the per-publish `Key` in an `Arc` exactly once and share
-        // it with both `receive_objects` and `receive_datagram`. Hot datagram
+        // it with both `receive_stream` and `receive_datagram`. Hot datagram
         // traffic used to allocate a fresh `Key` copy per packet here —
         // rewriting the entry as `Arc<Key>` bounds the namespace+track
         // memory to a single allocation per (session, alias) lifetime.
@@ -191,7 +191,7 @@ pub(super) async fn publish(
     Ok(())
 }
 
-pub(super) async fn receive_objects(
+pub(super) async fn receive_stream(
     session: Arc<Session>,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {

@@ -290,7 +290,7 @@ pub async fn handle_moqt_connection(
                     }
                     let session = session.clone();
                     objects.spawn(async move {
-                        if let Err(error) = publish::receive_objects(session.clone(), recv).await {
+                        if let Err(error) = publish::receive_stream(session.clone(), recv).await {
                             if !error.is::<wtransport::error::StreamReadError>()
                                 && !error.is::<StateUnavailable>()
                             {

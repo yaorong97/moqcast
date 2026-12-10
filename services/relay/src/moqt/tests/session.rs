@@ -188,7 +188,7 @@ async fn actual_loopback_subscriber_token_cannot_publish_and_auth_is_exact_tuple
 /// on an already-committed object stream) must NOT
 /// cause the connection to close. Pre-fix, IO_TIMEOUT
 /// fired on every per-read loop iteration in
-/// `receive_objects`; a quiet encoder triggered
+/// `receive_stream`; a quiet encoder triggered
 /// `close_protocol` and tore down the whole session.
 /// The fix restricts IO_TIMEOUT to the first read.
 #[tokio::test]
@@ -218,7 +218,7 @@ async fn idle_object_stream_does_not_close_connection() {
 
         // Open an object stream, write the SubgroupHeader,
         // then sit idle for IO_TIMEOUT + a safety margin.
-        // Pre-fix, the relay's receive_objects loop would
+        // Pre-fix, the relay's receive_stream loop would
         // Elapse and the supervisor would close_protocol
         // the whole connection. Post-fix, the relay keeps
         // waiting for the next read.

@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{futures::OwnedNotified, mpsc, Notify};
 
@@ -119,7 +119,7 @@ struct TrackSubscriber {
     slow_events: AtomicU64,
     connected_at: Instant,
     /// Shared reference to the parent `Track`'s per-track
-    /// `TrackCounters`. The subscriber-side `LiveOutput::send` bumps
+    /// `TrackCounters`. The subscriber-side `LiveOutput::send_object` bumps
     /// `fanout_*` and `fanout_datagram_*` on this `Arc` directly
     /// without ever taking the registry lock — the prior design took
     /// `state.inner.lock()` once *per subscriber per object* just to
@@ -995,10 +995,17 @@ fn validate_property_scope(
     Ok(())
 }
 
-pub(super) fn expired(stored: &Stored, properties: &[wire::Property]) -> bool {
+pub(super) fn max_cache_duration(
+    stored: &Stored,
+    properties: &[wire::Property],
+) -> Option<Duration> {
     property_value(&stored.object.properties, property::MAX_CACHE_DURATION)
         .or_else(|| property_value(properties, property::MAX_CACHE_DURATION))
-        .is_some_and(|ms| stored.received.elapsed() > std::time::Duration::from_millis(ms))
+        .map(Duration::from_millis)
+}
+
+pub(super) fn expired(stored: &Stored, properties: &[wire::Property]) -> bool {
+    max_cache_duration(stored, properties).is_some_and(|ttl| stored.received.elapsed() > ttl)
 }
 
 fn broadcast(

@@ -396,9 +396,7 @@ pub(super) async fn subscribe(
             }
             event = events.recv() => match event {
                 Some(Event::Object(stored)) => {
-                    if filter.accepts(&stored.object)
-                        && !storage::expired(&stored, &metadata.properties)
-                    {
+                    if filter.accepts(&stored.object) {
                         output.send_fresh(&stored, &metadata.properties).await?;
                     }
                 }
