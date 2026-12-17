@@ -199,6 +199,7 @@ payload。缓存和队列的容量、淘汰策略仍独立；只有具体发送�
 |---|---|
 | `GET /healthz` | 进程内 stats server 存活探针，成功时返回 `ok`。 |
 | `GET /stats` | 返回 `RelayStatsResponse`：全局计数、track 统计、Subscriber 队列快照和 replay group。 |
+| `GET /v1/media/certificate-hash` | 返回当前 WebTransport 叶证书的 SHA-256 指纹，格式为包含 32 个字节的 JSON 数组。 |
 
 `/stats` 的 wire DTO 定义在 `moqcast-core::protocol`，并由 JSON Schema 生成 Web SDK
 类型。Relay 内部 `RelayStats` 与对外 DTO 分离；全局和逐 track 计数通过 `RelayStats` 方法
@@ -206,7 +207,7 @@ payload。缓存和队列的容量、淘汰策略仍独立；只有具体发送�
 Web 生成物。
 
 Relay stats 和转发管理 HTTP 接口供服务端及运维工具访问，不提供浏览器跨域访问的 CORS 响应头。
-Signaling 在受信任容器网络内轮询 stats，再为 Admin 提供聚合读模型。`auth.stats_token` 为必填项，`/stats` 要求请求携带
+Signaling 在受信任的容器网络内轮询 stats，并可从同一管理地址获取指纹。`auth.stats_token` 为必填项，`/stats` 和指纹接口要求请求携带
 `x-moqcast-stats-token`；Signaling 使用相同配置自动添加该 header。`/healthz` 保持为
 无鉴权的进程存活探针。
 

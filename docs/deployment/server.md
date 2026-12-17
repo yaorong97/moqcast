@@ -39,10 +39,13 @@ Relay 首次启动时会在 `.local/certs/` 生成自签证书，并在日志里
 MoqCast relay certificate SHA-256 bytes: [...]
 ```
 
-Signaling 启动时会读取宿主机 `.local/certs/moqcast-relay.cert.pem`（容器内为 `/certs/moqcast-relay.cert.pem`）并计算 `media_certificate_hash`。Web Demo 会用 `serverCertificateHashes` 校验证书。
+Relay 用实际加载的 WebTransport 证书计算指纹。Signaling 通过 `relay.stats_url` 的同一管理地址访问
+`GET /v1/media/certificate-hash`，携带 `x-moqcast-stats-token`，并把结果作为 `media_certificate_hash`
+下发给客户端。Web Demo 使用 `serverCertificateHashes` 校验证书。旧配置里的 Signaling `relay.cert_pem`
+字段会被忽略，可以删除。
 
-如果你替换了 Relay 证书文件，直接重启本地 compose 即可，无需再手动维护指纹。
-Relay 只在证书或私钥缺失时生成新 identity；已有证书过期不会自动续期。重建本地证书后应同时重启 Relay 与 Signaling，让服务和返回的证书指纹保持一致。
+使用自动发现时，替换证书后重启 Relay 即可。Signaling 每 2 秒获取一次指纹，首次获取前或缓存超过 6 秒时，
+`/readyz` 和创建会话返回 `503`。Relay 只在证书或私钥缺失时生成新 identity，已有证书过期需由部署流程更换。
 
 ## 公网部署
 
@@ -80,7 +83,7 @@ Relay 使用专用线程接收 UDP 包并按 QUIC 连接分发，连接处理和
 直接运行或使用 Cargo 时，也使用相同的配置入口。Git 管理的 local YAML 默认采用容器内的绝对路径；在宿主机直接运行前，编辑这两份文件：
 
 - Relay：`tls.cert_pem`、`tls.key_pem` 改为 `../../.local/certs/moqcast-relay.cert.pem`、`../../.local/certs/moqcast-relay.key.pem`。
-- Signaling：`relay.cert_pem` 改为 `../../.local/certs/moqcast-relay.cert.pem`，`registry_path` 改为 `../../.local/data/registry.json`，`relay.stats_url` 改为 `http://127.0.0.1:4444/stats`。
+- Signaling：`registry_path` 改为 `../../.local/data/registry.json`，`relay.stats_url` 改为 `http://127.0.0.1:4444/stats`。
 - 两个服务的 `logging.directory` 均改为 `../../.local/logs`。
 
 这些相对路径以 `deploy/config/` 为基准。切回 Compose 时恢复容器路径和 `http://relay:4444/stats`。先启动 Relay 生成开发证书，再启动 Signaling：
@@ -324,7 +327,7 @@ Signaling 重启都会中断对应实时连接，客户端需要重新创建 ses
 | 检查 | 成功含义 | 不保证 |
 |---|---|---|
 | Signaling `/healthz` | HTTP 进程可响应 | registry、Relay 或媒体链路可用 |
-| Signaling `/readyz` | 未关闭且 session/room/QoE 锁可用 | Relay stats 新鲜或公网 UDP 可达 |
+| Signaling `/readyz` | 未关闭、核心状态可用，自动发现模式下已有新鲜指纹 | Relay stats 新鲜或公网 UDP 可达 |
 | Relay `/healthz` | stats HTTP 进程可响应 | WebTransport UDP 从公网可达 |
 | Relay `/stats` | stats 可序列化 | 当前一定有 Publisher/Subscriber |
 | Admin `relay_available` | Signaling 最近 6 秒收到成功快照 | 浏览器端媒体一定正常 |
@@ -445,11 +448,12 @@ docker compose -f deploy/docker-compose.public.yml up -d
 | 服务 | 端点 | 鉴权 | 用途 |
 |---|---|---|---|
 | Signaling | `GET /healthz` | 无 | 进程存活 |
-| Signaling | `GET /readyz` | 无 | shutdown 与核心 registry lock 检查 |
+| Signaling | `GET /readyz` | 无 | 检查关闭状态、核心 registry 与自动获取的证书指纹 |
 | Signaling | `GET /metrics` | 无 | Prometheus 文本指标 |
 | Signaling | `GET /v1/admin/overview` | Admin Bearer token | room/stream/Relay 聚合视图 |
 | Relay stats server | `GET /healthz` | 无 | stats HTTP 进程存活 |
 | Relay stats server | `GET /stats` | 必须携带配置的 `x-moqcast-stats-token` | 版本化 Relay JSON stats |
+| Relay stats server | `GET /v1/media/certificate-hash` | 必须携带配置的 `x-moqcast-stats-token` | 当前 WebTransport 叶证书的 SHA-256 指纹 |
 
 这些端点的“无鉴权”不表示应公开到互联网。生产环境只应公开必要的 Signaling API，
 `/metrics`、Relay stats 和 readiness 应通过内网、反向代理 ACL、VPN 或监控网络访问。
@@ -463,9 +467,10 @@ docker compose -f deploy/docker-compose.public.yml up -d
 - 服务尚未进入 shutdown；
 - session registry lock 可用；
 - room registry lock 可用；
-- QoE controller lock 可用。
+- QoE controller lock 可用；
+- 自动发现模式下，最近成功获取的证书指纹还在有效期内。
 
-它不检查 Relay、公网 UDP、证书、数据库或浏览器媒体链路。失败时返回 503。
+失败时返回 `503`。指纹就绪只反映管理接口的数据新鲜度，媒体连通性仍需用浏览器验证。
 
 #### Signaling metrics
 

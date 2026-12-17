@@ -43,8 +43,10 @@ pub(crate) struct RelayConfig {
     pub(crate) certificate_hash: Option<String>,
     /// Advertise a certificate hash; disable when clients use their trust store.
     pub(crate) certificate_hash_enabled: bool,
-    pub(crate) cert_pem: PathBuf,
-    /// Shared stats source for pressure sensing and management projections.
+    // Accept older deployments while certificate discovery replaces the file input.
+    #[serde(rename = "cert_pem")]
+    _legacy_cert_pem: Option<serde::de::IgnoredAny>,
+    /// Relay management origin and stats URL for pressure and management projections.
     pub(crate) stats_url: String,
     /// Shared secret sent as the x-moqcast-stats-token header.
     pub(crate) stats_token: Option<String>,
@@ -56,7 +58,7 @@ impl Default for RelayConfig {
             media_endpoint: "https://127.0.0.1:4443/moq".into(),
             certificate_hash: None,
             certificate_hash_enabled: true,
-            cert_pem: ".local/certs/moqcast-relay.cert.pem".into(),
+            _legacy_cert_pem: None,
             stats_url: "http://127.0.0.1:4444/stats".into(),
             stats_token: None,
         }
@@ -129,7 +131,6 @@ impl Config {
                     parse_secret_header(name, secret)?;
                 }
             }
-            server_config::resolve_path(base, &mut config.relay.cert_pem)?;
             if let Some(path) = &mut config.room_revision_path {
                 server_config::resolve_path(base, path)?;
             }
@@ -182,6 +183,13 @@ mod tests {
         assert!(
             server_config::parse_yaml::<Config>("relay:\n  certificate_hash_enabled: null")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_relay_certificate_path_is_accepted() {
+        assert!(
+            server_config::parse_yaml::<Config>("relay:\n  cert_pem: /legacy/relay.pem").is_ok()
         );
     }
 

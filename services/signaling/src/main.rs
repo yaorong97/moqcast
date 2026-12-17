@@ -32,7 +32,9 @@ use clap::Parser;
 use moqcast_base::{logging::init_logging_configured, server_config::ServerArgs};
 use relay_stats::RelayStatsService;
 use runtime::config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
-use runtime::media_certificate_hash::load_media_certificate_hash;
+use runtime::media_certificate_hash::{
+    parse_certificate_hash, RelayCertificateHash, RelayCertificateHashPoller,
+};
 use runtime::observability::{healthz, metrics, readyz};
 use runtime::process_lifecycle::{run_state_janitor, shutdown_signal};
 use session::auth::SessionCreationAuthConfig;
@@ -48,6 +50,7 @@ struct SignalingServer {
     app: Router,
     state: AppState,
     max_connections: usize,
+    certificate_hash_poller: Option<RelayCertificateHashPoller>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -75,29 +78,41 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         args.auth.session_creation_secret,
     )?
     .map(|secret| SessionCreationAuthConfig { secret });
-    let relay_stats = {
-        let url = parse_http_url("relay.stats_url", &args.relay.stats_url)?;
-        let access_token = args
-            .relay
-            .stats_token
-            .as_deref()
-            .filter(|token| !token.trim().is_empty())
-            .map(|token| parse_secret_header("relay.stats_token", token))
-            .transpose()?;
-        Some(RelayStatsService::new(
-            url,
-            access_token,
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()?,
-        ))
-    };
-
-    let media_certificate_hash = if args.relay.certificate_hash_enabled {
-        load_media_certificate_hash(args.relay.certificate_hash.as_deref(), &args.relay.cert_pem)?
-    } else {
-        None
-    };
+    let stats_url = parse_http_url("relay.stats_url", &args.relay.stats_url)?;
+    let stats_token = args
+        .relay
+        .stats_token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())
+        .map(|token| parse_secret_header("relay.stats_token", token))
+        .transpose()?;
+    let configured_hash = args
+        .relay
+        .certificate_hash
+        .as_deref()
+        .filter(|hash| !hash.trim().is_empty());
+    let (media_certificate_hash, certificate_hash_poller) =
+        match (args.relay.certificate_hash_enabled, configured_hash) {
+            (false, _) => (RelayCertificateHash::Disabled, None),
+            (true, Some(hash)) => (
+                RelayCertificateHash::Configured(parse_certificate_hash(hash)?),
+                None,
+            ),
+            (true, None) => {
+                let token = stats_token.clone().context(
+                    "relay.stats_token is required for automatic certificate fingerprint discovery",
+                )?;
+                let (hash, poller) = RelayCertificateHashPoller::new(&stats_url, token)?;
+                (hash, Some(poller))
+            }
+        };
+    let relay_stats = Some(RelayStatsService::new(
+        stats_url,
+        stats_token,
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?,
+    ));
     let room_revision_persistence = args.room_revision_path.map(|path| {
         let registry = RoomRevisionStore::load(&path);
         let store = Arc::new(RoomRevisionStore {
@@ -112,9 +127,9 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let events = Arc::new(RoomEventHub::new(256));
     let state = AppState {
+        media_certificate_hash,
         session_service: Arc::new(SessionService {
             media_endpoint: args.relay.media_endpoint,
-            media_certificate_hash,
             token_secret: args.auth.media_token_secret,
             token_ttl_seconds: args.auth.media_token_ttl_seconds,
             max_video_profile: VideoProfilePolicy {
@@ -146,6 +161,7 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         app,
         state,
         max_connections: args.listen.max_connections as usize,
+        certificate_hash_poller,
     })
 }
 
@@ -155,11 +171,16 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         app,
         state,
         max_connections,
+        certificate_hash_poller,
     } = server;
     let relay_pressure_task = tokio::spawn(run_relay_pressure_controller(state.clone()));
     let relay_stats_task = state.relay_stats.clone().map(|relay_stats| {
         let shutdown = state.shutdown.subscribe();
         tokio::spawn(async move { relay_stats.run(shutdown).await })
+    });
+    let certificate_hash_task = certificate_hash_poller.map(|poller| {
+        let shutdown = state.shutdown.subscribe();
+        tokio::spawn(poller.run(shutdown))
     });
     let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
     let server_result = moqcast_base::http_server::serve(
@@ -178,6 +199,11 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
     if let Some(task) = relay_stats_task {
         if let Err(error) = task.await {
             tracing::warn!(%error, "relay stats task failed during shutdown");
+        }
+    }
+    if let Some(task) = certificate_hash_task {
+        if let Err(error) = task.await {
+            tracing::warn!(%error, "Relay certificate fingerprint task failed during shutdown");
         }
     }
     if let Err(error) = janitor_task.await {

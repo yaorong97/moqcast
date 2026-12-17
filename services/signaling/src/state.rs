@@ -1,6 +1,7 @@
 use crate::{
     adaptation::qoe_controller::QoeController, admin::admin_api::AdminConfig,
     catalog::catalog_service::CatalogService, relay_stats::RelayStatsService,
+    runtime::media_certificate_hash::RelayCertificateHash,
     session::auth::SessionCreationAuthConfig, session::session_registry::SessionRegistry,
     session::session_service::SessionService, signaling::event_hub::RoomEventHub,
 };
@@ -10,6 +11,7 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) session_service: Arc<SessionService>,
+    pub(crate) media_certificate_hash: RelayCertificateHash,
     /// `Arc<RwLock<SessionRegistry>>` so concurrent WS frames on
     /// different sessions don't serialize behind a single
     /// `Mutex`. The hot read path (`connection_is_current`,

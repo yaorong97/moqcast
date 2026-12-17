@@ -20,7 +20,7 @@ Relay。
 - `adaptation/`：QoE、Relay 压力策略与自适应请求；
 - `admin/`：管理 API 及其 overview 读模型；
 - `relay_stats.rs`：管理 API 与自适应控制共用的 Relay 统计采集、缓存和差值窗口；
-- `runtime/`：配置、证书、日志指标与进程生命周期；
+- `runtime/`：配置、Relay 证书指纹获取、日志指标与进程生命周期；
 - `tests/`：跨模块路由和客户端互操作测试。
 
 这些模块仅在服务二进制内部可见，不增加公共 crate API。
@@ -42,7 +42,7 @@ flowchart LR
     subgraph Signaling[moqcast-signaling-server：控制面]
         Router[Axum Router + Trace]
         SessionAPI[session_api + auth<br/>请求校验、身份绑定、删除鉴权]
-        Certificate[media_certificate_hash<br/>证书哈希加载]
+        Certificate[media_certificate_hash<br/>Relay 证书指纹缓存]
         SessionSvc[session_service<br/>能力协商、namespace、媒体 token]
         Sessions[(SessionRegistry<br/>内存会话与连接归属)]
         WS[ws_connection<br/>认证、快照、收发循环]
@@ -83,6 +83,7 @@ flowchart LR
     Hub -->|room.snapshot、track.*、<br/>keyframe/adaptation 事件| Pub
     Hub -->|room.snapshot、track.*| Sub
     RelayStats <-->|每 2 秒 GET /stats<br/>可选 x-moqcast-stats-token| Relay
+    Certificate <-->|按需启用 GET /v1/media/certificate-hash| Relay
     Pub -->|WebTransport + MOQT 媒体对象| Relay[moqcast-relay：数据面]
     Relay -->|WebTransport + MOQT 媒体对象| Sub
     Persist -->|可选恢复/写入 revision| Disk[(registry JSON v2)]
@@ -90,7 +91,7 @@ flowchart LR
 
 ## 请求、状态与后台任务
 
-服务入口在 `main.rs`。启动时加载 `-c` 指定的 YAML 配置，读取 Relay 证书哈希，恢复可选的
+服务入口在 `main.rs`。启动时加载 `-c` 指定的 YAML 配置，初始化 Relay 指纹来源，恢复可选的
 房间 revision 游标，并组装共享 `AppState`。`build_router()` 暴露以下接口：
 
 | 路径 | 职责 |
@@ -102,8 +103,9 @@ flowchart LR
 | `GET /v1/admin/overview` | 可选的管理读模型，需独立 admin secret。 |
 | `GET /healthz`、`/readyz`、`/metrics` | 存活、就绪和 Prometheus 文本指标。 |
 
-进程还会并发运行三个可停止任务：状态清理器（每 30 秒）、Relay stats 轮询器（启用管理
-API 或压力控制时，每 2 秒）和 Relay 压力控制器（显式配置时）。关闭信号会终止这些任务，
+进程启动每 30 秒运行的状态清理器、每 2 秒运行的 Relay stats 轮询器，以及订阅统计更新的
+Relay 压力控制器。自动发现模式额外每 2 秒向 Relay 获取指纹。未取得指纹或上次成功获取已超过
+6 秒时，`/readyz` 和创建会话返回 `503`。关闭信号会终止这些任务，
 关闭 WebSocket，并在启用持久化时把最后的 room revision 游标同步写盘。
 
 ### 事件处理边界
@@ -156,7 +158,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
 | [`src/runtime/config.rs`](../../services/signaling/src/runtime/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
-| [`src/runtime/media_certificate_hash.rs`](../../services/signaling/src/runtime/media_certificate_hash.rs) | 统一加载配置的或 PEM 派生的 Relay 证书 SHA-256 哈希；启动时计算一次后注入 session service。 |
+| [`src/runtime/media_certificate_hash.rs`](../../services/signaling/src/runtime/media_certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
 | [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |
 | [`src/session/session_service.rs`](../../services/signaling/src/session/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
 | [`src/session/session_registry.rs`](../../services/signaling/src/session/session_registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
@@ -186,8 +188,8 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 
 ## 与 Relay 的契约
 
-Signaling 与 Relay 的连接仅限于两类控制面数据：创建 session 时返回的媒体 endpoint、
-namespace、token 和证书哈希，以及持续的 Relay `/stats` 轮询。二者必须配置相同的
+Signaling 持续轮询 Relay `/stats`，并在自动发现模式下获取 Relay 已对外提供的证书指纹。
+创建 session 时，Signaling 返回媒体 endpoint、namespace、token 和可用的证书指纹。二者必须配置相同的
 `auth.media_token_secret`，才能让 Relay 接受 Signaling 签发的生产 token。媒体流、
 MOQT 的 `PUBLISH`/`SUBSCRIBE`/`FETCH` 以及慢消费者队列都属于 Relay 数据面；其内部
 实现见 [Relay 架构](relay.md)。信令 wire 格式和事件字段见

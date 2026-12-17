@@ -42,6 +42,10 @@ pub(crate) async fn create_session(
         apply_trusted_identity(&mut request, identity);
     }
     validate_session_request(&request)?;
+    let media_certificate_hash = state
+        .media_certificate_hash
+        .current()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let mut sessions = state
         .sessions
         .write()
@@ -49,7 +53,7 @@ pub(crate) async fn create_session(
     sessions.admit(&request, Instant::now())?;
     let response = state
         .session_service
-        .create_session(request.clone())
+        .create_session(request.clone(), media_certificate_hash)
         .map_err(|error| {
             tracing::error!(%error, "could not sign session media token");
             StatusCode::INTERNAL_SERVER_ERROR

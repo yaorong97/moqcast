@@ -9,7 +9,6 @@ use uuid::Uuid;
 
 pub(crate) struct SessionService {
     pub(crate) media_endpoint: String,
-    pub(crate) media_certificate_hash: Option<Vec<u8>>,
     pub(crate) token_secret: Option<String>,
     pub(crate) token_ttl_seconds: u64,
     /// Optional control-plane ceiling applied to every publisher capability.
@@ -40,6 +39,7 @@ impl SessionService {
     pub(crate) fn create_session(
         &self,
         request: CreateSessionRequest,
+        media_certificate_hash: Option<[u8; 32]>,
     ) -> Result<CreateSessionResponse, MediaTokenError> {
         let session_id = Uuid::new_v4();
         let namespace = Namespace {
@@ -64,7 +64,7 @@ impl SessionService {
             namespace,
             token,
             signaling_ticket: Uuid::new_v4().simple().to_string(),
-            media_certificate_hash: self.media_certificate_hash.clone(),
+            media_certificate_hash: media_certificate_hash.map(|hash| hash.to_vec()),
             congestion_policy: MediaCongestionPolicy::default(),
             selected: SelectedCapabilities {
                 transport: "webtransport".to_string(),
@@ -133,7 +133,6 @@ mod tests {
     fn service() -> SessionService {
         SessionService {
             media_endpoint: "https://relay.example.test/moq".into(),
-            media_certificate_hash: None,
             token_secret: None,
             token_ttl_seconds: 3600,
             max_video_profile: VideoProfilePolicy::default(),
@@ -161,7 +160,7 @@ mod tests {
                         .clone();
                     let before = now_unix_seconds();
                     let response = service
-                        .create_session(request.clone())
+                        .create_session(request.clone(), None)
                         .expect("create session");
                     let after = now_unix_seconds();
                     let claims =
@@ -224,7 +223,7 @@ mod tests {
         request.capabilities.video_codecs =
             rejected.iter().cloned().chain([allowed.clone()]).collect();
         let response = service
-            .create_session(request)
+            .create_session(request, None)
             .expect("create session response");
 
         assert_eq!(

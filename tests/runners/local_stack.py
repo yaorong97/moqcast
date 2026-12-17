@@ -73,8 +73,7 @@ def stack_environment(output, web, endpoint):
              'auth': {'stats_token': 'local-dev-stats-token'}}
     signaling = {'relay': {'media_endpoint': endpoint,
                            'stats_token': 'local-dev-stats-token',
-                           'certificate_hash_enabled': web,
-                           'cert_pem': str(output / 'relay.cert.pem')}}
+                           'certificate_hash_enabled': web}}
     for name, config in [('relay', relay), ('signaling', signaling)]:
         (output / f'{name}.yaml').write_text(json.dumps(config, indent=2))
     return env
@@ -93,16 +92,6 @@ def local_stack(output, binaries, env, *, web, proxy=False):
         if web:
             services.append(('web', ['npm', 'run', 'dev', '--workspace', 'apps/web-demo', '--', '--strictPort']))
         for name, command in services:
-            if name == 'signaling' and web:
-                # Hash advertisement needs the certificate minted by Relay.
-                for _ in range(50):
-                    if (output / 'relay.cert.pem').exists():
-                        break
-                    if processes[0].poll() is not None:
-                        raise RuntimeError('relay exited before certificate creation')
-                    time.sleep(.1)
-                else:
-                    raise RuntimeError('relay certificate creation timed out')
             processes.append(stack.enter_context(logged_process(command, env, output / f'{name}.log')))
         for _ in range(50):
             if any(p.poll() is not None for p in processes):
@@ -110,7 +99,7 @@ def local_stack(output, binaries, env, *, web, proxy=False):
             try:
                 with urllib.request.urlopen('http://127.0.0.1:4444/healthz', timeout=.2):
                     pass
-                with socket.create_connection(('127.0.0.1', 8080), timeout=.2):
+                with urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=.2):
                     pass
                 if proxy:
                     with socket.create_connection(('127.0.0.1', 4446), timeout=.2) as control:

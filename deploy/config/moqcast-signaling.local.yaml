@@ -10,12 +10,10 @@ listen:
 relay:
   # 提供给客户端的 Relay HTTPS 地址。
   media_endpoint: https://127.0.0.1:4443/moq
-  # 显式证书 SHA-256；null 时尝试从 relay.cert_pem 计算。
+  # 显式证书 SHA-256；null 时从 Relay 管理接口获取。
   certificate_hash: null
   # 使用客户端系统信任的证书时可设为 false。
   certificate_hash_enabled: true
-  # 容器内 Relay 证书路径；宿主机直接运行时改为 ../../.local/certs/ 下的路径。
-  cert_pem: /certs/moqcast-relay.cert.pem
   # Relay 统计地址；Signaling 持续采集压力并通知发布端，管理后台共用缓存。
   stats_url: http://relay:4444/stats
   # 与 Relay 的 auth.stats_token 一致。

@@ -1,8 +1,8 @@
-//! Relay stats HTTP routing, authentication, and server startup.
+//! Relay stats and management HTTP routes.
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{header::CACHE_CONTROL, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::get,
@@ -25,6 +25,7 @@ pub(crate) async fn start_stats_server(
     access_token: Option<String>,
     state: Arc<MoqtRelayState>,
     peers: Arc<crate::peer::PeerManager>,
+    certificate_hash: [u8; 32],
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let app = Router::new()
         .route("/healthz", get(healthz_handler))
@@ -33,7 +34,7 @@ pub(crate) async fn start_stats_server(
             relay: state,
             access_token: access_token.clone().map(Arc::from),
         })
-        .merge(forwarding_router(peers, access_token));
+        .merge(management_router(peers, access_token, certificate_hash));
     let listener = TcpListener::bind(addr).await?;
     Ok(tokio::spawn(async move {
         if let Err(error) = moqcast_base::http_server::serve(
@@ -51,16 +52,25 @@ pub(crate) async fn start_stats_server(
     }))
 }
 
-fn forwarding_router(peers: Arc<crate::peer::PeerManager>, token: Option<String>) -> Router {
-    crate::peer::router(peers).route_layer(middleware::from_fn_with_state(
-        token
-            .filter(|token| !token.trim().is_empty())
-            .map(Arc::<str>::from),
-        authorize_forwarding,
-    ))
+fn management_router(
+    peers: Arc<crate::peer::PeerManager>,
+    token: Option<String>,
+    certificate_hash: [u8; 32],
+) -> Router {
+    crate::peer::router(peers)
+        .route(
+            "/v1/media/certificate-hash",
+            get(move || async move { ([(CACHE_CONTROL, "no-store")], Json(certificate_hash)) }),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            token
+                .filter(|token| !token.trim().is_empty())
+                .map(Arc::<str>::from),
+            authorize_management,
+        ))
 }
 
-async fn authorize_forwarding(
+async fn authorize_management(
     State(expected): State<Option<Arc<str>>>,
     request: Request,
     next: Next,
@@ -144,7 +154,10 @@ mod tests {
 #[cfg(test)]
 mod management_tests {
     use super::*;
-    use axum::{body::Body, http::Request};
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -154,7 +167,7 @@ mod management_tests {
                 "127.0.0.1:1".parse().unwrap(),
                 None,
             ));
-            let app = forwarding_router(peers.clone(), configured.clone());
+            let app = management_router(peers, configured.clone(), [0; 32]);
             let rule = r#"{"direction":"push","endpoint":"https://127.0.0.1:2/moq","namespace":{"tenant_id":"test","room_id":"room","publisher_id":"publisher"},"track":"video"}"#;
             for method in ["GET", "PUT", "DELETE"] {
                 for supplied in [None, Some("wrong"), Some("management-secret")] {
@@ -184,6 +197,36 @@ mod management_tests {
                         assert_eq!(response.status(), expected);
                     }
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn certificate_hash_endpoint_returns_the_active_digest_to_authorized_callers() {
+        let hash = std::array::from_fn::<_, 32, _>(|index| index as u8);
+        let peers = Arc::new(crate::peer::PeerManager::new(
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+        ));
+        let app = management_router(peers, Some("management-secret".into()), hash);
+        for token in ["wrong", "management-secret"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get("/v1/media/certificate-hash")
+                        .header("x-moqcast-stats-token", token)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if token == "management-secret" {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                assert_eq!(serde_json::from_slice::<[u8; 32]>(&body).unwrap(), hash);
+            } else {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             }
         }
     }

@@ -92,7 +92,14 @@ async fn initialize() -> anyhow::Result<Relay> {
         endpoint.local_addr()?,
         media_token_secret.clone(),
     ));
-    let stats_task = start_stats_server(stats_addr, stats_token, Arc::clone(&state), peers).await?;
+    let stats_task = start_stats_server(
+        stats_addr,
+        stats_token,
+        Arc::clone(&state),
+        peers,
+        *digest.as_ref(),
+    )
+    .await?;
 
     info!(
         "MoqCast relay WebTransport server listening on https://{}",

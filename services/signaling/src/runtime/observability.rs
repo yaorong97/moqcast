@@ -10,6 +10,7 @@ pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str
         || state.sessions.read().is_err()
         || !state.catalog.is_available()
         || state.qoe_controller.lock().is_err()
+        || state.media_certificate_hash.current().is_err()
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }

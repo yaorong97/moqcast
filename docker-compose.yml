@@ -7,7 +7,6 @@ services:
     volumes:
       - ./deploy/config/moqcast-signaling.local.yaml:/etc/moqcast/signaling.yaml:ro
       - ./.local/data:/var/lib/moqcast
-      - ./.local/certs:/certs:ro
       - ./.local/logs:/var/log/moqcast
     ports:
       - "8080:8080/tcp"

@@ -7,6 +7,7 @@ use crate::{
     relay_stats::{
         RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
     },
+    runtime::media_certificate_hash::RelayCertificateHash,
     session::session_registry::{SessionRecord, SessionRegistry},
     session::session_service::{SessionService, VideoProfilePolicy},
     signaling::event_hub::RoomEventHub,
@@ -236,9 +237,9 @@ pub(crate) fn valid_session_request() -> CreateSessionRequest {
 pub(crate) fn test_state() -> AppState {
     let events = Arc::new(RoomEventHub::new(16));
     AppState {
+        media_certificate_hash: RelayCertificateHash::Disabled,
         session_service: Arc::new(SessionService {
             media_endpoint: "https://relay.example.test/moq".to_string(),
-            media_certificate_hash: None,
             token_secret: Some("integration-test-secret".to_string()),
             token_ttl_seconds: 3600,
             max_video_profile: VideoProfilePolicy::default(),
