@@ -134,7 +134,7 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 | Relay 队列 | [`moqt/storage.rs`](../../services/relay/src/moqt/storage.rs) |
 | Relay 统计投影 | [`stats.rs`](../../services/relay/src/stats.rs) |
 | Signaling QoE 聚合 | [`qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) |
-| Relay 统计轮询 | [`relay_stats.rs`](../../services/signaling/src/relay_stats.rs) |
+| Relay 统计轮询 | [`relay/stats.rs`](../../services/signaling/src/relay/stats.rs) |
 
 ## Native 发送 SDK 表面与 Web 对位
 

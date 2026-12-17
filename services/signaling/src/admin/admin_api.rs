@@ -1,7 +1,7 @@
 use crate::{
     adaptation::relay_pressure_policy::relay_transport_state,
     catalog::room_registry::RoomRegistry,
-    relay_stats::{
+    relay::stats::{
         RelayPressureSnapshot, RelayStatsSnapshot, RelaySubscriberStatsSnapshot,
         RelayTrackStatsSnapshot,
     },
@@ -284,7 +284,7 @@ fn admin_stream_overview(
 }
 #[cfg(test)]
 mod tests {
-    use crate::relay_stats::RelayStatsWindow;
+    use crate::relay::stats::RelayStatsWindow;
     use crate::tests::{relay_pressure_after_zero_baseline, relay_track, room, track};
 
     use super::*;

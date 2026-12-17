@@ -19,13 +19,13 @@ Relay。
 - `signaling/`：WebSocket 协议、连接、事件分派与广播；
 - `adaptation/`：QoE、Relay 压力策略与自适应请求；
 - `admin/`：管理 API 及其 overview 读模型；
-- `relay_stats.rs`：管理 API 与自适应控制共用的 Relay 统计采集、缓存和差值窗口；
-- `runtime/`：配置、Relay 证书指纹获取、日志指标与进程生命周期；
+- `relay/`：Relay 管理接口客户端，负责获取证书指纹和采集统计数据；
+- `runtime/`：配置、日志指标与进程生命周期；
 - `tests/`：跨模块路由和客户端互操作测试。
 
 这些模块仅在服务二进制内部可见，不增加公共 crate API。
 
-`relay_stats.rs` 由 `main.rs` 创建并启动轮询，经 `AppState` 共享。`admin` 读取缓存，
+`relay/stats.rs` 的统计服务由 `main.rs` 创建并启动轮询，经 `AppState` 共享。`admin` 读取缓存，
 `adaptation` 订阅统计更新并应用压力策略；统计服务本身不依赖这两个消费者。
 因此只启用压力控制、未启用管理 API 时，也能复用同一条采集链路。
 
@@ -42,7 +42,7 @@ flowchart LR
     subgraph Signaling[moqcast-signaling-server：控制面]
         Router[Axum Router + Trace]
         SessionAPI[session_api + auth<br/>请求校验、身份绑定、删除鉴权]
-        Certificate[media_certificate_hash<br/>Relay 证书指纹缓存]
+        Certificate[relay/certificate_hash<br/>Relay 证书指纹缓存]
         SessionSvc[session_service<br/>能力协商、namespace、媒体 token]
         Sessions[(SessionRegistry<br/>内存会话与连接归属)]
         WS[ws_connection<br/>认证、快照、收发循环]
@@ -158,7 +158,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
 | [`src/runtime/config.rs`](../../services/signaling/src/runtime/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
-| [`src/runtime/media_certificate_hash.rs`](../../services/signaling/src/runtime/media_certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
+| [`src/relay/certificate_hash.rs`](../../services/signaling/src/relay/certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
 | [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |
 | [`src/session/session_service.rs`](../../services/signaling/src/session/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
 | [`src/session/session_registry.rs`](../../services/signaling/src/session/session_registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
@@ -174,7 +174,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/adaptation/qoe_signal.rs`](../../services/signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
 | [`src/adaptation/qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) | 按 `(room, publisher, track)` 聚合 pressure signal；负责样本 TTL、连续坏样本/严重样本判断、最小自适应间隔和 typed suggestion。 |
 | [`src/adaptation/dispatch.rs`](../../services/signaling/src/adaptation/dispatch.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
-| [`src/relay_stats.rs`](../../services/signaling/src/relay_stats.rs) | Relay `/stats` 的 HTTP 轮询、时效缓存和 watch 更新流；将累计 counters 转为窗口差值，不包含拥塞阈值策略。 |
+| [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护时效缓存，通过 watch 发送更新，并将累计计数转换为窗口差值。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/adaptation/relay_pressure_controller.rs`](../../services/signaling/src/adaptation/relay_pressure_controller.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
 | [`src/runtime/process_lifecycle.rs`](../../services/signaling/src/runtime/process_lifecycle.rs) | 进程级生命周期：响应 Ctrl-C/SIGTERM，并定期回收过期 session 与 QoE 样本。 |

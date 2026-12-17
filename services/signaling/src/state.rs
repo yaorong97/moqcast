@@ -1,9 +1,9 @@
 use crate::{
     adaptation::qoe_controller::QoeController, admin::admin_api::AdminConfig,
-    catalog::catalog_service::CatalogService, relay_stats::RelayStatsService,
-    runtime::media_certificate_hash::RelayCertificateHash,
-    session::auth::SessionCreationAuthConfig, session::session_registry::SessionRegistry,
-    session::session_service::SessionService, signaling::event_hub::RoomEventHub,
+    catalog::catalog_service::CatalogService, relay::certificate_hash::RelayCertificateHash,
+    relay::stats::RelayStatsService, session::auth::SessionCreationAuthConfig,
+    session::session_registry::SessionRegistry, session::session_service::SessionService,
+    signaling::event_hub::RoomEventHub,
 };
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::watch;

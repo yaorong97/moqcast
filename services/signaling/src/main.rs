@@ -15,7 +15,7 @@ use tracing::info;
 mod adaptation;
 mod admin;
 mod catalog;
-mod relay_stats;
+mod relay;
 mod runtime;
 mod session;
 mod signaling;
@@ -30,11 +30,11 @@ use catalog::room_registry::RoomRegistry;
 use catalog::room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
 use clap::Parser;
 use moqcast_base::{logging::init_logging_configured, server_config::ServerArgs};
-use relay_stats::RelayStatsService;
-use runtime::config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
-use runtime::media_certificate_hash::{
+use relay::certificate_hash::{
     parse_certificate_hash, RelayCertificateHash, RelayCertificateHashPoller,
 };
+use relay::stats::RelayStatsService;
+use runtime::config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
 use runtime::observability::{healthz, metrics, readyz};
 use runtime::process_lifecycle::{run_state_janitor, shutdown_signal};
 use session::auth::SessionCreationAuthConfig;

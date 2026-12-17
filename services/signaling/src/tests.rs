@@ -4,10 +4,10 @@ use crate::{
     build_router,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::{RoomKey, RoomRegistry},
-    relay_stats::{
+    relay::certificate_hash::RelayCertificateHash,
+    relay::stats::{
         RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
     },
-    runtime::media_certificate_hash::RelayCertificateHash,
     session::session_registry::{SessionRecord, SessionRegistry},
     session::session_service::{SessionService, VideoProfilePolicy},
     signaling::event_hub::RoomEventHub,

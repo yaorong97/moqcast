@@ -1,7 +1,7 @@
 use crate::{
     adaptation::qoe_controller::QoePressure,
     catalog::room_registry::RoomKey,
-    relay_stats::{RelaySubscriberStatsSnapshot, RelayTrackPressureSample},
+    relay::stats::{RelaySubscriberStatsSnapshot, RelayTrackPressureSample},
 };
 use moqcast_core::MediaCongestionState;
 
