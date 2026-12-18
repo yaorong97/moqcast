@@ -1,11 +1,12 @@
 use crate::{
     catalog::room_registry::{RoomKey, RoomRegistry},
     catalog::room_revision_persistence::RoomRevisionPersistence,
-    signaling::event_hub::RoomEventHub,
-    signaling::ws_protocol::{
-        server_event_json, ServerSignalingEvent, SignalingEnvelope, TrackCatalogEntry,
+    signaling::{
+        event_hub::{RoomEventHub, SignalingEnvelope},
+        ws_protocol::server_event_json,
     },
 };
+use moqcast_core::protocol::{RoomSnapshot, ServerSignalingEvent, TrackCatalogEntry};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
@@ -277,11 +278,7 @@ impl CatalogService {
             Some(snapshot) => snapshot,
             None => return false,
         };
-        let event =
-            ServerSignalingEvent::RoomSnapshot(crate::signaling::ws_protocol::RoomSnapshot {
-                revision,
-                tracks,
-            });
+        let event = ServerSignalingEvent::RoomSnapshot(RoomSnapshot { revision, tracks });
         self.broadcast(room, event);
         drop(guard);
         self.enqueue_snapshot();
@@ -321,6 +318,7 @@ impl CatalogService {
 mod tests {
     use super::*;
     use crate::tests::{room, track};
+    use moqcast_core::protocol::ServerSignalingMessage;
     use std::time::Duration;
 
     #[tokio::test]
@@ -338,13 +336,9 @@ mod tests {
 
         for expected_revision in [1, 2] {
             let envelope = receiver.recv().await.expect("receive catalog event");
-            let message = serde_json::from_str::<
-                crate::signaling::ws_protocol::ServerSignalingMessage,
-            >(&envelope.text)
-            .expect("parse catalog event");
-            let crate::signaling::ws_protocol::ServerSignalingEvent::TrackPublished(event) =
-                message.event
-            else {
+            let message = serde_json::from_str::<ServerSignalingMessage>(&envelope.text)
+                .expect("parse catalog event");
+            let ServerSignalingEvent::TrackPublished(event) = message.event else {
                 panic!("expected track.published event");
             };
             assert_eq!(event.revision, expected_revision);
@@ -435,16 +429,14 @@ mod tests {
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(error) => panic!("catalog events must not be lost: {error}"),
             };
-            let message = serde_json::from_str::<
-                crate::signaling::ws_protocol::ServerSignalingMessage,
-            >(&envelope.text)
-            .expect("parse catalog event");
+            let message = serde_json::from_str::<ServerSignalingMessage>(&envelope.text)
+                .expect("parse catalog event");
             let revision = match message.event {
-                crate::signaling::ws_protocol::ServerSignalingEvent::TrackPublished(event) => {
+                ServerSignalingEvent::TrackPublished(event) => {
                     published += 1;
                     event.revision
                 }
-                crate::signaling::ws_protocol::ServerSignalingEvent::TrackUnpublished(event) => {
+                ServerSignalingEvent::TrackUnpublished(event) => {
                     assert_eq!(event.track.namespace.publisher_id, "publisher-1");
                     assert!(unpublished.insert(event.track.track));
                     event.revision
@@ -523,13 +515,9 @@ mod tests {
                 .await
                 .expect("receive catalog event before timeout")
                 .expect("catalog event");
-            let message = serde_json::from_str::<
-                crate::signaling::ws_protocol::ServerSignalingMessage,
-            >(&envelope.text)
-            .expect("parse catalog event");
-            let crate::signaling::ws_protocol::ServerSignalingEvent::TrackPublished(event) =
-                message.event
-            else {
+            let message = serde_json::from_str::<ServerSignalingMessage>(&envelope.text)
+                .expect("parse catalog event");
+            let ServerSignalingEvent::TrackPublished(event) = message.event else {
                 panic!("expected track.published event");
             };
             assert!(

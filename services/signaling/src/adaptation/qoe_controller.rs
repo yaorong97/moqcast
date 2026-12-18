@@ -2,9 +2,8 @@ pub(crate) use crate::adaptation::qoe_signal::{PressureSignal, QoePressure};
 use crate::{
     adaptation::qoe_signal::{qoe_pressure_signal, relay_pressure_signal},
     catalog::room_registry::RoomKey,
-    signaling::ws_protocol::SubscriberQoeReport,
 };
-use moqcast_core::MediaCongestionState;
+use moqcast_core::{protocol::SubscriberQoeReport, MediaCongestionState};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},

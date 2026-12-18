@@ -1,6 +1,23 @@
-use crate::{catalog::room_registry::RoomKey, signaling::ws_protocol::SignalingEnvelope};
+use crate::catalog::room_registry::RoomKey;
+use moqcast_core::SessionRole;
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::broadcast;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SignalingEnvelope {
+    pub(crate) room: RoomKey,
+    pub(crate) target_publisher_id: Option<String>,
+    pub(crate) text: String,
+}
+
+impl SignalingEnvelope {
+    pub(super) fn is_visible_to(&self, role: SessionRole, publisher_id: &str) -> bool {
+        match self.target_publisher_id.as_deref() {
+            Some(target) => role == SessionRole::Publisher && publisher_id == target,
+            None => true,
+        }
+    }
+}
 
 pub(crate) struct RoomEventHub {
     capacity: usize,
@@ -68,6 +85,19 @@ impl RoomEventHub {
 mod tests {
     use super::*;
     use crate::tests::room;
+
+    #[test]
+    fn targeted_envelope_is_visible_only_to_target_publisher() {
+        let envelope = SignalingEnvelope {
+            room: room("live_123"),
+            target_publisher_id: Some("publisher-1".to_string()),
+            text: "{}".to_string(),
+        };
+
+        assert!(envelope.is_visible_to(SessionRole::Publisher, "publisher-1"));
+        assert!(!envelope.is_visible_to(SessionRole::Publisher, "publisher-2"));
+        assert!(!envelope.is_visible_to(SessionRole::Subscriber, "publisher-1"));
+    }
 
     #[tokio::test]
     async fn room_event_hub_isolates_rooms_and_removes_idle_channels() {

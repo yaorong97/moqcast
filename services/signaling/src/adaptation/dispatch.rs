@@ -1,14 +1,18 @@
 use crate::{
     adaptation::qoe_controller::QoeSuggestion,
-    signaling::event_hub::RoomEventHub,
-    signaling::ws_protocol::{adaptation_json, AdaptationRequest, SignalingEnvelope},
+    signaling::{
+        event_hub::{RoomEventHub, SignalingEnvelope},
+        ws_protocol::server_event_json,
+    },
 };
+use moqcast_core::protocol::{AdaptationRequest, ServerSignalingEvent};
 
 pub(crate) fn publish_adaptation_request(events: &RoomEventHub, suggestion: QoeSuggestion) {
     let room = suggestion.room.clone();
     let target_publisher_id = suggestion.publisher_id.clone();
     let request = adaptation_request(suggestion);
-    let Some(text) = adaptation_json(request) else {
+    let Some(text) = server_event_json(ServerSignalingEvent::PublisherAdaptationRequest(request))
+    else {
         return;
     };
     let _ = events.send(SignalingEnvelope {

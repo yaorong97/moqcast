@@ -2,10 +2,7 @@ use crate::{
     catalog::room_registry::RoomKey,
     session::session_cleanup::cleanup_socket_session,
     signaling::event_dispatch::handle_client_event,
-    signaling::ws_protocol::{
-        parse_client_event, server_event_json, AuthenticatedConnection, RoomSnapshot,
-        ServerSignalingEvent, WsQuery,
-    },
+    signaling::ws_protocol::{parse_client_event, server_event_json},
     state::AppState,
 };
 use axum::{
@@ -17,7 +14,11 @@ use axum::{
     response::IntoResponse,
 };
 use moqcast_base::rate_limit::TokenBucket;
-use moqcast_core::SessionRole;
+use moqcast_core::{
+    protocol::{RoomSnapshot, ServerSignalingEvent},
+    SessionRole,
+};
+use serde::Deserialize;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +29,21 @@ use uuid::Uuid;
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct WsQuery {
+    session_id: Option<String>,
+    ticket: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AuthenticatedConnection {
+    pub(crate) connection_id: Uuid,
+    pub(crate) room: RoomKey,
+    pub(crate) role: SessionRole,
+    pub(crate) publisher_id: String,
+    pub(crate) session_id: Uuid,
+}
 
 pub(crate) async fn ws_handler(
     State(state): State<AppState>,
@@ -100,7 +116,7 @@ async fn handle_socket(
     let mut receiver = events.subscribe(&connection.room);
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
-        cleanup_socket_session(&state, &connection);
+        cleanup_socket_session(&state, connection.session_id, connection.connection_id);
         return;
     }
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
@@ -116,7 +132,7 @@ async fn handle_socket(
     if !send_room_snapshot(&mut socket, &state, &connection.room).await {
         drop(receiver);
         events.remove_if_idle(&connection.room);
-        cleanup_socket_session(&state, &connection);
+        cleanup_socket_session(&state, connection.session_id, connection.connection_id);
         return;
     }
 
@@ -191,7 +207,7 @@ async fn handle_socket(
                         if event.room != connection.room {
                             continue;
                         }
-                        if !event.is_visible_to(&connection) {
+                        if !event.is_visible_to(connection.role, &connection.publisher_id) {
                             continue;
                         }
                         if !send_message(&mut socket, Message::Text(event.text)).await {
@@ -212,7 +228,7 @@ async fn handle_socket(
 
     drop(receiver);
     events.remove_if_idle(&connection.room);
-    cleanup_socket_session(&state, &connection);
+    cleanup_socket_session(&state, connection.session_id, connection.connection_id);
 }
 
 async fn close_rate_limited(socket: &mut WebSocket) {

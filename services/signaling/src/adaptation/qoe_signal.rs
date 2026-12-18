@@ -1,4 +1,4 @@
-use crate::signaling::ws_protocol::SubscriberQoeReport;
+use moqcast_core::protocol::SubscriberQoeReport;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum QoePressure {

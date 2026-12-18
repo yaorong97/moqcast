@@ -3,15 +3,20 @@ use crate::{
     adaptation::qoe_controller::QoeController,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::RoomKey,
+    signaling::event_hub::SignalingEnvelope,
     signaling::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
-    signaling::ws_protocol::{
-        server_event_json, AuthenticatedConnection, PublisherTelemetryReport, ServerSignalingEvent,
-        SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackBatchEvent,
-        TrackCatalogEntry, TrackEvent, VideoKeyframeRequest,
-    },
+    signaling::ws_connection::AuthenticatedConnection,
+    signaling::ws_protocol::server_event_json,
     state::AppState,
 };
-use moqcast_core::SessionRole;
+use moqcast_core::{
+    protocol::{
+        ClientSignalingEvent as SignalingClientEvent, PublisherTelemetryReport,
+        ServerSignalingEvent, SubscriberQoeReport, TrackBatchEvent, TrackCatalogEntry, TrackEvent,
+        VideoKeyframeRequest,
+    },
+    SessionRole,
+};
 use std::sync::Mutex;
 use tracing::info;
 

@@ -17,7 +17,7 @@ Relay。
 
 - `session/`：创建、鉴权、注册与清理；
 - `catalog/`：track 目录、room revision 与持久化；
-- `signaling/`：WebSocket 协议、连接、事件分派与广播；
+- `signaling/`：WebSocket 连接和消息编解码、事件分发、房间广播与客户端遥测日志；
 - `adaptation/`：QoE、Relay 压力策略与自适应请求；
 - `admin/`：管理概览 API、健康探针和 Prometheus 指标；
 - `config.rs`：启动配置的定义、默认值和校验；
@@ -165,10 +165,10 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/session/session_service.rs`](../../services/signaling/src/session/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
 | [`src/session/session_registry.rs`](../../services/signaling/src/session/session_registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
 | [`src/session/auth.rs`](../../services/signaling/src/session/auth.rs) | 认证工具：解析 Bearer token，验证媒体 token 与 server-side session claims；启用时校验可信网关密钥并覆盖 session 请求中的身份。 |
-| [`src/signaling/ws_protocol.rs`](../../services/signaling/src/signaling/ws_protocol.rs) | 复用 `moqcast-core` 的信令 wire 类型，并集中 JSON 编解码、WebSocket query、服务端连接上下文和带可选 Publisher 定向的内部事件信封。 |
-| [`src/signaling/ws_connection.rs`](../../services/signaling/src/signaling/ws_connection.rs) | WebSocket transport：用一次性 ticket 认证并认领 session、首发带 revision 的目录快照、socket 收发、ping/shutdown/接收滞后处理；认证后的业务事件交给 `event_dispatch`。 |
+| [`src/signaling/ws_protocol.rs`](../../services/signaling/src/signaling/ws_protocol.rs) | 使用 `moqcast-core::protocol` 的类型编解码 WebSocket JSON 消息，并校验客户端消息的协议版本。 |
+| [`src/signaling/ws_connection.rs`](../../services/signaling/src/signaling/ws_connection.rs) | 解析 WebSocket 查询参数，用一次性 ticket 认领 session，建立认证连接上下文，发送带 revision 的目录快照并处理收发、心跳、停机与订阅滞后。 |
 | [`src/signaling/event_dispatch.rs`](../../services/signaling/src/signaling/event_dispatch.rs) | 信令事件应用层：授权和归属校验，调用 catalog/QoE 用例，并为关键帧请求生成经服务端身份归一化的定向事件。 |
-| [`src/signaling/event_hub.rs`](../../services/signaling/src/signaling/event_hub.rs) | 以 room 为 key 的 Tokio broadcast channel 池；按需订阅、发送并在最后一个接收者离开后回收 channel。 |
+| [`src/signaling/event_hub.rs`](../../services/signaling/src/signaling/event_hub.rs) | 管理按 room 划分的广播 channel 和内部事件信封，支持定向发送给指定 Publisher。 |
 | [`src/catalog/catalog_service.rs`](../../services/signaling/src/catalog/catalog_service.rs) | Track catalog 应用服务和提交边界：串行化 mutation/revision，广播 canonical 增量，触发 revision 持久化，并提供只读 snapshot。 |
 | [`src/catalog/catalog_api.rs`](../../services/signaling/src/catalog/catalog_api.rs) | `GET /v1/catalog`：验证 tenant/room 标识并返回目录快照，让观看端在创建 session 前发现目标 publisher。 |
 | [`src/catalog/room_registry.rs`](../../services/signaling/src/catalog/room_registry.rs) | 纯内存 catalog 数据结构：保存 track 的 owner session、维护不会因空房间而重置的 revision，并提供快照和 owner 安全的清理操作。 |

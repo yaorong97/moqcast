@@ -6,7 +6,6 @@ use crate::{
         RelayTrackStatsSnapshot,
     },
     session::auth::bearer_token,
-    signaling::ws_protocol::TrackCatalogEntry,
     state::AppState,
 };
 use axum::{
@@ -14,6 +13,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
+use moqcast_core::protocol::TrackCatalogEntry;
 use serde::Serialize;
 use std::collections::HashMap;
 

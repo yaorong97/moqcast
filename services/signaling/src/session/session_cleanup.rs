@@ -2,18 +2,22 @@
 
 use crate::{
     session::session_registry::SessionRecord,
-    signaling::ws_protocol::{
-        server_event_json, AuthenticatedConnection, ServerSignalingEvent, SessionClosed,
-        SignalingEnvelope,
-    },
+    signaling::{event_hub::SignalingEnvelope, ws_protocol::server_event_json},
     state::AppState,
 };
-use moqcast_core::SessionRole;
+use moqcast_core::{
+    protocol::{ServerSignalingEvent, SessionClosed},
+    SessionRole,
+};
+use uuid::Uuid;
 
-pub(crate) fn cleanup_socket_session(state: &AppState, connection: &AuthenticatedConnection) {
-    let Some(record) = state.sessions.write().ok().and_then(|mut sessions| {
-        sessions.remove_if_connection(&connection.session_id, connection.connection_id)
-    }) else {
+pub(crate) fn cleanup_socket_session(state: &AppState, session_id: Uuid, connection_id: Uuid) {
+    let Some(record) = state
+        .sessions
+        .write()
+        .ok()
+        .and_then(|mut sessions| sessions.remove_if_connection(&session_id, connection_id))
+    else {
         return;
     };
     cleanup_removed_session(state, &record);

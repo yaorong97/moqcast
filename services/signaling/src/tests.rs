@@ -11,9 +11,7 @@ use crate::{
     session::session_registry::{SessionRecord, SessionRegistry},
     session::session_service::{SessionService, VideoProfilePolicy},
     signaling::event_hub::RoomEventHub,
-    signaling::ws_protocol::{
-        AuthenticatedConnection, SignalingClientEvent, SubscriberQoeReport, TrackCatalogEntry,
-    },
+    signaling::ws_connection::AuthenticatedConnection,
     state::AppState,
 };
 use axum::{
@@ -26,7 +24,7 @@ use axum::{
 use futures_util::SinkExt;
 use moqcast_core::protocol::{
     AudioQoe, ClientSignalingEvent, ClientSignalingMessage, ProtocolNamespace as NamespaceValue,
-    RelayPressure, ReportContext, TrackEvent, VideoQoe,
+    RelayPressure, ReportContext, SubscriberQoeReport, TrackCatalogEntry, TrackEvent, VideoQoe,
 };
 use moqcast_core::{
     CreateSessionRequest, CreateSessionResponse, SessionRole, MOQ_DRAFT_VERSION,
@@ -43,7 +41,7 @@ use uuid::Uuid;
 mod integration;
 mod unit;
 
-pub(crate) fn publisher_telemetry_event() -> SignalingClientEvent {
+pub(crate) fn publisher_telemetry_event() -> ClientSignalingEvent {
     let event = serde_json::json!({
         "schema_version": 1,
         "type": "publisher.telemetry.report",
@@ -82,7 +80,7 @@ pub(crate) fn publisher_telemetry_event() -> SignalingClientEvent {
         }
     });
 
-    serde_json::from_value::<SignalingClientEvent>(event)
+    serde_json::from_value::<ClientSignalingEvent>(event)
         .expect("parse legacy publisher telemetry report")
 }
 
@@ -199,7 +197,7 @@ pub(crate) fn connection(role: &str, publisher_id: &str) -> AuthenticatedConnect
     }
 }
 
-pub(crate) fn client_event_json(event: SignalingClientEvent) -> String {
+pub(crate) fn client_event_json(event: ClientSignalingEvent) -> String {
     serde_json::to_string(&moqcast_core::protocol::ClientSignalingMessage::new(event))
         .expect("serialize client event")
 }

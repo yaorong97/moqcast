@@ -1,4 +1,4 @@
-use crate::signaling::ws_protocol::{CatalogTrackEvent, TrackCatalogEntry};
+use moqcast_core::protocol::{CatalogTrackEvent, TrackCatalogEntry};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
