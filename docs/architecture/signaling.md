@@ -22,7 +22,6 @@ Relay。
 - `admin/`：管理概览 API、健康探针和 Prometheus 指标；
 - `config.rs`：启动配置的定义、默认值和校验；
 - `relay/`：Relay 管理接口客户端，负责获取证书指纹和采集统计数据；
-- `runtime/`：配置、日志指标与进程生命周期；
 - `tests/`：跨模块路由和客户端互操作测试。
 
 这些模块仅在服务二进制内部可见，不增加公共 crate API。
@@ -55,7 +54,7 @@ flowchart LR
         QoE[QoeController<br/>QoE/Relay 压力聚合]
         Signals[qoe_signal<br/>压力分类]
         Adaptation[adaptation<br/>自适应事件构造与定向发布]
-        Lifecycle[process_lifecycle + session_cleanup<br/>进程回收、会话关闭与发布撤销]
+        Lifecycle[main + session_cleanup<br/>定时清理、会话关闭与发布撤销]
         Persist[room_revision_persistence<br/>可选 revision 游标快照]
         RelayStats[RelayStatsService<br/>轮询与缓存]
         Pressure[relay_pressure_controller + policy<br/>压力分类与自适应请求]
@@ -179,8 +178,8 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护时效缓存，通过 watch 发送更新，并将累计计数转换为窗口差值。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/adaptation/relay_pressure_controller.rs`](../../services/signaling/src/adaptation/relay_pressure_controller.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
-| [`src/runtime/process_lifecycle.rs`](../../services/signaling/src/runtime/process_lifecycle.rs) | 进程级生命周期：响应 Ctrl-C/SIGTERM，并定期回收过期 session 与 QoE 样本。 |
-| [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | Session 级清理：统一处理显式删除、超时和 WebSocket 结束，删除连接归属，通过 catalog service 撤销该 owner session 的 track，并广播 `session.closed`。 |
+
+| [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
 | [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | `/healthz`、`/readyz` 与 Prometheus 文本 `/metrics`；就绪检查会验证关闭状态和关键互斥锁。 |
 | [`src/signaling/telemetry.rs`](../../services/signaling/src/signaling/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |

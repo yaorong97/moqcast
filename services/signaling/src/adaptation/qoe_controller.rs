@@ -9,35 +9,35 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
+const QOE_SAMPLE_TTL: Duration = Duration::from_secs(8);
 const QOE_ADAPTATION_MIN_INTERVAL: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
 pub(crate) struct QoeController {
-    pub(crate) tracks: HashMap<QoeTrackKey, TrackQoeWindow>,
+    tracks: HashMap<QoeTrackKey, TrackQoeWindow>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct QoeTrackKey {
-    pub(crate) room: RoomKey,
-    pub(crate) publisher_id: String,
-    pub(crate) track: String,
+struct QoeTrackKey {
+    room: RoomKey,
+    publisher_id: String,
+    track: String,
 }
 
 #[derive(Default)]
-pub(crate) struct TrackQoeWindow {
-    pub(crate) samples: HashMap<String, QoeSample>,
-    pub(crate) last_adaptation_at: Option<Instant>,
+struct TrackQoeWindow {
+    samples: HashMap<String, QoeSample>,
+    last_adaptation_at: Option<Instant>,
 }
 
-pub(crate) struct QoeSample {
-    pub(crate) reported_at: Instant,
-    pub(crate) pressure: QoePressure,
-    pub(crate) source: &'static str,
-    pub(crate) reason: &'static str,
-    pub(crate) score: u32,
-    pub(crate) consecutive_bad_reports: u32,
-    pub(crate) consecutive_severe_reports: u32,
+struct QoeSample {
+    reported_at: Instant,
+    pressure: QoePressure,
+    source: &'static str,
+    reason: &'static str,
+    score: u32,
+    consecutive_bad_reports: u32,
+    consecutive_severe_reports: u32,
     counters: Option<[u64; 8]>,
 }
 
@@ -73,11 +73,11 @@ impl QoeController {
         self.tracks.len()
     }
 
-    pub(crate) fn prune_stale(&mut self, now: Instant, max_age: Duration) {
+    pub(crate) fn prune_stale(&mut self, now: Instant) {
         self.tracks.retain(|_, window| {
             window
                 .samples
-                .retain(|_, sample| now.duration_since(sample.reported_at) <= max_age);
+                .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
             !window.samples.is_empty()
         });
     }
@@ -609,10 +609,7 @@ mod tests {
             .is_none());
         assert_eq!(controller.tracks.len(), 1);
 
-        controller.prune_stale(
-            Instant::now() + QOE_SAMPLE_TTL + Duration::from_millis(1),
-            QOE_SAMPLE_TTL,
-        );
+        controller.prune_stale(Instant::now() + QOE_SAMPLE_TTL + Duration::from_millis(1));
         assert!(controller.tracks.is_empty());
     }
 }

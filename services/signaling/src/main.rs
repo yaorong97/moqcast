@@ -6,18 +6,17 @@ use axum::{
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{info, warn};
 
 mod adaptation;
 mod admin;
 mod catalog;
 mod config;
 mod relay;
-mod runtime;
 mod session;
 mod signaling;
 mod state;
@@ -37,14 +36,16 @@ use relay::certificate_hash::{
     parse_certificate_hash, RelayCertificateHash, RelayCertificateHashPoller,
 };
 use relay::stats::RelayStatsService;
-use runtime::process_lifecycle::{run_state_janitor, shutdown_signal};
 use session::auth::SessionCreationAuthConfig;
 use session::session_api::{create_session, delete_session};
+use session::session_cleanup::prune_stale_sessions;
 use session::session_registry::SessionRegistry;
 use session::session_service::{SessionService, VideoProfilePolicy};
 use signaling::event_hub::RoomEventHub;
 use signaling::ws_connection::ws_handler;
 use state::AppState;
+
+const STATE_JANITOR_INTERVAL: Duration = Duration::from_secs(30);
 
 struct SignalingServer {
     listener: TcpListener,
@@ -214,6 +215,56 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
     server_result?;
     info!("MoqCast signaling server stopped");
     Ok(())
+}
+
+async fn run_state_janitor(state: AppState) {
+    let mut interval = tokio::time::interval(STATE_JANITOR_INTERVAL);
+    let mut shutdown = state.shutdown.subscribe();
+    if *shutdown.borrow() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let now = Instant::now();
+                prune_stale_sessions(&state, now);
+                if let Ok(mut controller) = state.qoe_controller.lock() {
+                    controller.prune_stale(now);
+                }
+            }
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_signal(shutdown: watch::Sender<bool>) {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(%error, "could not install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => warn!(%error, "could not install SIGTERM handler"),
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("received Ctrl+C; shutting down signaling server"),
+        _ = terminate => info!("received SIGTERM; shutting down signaling server"),
+    }
+    shutdown.send_replace(true);
 }
 
 fn build_router(state: AppState) -> Router {
