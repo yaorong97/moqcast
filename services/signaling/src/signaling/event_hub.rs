@@ -1,4 +1,4 @@
-use crate::catalog::room_registry::RoomKey;
+use crate::room::RoomKey;
 use moqcast_core::SessionRole;
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::broadcast;

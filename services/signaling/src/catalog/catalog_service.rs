@@ -1,6 +1,7 @@
 use crate::{
-    catalog::room_registry::{RoomKey, RoomRegistry},
+    catalog::room_registry::RoomRegistry,
     catalog::room_revision_persistence::RoomRevisionPersistence,
+    room::RoomKey,
     signaling::{
         event_hub::{RoomEventHub, SignalingEnvelope},
         ws_protocol::server_event_json,

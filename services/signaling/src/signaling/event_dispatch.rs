@@ -2,7 +2,7 @@ use crate::{
     adaptation::adaptation_request::publish_adaptation_request,
     adaptation::qoe_controller::QoeController,
     catalog::catalog_service::CatalogService,
-    catalog::room_registry::RoomKey,
+    room::RoomKey,
     signaling::event_hub::SignalingEnvelope,
     signaling::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
     signaling::ws_connection::AuthenticatedConnection,

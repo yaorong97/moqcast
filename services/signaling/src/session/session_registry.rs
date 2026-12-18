@@ -1,4 +1,4 @@
-use crate::catalog::room_registry::RoomKey;
+use crate::room::RoomKey;
 use axum::http::StatusCode;
 use moqcast_base::rate_limit::TokenBucket;
 use moqcast_core::{CreateSessionRequest, CreateSessionResponse, SessionRole};

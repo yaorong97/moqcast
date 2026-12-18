@@ -1,5 +1,5 @@
+use crate::room::RoomKey;
 use moqcast_core::protocol::{CatalogTrackEvent, TrackCatalogEntry};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -15,12 +15,6 @@ const MAX_PUBLISHER_TRACKS: usize = 32;
 const MAX_ROOM_BYTES: usize = 256 * 1024;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const KEYFRAME_COOLDOWN: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub(crate) struct RoomKey {
-    pub(crate) tenant_id: String,
-    pub(crate) room_id: String,
-}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoomRegistry {

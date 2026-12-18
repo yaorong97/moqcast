@@ -1,4 +1,4 @@
-use crate::{catalog::room_registry::RoomKey, state::AppState};
+use crate::{room::RoomKey, state::AppState};
 use axum::{
     extract::{Query, State},
     http::StatusCode,

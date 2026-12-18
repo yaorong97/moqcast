@@ -1,7 +1,7 @@
 pub(crate) use crate::adaptation::qoe_signal::{PressureSignal, QoePressure};
 use crate::{
     adaptation::qoe_signal::{qoe_pressure_signal, relay_pressure_signal},
-    catalog::room_registry::RoomKey,
+    room::RoomKey,
 };
 use moqcast_core::{protocol::SubscriberQoeReport, MediaCongestionState};
 use std::{

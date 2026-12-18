@@ -16,6 +16,7 @@ Relay。
 保存共享依赖。
 
 - `session/`：创建、鉴权、注册与清理；
+- `room.rs`：跨 session、catalog、signaling 和 adaptation 共享的房间标识；
 - `catalog/`：track 目录、room revision 与持久化；
 - `signaling/`：WebSocket 连接和消息编解码、事件分发、房间广播与客户端遥测日志；
 - `adaptation/`：QoE、Relay 压力策略与自适应请求；
@@ -158,6 +159,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`Dockerfile`](../../services/signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中通过 `-c` 指定配置文件启动。 |
 | [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
 | [`src/config.rs`](../../services/signaling/src/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
+| [`src/room.rs`](../../services/signaling/src/room.rs) | 定义跨模块共享的 `RoomKey`，标识 tenant 与 room；不包含 catalog 状态。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
 | [`src/relay/certificate_hash.rs`](../../services/signaling/src/relay/certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
 | [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |

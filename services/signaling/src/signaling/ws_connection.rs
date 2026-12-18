@@ -1,5 +1,5 @@
 use crate::{
-    catalog::room_registry::RoomKey,
+    room::RoomKey,
     session::session_cleanup::cleanup_socket_session,
     signaling::event_dispatch::handle_client_event,
     signaling::ws_protocol::{parse_client_event, server_event_json},

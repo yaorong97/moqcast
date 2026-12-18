@@ -17,6 +17,7 @@ mod admin;
 mod catalog;
 mod config;
 mod relay;
+mod room;
 mod session;
 mod signaling;
 mod state;

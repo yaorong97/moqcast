@@ -3,7 +3,8 @@ use crate::{
     admin::admin_api::AdminConfig,
     build_router,
     catalog::catalog_service::CatalogService,
-    catalog::room_registry::{RoomKey, RoomRegistry},
+    catalog::room_registry::RoomRegistry,
+    room::RoomKey,
     relay::certificate_hash::RelayCertificateHash,
     relay::stats::{
         RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
