@@ -41,7 +41,7 @@ use relay::certificate_hash::{
 };
 use relay::stats::RelayStatsService;
 use session::auth::SessionCreationAuthConfig;
-use session::session_api::{create_session, delete_session};
+use session::session_api::{create_session, delete_session, SessionApi};
 use session::session_cleanup::SessionCleanup;
 use session::session_registry::SessionRegistry;
 use session::session_service::{SessionService, VideoProfilePolicy};
@@ -164,7 +164,7 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         Arc::clone(&state.catalog),
         Arc::clone(&state.events),
     ));
-    let app = build_router(state.clone());
+    let app = build_router_with_cleanup(state.clone(), Arc::clone(&session_cleanup));
     let addr = SocketAddr::from(([0, 0, 0, 0], args.listen.port));
     let listener = TcpListener::bind(addr).await?;
     info!("MoqCast signaling server listening on http://{}", addr);
@@ -287,11 +287,24 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     shutdown.send_replace(true);
 }
 
+#[cfg(test)]
 fn build_router(state: AppState) -> Router {
     let session_cleanup = Arc::new(SessionCleanup::new(
         Arc::clone(&state.sessions),
         Arc::clone(&state.catalog),
         Arc::clone(&state.events),
+    ));
+    build_router_with_cleanup(state, session_cleanup)
+}
+
+fn build_router_with_cleanup(state: AppState, session_cleanup: Arc<SessionCleanup>) -> Router {
+    let session_api = Arc::new(SessionApi::new(
+        Arc::clone(&state.session_service),
+        state.media_certificate_hash.clone(),
+        Arc::clone(&state.sessions),
+        state.session_creation_auth.clone(),
+        state.admin.as_ref().map(|admin| admin.secret.clone()),
+        Arc::clone(&session_cleanup),
     ));
     let admin_routes = Router::new().route("/v1/admin/overview", get(admin_overview));
 
@@ -309,6 +322,7 @@ fn build_router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(axum::Extension(Arc::clone(&state.catalog)))
         .layer(axum::Extension(session_cleanup))
+        .layer(axum::Extension(session_api))
         .with_state(state)
 }
 

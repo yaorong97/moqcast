@@ -1,13 +1,16 @@
 use crate::{
+    relay::certificate_hash::RelayCertificateHash,
+    session::auth::SessionCreationAuthConfig,
     session::auth::{
         apply_trusted_identity, bearer_token, claims_match_session_record,
         trusted_identity_for_session_creation, verified_session_claims,
     },
     session::session_cleanup::SessionCleanup,
-    state::AppState,
+    session::session_registry::SessionRegistry,
+    session::session_service::SessionService,
 };
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path},
     http::{
         header::{CACHE_CONTROL, PRAGMA},
         HeaderMap, StatusCode,
@@ -19,7 +22,7 @@ use moqcast_core::{
     CURRENT_MEDIA_PROTOCOL, MOQ_DRAFT_VERSION, OPAQUE_OBJECT_FORMAT,
 };
 use std::{
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -30,8 +33,37 @@ const MAX_VIDEO_HEIGHT: u32 = 16_384;
 const MAX_VIDEO_FPS: u32 = 240;
 const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
 
+pub(crate) struct SessionApi {
+    session_service: Arc<SessionService>,
+    media_certificate_hash: RelayCertificateHash,
+    sessions: Arc<RwLock<SessionRegistry>>,
+    session_creation_auth: Option<SessionCreationAuthConfig>,
+    admin_secret: Option<String>,
+    session_cleanup: Arc<SessionCleanup>,
+}
+
+impl SessionApi {
+    pub(crate) fn new(
+        session_service: Arc<SessionService>,
+        media_certificate_hash: RelayCertificateHash,
+        sessions: Arc<RwLock<SessionRegistry>>,
+        session_creation_auth: Option<SessionCreationAuthConfig>,
+        admin_secret: Option<String>,
+        session_cleanup: Arc<SessionCleanup>,
+    ) -> Self {
+        Self {
+            session_service,
+            media_certificate_hash,
+            sessions,
+            session_creation_auth,
+            admin_secret,
+            session_cleanup,
+        }
+    }
+}
+
 pub(crate) async fn create_session(
-    State(state): State<AppState>,
+    Extension(api): Extension<Arc<SessionApi>>,
     headers: HeaderMap,
     Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<
@@ -41,20 +73,22 @@ pub(crate) async fn create_session(
     ),
     StatusCode,
 > {
-    if let Some(identity) = trusted_identity_for_session_creation(&state, &headers)? {
+    if let Some(identity) =
+        trusted_identity_for_session_creation(api.session_creation_auth.as_ref(), &headers)?
+    {
         apply_trusted_identity(&mut request, identity);
     }
     validate_session_request(&request)?;
-    let media_certificate_hash = state
+    let media_certificate_hash = api
         .media_certificate_hash
         .current()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut sessions = state
+    let mut sessions = api
         .sessions
         .write()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     sessions.admit(&request, Instant::now())?;
-    let response = state
+    let response = api
         .session_service
         .create_session(request.clone(), media_certificate_hash)
         .map_err(|error| {
@@ -62,7 +96,7 @@ pub(crate) async fn create_session(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     let expires_at = Instant::now()
-        .checked_add(Duration::from_secs(state.session_service.token_ttl_seconds))
+        .checked_add(Duration::from_secs(api.session_service.token_ttl_seconds))
         .unwrap_or_else(Instant::now);
     sessions.insert(&request, &response, expires_at);
     Ok((
@@ -155,8 +189,7 @@ fn validate_identifier(value: &str) -> Result<(), StatusCode> {
 }
 
 pub(crate) async fn delete_session(
-    State(state): State<AppState>,
-    Extension(session_cleanup): Extension<Arc<SessionCleanup>>,
+    Extension(api): Extension<Arc<SessionApi>>,
     Path(session_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<&'static str, StatusCode> {
@@ -169,16 +202,19 @@ pub(crate) async fn delete_session(
     // without this override a long-running publisher with an
     // expired token would never be removed from the registry
     // and its catalog tracks would persist indefinitely.
-    let admin_override = state
-        .admin
-        .as_ref()
-        .is_some_and(|admin| admin.secret == token);
+    let admin_override = api
+        .admin_secret
+        .as_deref()
+        .is_some_and(|secret| secret == token);
     let claims = if admin_override {
         None
     } else {
-        Some(verified_session_claims(&state, session_id, token).ok_or(StatusCode::UNAUTHORIZED)?)
+        Some(
+            verified_session_claims(&api.session_service, session_id, token)
+                .ok_or(StatusCode::UNAUTHORIZED)?,
+        )
     };
-    if let Some(record) = state
+    if let Some(record) = api
         .sessions
         .read()
         .ok()
@@ -191,7 +227,7 @@ pub(crate) async fn delete_session(
         {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        session_cleanup.cleanup_session_record(&record);
+        api.session_cleanup.cleanup_session_record(&record);
     }
     Ok("ok")
 }

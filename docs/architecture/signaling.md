@@ -165,7 +165,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/room.rs`](../../services/signaling/src/room.rs) | 定义跨模块共享的 `RoomKey`，标识 tenant 与 room；不包含 catalog 状态。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay 原始 stats、压力窗口、鉴权配置和 shutdown watch sender。 |
 | [`src/relay/certificate_hash.rs`](../../services/signaling/src/relay/certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
-| [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |
+| [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | `SessionApi` 持有 session service、session registry、Relay 证书指纹、创建鉴权、管理鉴权和 `SessionCleanup`；HTTP handlers 只负责请求解析、校验、鉴权和响应，token 签发失败返回 500，session registry 不可用返回 503。 |
 | [`src/session/session_service.rs`](../../services/signaling/src/session/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
 | [`src/session/session_registry.rs`](../../services/signaling/src/session/session_registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
 | [`src/session/auth.rs`](../../services/signaling/src/session/auth.rs) | 认证工具：解析 Bearer token，验证媒体 token 与 server-side session claims；启用时校验可信网关密钥并覆盖 session 请求中的身份。 |

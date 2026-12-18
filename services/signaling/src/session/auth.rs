@@ -1,4 +1,4 @@
-use crate::{session::session_registry::SessionRecord, state::AppState};
+use crate::session::{session_registry::SessionRecord, session_service::SessionService};
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use moqcast_core::{verify_media_token, CreateSessionRequest, MediaTokenClaims, SessionRole};
 use uuid::Uuid;
@@ -29,10 +29,10 @@ pub(crate) fn apply_trusted_identity(
 }
 
 pub(crate) fn trusted_identity_for_session_creation(
-    state: &AppState,
+    auth: Option<&SessionCreationAuthConfig>,
     headers: &HeaderMap,
 ) -> Result<Option<TrustedIdentity>, StatusCode> {
-    let Some(auth) = state.session_creation_auth.as_ref() else {
+    let Some(auth) = auth else {
         return Ok(None);
     };
     if bearer_token(headers) != Some(auth.secret.as_str()) {
@@ -76,11 +76,11 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) fn verified_session_claims(
-    state: &AppState,
+    session_service: &SessionService,
     session_id: Uuid,
     token: &str,
 ) -> Option<MediaTokenClaims> {
-    let claims = verify_media_token(token, state.session_service.token_secret.as_deref()).ok()?;
+    let claims = verify_media_token(token, session_service.token_secret.as_deref()).ok()?;
     (claims.session_id == session_id).then_some(claims)
 }
 
