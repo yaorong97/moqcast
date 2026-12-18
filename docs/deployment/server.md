@@ -68,7 +68,7 @@ Relay 用实际加载的 WebTransport 证书计算指纹。Signaling 通过 `rel
 ### 运行时配置
 
 Signaling 与 Relay 只支持 YAML 文件配置，启动时必须传入 `-c / --config`。原业务命令行参数、`MOQCAST_*` 环境变量及 `RUST_LOG` 不再参与服务端配置。配置示例见 [deploy/config](../../deploy/config)，字段及默认值以
-[Signaling 配置](../../services/signaling/src/runtime/config.rs)和
+[Signaling 配置](../../services/signaling/src/config.rs)和
 [Relay 配置](../../services/relay/src/config.rs)为准；本地与公网示例分别见
 [根目录 Compose](../../docker-compose.yml)和
 [公网 Compose](../../deploy/docker-compose.public.yml)。测试参数见

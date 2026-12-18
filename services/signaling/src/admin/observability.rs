@@ -21,17 +21,13 @@ pub(crate) async fn metrics(State(state): State<AppState>) -> String {
     let active_sessions = state
         .sessions
         .read()
-        .map(|sessions| sessions.sessions.len())
+        .map(|sessions| sessions.session_count())
         .unwrap_or_default();
-    let (rooms, tracks) = state
-        .catalog
-        .registry_snapshot()
-        .map(|registry| (registry.active_room_count(), registry.track_count()))
-        .unwrap_or_default();
+    let (rooms, tracks) = state.catalog.counts().unwrap_or_default();
     let qoe_track_windows = state
         .qoe_controller
         .lock()
-        .map(|controller| controller.tracks.len())
+        .map(|controller| controller.track_window_count())
         .unwrap_or_default();
     format!(
         "# HELP moqcast_signaling_active_sessions Active in-memory signaling sessions.\n\
@@ -51,7 +47,7 @@ pub(crate) async fn metrics(State(state): State<AppState>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{room, session_record, test_state, track};
+    use crate::tests::{report, room, session_record, test_state, track};
     use moqcast_core::SessionRole;
     use uuid::Uuid;
 
@@ -68,11 +64,17 @@ mod tests {
             session_id,
             track("publisher-1", "camera/main/video"),
         );
+        state
+            .qoe_controller
+            .lock()
+            .unwrap()
+            .observe_report(room("live_123"), report("viewer-1", "camera/main/video"));
 
         let output = metrics(State(state)).await;
         assert!(output.contains("moqcast_signaling_active_sessions 1"));
         assert!(output.contains("moqcast_signaling_rooms 1"));
         assert!(output.contains("moqcast_signaling_tracks 1"));
+        assert!(output.contains("moqcast_signaling_qoe_track_windows 1"));
     }
 
     #[tokio::test]

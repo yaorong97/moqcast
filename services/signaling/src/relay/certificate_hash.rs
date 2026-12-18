@@ -150,7 +150,7 @@ pub(crate) fn parse_certificate_hash(input: &str) -> anyhow::Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::observability::readyz;
+    use crate::admin::observability::readyz;
     use crate::tests::{test_state, valid_session_request};
     use axum::{
         body::{to_bytes, Body},

@@ -193,6 +193,11 @@ impl CatalogService {
         self.registry.read().ok().map(|guard| Arc::clone(&*guard))
     }
 
+    pub(crate) fn counts(&self) -> Option<(usize, usize)> {
+        let registry = self.registry_snapshot()?;
+        Some((registry.active_room_count(), registry.track_count()))
+    }
+
     pub(crate) fn is_available(&self) -> bool {
         self.registry.read().is_ok()
     }

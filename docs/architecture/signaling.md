@@ -12,13 +12,15 @@ Relay。
 
 ## 源码目录
 
-`src/main.rs` 负责进程组装与路由，`src/state.rs` 保留共享依赖容器。内部模块按职责分组：
+`src/main.rs` 负责组装依赖、注册路由、调度后台任务和响应停机信号，`src/state.rs`
+保存共享依赖。
 
 - `session/`：创建、鉴权、注册与清理；
 - `catalog/`：track 目录、room revision 与持久化；
 - `signaling/`：WebSocket 协议、连接、事件分派与广播；
 - `adaptation/`：QoE、Relay 压力策略与自适应请求；
-- `admin/`：管理 API 及其 overview 读模型；
+- `admin/`：管理概览 API、健康探针和 Prometheus 指标；
+- `config.rs`：启动配置的定义、默认值和校验；
 - `relay/`：Relay 管理接口客户端，负责获取证书指纹和采集统计数据；
 - `runtime/`：配置、日志指标与进程生命周期；
 - `tests/`：跨模块路由和客户端互操作测试。
@@ -156,7 +158,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`Cargo.toml`](../../services/signaling/Cargo.toml) | 定义 `moqcast-signaling` crate、二进制入口和依赖；生产侧使用 Axum/Tokio/Reqwest，测试侧补充 WebSocket 与 Router 测试工具。 |
 | [`Dockerfile`](../../services/signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中通过 `-c` 指定配置文件启动。 |
 | [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
-| [`src/runtime/config.rs`](../../services/signaling/src/runtime/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
+| [`src/config.rs`](../../services/signaling/src/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
 | [`src/relay/certificate_hash.rs`](../../services/signaling/src/relay/certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
 | [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |
@@ -180,8 +182,8 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/runtime/process_lifecycle.rs`](../../services/signaling/src/runtime/process_lifecycle.rs) | 进程级生命周期：响应 Ctrl-C/SIGTERM，并定期回收过期 session 与 QoE 样本。 |
 | [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | Session 级清理：统一处理显式删除、超时和 WebSocket 结束，删除连接归属，通过 catalog service 撤销该 owner session 的 track，并广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
-| [`src/runtime/observability.rs`](../../services/signaling/src/runtime/observability.rs) | `/healthz`、`/readyz` 与 Prometheus 文本 `/metrics`；就绪检查会验证关闭状态和关键互斥锁。 |
-| [`src/runtime/telemetry.rs`](../../services/signaling/src/runtime/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |
+| [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | `/healthz`、`/readyz` 与 Prometheus 文本 `/metrics`；就绪检查会验证关闭状态和关键互斥锁。 |
+| [`src/signaling/telemetry.rs`](../../services/signaling/src/signaling/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |
 | [`src/tests.rs`](../../services/signaling/src/tests.rs) | 跨模块测试公共夹具：构造 AppState、测试 Router、token、session、track、QoE 及 Relay stats 样本。 |
 | [`src/tests/integration/routes.rs`](../../services/signaling/src/tests/integration/routes.rs) | HTTP/WebSocket 路由集成测试，覆盖创建/删除 session、WebSocket 鉴权、带 revision 的 track 发布、断开清理，以及原生客户端与服务端的统一协议契约。 |
 | [`src/tests/unit/qoe_and_relay_pressure.rs`](../../services/signaling/src/tests/unit/qoe_and_relay_pressure.rs) | 回归测试 Relay 压力的连续坏窗口门槛，以及健康窗口如何重置压力计数。 |

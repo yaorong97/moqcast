@@ -70,6 +70,10 @@ struct WindowObservation {
 }
 
 impl QoeController {
+    pub(crate) fn track_window_count(&self) -> usize {
+        self.tracks.len()
+    }
+
     pub(crate) fn prune_stale(&mut self, now: Instant, max_age: Duration) {
         self.tracks.retain(|_, window| {
             window

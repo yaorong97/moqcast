@@ -15,6 +15,7 @@ use tracing::info;
 mod adaptation;
 mod admin;
 mod catalog;
+mod config;
 mod relay;
 mod runtime;
 mod session;
@@ -24,18 +25,18 @@ mod state;
 use adaptation::qoe_controller::QoeController;
 use adaptation::relay_pressure_controller::run_relay_pressure_controller;
 use admin::admin_api::{admin_overview, AdminConfig};
+use admin::observability::{healthz, metrics, readyz};
 use catalog::catalog_api::room_catalog;
 use catalog::catalog_service::CatalogService;
 use catalog::room_registry::RoomRegistry;
 use catalog::room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
 use clap::Parser;
+use config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
 use moqcast_base::{logging::init_logging_configured, server_config::ServerArgs};
 use relay::certificate_hash::{
     parse_certificate_hash, RelayCertificateHash, RelayCertificateHashPoller,
 };
 use relay::stats::RelayStatsService;
-use runtime::config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
-use runtime::observability::{healthz, metrics, readyz};
 use runtime::process_lifecycle::{run_state_janitor, shutdown_signal};
 use session::auth::SessionCreationAuthConfig;
 use session::session_api::{create_session, delete_session};

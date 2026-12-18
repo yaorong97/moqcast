@@ -85,6 +85,10 @@ impl Default for SessionRegistry {
 }
 
 impl SessionRegistry {
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// Caller holds the registry lock through token creation and insert.
     pub(crate) fn admit(
         &mut self,

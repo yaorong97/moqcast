@@ -3,7 +3,7 @@ use crate::{
     adaptation::qoe_controller::QoeController,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::RoomKey,
-    runtime::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
+    signaling::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
     signaling::ws_protocol::{
         server_event_json, AuthenticatedConnection, PublisherTelemetryReport, ServerSignalingEvent,
         SignalingClientEvent, SignalingEnvelope, SubscriberQoeReport, TrackBatchEvent,

@@ -1,7 +1,7 @@
-use crate::signaling::ws_protocol::{PublisherTelemetryReport, SubscriberQoeReport};
+use moqcast_core::protocol::{PublisherTelemetryReport, SubscriberQoeReport};
 use tracing::info;
 
-pub(crate) fn log_subscriber_qoe(report: &SubscriberQoeReport) {
+pub(super) fn log_subscriber_qoe(report: &SubscriberQoeReport) {
     info!(
     event = "subscriber.qoe.report",
     session_id = report.context.session_id.as_deref().unwrap_or(""),
@@ -35,7 +35,7 @@ pub(crate) fn log_subscriber_qoe(report: &SubscriberQoeReport) {
     );
 }
 
-pub(crate) fn log_publisher_telemetry(telemetry: &PublisherTelemetryReport) {
+pub(super) fn log_publisher_telemetry(telemetry: &PublisherTelemetryReport) {
     info!(
     event = "publisher.telemetry.report",
     session_id = telemetry.identity.session_id.as_deref().unwrap_or(""),
