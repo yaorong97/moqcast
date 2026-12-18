@@ -25,6 +25,7 @@ mod state;
 
 use adaptation::qoe_controller::QoeController;
 use adaptation::relay_pressure_adapter::run_relay_pressure_adapter;
+use adaptation::relay_pressure_window::RelayPressureWindow;
 use admin::admin_api::{admin_overview, AdminConfig};
 use admin::observability::{healthz, metrics, readyz};
 use catalog::catalog_api::room_catalog;
@@ -154,6 +155,7 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         session_creation_auth,
         admin,
         relay_stats,
+        relay_pressure_window: Arc::new(Mutex::new(RelayPressureWindow::default())),
         shutdown,
     };
     let app = build_router(state.clone());

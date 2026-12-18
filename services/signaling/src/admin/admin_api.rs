@@ -1,10 +1,8 @@
 use crate::{
     adaptation::relay_pressure_policy::relay_transport_state,
+    adaptation::relay_pressure_window::RelayPressureSnapshot,
     catalog::room_registry::RoomRegistry,
-    relay::stats::{
-        RelayPressureSnapshot, RelayStatsSnapshot, RelaySubscriberStatsSnapshot,
-        RelayTrackStatsSnapshot,
-    },
+    relay::stats::{RelayStatsSnapshot, RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot},
     session::auth::bearer_token,
     state::AppState,
 };
@@ -83,12 +81,22 @@ pub(crate) async fn admin_overview(
         .as_ref()
         .and_then(|relay_stats| relay_stats.latest());
     let relay = reading.as_deref().map(|reading| &reading.snapshot);
-    let pressure = reading.as_deref().map(|reading| &reading.pressure);
+    let pressure = relay.and_then(|_| {
+        state
+            .relay_pressure_window
+            .lock()
+            .ok()
+            .map(|window| window.latest())
+    });
     let rooms = state
         .catalog
         .registry_snapshot()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(build_admin_overview(rooms.as_ref(), relay, pressure)))
+    Ok(Json(build_admin_overview(
+        rooms.as_ref(),
+        relay,
+        pressure.as_ref(),
+    )))
 }
 
 pub(crate) fn build_admin_overview(
@@ -284,7 +292,7 @@ fn admin_stream_overview(
 }
 #[cfg(test)]
 mod tests {
-    use crate::relay::stats::RelayStatsWindow;
+    use crate::adaptation::relay_pressure_window::RelayPressureWindow;
     use crate::tests::{relay_pressure_after_zero_baseline, relay_track, room, track};
 
     use super::*;
@@ -440,7 +448,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let pressure = RelayStatsWindow::default().observe(&relay);
+        let pressure = RelayPressureWindow::default().observe(&relay);
 
         let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
         assert_eq!(overview.rooms[0].streams[0].transport_state, "normal");

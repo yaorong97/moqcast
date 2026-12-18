@@ -106,10 +106,10 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 聚合样本，确认持续异常后发送 `publisher.adaptation.request`；严重解码或队列故障可
 更快触发。Publisher 对远端建议做保守降档，本地恢复条件决定何时重新升级。
 
-`RelayStatsService` 是 Relay `/stats` 的唯一轮询方。它每 2 秒更新共享快照，把累计
-计数转换成窗口差值；首个快照只建立基线，计数器重置时重新建立窗口。压力控制器
-和 Admin API 消费同一快照。连续 6 秒没有成功快照时，Admin 将 Relay 标记为不可用，
-压力控制不能把旧数据继续当作新样本。控制链路和授权边界见
+`RelayStatsService` 是 Relay `/stats` 的唯一轮询方。它每 2 秒更新共享的原始快照。
+`RelayPressureWindow` 消费这些快照，把累计计数转换成窗口差值。首个快照只建立基线，
+计数器重置时重新建立窗口。压力控制器和 Admin API 读取同一压力窗口。连续 6 秒没有
+成功快照时，Admin 将 Relay 标记为不可用，压力控制不能把旧数据继续当作新样本。控制链路和授权边界见
 [Signaling 架构](signaling.md)与[信令协议](../protocol/signaling.md)。
 
 ## 验证与边界

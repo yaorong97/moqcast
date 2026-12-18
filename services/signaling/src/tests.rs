@@ -1,14 +1,13 @@
 use crate::{
     adaptation::qoe_controller::QoeController,
+    adaptation::relay_pressure_window::{RelayPressureSnapshot, RelayPressureWindow},
     admin::admin_api::AdminConfig,
     build_router,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::RoomRegistry,
     events::RoomEventHub,
     relay::certificate_hash::RelayCertificateHash,
-    relay::stats::{
-        RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
-    },
+    relay::stats::{RelayStatsSnapshot, RelayTrackStatsSnapshot},
     room::RoomKey,
     session::session_registry::{SessionRecord, SessionRegistry},
     session::session_service::{SessionService, VideoProfilePolicy},
@@ -179,7 +178,7 @@ pub(crate) fn relay_pressure_after_zero_baseline(
             .collect(),
         ..Default::default()
     };
-    let mut window = RelayStatsWindow::default();
+    let mut window = RelayPressureWindow::default();
     window.observe(&baseline);
     window.observe(relay)
 }
@@ -254,6 +253,7 @@ pub(crate) fn test_state() -> AppState {
         session_creation_auth: None,
         admin: None,
         relay_stats: None,
+        relay_pressure_window: Arc::new(Mutex::new(RelayPressureWindow::default())),
         shutdown: tokio::sync::watch::channel(false).0,
     }
 }

@@ -305,7 +305,8 @@ profile 的分辨率、帧率和码率。信令服务可用 YAML 配置字段设
 ## Relay 控制面信号
 
 当前没有 Relay 主动调用的 adaptation HTTP endpoint。Signaling 的
-`RelayStatsService` 每 2 秒读取 Relay `GET /stats`，把同一份快照用于：
+`RelayStatsService` 每 2 秒读取 Relay `GET /stats`，把同一份原始快照交给管理读模型和
+`RelayPressureWindow`，再由后者提供统一的压力窗口：
 
 - 管理 API 的 room/stream/queue 投影；
 - per-track 累计计数器差值窗口；

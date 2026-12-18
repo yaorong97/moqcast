@@ -3,6 +3,7 @@
 use crate::{
     adaptation::adaptation_request::publish_adaptation_request,
     adaptation::relay_pressure_policy::{relay_track_pressure, room_for_relay_namespace},
+    adaptation::relay_pressure_window::RelayPressureSnapshot,
     relay::stats::RelayStatsReading,
     state::AppState,
 };
@@ -41,6 +42,21 @@ pub(crate) async fn run_relay_pressure_adapter(state: AppState) {
 }
 
 fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
+    let pressure = match state.relay_pressure_window.lock() {
+        Ok(mut window) => window.observe(&reading.snapshot),
+        Err(_) => {
+            warn!("relay pressure window lock poisoned; skipping relay pressure update");
+            return;
+        }
+    };
+    apply_relay_pressure_with_snapshot(state, reading, &pressure);
+}
+
+fn apply_relay_pressure_with_snapshot(
+    state: &AppState,
+    reading: &RelayStatsReading,
+    pressure_snapshot: &RelayPressureSnapshot,
+) {
     let relay = &reading.snapshot;
     let room_registry = match state.catalog.registry_snapshot() {
         Some(registry) => registry,
@@ -66,7 +82,7 @@ fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
                         && (subscriber.track == track.track || subscriber.track == "*")
                 })
                 .collect::<Vec<_>>();
-            let sample = reading.pressure.track(&track.namespace, &track.track);
+            let sample = pressure_snapshot.track(&track.namespace, &track.track);
             let pressure = relay_track_pressure(&sample, &subscribers);
             if let Some(suggestion) = controller.observe_relay_pressure(
                 room.clone(),

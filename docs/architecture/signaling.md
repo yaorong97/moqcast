@@ -28,7 +28,8 @@ Relay。
 
 这些模块仅在服务二进制内部可见，不增加公共 crate API。
 
-`relay/stats.rs` 的统计服务由 `main.rs` 创建并启动轮询，经 `AppState` 共享。`admin` 读取缓存，
+`relay/stats.rs` 的统计服务由 `main.rs` 创建并启动轮询，经 `AppState` 共享。它只提供原始 Relay
+快照，`adaptation/relay_pressure_window.rs` 维护按 track 的计数窗口。`admin` 读取缓存和压力窗口，
 `adaptation` 订阅统计更新并应用压力策略。两者共用采集结果，管理 API
 是否启用由 `auth.admin_secret` 单独控制。
 
@@ -59,7 +60,7 @@ flowchart LR
         Lifecycle[main + session_cleanup<br/>定时清理、会话关闭与发布撤销]
         Persist[room_revision_persistence<br/>可选 revision 游标快照]
         RelayStats[RelayStatsService<br/>轮询与缓存]
-        Pressure[relay_pressure_adapter + policy<br/>Relay 压力适配与自适应请求]
+        Pressure[relay_pressure_window + adapter + policy<br/>Relay 压力窗口、适配与自适应请求]
 
         Router --> SessionAPI --> SessionSvc --> Sessions
         Certificate --> SessionSvc
@@ -146,8 +147,9 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | Session、一次性 ticket、连接归属 | `SessionRegistry` | 进程内；超时、删除或连接结束时清理。 |
 | Track、owner session、room revision | `CatalogService` + `RoomRegistry` | 活跃 track 仅在内存；可选文件只保存 revision。 |
 | 房间事件订阅 | `RoomEventHub` | 进程内；最后一个 receiver 离开后回收 channel。 |
-| QoE/Relay 压力窗口与节流 | `QoeController` | 进程内；按 TTL 和 session 生命周期清理。 |
-| Relay stats 读模型 | `RelayStatsService` | 进程内缓存；轮询新快照覆盖。 |
+| QoE 压力窗口与节流 | `QoeController` | 进程内；按 TTL 和 session 生命周期清理。 |
+| Relay stats 读模型 | `RelayStatsService` | 进程内缓存；轮询新原始快照覆盖。 |
+| Relay 压力窗口 | `RelayPressureWindow` | 进程内按 track 保存累计计数基线和最新差值，供 adaptation 与管理读模型共享。 |
 
 ## 文件职责
 
@@ -161,7 +163,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
 | [`src/config.rs`](../../services/signaling/src/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/room.rs`](../../services/signaling/src/room.rs) | 定义跨模块共享的 `RoomKey`，标识 tenant 与 room；不包含 catalog 状态。 |
-| [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay stats、鉴权配置和 shutdown watch sender。 |
+| [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay 原始 stats、压力窗口、鉴权配置和 shutdown watch sender。 |
 | [`src/relay/certificate_hash.rs`](../../services/signaling/src/relay/certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
 | [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | HTTP session handlers：校验 schema、namespace 与能力边界，创建 session 或鉴权删除 session；token 签发失败返回 500，session registry 不可用返回 503。 |
 | [`src/session/session_service.rs`](../../services/signaling/src/session/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
@@ -178,9 +180,10 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/adaptation/qoe_signal.rs`](../../services/signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
 | [`src/adaptation/qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) | 按 `(room, publisher, track)` 聚合 pressure signal；负责样本 TTL、连续坏样本/严重样本判断、最小自适应间隔和 typed suggestion。 |
 | [`src/adaptation/adaptation_request.rs`](../../services/signaling/src/adaptation/adaptation_request.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
-| [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护时效缓存，通过 watch 发送更新，并将累计计数转换为窗口差值。 |
+| [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护原始快照的时效缓存，并通过 watch 发送更新。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
+| [`src/adaptation/relay_pressure_window.rs`](../../services/signaling/src/adaptation/relay_pressure_window.rs) | 将 Relay track 累计计数转换为窗口差值，保存最新压力窗口供 adaptation 和管理读模型使用。 |
 | [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
 | [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | 提供 `/healthz`、`/readyz` 和 Prometheus 文本 `/metrics`，通过会话、目录和 QoE 模块的查询接口获取计数。 |
