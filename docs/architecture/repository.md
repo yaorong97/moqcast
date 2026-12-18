@@ -46,7 +46,7 @@ Rust 模块统一采用同名文件组织：有子模块时使用 `media.rs + me
   `observability/relay-stats.ts` 拥有 Relay 统计拉取与独立状态，track catalog 仅保存目录数据。
   `ui/ui-renderer.ts` 协调页面状态和事件；页面模板、客户端指标和 Relay 统计各有独立视图模块。
 - Relay：`stats.rs` 记录计数并组装快照，`stats/http.rs` 提供 HTTP 接口、鉴权与服务启动。
-- Signaling：`room.rs`、`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`relay/`。
+- Signaling：`room.rs`、`events.rs`、`session/`、`catalog/`、`signaling/`、`adaptation/`、`admin/`、`relay/`。
   `main.rs` 负责组装，`state.rs` 定义共享依赖。`relay/` 获取证书指纹及管理 API 与自适应控制共用的统计数据。
   内部模块不对其他 crate 暴露。
 - 原生客户端：`media.rs` 保留媒体描述，`sender.rs`、`jitter.rs`、`reconnect.rs`、

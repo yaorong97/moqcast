@@ -1,9 +1,6 @@
 use crate::{
     adaptation::qoe_controller::QoeSuggestion,
-    signaling::{
-        event_hub::{RoomEventHub, SignalingEnvelope},
-        ws_protocol::server_event_json,
-    },
+    events::{RoomEvent, RoomEventHub},
 };
 use moqcast_core::protocol::{AdaptationRequest, ServerSignalingEvent};
 
@@ -11,14 +8,10 @@ pub(crate) fn publish_adaptation_request(events: &RoomEventHub, suggestion: QoeS
     let room = suggestion.room.clone();
     let target_publisher_id = suggestion.publisher_id.clone();
     let request = adaptation_request(suggestion);
-    let Some(text) = server_event_json(ServerSignalingEvent::PublisherAdaptationRequest(request))
-    else {
-        return;
-    };
-    let _ = events.send(SignalingEnvelope {
+    let _ = events.send(RoomEvent {
         room,
         target_publisher_id: Some(target_publisher_id),
-        text,
+        event: ServerSignalingEvent::PublisherAdaptationRequest(request),
     });
 }
 

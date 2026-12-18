@@ -1,11 +1,8 @@
 use crate::{
     catalog::room_registry::RoomRegistry,
     catalog::room_revision_persistence::RoomRevisionPersistence,
+    events::{RoomEvent, RoomEventHub},
     room::RoomKey,
-    signaling::{
-        event_hub::{RoomEventHub, SignalingEnvelope},
-        ws_protocol::server_event_json,
-    },
 };
 use moqcast_core::protocol::{RoomSnapshot, ServerSignalingEvent, TrackCatalogEntry};
 use std::sync::{Arc, RwLock};
@@ -287,13 +284,10 @@ impl CatalogService {
     }
 
     fn broadcast(&self, room: &RoomKey, event: ServerSignalingEvent) {
-        let Some(text) = server_event_json(event) else {
-            return;
-        };
-        let _ = self.events.send(SignalingEnvelope {
+        let _ = self.events.send(RoomEvent {
             room: room.clone(),
             target_publisher_id: None,
-            text,
+            event,
         });
     }
 
@@ -319,7 +313,6 @@ impl CatalogService {
 mod tests {
     use super::*;
     use crate::tests::{room, track};
-    use moqcast_core::protocol::ServerSignalingMessage;
     use std::time::Duration;
 
     #[tokio::test]
@@ -337,9 +330,7 @@ mod tests {
 
         for expected_revision in [1, 2] {
             let envelope = receiver.recv().await.expect("receive catalog event");
-            let message = serde_json::from_str::<ServerSignalingMessage>(&envelope.text)
-                .expect("parse catalog event");
-            let ServerSignalingEvent::TrackPublished(event) = message.event else {
+            let ServerSignalingEvent::TrackPublished(event) = envelope.event else {
                 panic!("expected track.published event");
             };
             assert_eq!(event.revision, expected_revision);
@@ -430,9 +421,7 @@ mod tests {
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(error) => panic!("catalog events must not be lost: {error}"),
             };
-            let message = serde_json::from_str::<ServerSignalingMessage>(&envelope.text)
-                .expect("parse catalog event");
-            let revision = match message.event {
+            let revision = match envelope.event {
                 ServerSignalingEvent::TrackPublished(event) => {
                     published += 1;
                     event.revision
@@ -516,9 +505,7 @@ mod tests {
                 .await
                 .expect("receive catalog event before timeout")
                 .expect("catalog event");
-            let message = serde_json::from_str::<ServerSignalingMessage>(&envelope.text)
-                .expect("parse catalog event");
-            let ServerSignalingEvent::TrackPublished(event) = message.event else {
+            let ServerSignalingEvent::TrackPublished(event) = envelope.event else {
                 panic!("expected track.published event");
             };
             assert!(

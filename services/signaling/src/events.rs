@@ -1,16 +1,18 @@
+//! Typed room events shared by catalog, adaptation and signaling transport.
+
 use crate::room::RoomKey;
-use moqcast_core::SessionRole;
+use moqcast_core::{protocol::ServerSignalingEvent, SessionRole};
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::broadcast;
 
 #[derive(Clone, Debug)]
-pub(crate) struct SignalingEnvelope {
+pub(crate) struct RoomEvent {
     pub(crate) room: RoomKey,
     pub(crate) target_publisher_id: Option<String>,
-    pub(crate) text: String,
+    pub(crate) event: ServerSignalingEvent,
 }
 
-impl SignalingEnvelope {
+impl RoomEvent {
     pub(super) fn is_visible_to(&self, role: SessionRole, publisher_id: &str) -> bool {
         match self.target_publisher_id.as_deref() {
             Some(target) => role == SessionRole::Publisher && publisher_id == target,
@@ -21,7 +23,7 @@ impl SignalingEnvelope {
 
 pub(crate) struct RoomEventHub {
     capacity: usize,
-    rooms: Mutex<HashMap<RoomKey, broadcast::Sender<SignalingEnvelope>>>,
+    rooms: Mutex<HashMap<RoomKey, broadcast::Sender<RoomEvent>>>,
 }
 
 impl RoomEventHub {
@@ -32,7 +34,7 @@ impl RoomEventHub {
         }
     }
 
-    pub(crate) fn subscribe(&self, room: &RoomKey) -> broadcast::Receiver<SignalingEnvelope> {
+    pub(crate) fn subscribe(&self, room: &RoomKey) -> broadcast::Receiver<RoomEvent> {
         let mut rooms = self
             .rooms
             .lock()
@@ -45,8 +47,8 @@ impl RoomEventHub {
 
     pub(crate) fn send(
         &self,
-        event: SignalingEnvelope,
-    ) -> Result<usize, broadcast::error::SendError<SignalingEnvelope>> {
+        event: RoomEvent,
+    ) -> Result<usize, broadcast::error::SendError<RoomEvent>> {
         let sender = self
             .rooms
             .lock()
@@ -87,16 +89,19 @@ mod tests {
     use crate::tests::room;
 
     #[test]
-    fn targeted_envelope_is_visible_only_to_target_publisher() {
-        let envelope = SignalingEnvelope {
+    fn targeted_room_event_is_visible_only_to_target_publisher() {
+        let event = RoomEvent {
             room: room("live_123"),
             target_publisher_id: Some("publisher-1".to_string()),
-            text: "{}".to_string(),
+            event: ServerSignalingEvent::SessionClosed(moqcast_core::protocol::SessionClosed {
+                session_id: "session-1".to_string(),
+                role: SessionRole::Publisher,
+            }),
         };
 
-        assert!(envelope.is_visible_to(SessionRole::Publisher, "publisher-1"));
-        assert!(!envelope.is_visible_to(SessionRole::Publisher, "publisher-2"));
-        assert!(!envelope.is_visible_to(SessionRole::Subscriber, "publisher-1"));
+        assert!(event.is_visible_to(SessionRole::Publisher, "publisher-1"));
+        assert!(!event.is_visible_to(SessionRole::Publisher, "publisher-2"));
+        assert!(!event.is_visible_to(SessionRole::Subscriber, "publisher-1"));
     }
 
     #[tokio::test]
@@ -107,17 +112,20 @@ mod tests {
         let mut first = hub.subscribe(&first_room);
         let mut second = hub.subscribe(&second_room);
 
-        hub.send(SignalingEnvelope {
+        hub.send(RoomEvent {
             room: first_room.clone(),
             target_publisher_id: None,
-            text: "first-room-event".to_string(),
+            event: ServerSignalingEvent::SessionClosed(moqcast_core::protocol::SessionClosed {
+                session_id: "session-1".to_string(),
+                role: SessionRole::Publisher,
+            }),
         })
         .expect("deliver event to first room");
 
-        assert_eq!(
-            first.recv().await.expect("receive first room event").text,
-            "first-room-event"
-        );
+        assert!(matches!(
+            first.recv().await.expect("receive first room event").event,
+            ServerSignalingEvent::SessionClosed(_)
+        ));
         assert!(matches!(
             second.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)

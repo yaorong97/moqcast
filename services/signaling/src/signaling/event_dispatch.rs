@@ -2,11 +2,10 @@ use crate::{
     adaptation::adaptation_request::publish_adaptation_request,
     adaptation::qoe_controller::QoeController,
     catalog::catalog_service::CatalogService,
+    events::RoomEvent,
     room::RoomKey,
-    signaling::event_hub::SignalingEnvelope,
     signaling::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
     signaling::ws_connection::AuthenticatedConnection,
-    signaling::ws_protocol::server_event_json,
     state::AppState,
 };
 use moqcast_core::{
@@ -57,13 +56,11 @@ pub(crate) fn handle_client_event(
     if let (Some(target_publisher_id), Some(event)) =
         (target_publisher_id, outcome.forwarding_event)
     {
-        if let Some(text) = server_event_json(event) {
-            let _ = state.events.send(SignalingEnvelope {
-                room: connection.room.clone(),
-                target_publisher_id,
-                text,
-            });
-        }
+        let _ = state.events.send(RoomEvent {
+            room: connection.room.clone(),
+            target_publisher_id,
+            event,
+        });
     }
     if let Some(suggestion) = outcome.adaptation_suggestion {
         publish_adaptation_request(&state.events, suggestion);
@@ -328,7 +325,7 @@ mod tests {
     };
     use crate::{
         catalog::catalog_service::CatalogService, catalog::room_registry::RoomRegistry,
-        signaling::event_hub::RoomEventHub,
+        events::RoomEventHub,
     };
     use std::sync::Arc;
     use uuid::Uuid;

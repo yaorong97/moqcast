@@ -1,10 +1,6 @@
 //! Session and WebSocket cleanup at their shared ownership boundary.
 
-use crate::{
-    session::session_registry::SessionRecord,
-    signaling::{event_hub::SignalingEnvelope, ws_protocol::server_event_json},
-    state::AppState,
-};
+use crate::{events::RoomEvent, session::session_registry::SessionRecord, state::AppState};
 use moqcast_core::{
     protocol::{ServerSignalingEvent, SessionClosed},
     SessionRole,
@@ -82,15 +78,12 @@ fn cleanup_removed_session(state: &AppState, record: &SessionRecord) {
         .catalog
         .remove_session_tracks(&record.room, &record.publisher_id, record.session_id);
 
-    let Some(text) = server_event_json(ServerSignalingEvent::SessionClosed(SessionClosed {
-        session_id: record.session_id.to_string(),
-        role: SessionRole::Publisher,
-    })) else {
-        return;
-    };
-    let _ = state.events.send(SignalingEnvelope {
+    let _ = state.events.send(RoomEvent {
         room: record.room.clone(),
         target_publisher_id: None,
-        text,
+        event: ServerSignalingEvent::SessionClosed(SessionClosed {
+            session_id: record.session_id.to_string(),
+            role: SessionRole::Publisher,
+        }),
     });
 }

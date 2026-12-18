@@ -16,6 +16,7 @@ mod adaptation;
 mod admin;
 mod catalog;
 mod config;
+mod events;
 mod relay;
 mod room;
 mod session;
@@ -32,6 +33,7 @@ use catalog::room_registry::RoomRegistry;
 use catalog::room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
 use clap::Parser;
 use config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
+use events::RoomEventHub;
 use moqcast_base::{logging::init_logging_configured, server_config::ServerArgs};
 use relay::certificate_hash::{
     parse_certificate_hash, RelayCertificateHash, RelayCertificateHashPoller,
@@ -42,7 +44,6 @@ use session::session_api::{create_session, delete_session};
 use session::session_cleanup::prune_stale_sessions;
 use session::session_registry::SessionRegistry;
 use session::session_service::{SessionService, VideoProfilePolicy};
-use signaling::event_hub::RoomEventHub;
 use signaling::ws_connection::ws_handler;
 use state::AppState;
 

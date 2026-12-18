@@ -4,14 +4,14 @@ use crate::{
     build_router,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::RoomRegistry,
-    room::RoomKey,
+    events::RoomEventHub,
     relay::certificate_hash::RelayCertificateHash,
     relay::stats::{
         RelayPressureSnapshot, RelayStatsSnapshot, RelayStatsWindow, RelayTrackStatsSnapshot,
     },
+    room::RoomKey,
     session::session_registry::{SessionRecord, SessionRegistry},
     session::session_service::{SessionService, VideoProfilePolicy},
-    signaling::event_hub::RoomEventHub,
     signaling::ws_connection::AuthenticatedConnection,
     state::AppState,
 };

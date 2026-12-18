@@ -210,7 +210,10 @@ async fn handle_socket(
                         if !event.is_visible_to(connection.role, &connection.publisher_id) {
                             continue;
                         }
-                        if !send_message(&mut socket, Message::Text(event.text)).await {
+                        let Some(text) = server_event_json(event.event) else {
+                            continue;
+                        };
+                        if !send_message(&mut socket, Message::Text(text)).await {
                             break;
                         }
                     }
