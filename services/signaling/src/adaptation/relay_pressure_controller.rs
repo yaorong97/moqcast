@@ -55,17 +55,7 @@ fn apply_relay_pressure(state: &AppState, reading: &RelayStatsReading) {
             let Some((room, publisher_id)) = room_for_relay_namespace(&track.namespace) else {
                 continue;
             };
-            if room_registry
-                .rooms
-                .get(&room)
-                .and_then(|state| {
-                    state.tracks.values().find(|owned| {
-                        owned.entry.namespace.publisher_id == publisher_id
-                            && owned.entry.track == track.track
-                    })
-                })
-                .is_none()
-            {
+            if !room_registry.publisher_publishes_track(&room, &publisher_id, &track.track) {
                 continue;
             }
             let subscribers = relay

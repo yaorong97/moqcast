@@ -27,8 +27,8 @@ Relay。
 这些模块仅在服务二进制内部可见，不增加公共 crate API。
 
 `relay/stats.rs` 的统计服务由 `main.rs` 创建并启动轮询，经 `AppState` 共享。`admin` 读取缓存，
-`adaptation` 订阅统计更新并应用压力策略；统计服务本身不依赖这两个消费者。
-因此只启用压力控制、未启用管理 API 时，也能复用同一条采集链路。
+`adaptation` 订阅统计更新并应用压力策略。两者共用采集结果，管理 API
+是否启用由 `auth.admin_secret` 单独控制。
 
 ## 总体架构
 
@@ -178,10 +178,9 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护时效缓存，通过 watch 发送更新，并将累计计数转换为窗口差值。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/adaptation/relay_pressure_controller.rs`](../../services/signaling/src/adaptation/relay_pressure_controller.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
-
 | [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
-| [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | `/healthz`、`/readyz` 与 Prometheus 文本 `/metrics`；就绪检查会验证关闭状态和关键互斥锁。 |
+| [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | 提供 `/healthz`、`/readyz` 和 Prometheus 文本 `/metrics`，通过会话、目录和 QoE 模块的查询接口获取计数。 |
 | [`src/signaling/telemetry.rs`](../../services/signaling/src/signaling/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |
 | [`src/tests.rs`](../../services/signaling/src/tests.rs) | 跨模块测试公共夹具：构造 AppState、测试 Router、token、session、track、QoE 及 Relay stats 样本。 |
 | [`src/tests/integration/routes.rs`](../../services/signaling/src/tests/integration/routes.rs) | HTTP/WebSocket 路由集成测试，覆盖创建/删除 session、WebSocket 鉴权、带 revision 的 track 发布、断开清理，以及原生客户端与服务端的统一协议契约。 |
