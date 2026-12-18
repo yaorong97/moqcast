@@ -24,7 +24,7 @@ mod signaling;
 mod state;
 
 use adaptation::qoe_controller::QoeController;
-use adaptation::relay_pressure_adapter::run_relay_pressure_adapter;
+use adaptation::relay_pressure_adapter::RelayPressureAdapter;
 use adaptation::relay_pressure_window::RelayPressureWindow;
 use admin::admin_api::{admin_overview, AdminConfig};
 use admin::observability::{healthz, metrics, readyz};
@@ -179,7 +179,10 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         max_connections,
         certificate_hash_poller,
     } = server;
-    let relay_pressure_task = tokio::spawn(run_relay_pressure_adapter(state.clone()));
+    let relay_pressure_task = RelayPressureAdapter::from_state(&state).map(|adapter| {
+        let shutdown = state.shutdown.subscribe();
+        tokio::spawn(adapter.run(shutdown))
+    });
     let relay_stats_task = state.relay_stats.clone().map(|relay_stats| {
         let shutdown = state.shutdown.subscribe();
         tokio::spawn(async move { relay_stats.run(shutdown).await })
@@ -199,8 +202,10 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
     )
     .await;
     state.shutdown.send_replace(true);
-    if let Err(error) = relay_pressure_task.await {
-        tracing::warn!(%error, "relay pressure task failed during shutdown");
+    if let Some(task) = relay_pressure_task {
+        if let Err(error) = task.await {
+            tracing::warn!(%error, "relay pressure task failed during shutdown");
+        }
     }
     if let Some(task) = relay_stats_task {
         if let Err(error) = task.await {

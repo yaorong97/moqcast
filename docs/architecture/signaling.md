@@ -160,7 +160,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 |---|---|
 | [`Cargo.toml`](../../services/signaling/Cargo.toml) | 定义 `moqcast-signaling` crate、二进制入口和依赖；生产侧使用 Axum/Tokio/Reqwest，测试侧补充 WebSocket 与 Router 测试工具。 |
 | [`Dockerfile`](../../services/signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中通过 `-c` 指定配置文件启动。 |
-| [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动后台任务和优雅关闭。 |
+| [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动 Relay pressure adapter、其他后台任务和优雅关闭。 |
 | [`src/config.rs`](../../services/signaling/src/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/room.rs`](../../services/signaling/src/room.rs) | 定义跨模块共享的 `RoomKey`，标识 tenant 与 room；不包含 catalog 状态。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay 原始 stats、压力窗口、鉴权配置和 shutdown watch sender。 |
@@ -182,7 +182,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/adaptation/adaptation_request.rs`](../../services/signaling/src/adaptation/adaptation_request.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
 | [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护原始快照的时效缓存，并通过 watch 发送更新。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
-| [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
+| [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 持有 Relay stats、catalog、QoE、事件 hub 和压力窗口这些窄依赖；消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
 | [`src/adaptation/relay_pressure_window.rs`](../../services/signaling/src/adaptation/relay_pressure_window.rs) | 将 Relay track 累计计数转换为窗口差值，保存最新压力窗口供 adaptation 和管理读模型使用。 |
 | [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
