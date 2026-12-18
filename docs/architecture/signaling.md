@@ -174,7 +174,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/signaling/event_dispatch.rs`](../../services/signaling/src/signaling/event_dispatch.rs) | 信令事件应用层：授权和归属校验，调用 catalog/QoE 用例，并为关键帧请求生成经服务端身份归一化的定向事件。 |
 | [`src/events.rs`](../../services/signaling/src/events.rs) | 管理按 room 划分的广播 channel 和类型化事件，支持定向发送给指定 Publisher。 |
 | [`src/catalog/catalog_service.rs`](../../services/signaling/src/catalog/catalog_service.rs) | Track catalog 应用服务和提交边界：串行化 mutation/revision，广播 canonical 增量，触发 revision 持久化，并提供只读 snapshot。 |
-| [`src/catalog/catalog_api.rs`](../../services/signaling/src/catalog/catalog_api.rs) | `GET /v1/catalog`：验证 tenant/room 标识并返回目录快照，让观看端在创建 session 前发现目标 publisher。 |
+| [`src/catalog/catalog_api.rs`](../../services/signaling/src/catalog/catalog_api.rs) | `GET /v1/catalog`：只注入 `CatalogService`，验证 tenant/room 标识并返回目录快照，让观看端在创建 session 前发现目标 publisher。 |
 | [`src/catalog/room_registry.rs`](../../services/signaling/src/catalog/room_registry.rs) | 纯内存 catalog 数据结构：保存 track 的 owner session、维护不会因空房间而重置的 revision，并提供快照和 owner 安全的清理操作。 |
 | [`src/catalog/room_revision_persistence.rs`](../../services/signaling/src/catalog/room_revision_persistence.rs) | room revision 的可选 JSON 存储适配器：v2 快照、v1 安全迁移、原子替换、异步合并写入、重试及停机 flush；不恢复活跃 track。 |
 | [`src/adaptation/qoe_signal.rs`](../../services/signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
@@ -184,7 +184,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 持有 Relay stats、catalog、QoE、事件 hub 和压力窗口这些窄依赖；消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
 | [`src/adaptation/relay_pressure_window.rs`](../../services/signaling/src/adaptation/relay_pressure_window.rs) | 将 Relay track 累计计数转换为窗口差值，保存最新压力窗口供 adaptation 和管理读模型使用。 |
-| [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
+| [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | `SessionCleanup` 只持有 `SessionRegistry`、`CatalogService` 和 `RoomEventHub`，处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
 | [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | 提供 `/healthz`、`/readyz` 和 Prometheus 文本 `/metrics`，通过会话、目录和 QoE 模块的查询接口获取计数。 |
 | [`src/signaling/telemetry.rs`](../../services/signaling/src/signaling/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |

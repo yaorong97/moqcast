@@ -3,11 +3,11 @@ use crate::{
         apply_trusted_identity, bearer_token, claims_match_session_record,
         trusted_identity_for_session_creation, verified_session_claims,
     },
-    session::session_cleanup::cleanup_session_record,
+    session::session_cleanup::SessionCleanup,
     state::AppState,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{
         header::{CACHE_CONTROL, PRAGMA},
         HeaderMap, StatusCode,
@@ -18,7 +18,10 @@ use moqcast_core::{
     is_valid_namespace_component, CreateSessionRequest, CreateSessionResponse, SessionRole,
     CURRENT_MEDIA_PROTOCOL, MOQ_DRAFT_VERSION, OPAQUE_OBJECT_FORMAT,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 const MAX_CAPABILITY_LIST: usize = 32;
@@ -153,6 +156,7 @@ fn validate_identifier(value: &str) -> Result<(), StatusCode> {
 
 pub(crate) async fn delete_session(
     State(state): State<AppState>,
+    Extension(session_cleanup): Extension<Arc<SessionCleanup>>,
     Path(session_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<&'static str, StatusCode> {
@@ -187,7 +191,7 @@ pub(crate) async fn delete_session(
         {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        cleanup_session_record(&state, &record);
+        session_cleanup.cleanup_session_record(&record);
     }
     Ok("ok")
 }

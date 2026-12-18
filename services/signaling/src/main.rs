@@ -42,7 +42,7 @@ use relay::certificate_hash::{
 use relay::stats::RelayStatsService;
 use session::auth::SessionCreationAuthConfig;
 use session::session_api::{create_session, delete_session};
-use session::session_cleanup::prune_stale_sessions;
+use session::session_cleanup::SessionCleanup;
 use session::session_registry::SessionRegistry;
 use session::session_service::{SessionService, VideoProfilePolicy};
 use signaling::ws_connection::ws_handler;
@@ -56,6 +56,7 @@ struct SignalingServer {
     state: AppState,
     max_connections: usize,
     certificate_hash_poller: Option<RelayCertificateHashPoller>,
+    session_cleanup: Arc<SessionCleanup>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -158,6 +159,11 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         relay_pressure_window: Arc::new(Mutex::new(RelayPressureWindow::default())),
         shutdown,
     };
+    let session_cleanup = Arc::new(SessionCleanup::new(
+        Arc::clone(&state.sessions),
+        Arc::clone(&state.catalog),
+        Arc::clone(&state.events),
+    ));
     let app = build_router(state.clone());
     let addr = SocketAddr::from(([0, 0, 0, 0], args.listen.port));
     let listener = TcpListener::bind(addr).await?;
@@ -168,6 +174,7 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         state,
         max_connections: args.listen.max_connections as usize,
         certificate_hash_poller,
+        session_cleanup,
     })
 }
 
@@ -178,6 +185,7 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         state,
         max_connections,
         certificate_hash_poller,
+        session_cleanup,
     } = server;
     let relay_pressure_task = RelayPressureAdapter::from_state(&state).map(|adapter| {
         let shutdown = state.shutdown.subscribe();
@@ -191,7 +199,10 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         let shutdown = state.shutdown.subscribe();
         tokio::spawn(poller.run(shutdown))
     });
-    let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
+    let janitor_task = tokio::spawn(run_state_janitor(
+        state.clone(),
+        Arc::clone(&session_cleanup),
+    ));
     let server_result = moqcast_base::http_server::serve(
         listener,
         app,
@@ -226,7 +237,7 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_state_janitor(state: AppState) {
+async fn run_state_janitor(state: AppState, session_cleanup: Arc<SessionCleanup>) {
     let mut interval = tokio::time::interval(STATE_JANITOR_INTERVAL);
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
@@ -236,7 +247,7 @@ async fn run_state_janitor(state: AppState) {
         tokio::select! {
             _ = interval.tick() => {
                 let now = Instant::now();
-                prune_stale_sessions(&state, now);
+                session_cleanup.prune_stale_sessions(now);
                 if let Ok(mut controller) = state.qoe_controller.lock() {
                     controller.prune_stale(now);
                 }
@@ -277,6 +288,11 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
 }
 
 fn build_router(state: AppState) -> Router {
+    let session_cleanup = Arc::new(SessionCleanup::new(
+        Arc::clone(&state.sessions),
+        Arc::clone(&state.catalog),
+        Arc::clone(&state.events),
+    ));
     let admin_routes = Router::new().route("/v1/admin/overview", get(admin_overview));
 
     Router::new()
@@ -291,6 +307,8 @@ fn build_router(state: AppState) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .layer(axum::middleware::from_fn(request_deadline))
         .layer(TraceLayer::new_for_http())
+        .layer(axum::Extension(Arc::clone(&state.catalog)))
+        .layer(axum::Extension(session_cleanup))
         .with_state(state)
 }
 

@@ -1,11 +1,12 @@
-use crate::{room::RoomKey, state::AppState};
+use crate::{catalog::catalog_service::CatalogService, room::RoomKey};
 use axum::{
-    extract::{Query, State},
+    extract::{Extension, Query},
     http::StatusCode,
     Json,
 };
 use moqcast_core::{is_valid_namespace_component, protocol::RoomSnapshot};
 use serde::Deserialize;
+use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CatalogQuery {
@@ -15,7 +16,7 @@ pub(crate) struct CatalogQuery {
 
 /// Returns the room catalog before a subscriber session is created.
 pub(crate) async fn room_catalog(
-    State(state): State<AppState>,
+    Extension(catalog): Extension<Arc<CatalogService>>,
     Query(query): Query<CatalogQuery>,
 ) -> Result<Json<RoomSnapshot>, StatusCode> {
     if !is_valid_namespace_component(&query.tenant_id)
@@ -27,8 +28,7 @@ pub(crate) async fn room_catalog(
         tenant_id: query.tenant_id,
         room_id: query.room_id,
     };
-    let (revision, tracks) = state
-        .catalog
+    let (revision, tracks) = catalog
         .snapshot_with_revision(&room)
         .unwrap_or((0, Vec::new()));
     Ok(Json(RoomSnapshot { revision, tracks }))

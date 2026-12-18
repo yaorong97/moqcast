@@ -1,6 +1,6 @@
 use crate::{
     room::RoomKey,
-    session::session_cleanup::cleanup_socket_session,
+    session::session_cleanup::SessionCleanup,
     signaling::event_dispatch::handle_client_event,
     signaling::ws_protocol::{parse_client_event, server_event_json},
     state::AppState,
@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Extension, Query, State,
     },
     http::StatusCode,
     response::IntoResponse,
@@ -47,6 +47,7 @@ pub(crate) struct AuthenticatedConnection {
 
 pub(crate) async fn ws_handler(
     State(state): State<AppState>,
+    Extension(session_cleanup): Extension<Arc<SessionCleanup>>,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -87,7 +88,7 @@ pub(crate) async fn ws_handler(
     // registry because `handle_socket` never runs; with the live-skip
     // in `drain_expired`, the record would never be reaped. Run the same
     // `remove_if_connection` primitive the happy-path teardown uses.
-    let cleanup_state = state.clone();
+    let failed_upgrade_cleanup = Arc::clone(&session_cleanup);
     let cleanup_session_id = connection.session_id;
     let cleanup_connection_id = connection.connection_id;
     let upgrade_state = state;
@@ -97,17 +98,19 @@ pub(crate) async fn ws_handler(
         .max_write_buffer_size(1024 * 1024)
         .on_failed_upgrade(move |error| {
             warn!(%error, "signaling websocket upgrade failed");
-            if let Ok(mut sessions) = cleanup_state.sessions.write() {
-                let _ = sessions.remove_if_connection(&cleanup_session_id, cleanup_connection_id);
-            }
+            failed_upgrade_cleanup
+                .cleanup_socket_session(cleanup_session_id, cleanup_connection_id);
         })
-        .on_upgrade(move |socket| handle_socket(socket, upgrade_state, connection)))
+        .on_upgrade(move |socket| {
+            handle_socket(socket, upgrade_state, connection, session_cleanup)
+        }))
 }
 
 async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
     connection: AuthenticatedConnection,
+    session_cleanup: Arc<SessionCleanup>,
 ) {
     // Includes malformed text, binary and control messages, before JSON parsing.
     let mut messages = TokenBucket::new(64, 32);
@@ -116,7 +119,7 @@ async fn handle_socket(
     let mut receiver = events.subscribe(&connection.room);
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
-        cleanup_socket_session(&state, connection.session_id, connection.connection_id);
+        session_cleanup.cleanup_socket_session(connection.session_id, connection.connection_id);
         return;
     }
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
@@ -132,7 +135,7 @@ async fn handle_socket(
     if !send_room_snapshot(&mut socket, &state, &connection.room).await {
         drop(receiver);
         events.remove_if_idle(&connection.room);
-        cleanup_socket_session(&state, connection.session_id, connection.connection_id);
+        session_cleanup.cleanup_socket_session(connection.session_id, connection.connection_id);
         return;
     }
 
@@ -231,7 +234,7 @@ async fn handle_socket(
 
     drop(receiver);
     events.remove_if_idle(&connection.room);
-    cleanup_socket_session(&state, connection.session_id, connection.connection_id);
+    session_cleanup.cleanup_socket_session(connection.session_id, connection.connection_id);
 }
 
 async fn close_rate_limited(socket: &mut WebSocket) {
