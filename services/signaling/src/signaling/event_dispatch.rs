@@ -1,5 +1,5 @@
 use crate::{
-    adaptation::dispatch::publish_adaptation_request,
+    adaptation::adaptation_request::publish_adaptation_request,
     adaptation::qoe_controller::QoeController,
     catalog::catalog_service::CatalogService,
     catalog::room_registry::RoomKey,

@@ -18,7 +18,7 @@ pub(crate) struct CatalogService {
     /// `publisher_publishes_track`, `allow_keyframe_request`)
     /// take a shared lock for an O(1) `Arc::clone` instead of a
     /// full deep clone — the catalog is read on every
-    /// `relay_pressure_controller` tick, every `/admin/overview`
+    /// Relay-pressure adapter tick, every `/admin/overview`
     /// request, every `/metrics` probe, and every WS upgrade, so a
     /// `Mutex<RoomRegistry>` was the hot path. The `Arc` is
     /// replaceable: mutations write a new `Arc<RoomRegistry>` and

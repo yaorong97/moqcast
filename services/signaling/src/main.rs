@@ -22,7 +22,7 @@ mod signaling;
 mod state;
 
 use adaptation::qoe_controller::QoeController;
-use adaptation::relay_pressure_controller::run_relay_pressure_controller;
+use adaptation::relay_pressure_adapter::run_relay_pressure_adapter;
 use admin::admin_api::{admin_overview, AdminConfig};
 use admin::observability::{healthz, metrics, readyz};
 use catalog::catalog_api::room_catalog;
@@ -175,7 +175,7 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         max_connections,
         certificate_hash_poller,
     } = server;
-    let relay_pressure_task = tokio::spawn(run_relay_pressure_controller(state.clone()));
+    let relay_pressure_task = tokio::spawn(run_relay_pressure_adapter(state.clone()));
     let relay_stats_task = state.relay_stats.clone().map(|relay_stats| {
         let shutdown = state.shutdown.subscribe();
         tokio::spawn(async move { relay_stats.run(shutdown).await })

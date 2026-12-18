@@ -1,14 +1,14 @@
 //! Relay pressure control loop and adaptation dispatch.
 
 use crate::{
-    adaptation::dispatch::publish_adaptation_request,
+    adaptation::adaptation_request::publish_adaptation_request,
     adaptation::relay_pressure_policy::{relay_track_pressure, room_for_relay_namespace},
     relay::stats::RelayStatsReading,
     state::AppState,
 };
 use tracing::warn;
 
-pub(crate) async fn run_relay_pressure_controller(state: AppState) {
+pub(crate) async fn run_relay_pressure_adapter(state: AppState) {
     let Some(relay_stats) = state.relay_stats.as_ref() else {
         return;
     };

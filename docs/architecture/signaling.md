@@ -57,7 +57,7 @@ flowchart LR
         Lifecycle[main + session_cleanup<br/>定时清理、会话关闭与发布撤销]
         Persist[room_revision_persistence<br/>可选 revision 游标快照]
         RelayStats[RelayStatsService<br/>轮询与缓存]
-        Pressure[relay_pressure_controller + policy<br/>压力分类与自适应请求]
+        Pressure[relay_pressure_adapter + policy<br/>Relay 压力适配与自适应请求]
 
         Router --> SessionAPI --> SessionSvc --> Sessions
         Certificate --> SessionSvc
@@ -174,10 +174,10 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/catalog/room_revision_persistence.rs`](../../services/signaling/src/catalog/room_revision_persistence.rs) | room revision 的可选 JSON 存储适配器：v2 快照、v1 安全迁移、原子替换、异步合并写入、重试及停机 flush；不恢复活跃 track。 |
 | [`src/adaptation/qoe_signal.rs`](../../services/signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
 | [`src/adaptation/qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) | 按 `(room, publisher, track)` 聚合 pressure signal；负责样本 TTL、连续坏样本/严重样本判断、最小自适应间隔和 typed suggestion。 |
-| [`src/adaptation/dispatch.rs`](../../services/signaling/src/adaptation/dispatch.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
+| [`src/adaptation/adaptation_request.rs`](../../services/signaling/src/adaptation/adaptation_request.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
 | [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护时效缓存，通过 watch 发送更新，并将累计计数转换为窗口差值。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
-| [`src/adaptation/relay_pressure_controller.rs`](../../services/signaling/src/adaptation/relay_pressure_controller.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
+| [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
 | [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
 | [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | 提供 `/healthz`、`/readyz` 和 Prometheus 文本 `/metrics`，通过会话、目录和 QoE 模块的查询接口获取计数。 |
