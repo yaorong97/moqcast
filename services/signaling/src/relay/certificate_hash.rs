@@ -198,7 +198,7 @@ mod tests {
             create_session(&app).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(state.sessions.read().unwrap().session_count(), 0);
+        assert_eq!(state.sessions.session_count().unwrap(), 0);
 
         for expected in [[12; 32], [24; 32]] {
             poller.updates.send_replace(Some(ObservedCertificateHash {
@@ -225,6 +225,6 @@ mod tests {
             create_session(&app).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(state.sessions.read().unwrap().session_count(), 2);
+        assert_eq!(state.sessions.session_count().unwrap(), 2);
     }
 }

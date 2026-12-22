@@ -7,7 +7,7 @@ use moqcast_core::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-pub(crate) struct SessionService {
+pub(crate) struct SessionFactory {
     pub(crate) media_endpoint: String,
     pub(crate) token_secret: Option<String>,
     pub(crate) token_ttl_seconds: u64,
@@ -35,17 +35,21 @@ impl VideoProfilePolicy {
     }
 }
 
-impl SessionService {
-    pub(crate) fn create_session(
+impl SessionFactory {
+    pub(super) fn create_session(
         &self,
-        request: CreateSessionRequest,
+        request: &CreateSessionRequest,
         media_certificate_hash: Option<[u8; 32]>,
     ) -> Result<CreateSessionResponse, MediaTokenError> {
         let session_id = Uuid::new_v4();
         let namespace = Namespace {
-            tenant_id: request.tenant_id,
-            room_id: request.room_id,
-            publisher_id: request.target_publisher_id.unwrap_or(request.user_id),
+            tenant_id: request.tenant_id.clone(),
+            room_id: request.room_id.clone(),
+            publisher_id: request
+                .target_publisher_id
+                .as_ref()
+                .unwrap_or(&request.user_id)
+                .clone(),
         };
         let token = self.create_token(session_id, request.role, &namespace)?;
 
@@ -130,8 +134,8 @@ mod tests {
     use crate::tests::valid_session_request;
     use moqcast_core::{verify_media_token, SessionRole, UserId};
 
-    fn service() -> SessionService {
-        SessionService {
+    fn factory() -> SessionFactory {
+        SessionFactory {
             media_endpoint: "https://relay.example.test/moq".into(),
             token_secret: None,
             token_ttl_seconds: 3600,
@@ -144,9 +148,9 @@ mod tests {
         for secret in [None, Some("configured-media-secret")] {
             for role in [SessionRole::Publisher, SessionRole::Subscriber] {
                 for (ttl, expected_ttl) in [(1, 60), (120, 120)] {
-                    let mut service = service();
-                    service.token_secret = secret.map(str::to_owned);
-                    service.token_ttl_seconds = ttl;
+                    let mut factory = factory();
+                    factory.token_secret = secret.map(str::to_owned);
+                    factory.token_ttl_seconds = ttl;
                     let mut request = valid_session_request();
                     request.role = role;
                     if role == SessionRole::Subscriber {
@@ -159,8 +163,8 @@ mod tests {
                         .0
                         .clone();
                     let before = now_unix_seconds();
-                    let response = service
-                        .create_session(request.clone(), None)
+                    let response = factory
+                        .create_session(&request, None)
                         .expect("create session");
                     let after = now_unix_seconds();
                     let claims =
@@ -185,8 +189,8 @@ mod tests {
 
     #[test]
     fn session_response_contains_only_allowed_video_profiles() {
-        let mut service = service();
-        service.max_video_profile = VideoProfilePolicy {
+        let mut factory = factory();
+        factory.max_video_profile = VideoProfilePolicy {
             max_width: Some(1280),
             max_height: Some(720),
             max_fps: Some(24),
@@ -222,8 +226,8 @@ mod tests {
         ];
         request.capabilities.video_codecs =
             rejected.iter().cloned().chain([allowed.clone()]).collect();
-        let response = service
-            .create_session(request, None)
+        let response = factory
+            .create_session(&request, None)
             .expect("create session response");
 
         assert_eq!(

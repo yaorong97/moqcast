@@ -1,14 +1,13 @@
-use crate::{
-    relay::certificate_hash::RelayCertificateHash,
-    session::auth::SessionCreationAuthConfig,
-    session::auth::{
-        apply_trusted_identity, bearer_token, claims_match_session_record,
-        trusted_identity_for_session_creation, verified_session_claims,
+use super::{
+    auth::{
+        apply_trusted_identity, bearer_token, trusted_identity_for_session_creation,
+        SessionCreationAuthConfig,
     },
-    session::session_cleanup::SessionCleanup,
-    session::session_registry::SessionRegistry,
-    session::session_service::SessionService,
+    session_manager::{DeleteAuthorization, SessionError},
+    session_registry::AdmissionError,
+    SessionManager,
 };
+use crate::relay::certificate_hash::RelayCertificateHash;
 use axum::{
     extract::{Extension, Path},
     http::{
@@ -21,10 +20,7 @@ use moqcast_core::{
     is_valid_namespace_component, CreateSessionRequest, CreateSessionResponse, SessionRole,
     CURRENT_MEDIA_PROTOCOL, MOQ_DRAFT_VERSION, OPAQUE_OBJECT_FORMAT,
 };
-use std::{
-    sync::{Arc, RwLock},
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_CAPABILITY_LIST: usize = 32;
@@ -33,31 +29,42 @@ const MAX_VIDEO_HEIGHT: u32 = 16_384;
 const MAX_VIDEO_FPS: u32 = 240;
 const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
 
+impl From<SessionError> for StatusCode {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::Unavailable
+            | SessionError::Admission(AdmissionError::CapacityExceeded) => {
+                Self::SERVICE_UNAVAILABLE
+            }
+            SessionError::Admission(_) => Self::TOO_MANY_REQUESTS,
+            SessionError::Unauthorized => Self::UNAUTHORIZED,
+            SessionError::Signing(error) => {
+                tracing::error!(%error, "could not sign session media token");
+                Self::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+}
+
 pub(crate) struct SessionApi {
-    session_service: Arc<SessionService>,
+    sessions: Arc<SessionManager>,
     media_certificate_hash: RelayCertificateHash,
-    sessions: Arc<RwLock<SessionRegistry>>,
     session_creation_auth: Option<SessionCreationAuthConfig>,
     admin_secret: Option<String>,
-    session_cleanup: Arc<SessionCleanup>,
 }
 
 impl SessionApi {
     pub(crate) fn new(
-        session_service: Arc<SessionService>,
+        sessions: Arc<SessionManager>,
         media_certificate_hash: RelayCertificateHash,
-        sessions: Arc<RwLock<SessionRegistry>>,
         session_creation_auth: Option<SessionCreationAuthConfig>,
         admin_secret: Option<String>,
-        session_cleanup: Arc<SessionCleanup>,
     ) -> Self {
         Self {
-            session_service,
-            media_certificate_hash,
             sessions,
+            media_certificate_hash,
             session_creation_auth,
             admin_secret,
-            session_cleanup,
         }
     }
 }
@@ -83,22 +90,7 @@ pub(crate) async fn create_session(
         .media_certificate_hash
         .current()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut sessions = api
-        .sessions
-        .write()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    sessions.admit(&request, Instant::now())?;
-    let response = api
-        .session_service
-        .create_session(request.clone(), media_certificate_hash)
-        .map_err(|error| {
-            tracing::error!(%error, "could not sign session media token");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    let expires_at = Instant::now()
-        .checked_add(Duration::from_secs(api.session_service.token_ttl_seconds))
-        .unwrap_or_else(Instant::now);
-    sessions.insert(&request, &response, expires_at);
+    let response = api.sessions.create(&request, media_certificate_hash)?;
     Ok((
         [
             (CACHE_CONTROL.as_str(), "no-store"),
@@ -194,41 +186,13 @@ pub(crate) async fn delete_session(
     headers: HeaderMap,
 ) -> Result<&'static str, StatusCode> {
     let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    // The admin shared secret is a control-plane identity that
-    // can clean up sessions whose publisher-issued HMAC token
-    // has expired (the publisher cannot refresh the token: the
-    // API exposes no /renew). Janitor passes (`drain_expired`,
-    // `drain_idle`) deliberately skip live connections, so
-    // without this override a long-running publisher with an
-    // expired token would never be removed from the registry
-    // and its catalog tracks would persist indefinitely.
-    let admin_override = api
-        .admin_secret
-        .as_deref()
-        .is_some_and(|secret| secret == token);
-    let claims = if admin_override {
-        None
+    // An administrator can close a live session after its media token expires.
+    let authorization = if api.admin_secret.as_deref() == Some(token) {
+        DeleteAuthorization::Admin
     } else {
-        Some(
-            verified_session_claims(&api.session_service, session_id, token)
-                .ok_or(StatusCode::UNAUTHORIZED)?,
-        )
+        DeleteAuthorization::MediaToken(token)
     };
-    if let Some(record) = api
-        .sessions
-        .read()
-        .ok()
-        .and_then(|sessions| sessions.get_raw(&session_id))
-    {
-        if !admin_override
-            && !claims
-                .as_ref()
-                .is_some_and(|claims| claims_match_session_record(claims, &record))
-        {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        api.session_cleanup.cleanup_session_record(&record);
-    }
+    api.sessions.delete(session_id, authorization)?;
     Ok("ok")
 }
 

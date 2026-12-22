@@ -5,7 +5,7 @@ use axum::{
 };
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::watch};
@@ -42,9 +42,7 @@ use relay::certificate_hash::{
 use relay::stats::RelayStatsService;
 use session::auth::SessionCreationAuthConfig;
 use session::session_api::{create_session, delete_session, SessionApi};
-use session::session_cleanup::SessionCleanup;
-use session::session_registry::SessionRegistry;
-use session::session_service::{SessionService, VideoProfilePolicy};
+use session::{SessionCleanup, SessionFactory, SessionManager, VideoProfilePolicy};
 use signaling::ws_connection::ws_handler;
 use state::AppState;
 
@@ -56,7 +54,6 @@ struct SignalingServer {
     state: AppState,
     max_connections: usize,
     certificate_hash_poller: Option<RelayCertificateHashPoller>,
-    session_cleanup: Arc<SessionCleanup>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -132,26 +129,28 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         .unwrap_or_else(|| (None, RoomRegistry::default()));
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let events = Arc::new(RoomEventHub::new(256));
+    let catalog = Arc::new(CatalogService::new(
+        rooms,
+        Arc::clone(&events),
+        room_revision_persistence,
+    ));
+    let factory = SessionFactory {
+        media_endpoint: args.relay.media_endpoint,
+        token_secret: args.auth.media_token_secret,
+        token_ttl_seconds: args.auth.media_token_ttl_seconds,
+        max_video_profile: VideoProfilePolicy {
+            max_width: args.video.max_width,
+            max_height: args.video.max_height,
+            max_fps: args.video.max_fps,
+            max_bitrate_bps: args.video.max_bitrate_bps,
+        },
+    };
+    let cleanup = SessionCleanup::new(Arc::clone(&catalog), Arc::clone(&events));
     let state = AppState {
         media_certificate_hash,
-        session_service: Arc::new(SessionService {
-            media_endpoint: args.relay.media_endpoint,
-            token_secret: args.auth.media_token_secret,
-            token_ttl_seconds: args.auth.media_token_ttl_seconds,
-            max_video_profile: VideoProfilePolicy {
-                max_width: args.video.max_width,
-                max_height: args.video.max_height,
-                max_fps: args.video.max_fps,
-                max_bitrate_bps: args.video.max_bitrate_bps,
-            },
-        }),
-        sessions: Arc::new(RwLock::new(SessionRegistry::default())),
-        events: Arc::clone(&events),
-        catalog: Arc::new(CatalogService::new(
-            rooms,
-            events,
-            room_revision_persistence,
-        )),
+        sessions: Arc::new(SessionManager::new(factory, cleanup)),
+        events,
+        catalog,
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth,
         admin,
@@ -159,12 +158,7 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         relay_pressure_window: Arc::new(Mutex::new(RelayPressureWindow::default())),
         shutdown,
     };
-    let session_cleanup = Arc::new(SessionCleanup::new(
-        Arc::clone(&state.sessions),
-        Arc::clone(&state.catalog),
-        Arc::clone(&state.events),
-    ));
-    let app = build_router_with_cleanup(state.clone(), Arc::clone(&session_cleanup));
+    let app = build_router(state.clone());
     let addr = SocketAddr::from(([0, 0, 0, 0], args.listen.port));
     let listener = TcpListener::bind(addr).await?;
     info!("MoqCast signaling server listening on http://{}", addr);
@@ -174,7 +168,6 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         state,
         max_connections: args.listen.max_connections as usize,
         certificate_hash_poller,
-        session_cleanup,
     })
 }
 
@@ -185,7 +178,6 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         state,
         max_connections,
         certificate_hash_poller,
-        session_cleanup,
     } = server;
     let relay_pressure_task = RelayPressureAdapter::from_state(&state).map(|adapter| {
         let shutdown = state.shutdown.subscribe();
@@ -199,10 +191,7 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         let shutdown = state.shutdown.subscribe();
         tokio::spawn(poller.run(shutdown))
     });
-    let janitor_task = tokio::spawn(run_state_janitor(
-        state.clone(),
-        Arc::clone(&session_cleanup),
-    ));
+    let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
     let server_result = moqcast_base::http_server::serve(
         listener,
         app,
@@ -237,7 +226,7 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_state_janitor(state: AppState, session_cleanup: Arc<SessionCleanup>) {
+async fn run_state_janitor(state: AppState) {
     let mut interval = tokio::time::interval(STATE_JANITOR_INTERVAL);
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
@@ -247,7 +236,7 @@ async fn run_state_janitor(state: AppState, session_cleanup: Arc<SessionCleanup>
         tokio::select! {
             _ = interval.tick() => {
                 let now = Instant::now();
-                session_cleanup.prune_stale_sessions(now);
+                state.sessions.prune_stale_sessions(now);
                 if let Ok(mut controller) = state.qoe_controller.lock() {
                     controller.prune_stale(now);
                 }
@@ -287,24 +276,12 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     shutdown.send_replace(true);
 }
 
-#[cfg(test)]
 fn build_router(state: AppState) -> Router {
-    let session_cleanup = Arc::new(SessionCleanup::new(
-        Arc::clone(&state.sessions),
-        Arc::clone(&state.catalog),
-        Arc::clone(&state.events),
-    ));
-    build_router_with_cleanup(state, session_cleanup)
-}
-
-fn build_router_with_cleanup(state: AppState, session_cleanup: Arc<SessionCleanup>) -> Router {
     let session_api = Arc::new(SessionApi::new(
-        Arc::clone(&state.session_service),
-        state.media_certificate_hash.clone(),
         Arc::clone(&state.sessions),
+        state.media_certificate_hash.clone(),
         state.session_creation_auth.clone(),
         state.admin.as_ref().map(|admin| admin.secret.clone()),
-        Arc::clone(&session_cleanup),
     ));
     let admin_routes = Router::new().route("/v1/admin/overview", get(admin_overview));
 
@@ -321,7 +298,6 @@ fn build_router_with_cleanup(state: AppState, session_cleanup: Arc<SessionCleanu
         .layer(axum::middleware::from_fn(request_deadline))
         .layer(TraceLayer::new_for_http())
         .layer(axum::Extension(Arc::clone(&state.catalog)))
-        .layer(axum::Extension(session_cleanup))
         .layer(axum::Extension(session_api))
         .with_state(state)
 }

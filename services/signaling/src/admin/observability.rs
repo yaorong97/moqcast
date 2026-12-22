@@ -7,7 +7,7 @@ pub(crate) async fn healthz() -> &'static str {
 
 pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
     if *state.shutdown.borrow()
-        || state.sessions.read().is_err()
+        || state.sessions.session_count().is_none()
         || !state.catalog.is_available()
         || state.qoe_controller.lock().is_err()
         || state.media_certificate_hash.current().is_err()
@@ -18,11 +18,7 @@ pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str
 }
 
 pub(crate) async fn metrics(State(state): State<AppState>) -> String {
-    let active_sessions = state
-        .sessions
-        .read()
-        .map(|sessions| sessions.session_count())
-        .unwrap_or_default();
+    let active_sessions = state.sessions.session_count().unwrap_or_default();
     let (rooms, tracks) = state.catalog.counts().unwrap_or_default();
     let qoe_track_windows = state
         .qoe_controller
@@ -47,18 +43,16 @@ pub(crate) async fn metrics(State(state): State<AppState>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{report, room, session_record, test_state, track};
-    use moqcast_core::SessionRole;
-    use uuid::Uuid;
+    use crate::tests::{report, room, test_state, track, valid_session_request};
 
     #[tokio::test]
     async fn metrics_expose_current_control_plane_counts() {
         let state = test_state();
-        let session_id = Uuid::new_v4();
-        state.sessions.write().unwrap().sessions.insert(
-            session_id,
-            session_record(session_id, SessionRole::Publisher, "publisher-1"),
-        );
+        let session_id = state
+            .sessions
+            .create(&valid_session_request(), None)
+            .unwrap()
+            .session_id;
         state.catalog.publish_track(
             &room("live_123"),
             session_id,

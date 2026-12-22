@@ -1,4 +1,4 @@
-use crate::session::{session_registry::SessionRecord, session_service::SessionService};
+use super::session_registry::SessionRecord;
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use moqcast_core::{verify_media_token, CreateSessionRequest, MediaTokenClaims, SessionRole};
 use uuid::Uuid;
@@ -75,16 +75,16 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-pub(crate) fn verified_session_claims(
-    session_service: &SessionService,
+pub(super) fn verified_session_claims(
+    token_secret: Option<&str>,
     session_id: Uuid,
     token: &str,
 ) -> Option<MediaTokenClaims> {
-    let claims = verify_media_token(token, session_service.token_secret.as_deref()).ok()?;
+    let claims = verify_media_token(token, token_secret).ok()?;
     (claims.session_id == session_id).then_some(claims)
 }
 
-pub(crate) fn claims_match_session_record(
+pub(super) fn claims_match_session_record(
     claims: &MediaTokenClaims,
     record: &SessionRecord,
 ) -> bool {
@@ -96,7 +96,7 @@ pub(crate) fn claims_match_session_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{session_record, valid_session_request};
+    use crate::{session::session_registry::session_record, tests::valid_session_request};
     use axum::http::HeaderValue;
 
     #[test]

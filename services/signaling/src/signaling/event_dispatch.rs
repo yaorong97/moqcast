@@ -4,8 +4,8 @@ use crate::{
     catalog::catalog_service::CatalogService,
     events::RoomEvent,
     room::RoomKey,
+    session::AuthenticatedConnection,
     signaling::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
-    signaling::ws_connection::AuthenticatedConnection,
     state::AppState,
 };
 use moqcast_core::{
@@ -44,16 +44,10 @@ pub(crate) fn handle_client_event(
     let dispatch =
         || dispatch_client_event(event, connection, &state.catalog, &state.qoe_controller);
     let outcome = if connection.role == SessionRole::Publisher {
-        // The socket's earlier check can race with DELETE or idle eviction.
-        // Keep the session read lock through the synchronous catalog commit.
-        // Cleanup takes the session write lock before removing owned tracks.
-        let Ok(sessions) = state.sessions.read() else {
+        let Some(outcome) = state.sessions.with_current_connection(connection, dispatch) else {
             return;
         };
-        if !sessions.is_current_connection(&connection.session_id, connection.connection_id) {
-            return;
-        }
-        dispatch()
+        outcome
     } else {
         dispatch()
     };

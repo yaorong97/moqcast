@@ -34,12 +34,7 @@ async fn http_routes_create_and_delete_a_session() {
     let state = test_state();
     let app = integration_router(state.clone());
     let session = create_session(&app).await;
-    assert!(state
-        .sessions
-        .read()
-        .expect("session registry lock")
-        .get(&session.session_id)
-        .is_some());
+    assert_eq!(state.sessions.session_count(), Some(1));
 
     let delete_response = app
         .clone()
@@ -54,12 +49,7 @@ async fn http_routes_create_and_delete_a_session() {
         .await
         .expect("delete-session response");
     assert_eq!(delete_response.status(), StatusCode::OK);
-    assert!(state
-        .sessions
-        .read()
-        .expect("session registry lock")
-        .get(&session.session_id)
-        .is_none());
+    assert_eq!(state.sessions.session_count(), Some(0));
 
     let metrics_response = app
         .oneshot(
@@ -80,11 +70,9 @@ async fn http_routes_create_and_delete_a_session() {
 async fn create_session_reports_an_unavailable_registry() {
     let state = test_state();
     let sessions = Arc::clone(&state.sessions);
-    let _ = std::thread::spawn(move || {
-        let _guard = sessions.write().expect("lock session registry");
-        panic!("poison session registry for the test");
-    })
-    .join();
+    assert!(std::thread::spawn(move || sessions.poison_for_test())
+        .join()
+        .is_err());
 
     let response = integration_router(state)
         .oneshot(create_session_request())
@@ -181,12 +169,7 @@ async fn websocket_route_publishes_and_cleans_up_a_track() {
     socket.close(None).await.expect("close websocket");
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            let session_removed = state
-                .sessions
-                .read()
-                .expect("session registry lock")
-                .get(&session.session_id)
-                .is_none();
+            let session_removed = state.sessions.session_count() == Some(0);
             let tracks_removed = state
                 .catalog
                 .snapshot_with_revision(&room("live_123"))
@@ -310,26 +293,12 @@ async fn delete_session_clears_a_live_but_expired_session() {
     let app = integration_router(state.clone());
     let session = create_session(&app).await;
 
-    // Mutate the registry to force the live-but-expired state:
-    // expires_at in the past, active_connection_id set (so the
-    // janitor would also skip it).
-    {
-        let mut registry = state.sessions.write().expect("registry lock");
-        let record = registry
-            .sessions
-            .get_mut(&session.session_id)
-            .expect("inserted record present");
-        record.expires_at = std::time::Instant::now() - Duration::from_secs(1);
-        record.active_connection_id = Some(uuid::Uuid::new_v4());
-    }
-
-    // Pre-conditions: TTL-filtered `get` hides it, raw field
-    // access still sees it. Catalog is empty (no tracks published).
-    {
-        let registry = state.sessions.read().expect("registry lock");
-        assert!(registry.get(&session.session_id).is_none());
-        assert!(registry.sessions.contains_key(&session.session_id));
-    }
+    let connection = state
+        .sessions
+        .claim_connection(session.session_id, &session.signaling_ticket)
+        .unwrap();
+    state.sessions.expire_for_test(&session.session_id);
+    assert!(state.sessions.is_current(&connection));
 
     let delete_response = app
         .clone()
@@ -345,9 +314,8 @@ async fn delete_session_clears_a_live_but_expired_session() {
         .expect("delete-session response");
     assert_eq!(delete_response.status(), StatusCode::OK);
 
-    // Post-conditions: registry is empty for this session.
-    let registry = state.sessions.read().expect("registry lock");
-    assert!(!registry.sessions.contains_key(&session.session_id));
+    assert!(!state.sessions.is_current(&connection));
+    assert_eq!(state.sessions.session_count(), Some(0));
 }
 
 /// P1 fix: the admin shared secret overrides an expired
@@ -361,23 +329,13 @@ async fn delete_session_admin_secret_clears_an_expired_live_session() {
     let app = integration_router(state.clone());
     let session = create_session(&app).await;
 
-    // Plant the live-but-expired state.
-    {
-        let mut registry = state.sessions.write().expect("registry lock");
-        let record = registry
-            .sessions
-            .get_mut(&session.session_id)
-            .expect("inserted record present");
-        record.expires_at = std::time::Instant::now() - Duration::from_secs(1);
-        record.active_connection_id = Some(uuid::Uuid::new_v4());
-    }
+    let connection = state
+        .sessions
+        .claim_connection(session.session_id, &session.signaling_ticket)
+        .unwrap();
+    state.sessions.expire_for_test(&session.session_id);
+    assert!(state.sessions.is_current(&connection));
 
-    // Publisher-token path returns 401 (token not expired, but
-    // it expires later than the registry's expires_at; the
-    // HMAC verifier checks the claim's exp, which is set on
-    // creation. Since the registry plant does not touch the
-    // HMAC token itself, the publisher-token path is still
-    // valid. Verify admin override succeeds and cleanup runs.
     let delete_response = app
         .oneshot(
             Request::builder()
@@ -391,8 +349,8 @@ async fn delete_session_admin_secret_clears_an_expired_live_session() {
         .expect("delete-session response");
     assert_eq!(delete_response.status(), StatusCode::OK);
 
-    let registry = state.sessions.read().expect("registry lock");
-    assert!(!registry.sessions.contains_key(&session.session_id));
+    assert!(!state.sessions.is_current(&connection));
+    assert_eq!(state.sessions.session_count(), Some(0));
 }
 
 #[tokio::test]
@@ -417,7 +375,7 @@ async fn concurrent_session_creations_cannot_overrun_user_quota() {
             .count(),
         16
     );
-    assert_eq!(state.sessions.read().unwrap().sessions.len(), 16);
+    assert_eq!(state.sessions.session_count(), Some(16));
 }
 
 #[tokio::test(start_paused = true)]
@@ -439,7 +397,7 @@ async fn stalled_http_body_times_out_without_creating_a_session() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(response.headers()["connection"], "close");
-    assert!(state.sessions.read().unwrap().sessions.is_empty());
+    assert_eq!(state.sessions.session_count(), Some(0));
 }
 
 #[tokio::test]
@@ -451,11 +409,11 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
         ("x".repeat(64 * 1024 + 1), 1, false),
     ] {
         let state = test_state();
-        let session_id = Uuid::new_v4();
-        state.sessions.write().unwrap().sessions.insert(
-            session_id,
-            session_record(session_id, SessionRole::Publisher, "publisher-1"),
-        );
+        let session = state
+            .sessions
+            .create(&valid_session_request(), None)
+            .unwrap();
+        let session_id = session.session_id;
         state
             .catalog
             .publish_track(&room("live_123"), session_id, track("publisher-1", "video"));
@@ -473,7 +431,8 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
             },
         ));
         let (mut socket, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/v1/ws?session_id={session_id}&ticket=test-ticket"
+            "ws://{addr}/v1/ws?session_id={session_id}&ticket={}",
+            session.signaling_ticket
         ))
         .await
         .unwrap();
@@ -504,12 +463,8 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
             );
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            while state
-                .sessions
-                .read()
-                .unwrap()
-                .sessions
-                .contains_key(&session_id)
+            while state.sessions.session_count() != Some(0)
+                || state.catalog.counts() != Some((0, 0))
             {
                 tokio::task::yield_now().await;
             }
@@ -540,5 +495,5 @@ async fn oversized_session_request_is_rejected_before_session_creation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(state.sessions.read().unwrap().sessions.is_empty());
+    assert_eq!(state.sessions.session_count(), Some(0));
 }

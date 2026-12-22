@@ -1,6 +1,6 @@
 # Signaling 架构
 
-最后更新：2026-10-12。
+最后更新：2026-12-22。
 
 本文描述 `services/signaling` 中 `moqcast-signaling-server` 的当前实现。它是
 MoqCast 的**控制面**：创建和关闭媒体会话、签发媒体 token、维护房间 track 目录，并在
@@ -47,7 +47,8 @@ flowchart LR
         Router[Axum Router + Trace]
         SessionAPI[session_api + auth<br/>请求校验、身份绑定、删除鉴权]
         Certificate[relay/certificate_hash<br/>Relay 证书指纹缓存]
-        SessionSvc[session_service<br/>能力协商、namespace、媒体 token]
+        Manager[SessionManager<br/>会话准入、注册、连接归属与移除]
+        Factory[SessionFactory<br/>能力协商、namespace、媒体 token]
         Sessions[(SessionRegistry<br/>内存会话与连接归属)]
         WS[ws_connection<br/>认证、快照、收发循环]
         Dispatch[event_dispatch<br/>事件授权、语义校验、路由]
@@ -57,33 +58,39 @@ flowchart LR
         QoE[QoeController<br/>QoE/Relay 压力聚合]
         Signals[qoe_signal<br/>压力分类]
         Adaptation[adaptation<br/>自适应事件构造与定向发布]
-        Lifecycle[main + session_cleanup<br/>定时清理、会话关闭与发布撤销]
+        Janitor[main<br/>定时清理]
+        Cleanup[SessionCleanup<br/>撤销轨道、广播会话关闭]
         Persist[room_revision_persistence<br/>可选 revision 游标快照]
         RelayStats[RelayStatsService<br/>轮询与缓存]
         Pressure[relay_pressure_window + adapter + policy<br/>Relay 压力窗口、适配与自适应请求]
 
-        Router --> SessionAPI --> SessionSvc --> Sessions
-        Certificate --> SessionSvc
+        Router --> SessionAPI --> Manager
+        Certificate --> SessionAPI
+        Manager --> Factory
+        Manager --> Sessions
+        Manager --> Cleanup
         Router --> WS
-        WS --> Sessions
+        WS --> Manager
         WS --> Dispatch
+        Dispatch -->|检查发布连接归属| Manager
         Dispatch --> Catalog
         Dispatch --> QoE
         WS --> Hub
         Catalog --> Rooms
         Catalog --> Hub
         Catalog --> Persist
-        Lifecycle --> Sessions
-        Lifecycle --> Catalog
-        Lifecycle --> QoE
+        Janitor --> Manager
+        Janitor --> QoE
+        Cleanup --> Catalog
+        Cleanup --> Hub
         Dispatch --> Signals --> QoE
         RelayStats --> Pressure --> Signals
         Pressure --> QoE
         QoE --> Adaptation --> Hub
     end
 
-    SessionSvc -->|session response：endpoint、namespace、token| Pub
-    SessionSvc -->|session response：endpoint、namespace、token| Sub
+    SessionAPI -->|session response：endpoint、namespace、token| Pub
+    SessionAPI -->|session response：endpoint、namespace、token| Sub
     Hub -->|room.snapshot、track.*、<br/>keyframe/adaptation 事件| Pub
     Hub -->|room.snapshot、track.*| Sub
     RelayStats <-->|每 2 秒 GET /stats<br/>可选 x-moqcast-stats-token| Relay
@@ -102,7 +109,7 @@ flowchart LR
 |---|---|
 | `GET /v1/catalog?tenant_id=…&room_id=…` | 返回指定房间的 `{revision, tracks}`；在创建 subscriber session 前发现 publisher，不创建临时 session。 |
 | `POST /v1/session` | 校验客户端能力与可选可信网关注入的身份；创建内存会话并返回 Relay endpoint、namespace、token 和协商结果。 |
-| `DELETE /v1/session/:session_id` | 用媒体 token 鉴权后删除会话；Publisher 被删除时，同时撤销其 track 并向房间广播关闭事件。 |
+| `DELETE /v1/session/:session_id` | 用媒体 token 或已配置的管理密钥鉴权后删除会话。关闭 Publisher 会话时撤销其 track 并广播关闭事件。 |
 | `GET /v1/ws?session_id=…&ticket=…` | 用 session 响应中一次性 `signaling_ticket` 建立信令 WebSocket；ticket 被消费后不可复用，连接后先发送带 revision 的 `room.snapshot`。 |
 | `GET /v1/admin/overview` | 可选的管理读模型，需独立 admin secret。 |
 | `GET /healthz`、`/readyz`、`/metrics` | 存活、就绪和 Prometheus 文本指标。 |
@@ -111,6 +118,14 @@ flowchart LR
 Relay 压力控制器。自动发现模式额外每 2 秒向 Relay 获取指纹。未取得指纹或上次成功获取已超过
 6 秒时，`/readyz` 和创建会话返回 `503`。关闭信号会终止这些任务，
 关闭 WebSocket，并在启用持久化时把最后的 room revision 游标同步写盘。
+
+### 会话生命周期
+
+`SessionManager` 独占会话表，准入检查、响应生成和注册在同一次写锁内完成。WebSocket 用一次性
+ticket 认领连接，获得由服务端记录生成的 `AuthenticatedConnection`。Publisher 消息分发时，
+管理器在读锁内再次检查连接归属，并持锁到同步目录操作完成。删除、断开或定时清理先在写锁内
+移除会话，再释放锁并让 `SessionCleanup` 撤销轨道和广播关闭事件。会话锁不会跨越 WebSocket
+异步读写。
 
 ### 事件处理边界
 
@@ -144,7 +159,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 
 | 状态 | 权威组件 | 生命周期/持久化 |
 |---|---|---|
-| Session、一次性 ticket、连接归属 | `SessionRegistry` | 进程内；超时、删除或连接结束时清理。 |
+| Session、一次性 ticket、连接归属 | `SessionManager` 持有的 `SessionRegistry` | 超时、删除或连接结束时清理。 |
 | Track、owner session、room revision | `CatalogService` + `RoomRegistry` | 活跃 track 仅在内存；可选文件只保存 revision。 |
 | 房间事件订阅 | `RoomEventHub` | 进程内；最后一个 receiver 离开后回收 channel。 |
 | QoE 压力窗口与节流 | `QoeController` | 进程内；按 TTL 和 session 生命周期清理。 |
@@ -165,8 +180,10 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/room.rs`](../../services/signaling/src/room.rs) | 定义跨模块共享的 `RoomKey`，标识 tenant 与 room；不包含 catalog 状态。 |
 | [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay 原始 stats、压力窗口、鉴权配置和 shutdown watch sender。 |
 | [`src/relay/certificate_hash.rs`](../../services/signaling/src/relay/certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
-| [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | `SessionApi` 持有 session service、session registry、Relay 证书指纹、创建鉴权、管理鉴权和 `SessionCleanup`；HTTP handlers 只负责请求解析、校验、鉴权和响应，token 签发失败返回 500，session registry 不可用返回 503。 |
-| [`src/session/session_service.rs`](../../services/signaling/src/session/session_service.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
+| [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | 处理 HTTP 参数、身份认证、请求校验和错误映射，读取 Relay 证书指纹并调用会话管理器。 |
+| [`src/session/session_manager.rs`](../../services/signaling/src/session/session_manager.rs) | 管理会话表和锁，协调准入、注册、连接认领、活跃时间、删除及过期清理。 |
+| [`src/session/identity.rs`](../../services/signaling/src/session/identity.rs) | 定义 WebSocket 与事件分发共享的认证连接身份。 |
+| [`src/session/session_factory.rs`](../../services/signaling/src/session/session_factory.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
 | [`src/session/session_registry.rs`](../../services/signaling/src/session/session_registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
 | [`src/session/auth.rs`](../../services/signaling/src/session/auth.rs) | 认证工具：解析 Bearer token，验证媒体 token 与 server-side session claims；启用时校验可信网关密钥并覆盖 session 请求中的身份。 |
 | [`src/signaling/ws_protocol.rs`](../../services/signaling/src/signaling/ws_protocol.rs) | 使用 `moqcast-core::protocol` 的类型编解码 WebSocket JSON 消息，并校验客户端消息的协议版本。 |
@@ -184,7 +201,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
 | [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 持有 Relay stats、catalog、QoE、事件 hub 和压力窗口这些窄依赖；消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
 | [`src/adaptation/relay_pressure_window.rs`](../../services/signaling/src/adaptation/relay_pressure_window.rs) | 将 Relay track 累计计数转换为窗口差值，保存最新压力窗口供 adaptation 和管理读模型使用。 |
-| [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | `SessionCleanup` 只持有 `SessionRegistry`、`CatalogService` 和 `RoomEventHub`，处理显式删除、会话过期、连接空闲和 WebSocket 结束，撤销 Publisher session 持有的 track 并广播 `session.closed`。 |
+| [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 接收管理器已移除的会话，调用 `CatalogService` 清理 Publisher 拥有的轨道，再通过 `RoomEventHub` 广播 `session.closed`。 |
 | [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
 | [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | 提供 `/healthz`、`/readyz` 和 Prometheus 文本 `/metrics`，通过会话、目录和 QoE 模块的查询接口获取计数。 |
 | [`src/signaling/telemetry.rs`](../../services/signaling/src/signaling/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |

@@ -9,9 +9,9 @@ use crate::{
     relay::certificate_hash::RelayCertificateHash,
     relay::stats::{RelayStatsSnapshot, RelayTrackStatsSnapshot},
     room::RoomKey,
-    session::session_registry::{SessionRecord, SessionRegistry},
-    session::session_service::{SessionService, VideoProfilePolicy},
-    signaling::ws_connection::AuthenticatedConnection,
+    session::{
+        AuthenticatedConnection, SessionCleanup, SessionFactory, SessionManager, VideoProfilePolicy,
+    },
     state::AppState,
 };
 use axum::{
@@ -30,10 +30,7 @@ use moqcast_core::{
     CreateSessionRequest, CreateSessionResponse, SessionRole, MOQ_DRAFT_VERSION,
     OPAQUE_OBJECT_FORMAT,
 };
-use std::{
-    sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
-};
+use std::sync::{Arc, Mutex};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -137,24 +134,6 @@ pub(crate) fn track(publisher_id: &str, track: &str) -> TrackCatalogEntry {
     }
 }
 
-pub(crate) fn session_record(
-    session_id: Uuid,
-    role: SessionRole,
-    publisher_id: &str,
-) -> SessionRecord {
-    SessionRecord {
-        session_id,
-        room: room("live_123"),
-        role,
-        publisher_id: publisher_id.to_string(),
-        user_id: "test-user".into(),
-        signaling_ticket: Some("test-ticket".to_string()),
-        active_connection_id: None,
-        expires_at: Instant::now() + Duration::from_secs(3_600),
-        last_seen_at: std::sync::Mutex::new(Instant::now()),
-    }
-}
-
 pub(crate) fn relay_track() -> RelayTrackStatsSnapshot {
     RelayTrackStatsSnapshot {
         namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
@@ -234,21 +213,23 @@ pub(crate) fn valid_session_request() -> CreateSessionRequest {
 
 pub(crate) fn test_state() -> AppState {
     let events = Arc::new(RoomEventHub::new(16));
+    let catalog = Arc::new(CatalogService::new(
+        RoomRegistry::default(),
+        Arc::clone(&events),
+        None,
+    ));
+    let factory = SessionFactory {
+        media_endpoint: "https://relay.example.test/moq".to_string(),
+        token_secret: Some("integration-test-secret".to_string()),
+        token_ttl_seconds: 3600,
+        max_video_profile: VideoProfilePolicy::default(),
+    };
+    let cleanup = SessionCleanup::new(Arc::clone(&catalog), Arc::clone(&events));
     AppState {
         media_certificate_hash: RelayCertificateHash::Disabled,
-        session_service: Arc::new(SessionService {
-            media_endpoint: "https://relay.example.test/moq".to_string(),
-            token_secret: Some("integration-test-secret".to_string()),
-            token_ttl_seconds: 3600,
-            max_video_profile: VideoProfilePolicy::default(),
-        }),
-        sessions: Arc::new(RwLock::new(SessionRegistry::default())),
-        events: Arc::clone(&events),
-        catalog: Arc::new(CatalogService::new(
-            RoomRegistry::default(),
-            Arc::clone(&events),
-            None,
-        )),
+        sessions: Arc::new(SessionManager::new(factory, cleanup)),
+        events,
+        catalog,
         qoe_controller: Arc::new(Mutex::new(QoeController::default())),
         session_creation_auth: None,
         admin: None,

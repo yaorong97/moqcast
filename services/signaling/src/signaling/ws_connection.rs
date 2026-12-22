@@ -1,6 +1,6 @@
 use crate::{
     room::RoomKey,
-    session::session_cleanup::SessionCleanup,
+    session::AuthenticatedConnection,
     signaling::event_dispatch::handle_client_event,
     signaling::ws_protocol::{parse_client_event, server_event_json},
     state::AppState,
@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, Query, State,
+        Query, State,
     },
     http::StatusCode,
     response::IntoResponse,
@@ -36,18 +36,8 @@ pub(crate) struct WsQuery {
     ticket: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct AuthenticatedConnection {
-    pub(crate) connection_id: Uuid,
-    pub(crate) room: RoomKey,
-    pub(crate) role: SessionRole,
-    pub(crate) publisher_id: String,
-    pub(crate) session_id: Uuid,
-}
-
 pub(crate) async fn ws_handler(
     State(state): State<AppState>,
-    Extension(session_cleanup): Extension<Arc<SessionCleanup>>,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -57,20 +47,7 @@ pub(crate) async fn ws_handler(
         .and_then(|session_id| Uuid::parse_str(session_id).ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let ticket = query.ticket.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
-    let connection_id = Uuid::new_v4();
-    let session_record = state
-        .sessions
-        .write()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .claim_connection_with_ticket(&session_id, ticket, connection_id)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let connection = AuthenticatedConnection {
-        connection_id,
-        room: session_record.room.clone(),
-        role: session_record.role,
-        publisher_id: session_record.publisher_id.clone(),
-        session_id: session_record.session_id,
-    };
+    let connection = state.sessions.claim_connection(session_id, ticket)?;
     info!(
         tenant_id = %connection.room.tenant_id,
         room_id = %connection.room.room_id,
@@ -82,35 +59,24 @@ pub(crate) async fn ws_handler(
         session_id = %connection.session_id,
         "signaling websocket upgrade"
     );
-    // The `on_failed_upgrade` callback fires when the WebSocket handshake
-    // itself fails (client disconnects, bad headers, inner future
-    // dropped). Without it, `active_connection_id` stays set in the
-    // registry because `handle_socket` never runs; with the live-skip
-    // in `drain_expired`, the record would never be reaped. Run the same
-    // `remove_if_connection` primitive the happy-path teardown uses.
-    let failed_upgrade_cleanup = Arc::clone(&session_cleanup);
-    let cleanup_session_id = connection.session_id;
-    let cleanup_connection_id = connection.connection_id;
-    let upgrade_state = state;
+    // A failed upgrade never enters handle_socket, so release its claim here.
+    let sessions = Arc::clone(&state.sessions);
+    let connection_id = connection.connection_id;
     Ok(ws
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .max_write_buffer_size(1024 * 1024)
         .on_failed_upgrade(move |error| {
             warn!(%error, "signaling websocket upgrade failed");
-            failed_upgrade_cleanup
-                .cleanup_socket_session(cleanup_session_id, cleanup_connection_id);
+            sessions.close_connection(session_id, connection_id);
         })
-        .on_upgrade(move |socket| {
-            handle_socket(socket, upgrade_state, connection, session_cleanup)
-        }))
+        .on_upgrade(move |socket| handle_socket(socket, state, connection)))
 }
 
 async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
     connection: AuthenticatedConnection,
-    session_cleanup: Arc<SessionCleanup>,
 ) {
     // Includes malformed text, binary and control messages, before JSON parsing.
     let mut messages = TokenBucket::new(64, 32);
@@ -119,7 +85,9 @@ async fn handle_socket(
     let mut receiver = events.subscribe(&connection.room);
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
-        session_cleanup.cleanup_socket_session(connection.session_id, connection.connection_id);
+        state
+            .sessions
+            .close_connection(connection.session_id, connection.connection_id);
         return;
     }
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
@@ -135,7 +103,9 @@ async fn handle_socket(
     if !send_room_snapshot(&mut socket, &state, &connection.room).await {
         drop(receiver);
         events.remove_if_idle(&connection.room);
-        session_cleanup.cleanup_socket_session(connection.session_id, connection.connection_id);
+        state
+            .sessions
+            .close_connection(connection.session_id, connection.connection_id);
         return;
     }
 
@@ -148,7 +118,7 @@ async fn handle_socket(
                 }
             }
             _ = ownership_check.tick() => {
-                if !connection_is_current(&state, &connection) {
+                if !state.sessions.is_current(&connection) {
                     break;
                 }
             }
@@ -158,7 +128,7 @@ async fn handle_socket(
                 }
             }
             message = socket.recv() => {
-                if !connection_is_current(&state, &connection) {
+                if !state.sessions.is_current(&connection) {
                     break;
                 }
                 if let Some(Ok(message)) = &message {
@@ -175,7 +145,7 @@ async fn handle_socket(
                 }
                 match message {
                     Some(Ok(Message::Text(text))) => {
-                        touch_session(&state, &connection.session_id);
+                        state.sessions.touch(&connection.session_id);
                         debug!(bytes = text.len(), "received signaling event");
                         let Some(event) = parse_client_event(&text) else {
                             continue;
@@ -183,16 +153,16 @@ async fn handle_socket(
                         handle_client_event(&state, &connection, &event);
                     }
                     Some(Ok(Message::Binary(_))) => {
-                        touch_session(&state, &connection.session_id);
+                        state.sessions.touch(&connection.session_id);
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        touch_session(&state, &connection.session_id);
+                        state.sessions.touch(&connection.session_id);
                         if !send_message(&mut socket, Message::Pong(payload)).await {
                             break;
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {
-                        touch_session(&state, &connection.session_id);
+                        state.sessions.touch(&connection.session_id);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(error)) => {
@@ -202,7 +172,7 @@ async fn handle_socket(
                 }
             }
             event = receiver.recv() => {
-                if !connection_is_current(&state, &connection) {
+                if !state.sessions.is_current(&connection) {
                     break;
                 }
                 match event {
@@ -234,7 +204,9 @@ async fn handle_socket(
 
     drop(receiver);
     events.remove_if_idle(&connection.room);
-    session_cleanup.cleanup_socket_session(connection.session_id, connection.connection_id);
+    state
+        .sessions
+        .close_connection(connection.session_id, connection.connection_id);
 }
 
 async fn close_rate_limited(socket: &mut WebSocket) {
@@ -277,16 +249,4 @@ async fn send_room_snapshot(socket: &mut WebSocket, state: &AppState, room: &Roo
         return false;
     };
     send_message(socket, Message::Text(text)).await
-}
-
-fn connection_is_current(state: &AppState, connection: &AuthenticatedConnection) -> bool {
-    state.sessions.read().ok().is_some_and(|sessions| {
-        sessions.is_current_connection(&connection.session_id, connection.connection_id)
-    })
-}
-
-fn touch_session(state: &AppState, session_id: &Uuid) {
-    if let Ok(sessions) = state.sessions.read() {
-        sessions.touch(session_id);
-    }
 }

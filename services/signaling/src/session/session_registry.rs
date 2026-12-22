@@ -1,5 +1,4 @@
 use crate::room::RoomKey;
-use axum::http::StatusCode;
 use moqcast_base::rate_limit::TokenBucket;
 use moqcast_core::{CreateSessionRequest, CreateSessionResponse, SessionRole};
 use std::{
@@ -14,64 +13,31 @@ const MAX_TENANT_SESSIONS: usize = 4096;
 const MAX_ROOM_SESSIONS: usize = 1024;
 const MAX_USER_SESSIONS: usize = 16;
 
-pub(crate) struct SessionRecord {
-    pub(crate) session_id: Uuid,
-    pub(crate) room: RoomKey,
-    pub(crate) role: SessionRole,
-    pub(crate) publisher_id: String,
-    pub(crate) user_id: String,
-    pub(crate) signaling_ticket: Option<String>,
-    pub(crate) active_connection_id: Option<Uuid>,
-    pub(crate) expires_at: Instant,
-    /// Wall-clock liveness timestamp. Refreshed by the WS handler
-    /// on every received frame (Text/Binary/Ping/Pong) and on
-    /// every successful Pong round-trip. Read by `drain_idle` so
-    /// the janitor can reap half-open connections that never
-    /// produced a FIN/RST.
-    ///
-    /// Wrapped in a `Mutex<Instant>` so the per-frame `touch` can
-    /// take the registry's `RwLock` *read* lock to look up the
-    /// record, drop the registry lock, and then mutate the
-    /// timestamp without ever serialising with concurrent reads
-    /// on unrelated sessions. Prior to this change the entire
-    /// `Mutex<SessionRegistry>` was held for the duration of
-    /// `touch`, so N concurrent WS frames on N different sessions
-    /// became serialised.
-    pub(crate) last_seen_at: Mutex<Instant>,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionError {
+    RateLimited,
+    CapacityExceeded,
+    TenantQuotaExceeded,
+    RoomQuotaExceeded,
+    UserQuotaExceeded,
 }
 
-impl Clone for SessionRecord {
-    /// Manual `Clone` because `Mutex<Instant>` does not
-    /// implement `Clone`. The clone takes a snapshot of the
-    /// current timestamp under the interior lock; if the lock is
-    /// poisoned we fall back to `Instant::now()` so the cloned
-    /// record still has a well-defined (and conservative —
-    /// "just now") timestamp rather than panicking. Only the
-    /// janitor and snapshot paths call `clone`, so a stale
-    /// "now" on poison does not affect the per-frame `touch`
-    /// hot path.
-    fn clone(&self) -> Self {
-        let last_seen_at = self
-            .last_seen_at
-            .lock()
-            .map(|guard| *guard)
-            .unwrap_or_else(|_| Instant::now());
-        Self {
-            session_id: self.session_id,
-            room: self.room.clone(),
-            role: self.role,
-            publisher_id: self.publisher_id.clone(),
-            user_id: self.user_id.clone(),
-            signaling_ticket: self.signaling_ticket.clone(),
-            active_connection_id: self.active_connection_id,
-            expires_at: self.expires_at,
-            last_seen_at: Mutex::new(last_seen_at),
-        }
-    }
+pub(super) struct SessionRecord {
+    pub(super) session_id: Uuid,
+    pub(super) room: RoomKey,
+    pub(super) role: SessionRole,
+    pub(super) publisher_id: String,
+    user_id: String,
+    signaling_ticket: Option<String>,
+    active_connection_id: Option<Uuid>,
+    expires_at: Instant,
+    /// Per-record locking lets independent connections refresh liveness under
+    /// a shared registry read lock.
+    last_seen_at: Mutex<Instant>,
 }
 
-pub(crate) struct SessionRegistry {
-    pub(crate) sessions: HashMap<Uuid, SessionRecord>,
+pub(super) struct SessionRegistry {
+    sessions: HashMap<Uuid, SessionRecord>,
     creation_rate: TokenBucket,
 }
 
@@ -85,21 +51,21 @@ impl Default for SessionRegistry {
 }
 
 impl SessionRegistry {
-    pub(crate) fn session_count(&self) -> usize {
+    pub(super) fn session_count(&self) -> usize {
         self.sessions.len()
     }
 
     /// Caller holds the registry lock through token creation and insert.
-    pub(crate) fn admit(
+    pub(super) fn admit(
         &mut self,
         request: &CreateSessionRequest,
         now: Instant,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), AdmissionError> {
         if !self.creation_rate.take(1, now) {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+            return Err(AdmissionError::RateLimited);
         }
         if self.sessions.len() >= MAX_SESSIONS {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+            return Err(AdmissionError::CapacityExceeded);
         }
         let tenant = self
             .sessions
@@ -111,16 +77,19 @@ impl SessionRegistry {
             .filter(|s| s.room.room_id == request.room_id.0)
             .count();
         let user_count = tenant.filter(|s| s.user_id == request.user_id.0).count();
-        if tenant_count >= MAX_TENANT_SESSIONS
-            || room_count >= MAX_ROOM_SESSIONS
-            || user_count >= MAX_USER_SESSIONS
-        {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+        if tenant_count >= MAX_TENANT_SESSIONS {
+            return Err(AdmissionError::TenantQuotaExceeded);
+        }
+        if room_count >= MAX_ROOM_SESSIONS {
+            return Err(AdmissionError::RoomQuotaExceeded);
+        }
+        if user_count >= MAX_USER_SESSIONS {
+            return Err(AdmissionError::UserQuotaExceeded);
         }
         Ok(())
     }
 
-    pub(crate) fn insert(
+    pub(super) fn insert(
         &mut self,
         request: &CreateSessionRequest,
         response: &CreateSessionResponse,
@@ -145,47 +114,43 @@ impl SessionRegistry {
         );
     }
 
-    /// TTL-filtered lookup. Kept for tests and as the explicit
-    /// "valid AND unexpired" surface; `delete_session` uses
-    /// `get_raw` so an expired-but-live record can still be
-    /// cleaned up. Production callers should reach for
-    /// `is_current_connection` or `get_raw` instead.
-    #[allow(dead_code)]
-    pub(crate) fn get(&self, session_id: &Uuid) -> Option<SessionRecord> {
-        self.sessions
-            .get(session_id)
+    #[cfg(test)]
+    fn get(&self, session_id: &Uuid) -> Option<&SessionRecord> {
+        self.get_raw(session_id)
             .filter(|record| record.expires_at > Instant::now())
-            .cloned()
     }
 
-    /// Read the record without applying the TTL filter. Used by
-    /// `delete_session` so an expired-but-live record can still
-    /// be cleaned up under HMAC-authenticated control.
-    pub(crate) fn get_raw(&self, session_id: &Uuid) -> Option<SessionRecord> {
-        self.sessions.get(session_id).cloned()
+    #[cfg(test)]
+    pub(super) fn expire(&mut self, session_id: &Uuid) {
+        self.sessions
+            .get_mut(session_id)
+            .expect("registered session")
+            .expires_at = Instant::now();
+        assert!(self.get(session_id).is_none());
     }
 
-    /// True iff a record is present and its `active_connection_id`
-    /// matches the given connection. Used by `connection_is_current`.
-    /// TTL is intentionally ignored: a live connection past
-    /// `expires_at` stays current; the janitor separately decides
-    /// whether to drain the entry based on `active_connection_id`.
-    pub(crate) fn is_current_connection(&self, session_id: &Uuid, connection_id: Uuid) -> bool {
+    /// Deletion must also find live sessions past their ticket TTL.
+    pub(super) fn get_raw(&self, session_id: &Uuid) -> Option<&SessionRecord> {
+        self.sessions.get(session_id)
+    }
+
+    /// A claimed connection remains current past the initial ticket TTL.
+    pub(super) fn is_current_connection(&self, session_id: &Uuid, connection_id: Uuid) -> bool {
         self.sessions
             .get(session_id)
             .is_some_and(|record| record.active_connection_id == Some(connection_id))
     }
 
-    pub(crate) fn remove(&mut self, session_id: &Uuid) -> Option<SessionRecord> {
+    pub(super) fn remove(&mut self, session_id: &Uuid) -> Option<SessionRecord> {
         self.sessions.remove(session_id)
     }
 
-    pub(crate) fn claim_connection_with_ticket(
+    pub(super) fn claim_connection_with_ticket(
         &mut self,
         session_id: &Uuid,
         signaling_ticket: &str,
         connection_id: Uuid,
-    ) -> Option<SessionRecord> {
+    ) -> Option<&SessionRecord> {
         let record = self.sessions.get_mut(session_id)?;
         if record.expires_at <= Instant::now()
             || record.signaling_ticket.as_deref() != Some(signaling_ticket)
@@ -197,10 +162,10 @@ impl SessionRegistry {
         if let Ok(mut last_seen) = record.last_seen_at.lock() {
             *last_seen = Instant::now();
         }
-        Some(record.clone())
+        Some(record)
     }
 
-    pub(crate) fn remove_if_connection(
+    pub(super) fn remove_if_connection(
         &mut self,
         session_id: &Uuid,
         connection_id: Uuid,
@@ -219,7 +184,7 @@ impl SessionRegistry {
     /// client's reconnect loop cover eventual teardown. The
     /// `expires_at == now` boundary is preserved (matches the existing
     /// test).
-    pub(crate) fn drain_expired(&mut self, now: Instant) -> Vec<SessionRecord> {
+    pub(super) fn drain_expired(&mut self, now: Instant) -> Vec<SessionRecord> {
         let expired = self
             .sessions
             .iter()
@@ -237,12 +202,7 @@ impl SessionRegistry {
     /// Update the liveness timestamp for a record. No-op if
     /// missing. Called from the WS handler on every received
     /// frame and on every Pong response.
-    ///
-    /// The `RwLock<SessionRegistry>` contract means `touch` is
-    /// called under a *read* lock by the WS handler — only the
-    /// interior `Mutex<Instant>` is taken for writing. Concurrent
-    /// touches on different sessions are no longer serialised.
-    pub(crate) fn touch(&self, session_id: &Uuid) {
+    pub(super) fn touch(&self, session_id: &Uuid) {
         if let Some(record) = self.sessions.get(session_id) {
             if let Ok(mut last_seen) = record.last_seen_at.lock() {
                 *last_seen = Instant::now();
@@ -255,7 +215,7 @@ impl SessionRegistry {
     /// The janitor follows up with `cleanup_removed_session` to
     /// clear the catalog and broadcast a `SessionClosed` event
     /// for publishers.
-    pub(crate) fn drain_idle(
+    pub(super) fn drain_idle(
         &mut self,
         now: Instant,
         idle_threshold: Duration,
@@ -282,18 +242,36 @@ impl SessionRegistry {
 }
 
 #[cfg(test)]
+pub(super) fn session_record(
+    session_id: Uuid,
+    role: SessionRole,
+    publisher_id: &str,
+) -> SessionRecord {
+    SessionRecord {
+        session_id,
+        room: crate::tests::room("live_123"),
+        role,
+        publisher_id: publisher_id.to_string(),
+        user_id: "test-user".into(),
+        signaling_ticket: Some("test-ticket".to_string()),
+        active_connection_id: None,
+        expires_at: Instant::now() + Duration::from_secs(3_600),
+        last_seen_at: std::sync::Mutex::new(Instant::now()),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::session_record;
 
     #[test]
     fn session_admission_enforces_user_room_tenant_and_global_quotas() {
         let request = crate::tests::valid_session_request();
         for (count, expected) in [
-            (MAX_USER_SESSIONS, StatusCode::TOO_MANY_REQUESTS),
-            (MAX_ROOM_SESSIONS, StatusCode::TOO_MANY_REQUESTS),
-            (MAX_TENANT_SESSIONS, StatusCode::TOO_MANY_REQUESTS),
-            (MAX_SESSIONS, StatusCode::SERVICE_UNAVAILABLE),
+            (MAX_USER_SESSIONS, AdmissionError::UserQuotaExceeded),
+            (MAX_ROOM_SESSIONS, AdmissionError::RoomQuotaExceeded),
+            (MAX_TENANT_SESSIONS, AdmissionError::TenantQuotaExceeded),
+            (MAX_SESSIONS, AdmissionError::CapacityExceeded),
         ] {
             let mut registry = SessionRegistry::default();
             for i in 0..count {
@@ -332,7 +310,7 @@ mod tests {
         }
         assert_eq!(
             registry.admit(&request, now),
-            Err(StatusCode::TOO_MANY_REQUESTS)
+            Err(AdmissionError::RateLimited)
         );
         assert!(registry
             .admit(&request, now + Duration::from_secs(1))
@@ -513,8 +491,6 @@ mod tests {
         let claimed = registry
             .claim_connection_with_ticket(&id, "test-ticket", Uuid::new_v4())
             .expect("claim succeeds");
-        // The returned clone must reflect the fresh timestamp; the
-        // registry entry must match it.
         let claimed_at = *claimed.last_seen_at.lock().unwrap();
         assert!(claimed_at > Instant::now() - Duration::from_secs(5));
         let stored = *registry
