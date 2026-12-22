@@ -45,20 +45,15 @@ impl RoomEventHub {
             .subscribe()
     }
 
-    pub(crate) fn send(
-        &self,
-        event: RoomEvent,
-    ) -> Result<usize, broadcast::error::SendError<RoomEvent>> {
+    /// Returns the receiver count, or None if the room has no listeners.
+    pub(crate) fn send(&self, event: RoomEvent) -> Option<usize> {
         let sender = self
             .rooms
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&event.room)
-            .cloned();
-        match sender {
-            Some(sender) => sender.send(event),
-            None => Err(broadcast::error::SendError(event)),
-        }
+            .cloned()?;
+        sender.send(event).ok()
     }
 
     pub(crate) fn remove_if_idle(&self, room: &RoomKey) {

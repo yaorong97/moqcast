@@ -5,24 +5,14 @@ use crate::{
     room::RoomKey,
 };
 use moqcast_core::protocol::{RoomSnapshot, ServerSignalingEvent, TrackCatalogEntry};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 use uuid::Uuid;
 
-/// Owns the catalog commit boundary: revision assignment, mutation, broadcast order and
-/// persistence are completed while one registry lock is held.
+/// Mutations, broadcasts and persistence enqueues share one write lock.
+/// The persistence worker performs serialization and disk I/O separately.
 pub(crate) struct CatalogService {
-    /// `RwLock<Arc<RoomRegistry>>` lets concurrent read paths
-    /// (`registry_snapshot`, `snapshot_with_revision`,
-    /// `publisher_publishes_track`, `allow_keyframe_request`)
-    /// take a shared lock for an O(1) `Arc::clone` instead of a
-    /// full deep clone — the catalog is read on every
-    /// Relay-pressure adapter tick, every `/admin/overview`
-    /// request, every `/metrics` probe, and every WS upgrade, so a
-    /// `Mutex<RoomRegistry>` was the hot path. The `Arc` is
-    /// replaceable: mutations write a new `Arc<RoomRegistry>` and
-    /// swap it into the lock, so existing readers keep their
-    /// snapshot of the previous state without ever blocking a
-    /// writer.
+    /// Readers and the persistence worker can retain an immutable snapshot
+    /// after releasing the registry lock.
     registry: RwLock<Arc<RoomRegistry>>,
     events: Arc<RoomEventHub>,
     persistence: Option<RoomRevisionPersistence>,
@@ -101,45 +91,23 @@ impl CatalogService {
         publisher_id: &str,
         owner_session_id: Uuid,
     ) -> usize {
-        // Hold the write lock across the broadcast loop, same
-        // discipline as `commit()` and `commit_batch()`: a
-        // concurrent `commit()` (e.g. another publisher's
-        // `publish_track`) can otherwise win the race, enqueue
-        // its higher-revision `TrackPublished` first, and the
-        // receiver's revision-based de-duplication permanently
-        // drops our lower-revision `TrackUnpublished`. The
-        // broadcast channel's internal lock is held only for
-        // each `send` call, so holding the registry write lock
-        // across the whole loop keeps the per-track revision
-        // sequence in lockstep with the broadcast order.
-        let snapshot = {
-            let mut guard = match self.registry.write() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    tracing::warn!("room registry lock poisoned; skipping publisher cleanup");
-                    return 0;
-                }
-            };
-            // COW: clone-on-write through `Arc::make_mut` so
-            // readers holding a clone of the prior `Arc` keep
-            // their reference and the mutation lands in a fresh
-            // allocation. This mirrors the COW pattern
-            // `with_mutated_registry` uses.
-            let registry: &mut RoomRegistry = Arc::make_mut(&mut *guard);
-            let snapshot = registry.remove_session_tracks(room, publisher_id, owner_session_id);
-            for mutation in &snapshot {
-                self.broadcast(
-                    room,
-                    ServerSignalingEvent::TrackUnpublished(mutation.clone()),
-                );
+        let mut guard = match self.registry.write() {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::warn!("room registry lock poisoned; skipping publisher cleanup");
+                return 0;
             }
-            drop(guard);
-            snapshot
         };
-        if !snapshot.is_empty() {
-            self.enqueue_snapshot();
+        let removed =
+            Arc::make_mut(&mut guard).remove_session_tracks(room, publisher_id, owner_session_id);
+        let count = removed.len();
+        for mutation in removed {
+            self.broadcast(room, ServerSignalingEvent::TrackUnpublished(mutation));
         }
-        snapshot.len()
+        if count > 0 {
+            self.enqueue_snapshot(&guard);
+        }
+        count
     }
 
     pub(crate) fn snapshot_with_revision(
@@ -167,13 +135,7 @@ impl CatalogService {
         publisher: &str,
         track: &str,
     ) -> bool {
-        // `allow_keyframe_request` mutates the registry's last-
-        // request timestamp. Take a write lock and use
-        // `Arc::make_mut` so the mutation lands on the live
-        // `Arc<RoomRegistry>` whenever the strong count is 1, and
-        // copies (and re-swap) when an external reader is still
-        // holding the previous snapshot — which is the same
-        // COW pattern `with_mutated_registry` uses.
+        // Updating the cooldown must preserve outstanding snapshots.
         let mut guard = match self.registry.write() {
             Ok(guard) => guard,
             Err(_) => return false,
@@ -208,13 +170,7 @@ impl CatalogService {
         let snapshot = self
             .registry_snapshot()
             .ok_or_else(|| anyhow::anyhow!("room registry lock poisoned during shutdown"))?;
-        // The persistence API takes a `RoomRegistry` by value
-        // (its `watch::Sender<Option<RoomRegistry>>` carries an
-        // owned snapshot). Unwrap the `Arc` when it's the only
-        // remaining owner — fall back to a clone for the common
-        // case where readers still hold a clone.
-        let owned = Arc::try_unwrap(snapshot).unwrap_or_else(|arc| (*arc).clone());
-        persistence.shutdown_and_flush(owned).await
+        persistence.shutdown_and_flush(snapshot).await
     }
 
     fn commit(
@@ -244,8 +200,7 @@ impl CatalogService {
         };
         *guard = Arc::new(next);
         self.broadcast(room, event);
-        drop(guard);
-        self.enqueue_snapshot();
+        self.enqueue_snapshot(&guard);
         true
     }
 
@@ -278,8 +233,7 @@ impl CatalogService {
         };
         let event = ServerSignalingEvent::RoomSnapshot(RoomSnapshot { revision, tracks });
         self.broadcast(room, event);
-        drop(guard);
-        self.enqueue_snapshot();
+        self.enqueue_snapshot(&guard);
         true
     }
 
@@ -291,21 +245,12 @@ impl CatalogService {
         });
     }
 
-    /// Enqueue the *current* registry snapshot to the persistence
-    /// worker. Reads the `Arc<RoomRegistry>` from under the lock
-    /// and hands the persistence layer an owned clone — the
-    /// `watch::Sender<Option<RoomRegistry>>` keeps an owned
-    /// snapshot, not an `Arc`. The two dereferences peel off the
-    /// `RwLockReadGuard` and the `Arc` in turn.
-    fn enqueue_snapshot(&self) {
-        let Some(persistence) = self.persistence.as_ref() else {
-            return;
-        };
-        let snapshot = match self.registry.read().ok() {
-            Some(guard) => (**guard).clone(),
-            None => return,
-        };
-        persistence.enqueue(snapshot);
+    // A watch channel keeps the last send. Releasing the write lock before
+    // sending could let an older snapshot overwrite a newer commit.
+    fn enqueue_snapshot(&self, guard: &RwLockWriteGuard<'_, Arc<RoomRegistry>>) {
+        if let Some(persistence) = &self.persistence {
+            persistence.enqueue(Arc::clone(guard));
+        }
     }
 }
 

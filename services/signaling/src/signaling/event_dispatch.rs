@@ -35,14 +35,28 @@ pub(crate) struct DispatchOutcome {
     pub(crate) forwarding_event: Option<ServerSignalingEvent>,
 }
 
-/// Applies the side effects of one authenticated client event. WebSocket transport only
-/// supplies the raw message and keeps ownership of socket I/O.
+/// Applies one parsed client event without holding any locks across socket I/O.
 pub(crate) fn handle_client_event(
     state: &AppState,
     connection: &AuthenticatedConnection,
     event: &SignalingClientEvent,
 ) {
-    let outcome = dispatch_client_event(event, connection, &state.catalog, &state.qoe_controller);
+    let dispatch =
+        || dispatch_client_event(event, connection, &state.catalog, &state.qoe_controller);
+    let outcome = if connection.role == SessionRole::Publisher {
+        // The socket's earlier check can race with DELETE or idle eviction.
+        // Keep the session read lock through the synchronous catalog commit.
+        // Cleanup takes the session write lock before removing owned tracks.
+        let Ok(sessions) = state.sessions.read() else {
+            return;
+        };
+        if !sessions.is_current_connection(&connection.session_id, connection.connection_id) {
+            return;
+        }
+        dispatch()
+    } else {
+        dispatch()
+    };
     if let Some(report) = outcome.subscriber_qoe.as_ref() {
         log_subscriber_qoe(report);
     }
@@ -67,7 +81,7 @@ pub(crate) fn handle_client_event(
     }
 }
 
-pub(crate) fn dispatch_client_event(
+fn dispatch_client_event(
     event: &SignalingClientEvent,
     connection: &AuthenticatedConnection,
     catalog: &CatalogService,

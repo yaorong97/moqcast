@@ -57,7 +57,7 @@ pub(crate) struct RoomRevisionStore {
 
 #[derive(Clone)]
 pub(crate) struct RoomRevisionPersistence {
-    sender: watch::Sender<Option<RoomRegistry>>,
+    sender: watch::Sender<Option<Arc<RoomRegistry>>>,
     shutdown: watch::Sender<bool>,
     worker: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
     store: Arc<RoomRevisionStore>,
@@ -187,7 +187,7 @@ impl RoomRevisionStore {
 
 impl RoomRevisionPersistence {
     pub(crate) fn start(store: Arc<RoomRevisionStore>) -> Self {
-        let (sender, mut receiver) = watch::channel::<Option<RoomRegistry>>(None);
+        let (sender, mut receiver) = watch::channel::<Option<Arc<RoomRegistry>>>(None);
         let (shutdown, mut shutdown_receiver) = watch::channel(false);
         let worker_store = Arc::clone(&store);
         let worker = tokio::spawn(async move {
@@ -226,13 +226,16 @@ impl RoomRevisionPersistence {
         }
     }
 
-    pub(crate) fn enqueue(&self, snapshot: RoomRegistry) {
+    pub(crate) fn enqueue(&self, snapshot: Arc<RoomRegistry>) {
         if self.sender.send(Some(snapshot)).is_err() {
             warn!("room registry persistence worker is unavailable");
         }
     }
 
-    pub(crate) async fn shutdown_and_flush(&self, snapshot: RoomRegistry) -> anyhow::Result<()> {
+    pub(crate) async fn shutdown_and_flush(
+        &self,
+        snapshot: Arc<RoomRegistry>,
+    ) -> anyhow::Result<()> {
         self.shutdown.send_replace(true);
         if let Some(worker) = self.worker.lock().await.take() {
             worker.await.map_err(|error| {
@@ -245,12 +248,12 @@ impl RoomRevisionPersistence {
 
 async fn persist_with_retry(
     store: Arc<RoomRevisionStore>,
-    snapshot: RoomRegistry,
+    snapshot: Arc<RoomRegistry>,
 ) -> anyhow::Result<()> {
     let mut last_error = None;
     for attempt in 1..=PERSIST_RETRY_ATTEMPTS {
         let attempt_store = Arc::clone(&store);
-        let attempt_snapshot = snapshot.clone();
+        let attempt_snapshot = Arc::clone(&snapshot);
         match tokio::task::spawn_blocking(move || attempt_store.persist(&attempt_snapshot)).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => last_error = Some(error),
@@ -423,9 +426,9 @@ mod tests {
             latest_session,
         );
 
-        persistence.enqueue(first);
+        persistence.enqueue(Arc::new(first));
         persistence
-            .shutdown_and_flush(latest)
+            .shutdown_and_flush(Arc::new(latest))
             .await
             .expect("flush latest registry snapshot");
 
