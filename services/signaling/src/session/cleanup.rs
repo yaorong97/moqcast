@@ -1,9 +1,9 @@
 //! Session and WebSocket cleanup at their shared ownership boundary.
 
+use super::registry::SessionRecord;
 use crate::{
-    catalog::catalog_service::CatalogService,
+    catalog::CatalogService,
     events::{RoomEvent, RoomEventHub},
-    session::session_registry::SessionRecord,
 };
 use moqcast_core::{
     protocol::{ServerSignalingEvent, SessionClosed},

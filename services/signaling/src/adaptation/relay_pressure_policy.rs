@@ -1,11 +1,8 @@
-use crate::{
-    adaptation::qoe_controller::QoePressure,
-    adaptation::relay_pressure_window::RelayTrackPressureSample,
-    relay::stats::RelaySubscriberStatsSnapshot, room::RoomKey,
-};
+use super::{qoe_signal::QoePressure, relay_pressure_window::RelayTrackPressureSample};
+use crate::{relay::RelaySubscriberStatsSnapshot, room::RoomKey};
 use moqcast_core::MediaCongestionState;
 
-pub(crate) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
+pub(super) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
     let parts = namespace.split('/').collect::<Vec<_>>();
     if parts.len() != 6 {
         return None;
@@ -22,7 +19,7 @@ pub(crate) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, Stri
     ))
 }
 
-pub(crate) fn relay_track_pressure<'a>(
+pub(super) fn relay_track_pressure<'a>(
     sample: &RelayTrackPressureSample,
     subscribers: impl Iterator<Item = &'a RelaySubscriberStatsSnapshot>,
 ) -> QoePressure {

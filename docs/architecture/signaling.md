@@ -1,6 +1,6 @@
 # Signaling 架构
 
-最后更新：2026-12-22。
+最后更新：2026-12-23。
 
 本文描述 `services/signaling` 中 `moqcast-signaling-server` 的当前实现。它是
 MoqCast 的**控制面**：创建和关闭媒体会话、签发媒体 token、维护房间 track 目录，并在
@@ -12,8 +12,8 @@ Relay。
 
 ## 源码目录
 
-`src/main.rs` 负责组装依赖、注册路由、调度后台任务和响应停机信号，`src/state.rs`
-保存共享依赖。
+`src/main.rs` 负责组装依赖、调度后台任务和响应停机信号，`src/router.rs` 注册路由，
+`src/state.rs` 保存共享依赖并为各接口组装所需状态。
 
 - `session/`：创建、鉴权、注册与清理；
 - `room.rs`：跨 session、catalog、signaling 和 adaptation 共享的房间标识；
@@ -29,9 +29,9 @@ Relay。
 这些模块仅在服务二进制内部可见，不增加公共 crate API。
 
 `relay/stats.rs` 的统计服务由 `main.rs` 创建并启动轮询，经 `AppState` 共享。它只提供原始 Relay
-快照，`adaptation/relay_pressure_window.rs` 维护按 track 的计数窗口。`admin` 读取缓存和压力窗口，
-`adaptation` 订阅统计更新并应用压力策略。两者共用采集结果，管理 API
-是否启用由 `auth.admin_secret` 单独控制。
+快照。`RelayPressureAdapter` 订阅统计更新，通过 `AdaptationService` 更新每条 track 的压力窗口。
+`admin` 读取缓存和压力快照，与压力控制共用 `RelayStatsIndex` 的订阅者匹配逻辑。
+管理 API 是否启用由 `auth.admin_secret` 单独控制。
 
 ## 总体架构
 
@@ -45,7 +45,7 @@ flowchart LR
 
     subgraph Signaling[moqcast-signaling-server：控制面]
         Router[Axum Router + Trace]
-        SessionAPI[session_api + auth<br/>请求校验、身份绑定、删除鉴权]
+        SessionAPI[session/api + auth<br/>请求校验、身份绑定、删除鉴权]
         Certificate[relay/certificate_hash<br/>Relay 证书指纹缓存]
         Manager[SessionManager<br/>会话准入、注册、连接归属与移除]
         Factory[SessionFactory<br/>能力协商、namespace、媒体 token]
@@ -55,14 +55,14 @@ flowchart LR
         Catalog[CatalogService<br/>目录事务边界]
         Hub[RoomEventHub<br/>按房间 broadcast]
         Rooms[(RoomRegistry<br/>房间 Track Catalog)]
-        QoE[QoeController<br/>QoE/Relay 压力聚合]
+        QoE[AdaptationService<br/>QoeController + RelayPressureWindow]
         Signals[qoe_signal<br/>压力分类]
         Adaptation[adaptation<br/>自适应事件构造与定向发布]
         Janitor[main<br/>定时清理]
         Cleanup[SessionCleanup<br/>撤销轨道、广播会话关闭]
-        Persist[room_revision_persistence<br/>可选 revision 游标快照]
+        Persist[catalog/persistence<br/>可选 revision 游标快照]
         RelayStats[RelayStatsService<br/>轮询与缓存]
-        Pressure[relay_pressure_window + adapter + policy<br/>Relay 压力窗口、适配与自适应请求]
+        Pressure[RelayPressureAdapter<br/>轨道匹配与压力判定]
 
         Router --> SessionAPI --> Manager
         Certificate --> SessionAPI
@@ -83,8 +83,8 @@ flowchart LR
         Janitor --> QoE
         Cleanup --> Catalog
         Cleanup --> Hub
-        Dispatch --> Signals --> QoE
-        RelayStats --> Pressure --> Signals
+        QoE --> Signals
+        RelayStats --> Pressure --> Catalog
         Pressure --> QoE
         QoE --> Adaptation --> Hub
     end
@@ -103,7 +103,7 @@ flowchart LR
 ## 请求、状态与后台任务
 
 服务入口在 `main.rs`。启动时加载 `-c` 指定的 YAML 配置，初始化 Relay 指纹来源，恢复可选的
-房间 revision 游标，并组装共享 `AppState`。`build_router()` 暴露以下接口：
+房间 revision 游标，并组装共享 `AppState`。`router.rs` 中的 `build_router()` 暴露以下接口：
 
 | 路径 | 职责 |
 |---|---|
@@ -135,7 +135,7 @@ ticket 认领连接，获得由服务端记录生成的 `AuthenticatedConnection
 - 只有 Publisher 可以发布或撤销 track；匹配 namespace 后交给 `CatalogService` 提交。
 - 只有 Subscriber 可以提出关键帧请求；服务端使用认证后的连接身份重建事件，再定向发送给 session 绑定的 Publisher，不转发客户端原始 JSON。
 - Subscriber QoE 报告和 Publisher telemetry 都会校验 track 与 Publisher 归属，随后记录结构化日志；QoE 报告还可能触发定向的 `publisher.adaptation.request`。
-- Relay stats 派生的拥塞压力不信任客户端输入，通过同一 QoE 控制器生成定向自适应请求。
+- Relay 拥塞压力由服务端根据 Relay stats 计算，与 Subscriber QoE 报告共用 `AdaptationService` 生成定向自适应请求。
 
 `CatalogService` 是目录的唯一提交边界。它在同一把 registry 锁内完成 track 变更、revision
 分配、canonical 事件广播和持久化入队；单条变更广播 `track.*` 增量，批量变更广播一次
@@ -162,9 +162,9 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | Session、一次性 ticket、连接归属 | `SessionManager` 持有的 `SessionRegistry` | 超时、删除或连接结束时清理。 |
 | Track、owner session、room revision | `CatalogService` + `RoomRegistry` | 活跃 track 仅在内存；可选文件只保存 revision。 |
 | 房间事件订阅 | `RoomEventHub` | 进程内；最后一个 receiver 离开后回收 channel。 |
-| QoE 压力窗口与节流 | `QoeController` | 进程内；按 TTL 和 session 生命周期清理。 |
+| QoE 压力窗口与节流 | `AdaptationService` 持有的 `QoeController` | 进程内，按样本 TTL 清理。 |
 | Relay stats 读模型 | `RelayStatsService` | 进程内缓存；轮询新原始快照覆盖。 |
-| Relay 压力窗口 | `RelayPressureWindow` | 进程内按 track 保存累计计数基线和最新差值，供 adaptation 与管理读模型共享。 |
+| Relay 压力窗口 | `AdaptationService` 持有的 `RelayPressureWindow` | 进程内按 track 保存累计计数基线和最新差值，供 adaptation 与管理读模型共享。 |
 
 ## 文件职责
 
@@ -175,35 +175,35 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 |---|---|
 | [`Cargo.toml`](../../services/signaling/Cargo.toml) | 定义 `moqcast-signaling` crate、二进制入口和依赖；生产侧使用 Axum/Tokio/Reqwest，测试侧补充 WebSocket 与 Router 测试工具。 |
 | [`Dockerfile`](../../services/signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中通过 `-c` 指定配置文件启动。 |
-| [`src/main.rs`](../../services/signaling/src/main.rs) | 二进制入口和依赖组装：初始化日志、加载配置/目录、构建 `AppState` 与 Axum routes、启动 Relay pressure adapter、其他后台任务和优雅关闭。 |
+| [`src/main.rs`](../../services/signaling/src/main.rs) | 初始化日志、加载配置和目录、构建 `AppState`，调用 [`src/router.rs`](../../services/signaling/src/router.rs) 注册路由，启动后台任务并处理优雅关闭。 |
 | [`src/config.rs`](../../services/signaling/src/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/room.rs`](../../services/signaling/src/room.rs) | 定义跨模块共享的 `RoomKey`，标识 tenant 与 room；不包含 catalog 状态。 |
-| [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 共享依赖容器，持有 session、事件 hub、`CatalogService`、QoE、Relay 原始 stats、压力窗口、鉴权配置和 shutdown watch sender。 |
+| [`src/state.rs`](../../services/signaling/src/state.rs) | `AppState` 持有共享服务、鉴权配置和停机信号，按需组装 `SessionApi`、`AdminApi`、`WsState` 和 `Observability`。 |
 | [`src/relay/certificate_hash.rs`](../../services/signaling/src/relay/certificate_hash.rs) | 解析显式配置的指纹，或轮询 Relay 管理接口并维护指纹缓存，供创建 session 时下发。 |
-| [`src/session/session_api.rs`](../../services/signaling/src/session/session_api.rs) | 处理 HTTP 参数、身份认证、请求校验和错误映射，读取 Relay 证书指纹并调用会话管理器。 |
-| [`src/session/session_manager.rs`](../../services/signaling/src/session/session_manager.rs) | 管理会话表和锁，协调准入、注册、连接认领、活跃时间、删除及过期清理。 |
+| [`src/session/api.rs`](../../services/signaling/src/session/api.rs) | 处理 HTTP 参数、身份认证、请求校验和错误映射，读取 Relay 证书指纹并调用会话管理器。 |
+| [`src/session/manager.rs`](../../services/signaling/src/session/manager.rs) | 管理会话表和锁，协调准入、注册、连接认领、活跃时间、删除及过期清理。 |
 | [`src/session/identity.rs`](../../services/signaling/src/session/identity.rs) | 定义 WebSocket 与事件分发共享的认证连接身份。 |
-| [`src/session/session_factory.rs`](../../services/signaling/src/session/session_factory.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
-| [`src/session/session_registry.rs`](../../services/signaling/src/session/session_registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
+| [`src/session/factory.rs`](../../services/signaling/src/session/factory.rs) | 创建 session 响应：分配 UUID、构造 Relay namespace、签发生产 HMAC 或显式开发 token，并从客户端能力及服务端视频策略中选出可用媒体配置；生产签名失败会向上返回错误。 |
+| [`src/session/registry.rs`](../../services/signaling/src/session/registry.rs) | 进程内 session 权威表；管理过期时间、WebSocket 活跃连接所有权和安全的“仅当前连接可删除”语义。 |
 | [`src/session/auth.rs`](../../services/signaling/src/session/auth.rs) | 认证工具：解析 Bearer token，验证媒体 token 与 server-side session claims；启用时校验可信网关密钥并覆盖 session 请求中的身份。 |
 | [`src/signaling/ws_protocol.rs`](../../services/signaling/src/signaling/ws_protocol.rs) | 使用 `moqcast-core::protocol` 的类型编解码 WebSocket JSON 消息，并校验客户端消息的协议版本。 |
 | [`src/signaling/ws_connection.rs`](../../services/signaling/src/signaling/ws_connection.rs) | 解析 WebSocket 查询参数，用一次性 ticket 认领 session，建立认证连接上下文，发送带 revision 的目录快照并处理收发、心跳、停机与订阅滞后。 |
-| [`src/signaling/event_dispatch.rs`](../../services/signaling/src/signaling/event_dispatch.rs) | 信令事件应用层：授权和归属校验，调用 catalog/QoE 用例，并为关键帧请求生成经服务端身份归一化的定向事件。 |
+| [`src/signaling/event_dispatch.rs`](../../services/signaling/src/signaling/event_dispatch.rs) | 校验授权和连接归属，调用 `CatalogService` 和 `AdaptationService`，并为关键帧请求生成经服务端身份归一化的定向事件。 |
 | [`src/events.rs`](../../services/signaling/src/events.rs) | 管理按 room 划分的广播 channel 和类型化事件，支持定向发送给指定 Publisher。 |
-| [`src/catalog/catalog_service.rs`](../../services/signaling/src/catalog/catalog_service.rs) | Track catalog 应用服务和提交边界：串行化 mutation/revision，广播 canonical 增量，触发 revision 持久化，并提供只读 snapshot。 |
-| [`src/catalog/catalog_api.rs`](../../services/signaling/src/catalog/catalog_api.rs) | `GET /v1/catalog`：只注入 `CatalogService`，验证 tenant/room 标识并返回目录快照，让观看端在创建 session 前发现目标 publisher。 |
-| [`src/catalog/room_registry.rs`](../../services/signaling/src/catalog/room_registry.rs) | 纯内存 catalog 数据结构：保存 track 的 owner session、维护不会因空房间而重置的 revision，并提供快照和 owner 安全的清理操作。 |
-| [`src/catalog/room_revision_persistence.rs`](../../services/signaling/src/catalog/room_revision_persistence.rs) | room revision 的可选 JSON 存储适配器：v2 快照、v1 安全迁移、原子替换、异步合并写入、重试及停机 flush；不恢复活跃 track。 |
+| [`src/catalog/service.rs`](../../services/signaling/src/catalog/service.rs) | 按序提交目录变更、广播事件并将 revision 入队。管理接口和 Relay 压力控制通过只读 [`CatalogSnapshot`](../../services/signaling/src/catalog/registry.rs) 遍历目录，无需持有读锁。 |
+| [`src/catalog/api.rs`](../../services/signaling/src/catalog/api.rs) | `GET /v1/catalog`：只注入 `CatalogService`，验证 tenant/room 标识并返回目录快照，让观看端在创建 session 前发现目标 publisher。 |
+| [`src/catalog/registry.rs`](../../services/signaling/src/catalog/registry.rs) | 记录轨道归属，按 owner 清理轨道，保留空房间的 revision。增量维护活跃房间数、轨道数和估算字节数，写入时按需复制房间索引和受影响的房间。 |
+| [`src/catalog/persistence.rs`](../../services/signaling/src/catalog/persistence.rs) | 按房间更新 revision 游标，后台合并后原子写入完整的 v2 JSON 快照。支持 v1 迁移、重试和停机写盘，不恢复活跃 track。 |
 | [`src/adaptation/qoe_signal.rs`](../../services/signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
-| [`src/adaptation/qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) | 按 `(room, publisher, track)` 聚合 pressure signal；负责样本 TTL、连续坏样本/严重样本判断、最小自适应间隔和 typed suggestion。 |
+| [`src/adaptation/qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) | 由 [`AdaptationService`](../../services/signaling/src/adaptation/service.rs) 管理，按 `(room, publisher, track)` 聚合压力信号，处理样本过期、连续异常判断、节流和自适应建议。 |
 | [`src/adaptation/adaptation_request.rs`](../../services/signaling/src/adaptation/adaptation_request.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |
 | [`src/relay/stats.rs`](../../services/signaling/src/relay/stats.rs) | 轮询 Relay `/stats`，维护原始快照的时效缓存，并通过 watch 发送更新。 |
 | [`src/adaptation/relay_pressure_policy.rs`](../../services/signaling/src/adaptation/relay_pressure_policy.rs) | 将 Relay namespace、队列和 datagram/stream 指标分类为 transport/QoE pressure；由压力控制与管理读模型共享。 |
-| [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 持有 Relay stats、catalog、QoE、事件 hub 和压力窗口这些窄依赖；消费新的 Relay stats，关联已发布 track 与订阅者队列状态，交给 QoE 控制器判定后，将自适应请求定向广播给 Publisher。 |
+| [`src/adaptation/relay_pressure_adapter.rs`](../../services/signaling/src/adaptation/relay_pressure_adapter.rs) | 订阅 Relay stats，通过目录快照和 [`RelayStatsIndex`](../../services/signaling/src/relay/stats_index.rs) 匹配已发布轨道与订阅者，在 QoE 锁外计算压力，再根据 `AdaptationService` 的建议向 Publisher 定向发送请求。 |
 | [`src/adaptation/relay_pressure_window.rs`](../../services/signaling/src/adaptation/relay_pressure_window.rs) | 将 Relay track 累计计数转换为窗口差值，保存最新压力窗口供 adaptation 和管理读模型使用。 |
-| [`src/session/session_cleanup.rs`](../../services/signaling/src/session/session_cleanup.rs) | 接收管理器已移除的会话，调用 `CatalogService` 清理 Publisher 拥有的轨道，再通过 `RoomEventHub` 广播 `session.closed`。 |
-| [`src/admin/admin_api.rs`](../../services/signaling/src/admin/admin_api.rs) | 可选、只读的管理 overview；验证独立 Bearer secret，并把 room catalog 与缓存的 Relay 指标关联为房间/流/传输压力视图。 |
-| [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | 提供 `/healthz`、`/readyz` 和 Prometheus 文本 `/metrics`，通过会话、目录和 QoE 模块的查询接口获取计数。 |
+| [`src/session/cleanup.rs`](../../services/signaling/src/session/cleanup.rs) | 接收管理器已移除的会话，调用 `CatalogService` 清理 Publisher 拥有的轨道，再通过 `RoomEventHub` 广播 `session.closed`。 |
+| [`src/admin/api.rs`](../../services/signaling/src/admin/api.rs) | 验证独立 Bearer secret，通过只读目录快照、Relay 统计索引和压力快照生成房间、流及传输压力概览。 |
+| [`src/admin/observability.rs`](../../services/signaling/src/admin/observability.rs) | 提供 `/healthz`、`/readyz` 和 Prometheus 文本 `/metrics`，通过 `SessionManager`、`CatalogService` 和 `AdaptationService` 的只读接口获取计数。 |
 | [`src/signaling/telemetry.rs`](../../services/signaling/src/signaling/telemetry.rs) | 将已被事件分派器验证的 Subscriber QoE 和 Publisher telemetry 输出为结构化 `tracing` 日志字段。 |
 | [`src/tests.rs`](../../services/signaling/src/tests.rs) | 跨模块测试公共夹具：构造 AppState、测试 Router、token、session、track、QoE 及 Relay stats 样本。 |
 | [`src/tests/integration/routes.rs`](../../services/signaling/src/tests/integration/routes.rs) | HTTP/WebSocket 路由集成测试，覆盖创建/删除 session、WebSocket 鉴权、带 revision 的 track 发布、断开清理，以及原生客户端与服务端的统一协议契约。 |

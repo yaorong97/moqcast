@@ -1,11 +1,13 @@
+use super::{
+    event_dispatch::handle_client_event,
+    ws_protocol::{parse_client_event, server_event_json},
+};
 use crate::{
     adaptation::AdaptationService,
-    catalog::catalog_service::CatalogService,
+    catalog::CatalogService,
     events::RoomEventHub,
     room::RoomKey,
     session::{AuthenticatedConnection, SessionManager},
-    signaling::event_dispatch::handle_client_event,
-    signaling::ws_protocol::{parse_client_event, server_event_json},
 };
 use axum::{
     extract::{

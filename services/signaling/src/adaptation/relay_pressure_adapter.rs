@@ -6,9 +6,9 @@ use super::{
     AdaptationService,
 };
 use crate::{
-    catalog::catalog_service::CatalogService,
+    catalog::CatalogService,
     events::RoomEventHub,
-    relay::{stats::RelayStatsReading, stats_index::RelayStatsIndex},
+    relay::{RelayStatsIndex, RelayStatsReading},
 };
 use std::sync::Arc;
 use tokio::sync::watch::Receiver;

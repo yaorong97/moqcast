@@ -1,15 +1,29 @@
-use anyhow::Context;
-use axum::{
-    routing::{delete, get, post},
-    Router,
+use crate::{
+    adaptation::{AdaptationService, RelayPressureAdapter},
+    admin::AdminConfig,
+    catalog::CatalogService,
+    config::{parse_http_url, parse_secret_header, validate_optional_secret, Config},
+    events::RoomEventHub,
+    relay::{
+        parse_certificate_hash, RelayCertificateHash, RelayCertificateHashPoller, RelayStatsService,
+    },
+    router::build_router,
+    session::{
+        SessionCleanup, SessionCreationAuthConfig, SessionFactory, SessionManager,
+        VideoProfilePolicy,
+    },
+    state::AppState,
 };
+use anyhow::Context;
+use axum::Router;
+use clap::Parser;
+use moqcast_base::{logging::init_logging_configured, server_config::ServerArgs};
 use std::{
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::watch};
-use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 mod adaptation;
@@ -19,28 +33,10 @@ mod config;
 mod events;
 mod relay;
 mod room;
+mod router;
 mod session;
 mod signaling;
 mod state;
-
-use adaptation::{AdaptationService, RelayPressureAdapter};
-use admin::admin_api::{admin_overview, AdminConfig};
-use admin::observability::{healthz, metrics, readyz};
-use catalog::catalog_api::room_catalog;
-use catalog::catalog_service::CatalogService;
-use clap::Parser;
-use config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
-use events::RoomEventHub;
-use moqcast_base::{logging::init_logging_configured, server_config::ServerArgs};
-use relay::certificate_hash::{
-    parse_certificate_hash, RelayCertificateHash, RelayCertificateHashPoller,
-};
-use relay::stats::RelayStatsService;
-use session::auth::SessionCreationAuthConfig;
-use session::session_api::{create_session, delete_session};
-use session::{SessionCleanup, SessionFactory, SessionManager, VideoProfilePolicy};
-use signaling::ws_connection::ws_handler;
-use state::AppState;
 
 const STATE_JANITOR_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -266,42 +262,6 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
         _ = terminate => info!("received SIGTERM; shutting down signaling server"),
     }
     shutdown.send_replace(true);
-}
-
-fn build_router(state: &AppState) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics))
-        .route("/v1/session", post(create_session))
-        .route("/v1/session/:session_id", delete(delete_session))
-        .route("/v1/catalog", get(room_catalog))
-        .route("/v1/ws", get(ws_handler).with_state(state.ws_state()))
-        .route(
-            "/v1/admin/overview",
-            get(admin_overview).with_state(state.admin_api()),
-        )
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
-        .layer(axum::middleware::from_fn(request_deadline))
-        .layer(TraceLayer::new_for_http())
-        .layer(axum::Extension(Arc::clone(&state.catalog)))
-        .layer(axum::Extension(state.session_api()))
-        .with_state(state.observability())
-}
-
-async fn request_deadline(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    match tokio::time::timeout(Duration::from_secs(15), next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => (
-            axum::http::StatusCode::REQUEST_TIMEOUT,
-            [(axum::http::header::CONNECTION, "close")],
-        )
-            .into_response(),
-    }
 }
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
+use super::telemetry::{log_publisher_telemetry, log_subscriber_qoe};
 use crate::{
     adaptation::{publish_adaptation_request, AdaptationService, QoeSuggestion},
-    catalog::catalog_service::CatalogService,
+    catalog::CatalogService,
     events::{RoomEvent, RoomEventHub},
     room::RoomKey,
     session::{AuthenticatedConnection, SessionManager},
-    signaling::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
 };
 use moqcast_core::{
     protocol::{
@@ -17,23 +17,23 @@ use moqcast_core::{
 use tracing::info;
 
 #[derive(Default)]
-pub(crate) enum EventForwarding {
+enum EventForwarding {
     #[default]
     None,
     Publisher(String),
 }
 
 #[derive(Default)]
-pub(crate) struct DispatchOutcome {
-    pub(crate) forwarding: EventForwarding,
-    pub(crate) subscriber_qoe: Option<SubscriberQoeReport>,
-    pub(crate) publisher_telemetry: Option<PublisherTelemetryReport>,
-    pub(crate) adaptation_suggestion: Option<QoeSuggestion>,
-    pub(crate) forwarding_event: Option<ServerSignalingEvent>,
+struct DispatchOutcome {
+    forwarding: EventForwarding,
+    subscriber_qoe: Option<SubscriberQoeReport>,
+    publisher_telemetry: Option<PublisherTelemetryReport>,
+    adaptation_suggestion: Option<QoeSuggestion>,
+    forwarding_event: Option<ServerSignalingEvent>,
 }
 
 /// Applies one parsed client event without holding any locks across socket I/O.
-pub(crate) fn handle_client_event(
+pub(super) fn handle_client_event(
     sessions: &SessionManager,
     catalog: &CatalogService,
     adaptation: &AdaptationService,
@@ -322,12 +322,12 @@ fn report_matches_connection(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ws_protocol::parse_client_event;
     use super::*;
-    use crate::signaling::ws_protocol::parse_client_event;
     use crate::tests::{
         client_event_json, connection, publisher_telemetry_event, report, room, track,
     };
-    use crate::{catalog::catalog_service::CatalogService, events::RoomEventHub};
+    use crate::{catalog::CatalogService, events::RoomEventHub};
     use std::sync::Arc;
     use uuid::Uuid;
 

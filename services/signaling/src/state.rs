@@ -1,15 +1,11 @@
 use crate::{
     adaptation::AdaptationService,
-    admin::{
-        admin_api::{AdminApi, AdminConfig},
-        observability::Observability,
-    },
-    catalog::catalog_service::CatalogService,
+    admin::{AdminApi, AdminConfig, Observability},
+    catalog::CatalogService,
     events::RoomEventHub,
-    relay::certificate_hash::RelayCertificateHash,
-    relay::stats::RelayStatsService,
-    session::{auth::SessionCreationAuthConfig, session_api::SessionApi, SessionManager},
-    signaling::ws_connection::WsState,
+    relay::{RelayCertificateHash, RelayStatsService},
+    session::{SessionApi, SessionCreationAuthConfig, SessionManager},
+    signaling::WsState,
 };
 use std::sync::Arc;
 use tokio::sync::watch;

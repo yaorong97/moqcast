@@ -150,7 +150,7 @@ pub(crate) fn parse_certificate_hash(input: &str) -> anyhow::Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::observability::readyz;
+    use crate::admin::readyz;
     use crate::tests::{test_state, valid_session_request};
     use axum::{
         body::{to_bytes, Body},
@@ -188,7 +188,7 @@ mod tests {
         );
         let mut state = test_state();
         state.media_certificate_hash = hash;
-        let app = crate::build_router(&state);
+        let app = crate::router::build_router(&state);
 
         assert_eq!(
             readyz(State(state.observability())).await,

@@ -1,8 +1,10 @@
 //! Room and track catalog management.
 
-pub(crate) mod catalog_api;
-pub(crate) mod catalog_service;
-mod room_registry;
-mod room_revision_persistence;
+mod api;
+mod persistence;
+mod registry;
+mod service;
 
-pub(crate) use room_registry::CatalogSnapshot;
+pub(crate) use api::room_catalog;
+pub(crate) use registry::CatalogSnapshot;
+pub(crate) use service::CatalogService;

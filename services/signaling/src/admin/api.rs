@@ -1,11 +1,8 @@
 use crate::{
     adaptation::{relay_transport_state, AdaptationService, RelayPressureSnapshot},
-    catalog::{catalog_service::CatalogService, CatalogSnapshot},
-    relay::{
-        stats::{RelayStatsService, RelayStatsSnapshot},
-        stats_index::RelayStatsIndex,
-    },
-    session::auth::bearer_token,
+    catalog::{CatalogService, CatalogSnapshot},
+    relay::{RelayStatsIndex, RelayStatsService, RelayStatsSnapshot},
+    session::bearer_token,
 };
 use axum::{
     extract::State,
@@ -30,50 +27,50 @@ pub(crate) struct AdminApi {
 
 #[derive(Serialize)]
 pub(crate) struct AdminOverview {
-    pub(crate) relay_available: bool,
-    pub(crate) active_publishers: u64,
-    pub(crate) active_subscribers: u64,
-    pub(crate) ingested_objects: u64,
-    pub(crate) ingested_bytes: u64,
-    pub(crate) fanout_objects: u64,
-    pub(crate) fanout_bytes: u64,
-    pub(crate) slow_subscribers: u64,
-    pub(crate) slow_subscriber_disconnects: u64,
-    pub(crate) transport_normal: usize,
-    pub(crate) transport_guarded: usize,
-    pub(crate) transport_congested: usize,
-    pub(crate) transport_severe: usize,
-    pub(crate) rooms: Vec<AdminRoomOverview>,
+    relay_available: bool,
+    active_publishers: u64,
+    active_subscribers: u64,
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    slow_subscribers: u64,
+    slow_subscriber_disconnects: u64,
+    transport_normal: usize,
+    transport_guarded: usize,
+    transport_congested: usize,
+    transport_severe: usize,
+    rooms: Vec<AdminRoomOverview>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct AdminRoomOverview {
-    pub(crate) tenant_id: String,
-    pub(crate) room_id: String,
-    pub(crate) streams: Vec<AdminStreamOverview>,
+struct AdminRoomOverview {
+    tenant_id: String,
+    room_id: String,
+    streams: Vec<AdminStreamOverview>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct AdminStreamOverview {
-    pub(crate) publisher_id: String,
-    pub(crate) track: String,
-    pub(crate) kind: String,
-    pub(crate) codec: String,
-    pub(crate) viewers: usize,
-    pub(crate) queued_objects: usize,
-    pub(crate) queued_bytes: usize,
-    pub(crate) slow_viewers: usize,
-    pub(crate) ingested_objects: u64,
-    pub(crate) ingested_bytes: u64,
-    pub(crate) fanout_objects: u64,
-    pub(crate) fanout_bytes: u64,
-    pub(crate) slow_subscribers: u64,
-    pub(crate) ingested_datagram_objects: u64,
-    pub(crate) ingested_datagram_bytes: u64,
-    pub(crate) fanout_datagram_objects: u64,
-    pub(crate) fanout_datagram_send_failures: u64,
-    pub(crate) fanout_stream_objects: u64,
-    pub(crate) transport_state: &'static str,
+struct AdminStreamOverview {
+    publisher_id: String,
+    track: String,
+    kind: String,
+    codec: String,
+    viewers: usize,
+    queued_objects: usize,
+    queued_bytes: usize,
+    slow_viewers: usize,
+    ingested_objects: u64,
+    ingested_bytes: u64,
+    fanout_objects: u64,
+    fanout_bytes: u64,
+    slow_subscribers: u64,
+    ingested_datagram_objects: u64,
+    ingested_datagram_bytes: u64,
+    fanout_datagram_objects: u64,
+    fanout_datagram_send_failures: u64,
+    fanout_stream_objects: u64,
+    transport_state: &'static str,
 }
 
 pub(crate) async fn admin_overview(
@@ -210,7 +207,7 @@ fn admin_stream_overview(
 #[cfg(test)]
 mod tests {
     use crate::adaptation::RelayPressureWindow;
-    use crate::relay::stats::{RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot};
+    use crate::relay::{RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot};
     use crate::tests::{relay_pressure_after_zero_baseline, relay_track, room, track};
 
     use super::*;

@@ -1,9 +1,7 @@
 //! Durable room revision cursors and their asynchronous persistence worker.
 
-use crate::{
-    catalog::room_registry::{RoomRegistry, RoomRevisions},
-    room::RoomKey,
-};
+use super::registry::{RoomRegistry, RoomRevisions};
+use crate::room::RoomKey;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

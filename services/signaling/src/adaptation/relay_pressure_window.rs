@@ -1,21 +1,21 @@
 //! Per-track Relay counter deltas used by adaptation and admin projections.
 
-use crate::relay::stats::{RelayStatsSnapshot, RelayTrackStatsSnapshot};
+use crate::relay::{RelayStatsSnapshot, RelayTrackStatsSnapshot};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct RelayTrackKey {
+struct RelayTrackKey {
     namespace: String,
     track: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RelayTrackPressureSample {
-    pub(crate) slow_subscribers: u64,
-    pub(crate) ingested_datagram_objects: u64,
-    pub(crate) fanout_datagram_objects: u64,
-    pub(crate) fanout_datagram_send_failures: u64,
-    pub(crate) fanout_stream_objects: u64,
+    slow_subscribers: u64,
+    ingested_datagram_objects: u64,
+    pub(super) fanout_datagram_objects: u64,
+    pub(super) fanout_datagram_send_failures: u64,
+    fanout_stream_objects: u64,
 }
 
 #[derive(Default)]
@@ -60,7 +60,7 @@ impl RelayPressureWindow {
         self.latest.clone()
     }
 
-    pub(crate) fn latest(&self) -> RelayPressureSnapshot {
+    pub(super) fn latest(&self) -> RelayPressureSnapshot {
         self.latest.clone()
     }
 }

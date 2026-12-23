@@ -1,4 +1,4 @@
-use super::session_registry::SessionRecord;
+use super::registry::SessionRecord;
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use moqcast_core::{verify_media_token, CreateSessionRequest, MediaTokenClaims, SessionRole};
 use uuid::Uuid;
@@ -8,14 +8,14 @@ pub(crate) struct SessionCreationAuthConfig {
     pub(crate) secret: String,
 }
 
-pub(crate) struct TrustedIdentity {
-    pub(crate) tenant_id: String,
-    pub(crate) room_id: String,
-    pub(crate) user_id: String,
-    pub(crate) publisher_id: String,
+pub(super) struct TrustedIdentity {
+    tenant_id: String,
+    room_id: String,
+    user_id: String,
+    publisher_id: String,
 }
 
-pub(crate) fn apply_trusted_identity(
+pub(super) fn apply_trusted_identity(
     request: &mut CreateSessionRequest,
     identity: TrustedIdentity,
 ) {
@@ -28,7 +28,7 @@ pub(crate) fn apply_trusted_identity(
     };
 }
 
-pub(crate) fn trusted_identity_for_session_creation(
+pub(super) fn trusted_identity_for_session_creation(
     auth: Option<&SessionCreationAuthConfig>,
     headers: &HeaderMap,
 ) -> Result<Option<TrustedIdentity>, StatusCode> {
@@ -50,10 +50,7 @@ pub(crate) fn trusted_identity_for_session_creation(
     }))
 }
 
-pub(crate) fn trusted_identity_header(
-    headers: &HeaderMap,
-    name: &'static str,
-) -> Result<String, StatusCode> {
+fn trusted_identity_header(headers: &HeaderMap, name: &'static str) -> Result<String, StatusCode> {
     let value = headers
         .get(name)
         .and_then(|value| value.to_str().ok())
@@ -95,8 +92,9 @@ pub(super) fn claims_match_session_record(
 }
 #[cfg(test)]
 mod tests {
+    use super::super::registry::session_record;
     use super::*;
-    use crate::{session::session_registry::session_record, tests::valid_session_request};
+    use crate::tests::valid_session_request;
     use axum::http::HeaderValue;
 
     #[test]

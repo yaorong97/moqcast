@@ -1,6 +1,5 @@
+use super::{persistence::RoomRevisionPersistence, registry::RoomRegistry, CatalogSnapshot};
 use crate::{
-    catalog::room_registry::{CatalogSnapshot, RoomRegistry},
-    catalog::room_revision_persistence::RoomRevisionPersistence,
     events::{RoomEvent, RoomEventHub},
     room::RoomKey,
 };

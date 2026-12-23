@@ -1,12 +1,14 @@
-pub(crate) mod auth;
+mod api;
+mod auth;
+mod cleanup;
+mod factory;
 mod identity;
-pub(crate) mod session_api;
-mod session_cleanup;
-mod session_factory;
-mod session_manager;
-mod session_registry;
+mod manager;
+mod registry;
 
+pub(crate) use api::{create_session, delete_session, SessionApi};
+pub(crate) use auth::{bearer_token, SessionCreationAuthConfig};
+pub(crate) use cleanup::SessionCleanup;
+pub(crate) use factory::{SessionFactory, VideoProfilePolicy};
 pub(crate) use identity::AuthenticatedConnection;
-pub(crate) use session_cleanup::SessionCleanup;
-pub(crate) use session_factory::{SessionFactory, VideoProfilePolicy};
-pub(crate) use session_manager::SessionManager;
+pub(crate) use manager::SessionManager;

@@ -1,8 +1,9 @@
 use super::{
-    qoe_controller::{QoeController, QoePressure, QoeSuggestion},
+    qoe_controller::{QoeController, QoeSuggestion},
+    qoe_signal::QoePressure,
     relay_pressure_window::{RelayPressureSnapshot, RelayPressureWindow},
 };
-use crate::{relay::stats::RelayStatsSnapshot, room::RoomKey};
+use crate::{relay::RelayStatsSnapshot, room::RoomKey};
 use moqcast_core::protocol::SubscriberQoeReport;
 use std::{sync::Mutex, time::Instant};
 

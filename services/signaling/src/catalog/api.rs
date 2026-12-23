@@ -1,4 +1,5 @@
-use crate::{catalog::catalog_service::CatalogService, room::RoomKey};
+use super::CatalogService;
+use crate::room::RoomKey;
 use axum::{
     extract::{Extension, Query},
     http::StatusCode,
@@ -10,8 +11,8 @@ use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CatalogQuery {
-    pub(crate) tenant_id: String,
-    pub(crate) room_id: String,
+    tenant_id: String,
+    room_id: String,
 }
 
 /// Returns the room catalog before a subscriber session is created.

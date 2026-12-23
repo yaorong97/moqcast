@@ -4,12 +4,12 @@ use moqcast_core::protocol::{
     ClientSignalingEvent, ClientSignalingMessage, ServerSignalingEvent, ServerSignalingMessage,
 };
 
-pub(crate) fn parse_client_event(text: &str) -> Option<ClientSignalingEvent> {
+pub(super) fn parse_client_event(text: &str) -> Option<ClientSignalingEvent> {
     let message = serde_json::from_str::<ClientSignalingMessage>(text).ok()?;
     (message.schema_version == moqcast_core::PROTOCOL_SCHEMA_VERSION).then_some(message.event)
 }
 
-pub(crate) fn server_event_json(event: ServerSignalingEvent) -> Option<String> {
+pub(super) fn server_event_json(event: ServerSignalingEvent) -> Option<String> {
     serde_json::to_string(&ServerSignalingMessage::new(event))
         .map_err(|error| tracing::error!(%error, "failed to serialize server signaling event"))
         .ok()

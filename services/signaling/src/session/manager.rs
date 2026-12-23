@@ -2,7 +2,7 @@
 
 use super::{
     auth::{claims_match_session_record, verified_session_claims},
-    session_registry::{AdmissionError, SessionRegistry},
+    registry::{AdmissionError, SessionRegistry},
     AuthenticatedConnection, SessionCleanup, SessionFactory,
 };
 use moqcast_core::{CreateSessionRequest, CreateSessionResponse, MediaTokenError};

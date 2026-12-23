@@ -1,12 +1,11 @@
 use crate::{
     adaptation::{AdaptationService, RelayPressureSnapshot, RelayPressureWindow},
-    admin::admin_api::AdminConfig,
-    build_router,
-    catalog::catalog_service::CatalogService,
+    admin::AdminConfig,
+    catalog::CatalogService,
     events::RoomEventHub,
-    relay::certificate_hash::RelayCertificateHash,
-    relay::stats::{RelayStatsSnapshot, RelayTrackStatsSnapshot},
+    relay::{RelayCertificateHash, RelayStatsSnapshot, RelayTrackStatsSnapshot},
     room::RoomKey,
+    router::build_router,
     session::{
         AuthenticatedConnection, SessionCleanup, SessionFactory, SessionManager, VideoProfilePolicy,
     },

@@ -1,7 +1,5 @@
-use crate::{
-    adaptation::qoe_controller::QoeSuggestion,
-    events::{RoomEvent, RoomEventHub},
-};
+use super::QoeSuggestion;
+use crate::events::{RoomEvent, RoomEventHub};
 use moqcast_core::protocol::{AdaptationRequest, ServerSignalingEvent};
 
 pub(crate) fn publish_adaptation_request(events: &RoomEventHub, suggestion: QoeSuggestion) {

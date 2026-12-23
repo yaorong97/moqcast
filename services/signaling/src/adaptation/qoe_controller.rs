@@ -1,8 +1,5 @@
-pub(crate) use crate::adaptation::qoe_signal::{PressureSignal, QoePressure};
-use crate::{
-    adaptation::qoe_signal::{qoe_pressure_signal, relay_pressure_signal},
-    room::RoomKey,
-};
+use super::qoe_signal::{qoe_pressure_signal, relay_pressure_signal, PressureSignal, QoePressure};
+use crate::room::RoomKey;
 use moqcast_core::{protocol::SubscriberQoeReport, MediaCongestionState};
 use std::{
     collections::HashMap,
@@ -69,11 +66,11 @@ struct WindowObservation {
 }
 
 impl QoeController {
-    pub(crate) fn track_window_count(&self) -> usize {
+    pub(super) fn track_window_count(&self) -> usize {
         self.tracks.len()
     }
 
-    pub(crate) fn prune_stale(&mut self, now: Instant) {
+    pub(super) fn prune_stale(&mut self, now: Instant) {
         self.tracks.retain(|_, window| {
             window
                 .samples
@@ -82,7 +79,7 @@ impl QoeController {
         });
     }
 
-    pub(crate) fn observe_report(
+    pub(super) fn observe_report(
         &mut self,
         room: RoomKey,
         mut report: SubscriberQoeReport,

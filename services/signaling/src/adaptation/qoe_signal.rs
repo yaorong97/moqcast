@@ -8,14 +8,14 @@ pub(crate) enum QoePressure {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PressureSignal {
-    pub(crate) pressure: QoePressure,
-    pub(crate) source: &'static str,
-    pub(crate) reason: &'static str,
-    pub(crate) score: u32,
+pub(super) struct PressureSignal {
+    pub(super) pressure: QoePressure,
+    pub(super) source: &'static str,
+    pub(super) reason: &'static str,
+    pub(super) score: u32,
 }
 
-pub(crate) fn relay_pressure_signal(pressure: QoePressure) -> PressureSignal {
+pub(super) fn relay_pressure_signal(pressure: QoePressure) -> PressureSignal {
     PressureSignal {
         pressure,
         source: "relay_pressure",
@@ -32,7 +32,7 @@ pub(crate) fn relay_pressure_signal(pressure: QoePressure) -> PressureSignal {
     }
 }
 
-pub(crate) fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
+pub(super) fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSignal {
     let receive_latency_ms = report
         .video
         .receive_latency_ms

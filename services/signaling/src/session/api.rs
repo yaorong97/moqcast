@@ -3,11 +3,11 @@ use super::{
         apply_trusted_identity, bearer_token, trusted_identity_for_session_creation,
         SessionCreationAuthConfig,
     },
-    session_manager::{DeleteAuthorization, SessionError},
-    session_registry::AdmissionError,
+    manager::{DeleteAuthorization, SessionError},
+    registry::AdmissionError,
     SessionManager,
 };
-use crate::relay::certificate_hash::RelayCertificateHash;
+use crate::relay::RelayCertificateHash;
 use axum::{
     extract::{Extension, Path},
     http::{
@@ -24,7 +24,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_CAPABILITY_LIST: usize = 32;
-pub(crate) const MAX_VIDEO_WIDTH: u32 = 16_384;
+const MAX_VIDEO_WIDTH: u32 = 16_384;
 const MAX_VIDEO_HEIGHT: u32 = 16_384;
 const MAX_VIDEO_FPS: u32 = 240;
 const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
@@ -100,7 +100,7 @@ pub(crate) async fn create_session(
     ))
 }
 
-pub(crate) fn validate_session_request(request: &CreateSessionRequest) -> Result<(), StatusCode> {
+fn validate_session_request(request: &CreateSessionRequest) -> Result<(), StatusCode> {
     if request.schema_version != moqcast_core::PROTOCOL_SCHEMA_VERSION {
         return Err(StatusCode::BAD_REQUEST);
     }

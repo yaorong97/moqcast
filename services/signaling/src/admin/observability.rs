@@ -1,6 +1,6 @@
 use crate::{
-    adaptation::AdaptationService, catalog::catalog_service::CatalogService,
-    relay::certificate_hash::RelayCertificateHash, session::SessionManager,
+    adaptation::AdaptationService, catalog::CatalogService, relay::RelayCertificateHash,
+    session::SessionManager,
 };
 use axum::{extract::State, http::StatusCode};
 use std::sync::Arc;
