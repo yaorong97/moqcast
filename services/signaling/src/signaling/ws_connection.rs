@@ -1,9 +1,11 @@
 use crate::{
+    adaptation::AdaptationService,
+    catalog::catalog_service::CatalogService,
+    events::RoomEventHub,
     room::RoomKey,
-    session::AuthenticatedConnection,
+    session::{AuthenticatedConnection, SessionManager},
     signaling::event_dispatch::handle_client_event,
     signaling::ws_protocol::{parse_client_event, server_event_json},
-    state::AppState,
 };
 use axum::{
     extract::{
@@ -23,12 +25,20 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct WsState {
+    pub(crate) sessions: Arc<SessionManager>,
+    pub(crate) catalog: Arc<CatalogService>,
+    pub(crate) adaptation: Arc<AdaptationService>,
+    pub(crate) events: Arc<RoomEventHub>,
+    pub(crate) shutdown: watch::Sender<bool>,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WsQuery {
@@ -37,7 +47,7 @@ pub(crate) struct WsQuery {
 }
 
 pub(crate) async fn ws_handler(
-    State(state): State<AppState>,
+    State(state): State<Arc<WsState>>,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -75,7 +85,7 @@ pub(crate) async fn ws_handler(
 
 async fn handle_socket(
     mut socket: WebSocket,
-    state: AppState,
+    state: Arc<WsState>,
     connection: AuthenticatedConnection,
 ) {
     // Includes malformed text, binary and control messages, before JSON parsing.
@@ -100,7 +110,7 @@ async fn handle_socket(
     // `last_seen_at` fresh on a working connection.
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    if !send_room_snapshot(&mut socket, &state, &connection.room).await {
+    if !send_room_snapshot(&mut socket, &state.catalog, &connection.room).await {
         drop(receiver);
         events.remove_if_idle(&connection.room);
         state
@@ -150,7 +160,10 @@ async fn handle_socket(
                         let Some(event) = parse_client_event(&text) else {
                             continue;
                         };
-                        handle_client_event(&state, &connection, &event);
+                        handle_client_event(
+                            &state.sessions, &state.catalog, &state.adaptation, &events,
+                            &connection, &event,
+                        );
                     }
                     Some(Ok(Message::Binary(_))) => {
                         state.sessions.touch(&connection.session_id);
@@ -192,7 +205,7 @@ async fn handle_socket(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "signaling websocket receiver lagged");
-                        if !send_room_snapshot(&mut socket, &state, &connection.room).await {
+                        if !send_room_snapshot(&mut socket, &state.catalog, &connection.room).await {
                             break;
                         }
                     }
@@ -237,11 +250,12 @@ async fn send_message(socket: &mut WebSocket, message: Message) -> bool {
     )
 }
 
-async fn send_room_snapshot(socket: &mut WebSocket, state: &AppState, room: &RoomKey) -> bool {
-    let (revision, tracks) = state
-        .catalog
-        .snapshot_with_revision(room)
-        .unwrap_or_default();
+async fn send_room_snapshot(
+    socket: &mut WebSocket,
+    catalog: &CatalogService,
+    room: &RoomKey,
+) -> bool {
+    let (revision, tracks) = catalog.snapshot_with_revision(room).unwrap_or_default();
     let Some(text) = server_event_json(ServerSignalingEvent::RoomSnapshot(RoomSnapshot {
         revision,
         tracks,

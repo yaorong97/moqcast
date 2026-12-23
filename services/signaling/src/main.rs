@@ -5,7 +5,7 @@ use axum::{
 };
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::watch};
@@ -23,9 +23,7 @@ mod session;
 mod signaling;
 mod state;
 
-use adaptation::qoe_controller::QoeController;
-use adaptation::relay_pressure_adapter::RelayPressureAdapter;
-use adaptation::relay_pressure_window::RelayPressureWindow;
+use adaptation::{AdaptationService, RelayPressureAdapter};
 use admin::admin_api::{admin_overview, AdminConfig};
 use admin::observability::{healthz, metrics, readyz};
 use catalog::catalog_api::room_catalog;
@@ -39,7 +37,7 @@ use relay::certificate_hash::{
 };
 use relay::stats::RelayStatsService;
 use session::auth::SessionCreationAuthConfig;
-use session::session_api::{create_session, delete_session, SessionApi};
+use session::session_api::{create_session, delete_session};
 use session::{SessionCleanup, SessionFactory, SessionManager, VideoProfilePolicy};
 use signaling::ws_connection::ws_handler;
 use state::AppState;
@@ -137,14 +135,13 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         sessions: Arc::new(SessionManager::new(factory, cleanup)),
         events,
         catalog,
-        qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+        adaptation: Arc::new(AdaptationService::default()),
         session_creation_auth,
         admin,
         relay_stats,
-        relay_pressure_window: Arc::new(Mutex::new(RelayPressureWindow::default())),
         shutdown,
     };
-    let app = build_router(state.clone());
+    let app = build_router(&state);
     let addr = SocketAddr::from(([0, 0, 0, 0], args.listen.port));
     let listener = TcpListener::bind(addr).await?;
     info!("MoqCast signaling server listening on http://{}", addr);
@@ -165,9 +162,13 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         max_connections,
         certificate_hash_poller,
     } = server;
-    let relay_pressure_task = RelayPressureAdapter::from_state(&state).map(|adapter| {
-        let shutdown = state.shutdown.subscribe();
-        tokio::spawn(adapter.run(shutdown))
+    let relay_pressure_task = state.relay_stats.as_ref().map(|stats| {
+        let adapter = RelayPressureAdapter::new(
+            Arc::clone(&state.catalog),
+            Arc::clone(&state.adaptation),
+            Arc::clone(&state.events),
+        );
+        tokio::spawn(adapter.run(stats.subscribe(), state.shutdown.subscribe()))
     });
     let relay_stats_task = state.relay_stats.clone().map(|relay_stats| {
         let shutdown = state.shutdown.subscribe();
@@ -177,7 +178,11 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
         let shutdown = state.shutdown.subscribe();
         tokio::spawn(poller.run(shutdown))
     });
-    let janitor_task = tokio::spawn(run_state_janitor(state.clone()));
+    let janitor_task = tokio::spawn(run_state_janitor(
+        Arc::clone(&state.sessions),
+        Arc::clone(&state.adaptation),
+        state.shutdown.subscribe(),
+    ));
     let server_result = moqcast_base::http_server::serve(
         listener,
         app,
@@ -212,9 +217,12 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_state_janitor(state: AppState) {
+async fn run_state_janitor(
+    sessions: Arc<SessionManager>,
+    adaptation: Arc<AdaptationService>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut interval = tokio::time::interval(STATE_JANITOR_INTERVAL);
-    let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
         return;
     }
@@ -222,10 +230,8 @@ async fn run_state_janitor(state: AppState) {
         tokio::select! {
             _ = interval.tick() => {
                 let now = Instant::now();
-                state.sessions.prune_stale_sessions(now);
-                if let Ok(mut controller) = state.qoe_controller.lock() {
-                    controller.prune_stale(now);
-                }
+                sessions.prune_stale_sessions(now);
+                adaptation.prune_stale(now);
             }
             result = shutdown.changed() => {
                 if result.is_err() || *shutdown.borrow() {
@@ -262,15 +268,7 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     shutdown.send_replace(true);
 }
 
-fn build_router(state: AppState) -> Router {
-    let session_api = Arc::new(SessionApi::new(
-        Arc::clone(&state.sessions),
-        state.media_certificate_hash.clone(),
-        state.session_creation_auth.clone(),
-        state.admin.as_ref().map(|admin| admin.secret.clone()),
-    ));
-    let admin_routes = Router::new().route("/v1/admin/overview", get(admin_overview));
-
+fn build_router(state: &AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -278,14 +276,17 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/session", post(create_session))
         .route("/v1/session/:session_id", delete(delete_session))
         .route("/v1/catalog", get(room_catalog))
-        .route("/v1/ws", get(ws_handler))
-        .merge(admin_routes)
+        .route("/v1/ws", get(ws_handler).with_state(state.ws_state()))
+        .route(
+            "/v1/admin/overview",
+            get(admin_overview).with_state(state.admin_api()),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .layer(axum::middleware::from_fn(request_deadline))
         .layer(TraceLayer::new_for_http())
         .layer(axum::Extension(Arc::clone(&state.catalog)))
-        .layer(axum::Extension(session_api))
-        .with_state(state)
+        .layer(axum::Extension(state.session_api()))
+        .with_state(state.observability())
 }
 
 async fn request_deadline(

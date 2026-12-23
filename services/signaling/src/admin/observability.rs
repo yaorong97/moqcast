@@ -1,15 +1,30 @@
-use crate::state::AppState;
+use crate::{
+    adaptation::AdaptationService, catalog::catalog_service::CatalogService,
+    relay::certificate_hash::RelayCertificateHash, session::SessionManager,
+};
 use axum::{extract::State, http::StatusCode};
+use std::sync::Arc;
+use tokio::sync::watch;
+
+pub(crate) struct Observability {
+    pub(crate) sessions: Arc<SessionManager>,
+    pub(crate) catalog: Arc<CatalogService>,
+    pub(crate) adaptation: Arc<AdaptationService>,
+    pub(crate) media_certificate_hash: RelayCertificateHash,
+    pub(crate) shutdown: watch::Receiver<bool>,
+}
 
 pub(crate) async fn healthz() -> &'static str {
     "ok"
 }
 
-pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
+pub(crate) async fn readyz(
+    State(state): State<Arc<Observability>>,
+) -> Result<&'static str, StatusCode> {
     if *state.shutdown.borrow()
         || state.sessions.session_count().is_none()
         || !state.catalog.is_available()
-        || state.qoe_controller.lock().is_err()
+        || !state.adaptation.is_available()
         || state.media_certificate_hash.current().is_err()
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -17,14 +32,10 @@ pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str
     Ok("ok")
 }
 
-pub(crate) async fn metrics(State(state): State<AppState>) -> String {
+pub(crate) async fn metrics(State(state): State<Arc<Observability>>) -> String {
     let active_sessions = state.sessions.session_count().unwrap_or_default();
     let (rooms, tracks) = state.catalog.counts().unwrap_or_default();
-    let qoe_track_windows = state
-        .qoe_controller
-        .lock()
-        .map(|controller| controller.track_window_count())
-        .unwrap_or_default();
+    let qoe_track_windows = state.adaptation.track_window_count().unwrap_or_default();
     format!(
         "# HELP moqcast_signaling_active_sessions Active in-memory signaling sessions.\n\
          # TYPE moqcast_signaling_active_sessions gauge\n\
@@ -59,12 +70,10 @@ mod tests {
             track("publisher-1", "camera/main/video"),
         );
         state
-            .qoe_controller
-            .lock()
-            .unwrap()
+            .adaptation
             .observe_report(room("live_123"), report("viewer-1", "camera/main/video"));
 
-        let output = metrics(State(state)).await;
+        let output = metrics(State(state.observability())).await;
         assert!(output.contains("moqcast_signaling_active_sessions 1"));
         assert!(output.contains("moqcast_signaling_rooms 1"));
         assert!(output.contains("moqcast_signaling_tracks 1"));
@@ -74,10 +83,10 @@ mod tests {
     #[tokio::test]
     async fn readyz_accepts_an_initialized_control_plane() {
         let state = test_state();
-        assert_eq!(readyz(State(state.clone())).await, Ok("ok"));
+        assert_eq!(readyz(State(state.observability())).await, Ok("ok"));
         state.shutdown.send_replace(true);
         assert_eq!(
-            readyz(State(state)).await,
+            readyz(State(state.observability())).await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
     }

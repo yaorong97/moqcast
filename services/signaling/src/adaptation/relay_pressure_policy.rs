@@ -22,9 +22,9 @@ pub(crate) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, Stri
     ))
 }
 
-pub(crate) fn relay_track_pressure(
+pub(crate) fn relay_track_pressure<'a>(
     sample: &RelayTrackPressureSample,
-    subscribers: &[&RelaySubscriberStatsSnapshot],
+    subscribers: impl Iterator<Item = &'a RelaySubscriberStatsSnapshot>,
 ) -> QoePressure {
     match relay_transport_state(sample, subscribers) {
         MediaCongestionState::Normal | MediaCongestionState::Guarded => QoePressure::Normal,
@@ -33,25 +33,29 @@ pub(crate) fn relay_track_pressure(
     }
 }
 
-pub(crate) fn relay_transport_state(
+pub(crate) fn relay_transport_state<'a>(
     sample: &RelayTrackPressureSample,
-    subscribers: &[&RelaySubscriberStatsSnapshot],
+    subscribers: impl Iterator<Item = &'a RelaySubscriberStatsSnapshot>,
 ) -> MediaCongestionState {
     // Queue pressure is per subscriber. Summing healthy viewers' small queues
     // or reacting to one isolated slow viewer downshifts everyone unnecessarily.
-    let severe = subscribers
-        .iter()
-        .filter(|s| {
-            s.pending_objects >= 48 || s.pending_payload_bytes >= 786_432 || s.slow_strikes >= 8
-        })
-        .count();
-    let congested = subscribers
-        .iter()
-        .filter(|s| {
-            s.pending_objects >= 16 || s.pending_payload_bytes >= 262_144 || s.slow_strikes > 0
-        })
-        .count();
-    let majority = subscribers.len() / 2 + 1;
+    let (mut viewers, mut severe, mut congested) = (0usize, 0usize, 0usize);
+    for subscriber in subscribers {
+        viewers += 1;
+        if subscriber.pending_objects >= 48
+            || subscriber.pending_payload_bytes >= 786_432
+            || subscriber.slow_strikes >= 8
+        {
+            severe += 1;
+        }
+        if subscriber.pending_objects >= 16
+            || subscriber.pending_payload_bytes >= 262_144
+            || subscriber.slow_strikes > 0
+        {
+            congested += 1;
+        }
+    }
+    let majority = viewers / 2 + 1;
     if severe >= majority {
         return MediaCongestionState::Severe;
     }
@@ -60,7 +64,7 @@ pub(crate) fn relay_transport_state(
     }
     // Track-wide delivery failures cannot identify the affected subscriber.
     // Use them only when there is no multi-viewer isolation ambiguity.
-    if subscribers.len() <= 1 {
+    if viewers <= 1 {
         let attempts = sample
             .fanout_datagram_objects
             .saturating_add(sample.fanout_datagram_send_failures);

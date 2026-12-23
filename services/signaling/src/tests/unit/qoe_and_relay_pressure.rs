@@ -1,4 +1,4 @@
-use crate::adaptation::qoe_controller::{QoeController, QoePressure};
+use crate::adaptation::{QoeController, QoePressure};
 use crate::tests::room;
 
 #[test]

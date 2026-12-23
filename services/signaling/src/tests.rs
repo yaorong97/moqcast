@@ -1,6 +1,5 @@
 use crate::{
-    adaptation::qoe_controller::QoeController,
-    adaptation::relay_pressure_window::{RelayPressureSnapshot, RelayPressureWindow},
+    adaptation::{AdaptationService, RelayPressureSnapshot, RelayPressureWindow},
     admin::admin_api::AdminConfig,
     build_router,
     catalog::catalog_service::CatalogService,
@@ -29,7 +28,7 @@ use moqcast_core::{
     CreateSessionRequest, CreateSessionResponse, SessionRole, MOQ_DRAFT_VERSION,
     OPAQUE_OBJECT_FORMAT,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -225,17 +224,16 @@ pub(crate) fn test_state() -> AppState {
         sessions: Arc::new(SessionManager::new(factory, cleanup)),
         events,
         catalog,
-        qoe_controller: Arc::new(Mutex::new(QoeController::default())),
+        adaptation: Arc::new(AdaptationService::default()),
         session_creation_auth: None,
         admin: None,
         relay_stats: None,
-        relay_pressure_window: Arc::new(Mutex::new(RelayPressureWindow::default())),
         shutdown: tokio::sync::watch::channel(false).0,
     }
 }
 
 fn integration_router(state: AppState) -> axum::Router {
-    build_router(state)
+    build_router(&state)
 }
 
 fn integration_state_with_admin(admin_secret: &str) -> AppState {

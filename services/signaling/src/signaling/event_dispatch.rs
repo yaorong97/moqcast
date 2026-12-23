@@ -1,12 +1,10 @@
 use crate::{
-    adaptation::adaptation_request::publish_adaptation_request,
-    adaptation::qoe_controller::QoeController,
+    adaptation::{publish_adaptation_request, AdaptationService, QoeSuggestion},
     catalog::catalog_service::CatalogService,
-    events::RoomEvent,
+    events::{RoomEvent, RoomEventHub},
     room::RoomKey,
-    session::AuthenticatedConnection,
+    session::{AuthenticatedConnection, SessionManager},
     signaling::telemetry::{log_publisher_telemetry, log_subscriber_qoe},
-    state::AppState,
 };
 use moqcast_core::{
     protocol::{
@@ -16,7 +14,6 @@ use moqcast_core::{
     },
     SessionRole,
 };
-use std::sync::Mutex;
 use tracing::info;
 
 #[derive(Default)]
@@ -31,20 +28,22 @@ pub(crate) struct DispatchOutcome {
     pub(crate) forwarding: EventForwarding,
     pub(crate) subscriber_qoe: Option<SubscriberQoeReport>,
     pub(crate) publisher_telemetry: Option<PublisherTelemetryReport>,
-    pub(crate) adaptation_suggestion: Option<crate::adaptation::qoe_controller::QoeSuggestion>,
+    pub(crate) adaptation_suggestion: Option<QoeSuggestion>,
     pub(crate) forwarding_event: Option<ServerSignalingEvent>,
 }
 
 /// Applies one parsed client event without holding any locks across socket I/O.
 pub(crate) fn handle_client_event(
-    state: &AppState,
+    sessions: &SessionManager,
+    catalog: &CatalogService,
+    adaptation: &AdaptationService,
+    events: &RoomEventHub,
     connection: &AuthenticatedConnection,
     event: &SignalingClientEvent,
 ) {
-    let dispatch =
-        || dispatch_client_event(event, connection, &state.catalog, &state.qoe_controller);
+    let dispatch = || dispatch_client_event(event, connection, catalog, adaptation);
     let outcome = if connection.role == SessionRole::Publisher {
-        let Some(outcome) = state.sessions.with_current_connection(connection, dispatch) else {
+        let Some(outcome) = sessions.with_current_connection(connection, dispatch) else {
             return;
         };
         outcome
@@ -64,14 +63,14 @@ pub(crate) fn handle_client_event(
     if let (Some(target_publisher_id), Some(event)) =
         (target_publisher_id, outcome.forwarding_event)
     {
-        let _ = state.events.send(RoomEvent {
+        let _ = events.send(RoomEvent {
             room: connection.room.clone(),
             target_publisher_id,
             event,
         });
     }
     if let Some(suggestion) = outcome.adaptation_suggestion {
-        publish_adaptation_request(&state.events, suggestion);
+        publish_adaptation_request(events, suggestion);
     }
 }
 
@@ -79,7 +78,7 @@ fn dispatch_client_event(
     event: &SignalingClientEvent,
     connection: &AuthenticatedConnection,
     catalog: &CatalogService,
-    qoe_controller: &Mutex<QoeController>,
+    adaptation: &AdaptationService,
 ) -> DispatchOutcome {
     match event {
         SignalingClientEvent::TrackPublished(_)
@@ -117,7 +116,7 @@ fn dispatch_client_event(
                 return DispatchOutcome::default();
             };
             let adaptation_suggestion =
-                adaptation_suggestion_for_report(report.clone(), connection, qoe_controller);
+                adaptation_suggestion_for_report(report.clone(), connection, adaptation);
             DispatchOutcome {
                 subscriber_qoe: Some(report),
                 adaptation_suggestion,
@@ -232,12 +231,9 @@ fn target_publisher_for_keyframe_request(
 fn adaptation_suggestion_for_report(
     report: SubscriberQoeReport,
     connection: &AuthenticatedConnection,
-    qoe_controller: &Mutex<QoeController>,
-) -> Option<crate::adaptation::qoe_controller::QoeSuggestion> {
-    let suggestion = qoe_controller
-        .lock()
-        .ok()?
-        .observe_report(connection.room.clone(), report)?;
+    adaptation: &AdaptationService,
+) -> Option<QoeSuggestion> {
+    let suggestion = adaptation.observe_report(connection.room.clone(), report)?;
     info!(
         event = "publisher.adaptation.request",
         session_id = %connection.session_id,
@@ -373,7 +369,7 @@ mod tests {
     #[test]
     fn publisher_catalog_events_are_dispatched_to_the_room() {
         let registry = catalog();
-        let controller = Mutex::new(QoeController::default());
+        let controller = AdaptationService::default();
         let publisher = connection("publisher", "publisher-1");
         let entry = track("publisher-1", "camera/main/video");
         for event in [
@@ -429,7 +425,7 @@ mod tests {
                 }),
                 &publisher,
                 &registry,
-                &Mutex::new(QoeController::default()),
+                &AdaptationService::default(),
             );
             assert!(matches!(outcome.forwarding, EventForwarding::None));
         }
@@ -454,7 +450,7 @@ mod tests {
                 &event,
                 &connection("publisher", "publisher-1"),
                 &registry,
-                &Mutex::new(QoeController::default()),
+                &AdaptationService::default(),
             );
             assert!(matches!(denied.forwarding, EventForwarding::None));
             assert!(denied.forwarding_event.is_none());
@@ -462,7 +458,7 @@ mod tests {
                 &event,
                 &connection("subscriber", "publisher-1"),
                 &registry,
-                &Mutex::new(QoeController::default()),
+                &AdaptationService::default(),
             );
             assert!(
                 matches!(outcome.forwarding, EventForwarding::Publisher(ref id) if id == "publisher-1")
@@ -490,7 +486,7 @@ mod tests {
         qoe.context.publisher_id = None;
         qoe.video.decode_errors = 3;
         let wire = client_event_json(SignalingClientEvent::SubscriberQoeReport(Box::new(qoe)));
-        let controller = Mutex::new(QoeController::default());
+        let controller = AdaptationService::default();
         let outcome = dispatch_client_event(
             &parse_client_event(&wire).expect("valid QoE event"),
             &subscriber,
@@ -519,7 +515,7 @@ mod tests {
 
         // A different claimed identity on the same connection must update the
         // same subscriber sample, rather than creating a second viewer.
-        let controller = Mutex::new(QoeController::default());
+        let controller = AdaptationService::default();
         for (index, claimed_session) in ["spoofed-session", "another-spoofed-session"]
             .iter()
             .enumerate()
@@ -558,7 +554,7 @@ mod tests {
             } else {
                 "publisher-2"
             });
-            let controller = Mutex::new(QoeController::default());
+            let controller = AdaptationService::default();
             let outcome = dispatch_client_event(
                 &event,
                 &connection(
@@ -593,7 +589,7 @@ mod tests {
             publisher.session_id,
             track("publisher-1", "camera/main/video"),
         );
-        let controller = Mutex::new(QoeController::default());
+        let controller = AdaptationService::default();
         let outcome = dispatch_client_event(&event, &publisher, &registry, &controller);
         let telemetry = outcome.publisher_telemetry.expect("accepted telemetry");
         assert_eq!(
@@ -658,7 +654,7 @@ mod tests {
             &parse_client_event(&event).expect("valid track event"),
             &connection("subscriber", "publisher-1"),
             &registry,
-            &Mutex::new(QoeController::default()),
+            &AdaptationService::default(),
         );
         assert!(matches!(outcome.forwarding, EventForwarding::None));
         assert!(registry.snapshot_with_revision(&room("live_123")).is_none());
@@ -677,7 +673,7 @@ mod tests {
             &parse_client_event(&event).expect("valid track event"),
             &connection("publisher", "publisher-1"),
             &registry,
-            &Mutex::new(QoeController::default()),
+            &AdaptationService::default(),
         );
         assert!(matches!(outcome.forwarding, EventForwarding::None));
         assert!(registry.snapshot_with_revision(&room("live_123")).is_none());
@@ -706,7 +702,7 @@ mod tests {
             &parse_client_event(&event).expect("valid keyframe event"),
             &connection("subscriber", "publisher-1"),
             &registry,
-            &Mutex::new(QoeController::default()),
+            &AdaptationService::default(),
         );
         assert!(matches!(outcome.forwarding, EventForwarding::None));
         assert!(outcome.forwarding_event.is_none());
@@ -721,7 +717,7 @@ mod tests {
             mismatched,
         )));
 
-        let controller = Mutex::new(QoeController::default());
+        let controller = AdaptationService::default();
         let outcome = dispatch_client_event(
             &parse_client_event(&event).expect("valid QoE event"),
             &connection("subscriber", "publisher-1"),

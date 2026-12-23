@@ -1,10 +1,11 @@
 use crate::{
-    adaptation::relay_pressure_policy::relay_transport_state,
-    adaptation::relay_pressure_window::RelayPressureSnapshot,
-    catalog::CatalogSnapshot,
-    relay::stats::{RelayStatsSnapshot, RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot},
+    adaptation::{relay_transport_state, AdaptationService, RelayPressureSnapshot},
+    catalog::{catalog_service::CatalogService, CatalogSnapshot},
+    relay::{
+        stats::{RelayStatsService, RelayStatsSnapshot},
+        stats_index::RelayStatsIndex,
+    },
     session::auth::bearer_token,
-    state::AppState,
 };
 use axum::{
     extract::State,
@@ -13,11 +14,18 @@ use axum::{
 };
 use moqcast_core::protocol::TrackCatalogEntry;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct AdminConfig {
     pub(crate) secret: String,
+}
+
+pub(crate) struct AdminApi {
+    pub(crate) admin: Option<AdminConfig>,
+    pub(crate) catalog: Arc<CatalogService>,
+    pub(crate) adaptation: Arc<AdaptationService>,
+    pub(crate) relay_stats: Option<RelayStatsService>,
 }
 
 #[derive(Serialize)]
@@ -69,7 +77,7 @@ pub(crate) struct AdminStreamOverview {
 }
 
 pub(crate) async fn admin_overview(
-    State(state): State<AppState>,
+    State(state): State<Arc<AdminApi>>,
     headers: HeaderMap,
 ) -> Result<Json<AdminOverview>, StatusCode> {
     let admin = state.admin.as_ref().ok_or(StatusCode::NOT_FOUND)?;
@@ -81,13 +89,7 @@ pub(crate) async fn admin_overview(
         .as_ref()
         .and_then(|relay_stats| relay_stats.latest());
     let relay = reading.as_deref().map(|reading| &reading.snapshot);
-    let pressure = relay.and_then(|_| {
-        state
-            .relay_pressure_window
-            .lock()
-            .ok()
-            .map(|window| window.latest())
-    });
+    let pressure = relay.and_then(|_| state.adaptation.latest_relay_pressure());
     let rooms = state
         .catalog
         .snapshot()
@@ -100,6 +102,9 @@ fn build_admin_overview(
     relay: Option<&RelayStatsSnapshot>,
     pressure: Option<&RelayPressureSnapshot>,
 ) -> AdminOverview {
+    let relay_available = relay.is_some();
+    let empty = RelayStatsSnapshot::default();
+    let relay = relay.unwrap_or(&empty);
     let relay_index = RelayStatsIndex::new(relay);
     let mut room_entries = rooms
         .active_rooms()
@@ -119,34 +124,6 @@ fn build_admin_overview(
         .collect::<Vec<_>>();
     room_entries.sort_by(|left, right| {
         (&left.tenant_id, &left.room_id).cmp(&(&right.tenant_id, &right.room_id))
-    });
-    let relay_available = relay.is_some();
-    let relay = relay.cloned().unwrap_or_else(|| RelayStatsSnapshot {
-        schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
-        publisher_connections: 0,
-        subscriber_connections: 0,
-        active_publishers: 0,
-        active_subscribers: 0,
-        ingested_objects: 0,
-        ingested_bytes: 0,
-        fanout_objects: 0,
-        fanout_bytes: 0,
-        slow_subscribers: 0,
-        slow_subscriber_disconnects: 0,
-        replay_objects: 0,
-        replay_bytes: 0,
-        dropped_subscribers: 0,
-        total_enqueued_fanout_objects: 0,
-        subscriber_queue_dropped_delta: 0,
-        subscriber_queue_dropped_non_delta: 0,
-        ingested_datagram_objects: 0,
-        ingested_datagram_bytes: 0,
-        fanout_datagram_objects: 0,
-        fanout_datagram_send_failures: 0,
-        fanout_stream_objects: 0,
-        replay_groups: Vec::new(),
-        track_stats: Vec::new(),
-        subscriber_stats: Vec::new(),
     });
     let mut transport_normal = 0_usize;
     let mut transport_guarded = 0_usize;
@@ -180,54 +157,6 @@ fn build_admin_overview(
     }
 }
 
-#[derive(Default)]
-struct RelayStatsIndex<'a> {
-    tracks: HashMap<(&'a str, &'a str), &'a RelayTrackStatsSnapshot>,
-    subscribers: HashMap<(&'a str, &'a str), Vec<&'a RelaySubscriberStatsSnapshot>>,
-}
-
-impl<'a> RelayStatsIndex<'a> {
-    fn new(relay: Option<&'a RelayStatsSnapshot>) -> Self {
-        let Some(relay) = relay else {
-            return Self::default();
-        };
-        let mut tracks = HashMap::new();
-        for track in &relay.track_stats {
-            tracks
-                .entry((track.namespace.as_str(), track.track.as_str()))
-                .or_insert(track);
-        }
-        let mut subscribers = HashMap::new();
-        for subscriber in &relay.subscriber_stats {
-            subscribers
-                .entry((subscriber.namespace.as_str(), subscriber.track.as_str()))
-                .or_insert_with(Vec::new)
-                .push(subscriber);
-        }
-        Self {
-            tracks,
-            subscribers,
-        }
-    }
-
-    fn track(&self, namespace: &str, track: &str) -> Option<&'a RelayTrackStatsSnapshot> {
-        self.tracks.get(&(namespace, track)).copied()
-    }
-
-    fn subscribers(&self, namespace: &str, track: &str) -> Vec<&'a RelaySubscriberStatsSnapshot> {
-        let exact = self.subscribers.get(&(namespace, track));
-        if track == "*" {
-            return exact.into_iter().flatten().copied().collect();
-        }
-        exact
-            .into_iter()
-            .chain(self.subscribers.get(&(namespace, "*")))
-            .flatten()
-            .copied()
-            .collect()
-    }
-}
-
 fn admin_stream_overview(
     track: &TrackCatalogEntry,
     relay: &RelayStatsIndex<'_>,
@@ -244,30 +173,26 @@ fn admin_stream_overview(
             &pressure
                 .map(|pressure| pressure.track(&stats.namespace, &stats.track))
                 .unwrap_or_default(),
-            &subscribers,
+            subscribers.clone(),
         )
         .as_str()
     });
+    let (mut viewers, mut queued_objects, mut queued_bytes, mut slow_viewers) = (0, 0, 0, 0);
+    for subscriber in subscribers {
+        viewers += 1;
+        queued_objects += subscriber.pending_objects as usize;
+        queued_bytes += subscriber.pending_payload_bytes as usize;
+        slow_viewers += usize::from(subscriber.slow_strikes > 0);
+    }
     AdminStreamOverview {
         publisher_id: track.namespace.publisher_id.clone(),
         track: track.track.clone(),
         kind: track.kind.clone(),
         codec: track.codec.clone(),
-        viewers: subscribers.len(),
-        queued_objects: subscribers
-            .iter()
-            .map(|subscriber| subscriber.pending_objects)
-            .map(|value| value as usize)
-            .sum(),
-        queued_bytes: subscribers
-            .iter()
-            .map(|subscriber| subscriber.pending_payload_bytes)
-            .map(|value| value as usize)
-            .sum(),
-        slow_viewers: subscribers
-            .iter()
-            .filter(|subscriber| subscriber.slow_strikes > 0)
-            .count(),
+        viewers,
+        queued_objects,
+        queued_bytes,
+        slow_viewers,
         ingested_objects: relay_track.map_or(0, |stats| stats.ingested_objects),
         ingested_bytes: relay_track.map_or(0, |stats| stats.ingested_bytes),
         fanout_objects: relay_track.map_or(0, |stats| stats.fanout_objects),
@@ -284,7 +209,8 @@ fn admin_stream_overview(
 }
 #[cfg(test)]
 mod tests {
-    use crate::adaptation::relay_pressure_window::RelayPressureWindow;
+    use crate::adaptation::RelayPressureWindow;
+    use crate::relay::stats::{RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot};
     use crate::tests::{relay_pressure_after_zero_baseline, relay_track, room, track};
 
     use super::*;

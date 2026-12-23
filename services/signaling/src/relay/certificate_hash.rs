@@ -188,10 +188,10 @@ mod tests {
         );
         let mut state = test_state();
         state.media_certificate_hash = hash;
-        let app = crate::build_router(state.clone());
+        let app = crate::build_router(&state);
 
         assert_eq!(
-            readyz(State(state.clone())).await,
+            readyz(State(state.observability())).await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert_eq!(
@@ -205,7 +205,7 @@ mod tests {
                 hash: expected,
                 observed_at: Instant::now(),
             }));
-            assert_eq!(readyz(State(state.clone())).await, Ok("ok"));
+            assert_eq!(readyz(State(state.observability())).await, Ok("ok"));
             let response = create_session(&app).await;
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
@@ -218,7 +218,7 @@ mod tests {
             observed_at: Instant::now() - MAX_AGE - Duration::from_secs(1),
         }));
         assert_eq!(
-            readyz(State(state.clone())).await,
+            readyz(State(state.observability())).await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert_eq!(

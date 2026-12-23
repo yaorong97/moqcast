@@ -1,7 +1,7 @@
 //! Per-track Relay counter deltas used by adaptation and admin projections.
 
 use crate::relay::stats::{RelayStatsSnapshot, RelayTrackStatsSnapshot};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RelayTrackKey {
@@ -26,7 +26,7 @@ pub(crate) struct RelayPressureWindow {
 
 #[derive(Clone, Default)]
 pub(crate) struct RelayPressureSnapshot {
-    tracks: HashMap<RelayTrackKey, RelayTrackPressureSample>,
+    tracks: Arc<HashMap<RelayTrackKey, RelayTrackPressureSample>>,
 }
 
 impl RelayPressureWindow {
@@ -54,7 +54,9 @@ impl RelayPressureWindow {
             })
             .collect();
         self.previous = current;
-        self.latest = RelayPressureSnapshot { tracks };
+        self.latest = RelayPressureSnapshot {
+            tracks: Arc::new(tracks),
+        };
         self.latest.clone()
     }
 
