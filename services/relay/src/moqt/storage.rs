@@ -328,6 +328,37 @@ pub(super) struct Registry {
     cumulative: CumulativeCounters,
 }
 impl Registry {
+    fn make_room_for_track(&mut self, key: &Key, limits: &RelayLimits) -> Result<(), u64> {
+        let namespace_full = self
+            .tracks
+            .keys()
+            .filter(|k| k.namespace == key.namespace)
+            .count()
+            >= limits.max_tracks_per_namespace;
+        if !namespace_full && self.tracks.len() < limits.max_tracks {
+            return Ok(());
+        }
+
+        // When both limits apply, one eviction in this namespace satisfies both.
+        // Prefer empty tracks, then discard as little replay data as possible.
+        let unused = self
+            .tracks
+            .iter()
+            .filter(|(k, t)| {
+                (!namespace_full || k.namespace == key.namespace)
+                    && t.owner.is_none()
+                    && t.subscribers.is_empty()
+            })
+            .min_by_key(|(_, t)| t.bytes)
+            .map(|(k, _)| k.clone())
+            .ok_or(request_error::INTERNAL_ERROR)?;
+        if let Some(track) = self.tracks.remove(&unused) {
+            self.bytes -= track.bytes;
+            self.eviction_order.retain(|k| k != &unused);
+        }
+        Ok(())
+    }
+
     pub(super) fn register_publication(
         &mut self,
         key: &Key,
@@ -336,35 +367,10 @@ impl Registry {
         largest: Option<wire::Location>,
         limits: &RelayLimits,
     ) -> Result<(), u64> {
-        if let Some(t) = self.tracks.get(key) {
-            if t.owner.is_some() {
+        if let Some(previous) = self.tracks.get_mut(key) {
+            if previous.owner.is_some() {
                 return Err(request_error::MOQCAST_DUPLICATE_TRACK_REQUEST);
             }
-        }
-        let namespace_tracks = self
-            .tracks
-            .keys()
-            .filter(|k| k.namespace == key.namespace)
-            .count();
-        if !self.tracks.contains_key(key) && namespace_tracks >= limits.max_tracks_per_namespace {
-            return Err(request_error::INTERNAL_ERROR);
-        }
-        if !self.tracks.contains_key(key) && self.tracks.len() >= limits.max_tracks {
-            let unused = self
-                .tracks
-                .iter()
-                .find(|(_, t)| t.owner.is_none() && t.subscribers.is_empty())
-                .map(|(key, _)| key.clone());
-            if let Some(unused) = unused {
-                if let Some(track) = self.tracks.remove(&unused) {
-                    self.bytes -= track.bytes;
-                    self.eviction_order.retain(|k| k != &unused);
-                }
-            } else {
-                return Err(request_error::INTERNAL_ERROR);
-            }
-        }
-        if let Some(previous) = self.tracks.get_mut(key) {
             let bytes = previous.bytes;
             previous.objects.clear();
             previous.order.clear();
@@ -373,6 +379,8 @@ impl Registry {
             previous.subscribers.clear();
             self.bytes -= bytes;
             self.eviction_order.retain(|entry| entry != key);
+        } else {
+            self.make_room_for_track(key, limits)?;
         }
         let track = self.tracks.entry(key.clone()).or_insert_with(Track::empty);
         track.owner = Some(generation);

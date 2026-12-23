@@ -133,7 +133,7 @@ impl Drop for Entry {
 pub(crate) struct PeerManager {
     local_endpoint: String,
     media_token_secret: Option<String>,
-    entries: tokio::sync::Mutex<BTreeMap<String, Entry>>,
+    entries: Arc<tokio::sync::Mutex<BTreeMap<String, Entry>>>,
 }
 
 impl PeerManager {
@@ -141,7 +141,7 @@ impl PeerManager {
         Self {
             local_endpoint: format!("https://{}/moq", loopback_addr(local_addr)),
             media_token_secret: media_token_secret.filter(|s| !s.trim().is_empty()),
-            entries: tokio::sync::Mutex::new(BTreeMap::new()),
+            entries: Arc::default(),
         }
     }
 
@@ -206,14 +206,20 @@ impl PeerManager {
     }
 
     async fn delete(&self, id: &str) {
-        let mut entries = self.entries.lock().await;
-        if let Some(entry) = entries.get_mut(id) {
-            entry.task.abort();
-            // Retain the entry and lock while joining: cancelled HTTP requests
-            // cannot detach cleanup or let a replacement race the old task.
+        let mut entries = Arc::clone(&self.entries).lock_owned().await;
+        let Some(mut entry) = entries.remove(id) else {
+            return;
+        };
+        entry.task.abort();
+        // Cleanup owns the lock until the old task exits, even if the HTTP
+        // request is cancelled. A replacement cannot overlap the old bridge.
+        let cleanup = tokio::spawn(async move {
             let _ = (&mut entry.task).await;
+            drop(entries);
+        });
+        if let Err(error) = cleanup.await {
+            tracing::error!(%error, id, "forwarding rule cleanup failed");
         }
-        entries.remove(id);
     }
 }
 
