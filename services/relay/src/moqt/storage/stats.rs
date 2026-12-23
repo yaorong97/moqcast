@@ -77,13 +77,7 @@ impl Registry {
                     total_enqueued_fanout_objects: snap.total_enqueued_fanout_objects,
                     subscriber_queue_dropped_delta: snap.subscriber_queue_dropped_delta,
                     subscriber_queue_dropped_non_delta: snap.subscriber_queue_dropped_non_delta,
-                    // Cumulative on the track itself, NOT a sum of live
-                    // `subscriber.slow_events`. The signaling
-                    // `RelayStatsWindow` treats this as monotonic and
-                    // computes deltas against the previous snapshot, so a
-                    // value that drops when subscriptions disconnect
-                    // would be mis-read as a counter reset and break the
-                    // pressure window.
+                    // Track totals survive subscriber removal.
                     slow_subscribers: snap.slow_subscribers,
                     ingested_datagram_objects: snap.ingested_datagram_objects,
                     ingested_datagram_bytes: snap.ingested_datagram_bytes,
@@ -95,12 +89,8 @@ impl Registry {
             .collect()
     }
 
-    /// Per-subscriber counters as exposed to the signaling/admin consumers.
-    /// Includes every subscriber still attached to a track — both the open
-    /// ones and the recently-closed ones (whose budget overflowed or whose
-    /// channel died during broadcast). The latter are kept around for one
-    /// or more snapshot cycles so the slow-strike / dropped accounting
-    /// actually reaches the consumer.
+    /// Only attached subscribers appear here. Failed sends remove the subscriber
+    /// immediately, so drops and disconnects are reported in track and relay totals.
     pub(in crate::moqt) fn subscriber_stats(&self) -> Vec<RelaySubscriberStats> {
         let now = Instant::now();
         let mut out = Vec::new();
@@ -122,14 +112,8 @@ impl Registry {
                     // 262_144 / 786_432 byte thresholds. Exclude the
                     // properties and fixed object overhead used for admission.
                     pending_payload_bytes: subscriber.pending.payload_bytes.load(Ordering::Relaxed),
-                    slow_strikes: subscriber.slow_strikes.load(Ordering::Relaxed),
-                    total_enqueued_objects: subscriber
-                        .total_enqueued_objects
-                        .load(Ordering::Relaxed),
-                    dropped_delta: subscriber.dropped_delta.load(Ordering::Relaxed),
-                    dropped_non_delta: subscriber.dropped_non_delta.load(Ordering::Relaxed),
-                    slow_events: subscriber.slow_events.load(Ordering::Relaxed),
-                    closed: subscriber.closed,
+                    total_enqueued_objects: subscriber.total_enqueued_objects,
+                    ..Default::default()
                 });
             }
         }
@@ -171,14 +155,7 @@ pub(in crate::moqt) struct AggregateSums {
     pub(in crate::moqt) subscriber_queue_dropped_non_delta: u64,
     pub(in crate::moqt) slow_subscribers: u64,
     pub(in crate::moqt) slow_subscriber_disconnects: u64,
-    /// Subscribers forcibly removed by the relay — currently the
-    /// union of the byte-budget overflow and the delivery-channel
-    /// closed paths in `Registry::ingest`. Distinct from
-    /// `slow_subscriber_disconnects` in intent: the latter is the
-    /// narrow "transition triggered by a slow event" count, while
-    /// this is the broad "relay initiated the close" total that the
-    /// web demo's `断开的观看者` column reads from
-    /// `RelayStatsResponse.dropped_subscribers`.
+    /// Subscribers removed after a failed media or control event delivery.
     pub(in crate::moqt) dropped_subscribers: u64,
 }
 
