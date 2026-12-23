@@ -4,7 +4,6 @@ use crate::{
     admin::admin_api::AdminConfig,
     build_router,
     catalog::catalog_service::CatalogService,
-    catalog::room_registry::RoomRegistry,
     events::RoomEventHub,
     relay::certificate_hash::RelayCertificateHash,
     relay::stats::{RelayStatsSnapshot, RelayTrackStatsSnapshot},
@@ -213,11 +212,7 @@ pub(crate) fn valid_session_request() -> CreateSessionRequest {
 
 pub(crate) fn test_state() -> AppState {
     let events = Arc::new(RoomEventHub::new(16));
-    let catalog = Arc::new(CatalogService::new(
-        RoomRegistry::default(),
-        Arc::clone(&events),
-        None,
-    ));
+    let catalog = Arc::new(CatalogService::new(Arc::clone(&events), None));
     let factory = SessionFactory {
         media_endpoint: "https://relay.example.test/moq".to_string(),
         token_secret: Some("integration-test-secret".to_string()),

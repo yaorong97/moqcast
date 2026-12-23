@@ -30,8 +30,6 @@ use admin::admin_api::{admin_overview, AdminConfig};
 use admin::observability::{healthz, metrics, readyz};
 use catalog::catalog_api::room_catalog;
 use catalog::catalog_service::CatalogService;
-use catalog::room_registry::RoomRegistry;
-use catalog::room_revision_persistence::{RoomRevisionPersistence, RoomRevisionStore};
 use clap::Parser;
 use config::{parse_http_url, parse_secret_header, validate_optional_secret, Config};
 use events::RoomEventHub;
@@ -116,23 +114,11 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
             .timeout(Duration::from_secs(2))
             .build()?,
     ));
-    let room_revision_persistence = args.room_revision_path.map(|path| {
-        let registry = RoomRevisionStore::load(&path);
-        let store = Arc::new(RoomRevisionStore {
-            path,
-            write_lock: Mutex::new(()),
-        });
-        (RoomRevisionPersistence::start(store), registry)
-    });
-    let (room_revision_persistence, rooms) = room_revision_persistence
-        .map(|(persistence, rooms)| (Some(persistence), rooms))
-        .unwrap_or_else(|| (None, RoomRegistry::default()));
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let events = Arc::new(RoomEventHub::new(256));
     let catalog = Arc::new(CatalogService::new(
-        rooms,
         Arc::clone(&events),
-        room_revision_persistence,
+        args.room_revision_path,
     ));
     let factory = SessionFactory {
         media_endpoint: args.relay.media_endpoint,

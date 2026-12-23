@@ -1,29 +1,34 @@
 use crate::{
-    catalog::room_registry::RoomRegistry,
+    catalog::room_registry::{CatalogSnapshot, RoomRegistry},
     catalog::room_revision_persistence::RoomRevisionPersistence,
     events::{RoomEvent, RoomEventHub},
     room::RoomKey,
 };
 use moqcast_core::protocol::{RoomSnapshot, ServerSignalingEvent, TrackCatalogEntry};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock, RwLockWriteGuard},
+};
 use uuid::Uuid;
 
 /// Mutations, broadcasts and persistence enqueues share one write lock.
 /// The persistence worker performs serialization and disk I/O separately.
 pub(crate) struct CatalogService {
-    /// Readers and the persistence worker can retain an immutable snapshot
-    /// after releasing the registry lock.
+    /// Readers retain a consistent view without holding the registry lock.
     registry: RwLock<Arc<RoomRegistry>>,
     events: Arc<RoomEventHub>,
     persistence: Option<RoomRevisionPersistence>,
 }
 
 impl CatalogService {
-    pub(crate) fn new(
-        registry: RoomRegistry,
-        events: Arc<RoomEventHub>,
-        persistence: Option<RoomRevisionPersistence>,
-    ) -> Self {
+    pub(crate) fn new(events: Arc<RoomEventHub>, revision_path: Option<PathBuf>) -> Self {
+        let (registry, persistence) = match revision_path {
+            Some(path) => {
+                let (registry, persistence) = RoomRevisionPersistence::open(path);
+                (registry, Some(persistence))
+            }
+            None => (RoomRegistry::default(), None),
+        };
         Self {
             registry: RwLock::new(Arc::new(registry)),
             events,
@@ -75,13 +80,7 @@ impl CatalogService {
         tracks: &[TrackCatalogEntry],
     ) -> bool {
         self.commit_batch(room, |registry| {
-            if tracks.is_empty() || tracks.len() > super::room_registry::MAX_BATCH_TRACKS {
-                return false;
-            }
-            for track in tracks {
-                registry.unpublish_track(room, track, owner_session_id);
-            }
-            true
+            registry.unpublish_tracks(room, tracks, owner_session_id)
         })
     }
 
@@ -105,7 +104,7 @@ impl CatalogService {
             self.broadcast(room, ServerSignalingEvent::TrackUnpublished(mutation));
         }
         if count > 0 {
-            self.enqueue_snapshot(&guard);
+            self.enqueue_revision(&guard, room);
         }
         count
     }
@@ -148,14 +147,13 @@ impl CatalogService {
         )
     }
 
-    /// O(1) `Arc::clone` snapshot. Callers iterate via
-    /// `Arc::as_ref()` (or convert to `&RoomRegistry` via `&*`).
-    pub(crate) fn registry_snapshot(&self) -> Option<Arc<RoomRegistry>> {
-        self.registry.read().ok().map(|guard| Arc::clone(&*guard))
+    pub(crate) fn snapshot(&self) -> Option<CatalogSnapshot> {
+        let registry = self.registry.read().ok()?;
+        Some(CatalogSnapshot(Arc::clone(&registry)))
     }
 
     pub(crate) fn counts(&self) -> Option<(usize, usize)> {
-        let registry = self.registry_snapshot()?;
+        let registry = self.registry.read().ok()?;
         Some((registry.active_room_count(), registry.track_count()))
     }
 
@@ -168,8 +166,10 @@ impl CatalogService {
             return Ok(());
         };
         let snapshot = self
-            .registry_snapshot()
-            .ok_or_else(|| anyhow::anyhow!("room registry lock poisoned during shutdown"))?;
+            .registry
+            .read()
+            .map_err(|_| anyhow::anyhow!("room registry lock poisoned during shutdown"))?
+            .revisions();
         persistence.shutdown_and_flush(snapshot).await
     }
 
@@ -178,14 +178,8 @@ impl CatalogService {
         room: &RoomKey,
         mutation: impl FnOnce(&mut RoomRegistry) -> Option<ServerSignalingEvent>,
     ) -> bool {
-        // The "mutation + broadcast" sequence is one critical
-        // section: if we drop the write lock between them, a
-        // concurrent `commit()` for the same room can win the
-        // race, enqueue its higher-revision broadcast first, and
-        // the receiver will permanently drop our lower-revision
-        // event as stale. Hold the write lock across the
-        // broadcast call so the catalog's revision sequence is
-        // exactly the order the broadcast channel observes.
+        // Mutations validate before writing. Keep the lock through broadcast
+        // and enqueue so observers see the same revision order.
         let mut guard = match self.registry.write() {
             Ok(guard) => guard,
             Err(_) => {
@@ -193,14 +187,11 @@ impl CatalogService {
                 return false;
             }
         };
-        let mut next = (**guard).clone();
-        let event = match mutation(&mut next) {
-            Some(event) => event,
-            None => return false,
+        let Some(event) = mutation(Arc::make_mut(&mut guard)) else {
+            return false;
         };
-        *guard = Arc::new(next);
         self.broadcast(room, event);
-        self.enqueue_snapshot(&guard);
+        self.enqueue_revision(&guard, room);
         true
     }
 
@@ -209,32 +200,16 @@ impl CatalogService {
         room: &RoomKey,
         mutation: impl FnOnce(&mut RoomRegistry) -> bool,
     ) -> bool {
-        // Same critical-section discipline as `commit()`: the
-        // broadcast of the snapshot revision must land in the
-        // broadcast channel in the same order as the registry
-        // mutations. Without holding the write lock across the
-        // broadcast, two concurrent batches can produce snapshot
-        // events whose revisions are out of order.
-        let mut guard = match self.registry.write() {
-            Ok(guard) => guard,
-            Err(_) => {
-                tracing::warn!("room registry lock poisoned; dropping catalog mutation");
-                return false;
+        self.commit(room, |registry| {
+            if !mutation(registry) {
+                return None;
             }
-        };
-        let mut next = (**guard).clone();
-        if !mutation(&mut next) {
-            return false;
-        }
-        *guard = Arc::new(next);
-        let (revision, tracks) = match (**guard).snapshot_with_revision(room) {
-            Some(snapshot) => snapshot,
-            None => return false,
-        };
-        let event = ServerSignalingEvent::RoomSnapshot(RoomSnapshot { revision, tracks });
-        self.broadcast(room, event);
-        self.enqueue_snapshot(&guard);
-        true
+            let (revision, tracks) = registry.snapshot_with_revision(room)?;
+            Some(ServerSignalingEvent::RoomSnapshot(RoomSnapshot {
+                revision,
+                tracks,
+            }))
+        })
     }
 
     fn broadcast(&self, room: &RoomKey, event: ServerSignalingEvent) {
@@ -245,11 +220,11 @@ impl CatalogService {
         });
     }
 
-    // A watch channel keeps the last send. Releasing the write lock before
-    // sending could let an older snapshot overwrite a newer commit.
-    fn enqueue_snapshot(&self, guard: &RwLockWriteGuard<'_, Arc<RoomRegistry>>) {
+    fn enqueue_revision(&self, guard: &RwLockWriteGuard<'_, Arc<RoomRegistry>>, room: &RoomKey) {
         if let Some(persistence) = &self.persistence {
-            persistence.enqueue(Arc::clone(guard));
+            if let Some((key, revision)) = guard.revision_entry(room) {
+                persistence.enqueue(key, revision);
+            }
         }
     }
 }
@@ -265,13 +240,17 @@ mod tests {
         let events = Arc::new(RoomEventHub::new(4));
         let room = room("live_123");
         let mut receiver = events.subscribe(&room);
-        let catalog = CatalogService::new(RoomRegistry::default(), events, None);
+        let catalog = CatalogService::new(events, None);
         let owner = Uuid::new_v4();
         let first = track("publisher-1", "camera/main/video");
         let second = track("publisher-1", "microphone/main/audio");
 
         assert!(catalog.publish_track(&room, owner, first));
+        let view = catalog.snapshot().unwrap();
         assert!(catalog.publish_track(&room, owner, second));
+        assert!(view.publisher_publishes_track(&room, "publisher-1", "camera/main/video"));
+        assert!(!view.publisher_publishes_track(&room, "publisher-1", "microphone/main/audio"));
+        assert_eq!(catalog.counts(), Some((1, 2)));
 
         for expected_revision in [1, 2] {
             let envelope = receiver.recv().await.expect("receive catalog event");
@@ -300,11 +279,7 @@ mod tests {
         let events = Arc::new(RoomEventHub::new(128));
         let room = room("live_123");
         let mut receiver = events.subscribe(&room);
-        let catalog = Arc::new(CatalogService::new(
-            RoomRegistry::default(),
-            Arc::clone(&events),
-            None,
-        ));
+        let catalog = Arc::new(CatalogService::new(Arc::clone(&events), None));
         // Two publisher identities so the cleanup path
         // (publisher_id == "publisher-1") never accidentally
         // drops tracks owned by the other.
@@ -425,11 +400,7 @@ mod tests {
         let events = Arc::new(RoomEventHub::new(64));
         let room = room("live_123");
         let mut receiver = events.subscribe(&room);
-        let catalog = Arc::new(CatalogService::new(
-            RoomRegistry::default(),
-            Arc::clone(&events),
-            None,
-        ));
+        let catalog = Arc::new(CatalogService::new(Arc::clone(&events), None));
         const N: usize = 32;
         let owner = Uuid::new_v4();
         let mut handles = Vec::with_capacity(N);

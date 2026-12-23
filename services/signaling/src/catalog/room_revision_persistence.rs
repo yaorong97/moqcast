@@ -1,6 +1,9 @@
 //! Durable room revision cursors and their asynchronous persistence worker.
 
-use crate::{catalog::room_registry::RoomRegistry, room::RoomKey};
+use crate::{
+    catalog::room_registry::{RoomRegistry, RoomRevisions},
+    room::RoomKey,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -50,27 +53,25 @@ struct LegacyRoomState {
     tracks: serde_json::Map<String, serde_json::Value>,
 }
 
-pub(crate) struct RoomRevisionStore {
-    pub(crate) path: PathBuf,
-    pub(crate) write_lock: Mutex<()>,
+struct RoomRevisionStore {
+    path: PathBuf,
+    write_lock: Mutex<()>,
 }
 
-#[derive(Clone)]
-pub(crate) struct RoomRevisionPersistence {
-    sender: watch::Sender<Option<Arc<RoomRegistry>>>,
+pub(super) struct RoomRevisionPersistence {
+    sender: watch::Sender<RoomRevisions>,
     shutdown: watch::Sender<bool>,
-    worker: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
+    worker: AsyncMutex<Option<JoinHandle<()>>>,
     store: Arc<RoomRevisionStore>,
 }
 
 impl RoomRevisionSnapshot {
-    fn from_registry(registry: &RoomRegistry) -> Self {
-        let mut rooms = registry
-            .rooms
+    fn from_revisions(revisions: &RoomRevisions) -> Self {
+        let mut rooms = revisions
             .iter()
-            .map(|(key, state)| PersistedRoomRevision {
-                key: key.clone(),
-                revision: state.revision,
+            .map(|(key, &revision)| PersistedRoomRevision {
+                key: key.as_ref().clone(),
+                revision,
             })
             .collect::<Vec<_>>();
         rooms.sort_by(|left, right| {
@@ -121,7 +122,7 @@ impl LegacyRegistrySnapshot {
 }
 
 impl RoomRevisionStore {
-    pub(crate) fn load(path: &Path) -> RoomRegistry {
+    fn load(path: &Path) -> RoomRegistry {
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -150,7 +151,7 @@ impl RoomRevisionStore {
         };
         match restored {
             Ok(registry) => {
-                let room_count = registry.rooms.len();
+                let room_count = registry.room_count();
                 info!(path = %path.display(), room_count, "restored room catalog revision snapshot");
                 registry
             }
@@ -161,12 +162,12 @@ impl RoomRevisionStore {
         }
     }
 
-    fn persist(&self, registry: &RoomRegistry) -> anyhow::Result<()> {
+    fn persist(&self, revisions: &RoomRevisions) -> anyhow::Result<()> {
         let _write_guard = self
             .write_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("room registry write lock poisoned"))?;
-        let snapshot = RoomRevisionSnapshot::from_registry(registry);
+        let snapshot = RoomRevisionSnapshot::from_revisions(revisions);
         let encoded = serde_json::to_vec_pretty(&snapshot)?;
         if let Some(parent) = self
             .path
@@ -186,8 +187,18 @@ impl RoomRevisionStore {
 }
 
 impl RoomRevisionPersistence {
-    pub(crate) fn start(store: Arc<RoomRevisionStore>) -> Self {
-        let (sender, mut receiver) = watch::channel::<Option<Arc<RoomRegistry>>>(None);
+    pub(super) fn open(path: PathBuf) -> (RoomRegistry, Self) {
+        let registry = RoomRevisionStore::load(&path);
+        let store = Arc::new(RoomRevisionStore {
+            path,
+            write_lock: Mutex::new(()),
+        });
+        let persistence = Self::start(store, registry.revisions());
+        (registry, persistence)
+    }
+
+    fn start(store: Arc<RoomRevisionStore>, revisions: RoomRevisions) -> Self {
+        let (sender, mut receiver) = watch::channel(revisions);
         let (shutdown, mut shutdown_receiver) = watch::channel(false);
         let worker_store = Arc::clone(&store);
         let worker = tokio::spawn(async move {
@@ -202,9 +213,8 @@ impl RoomRevisionPersistence {
                         if result.is_err() {
                             break;
                         }
-                        let Some(snapshot) = receiver.borrow_and_update().clone() else {
-                            continue;
-                        };
+                        // Release the watch borrow before sorting, encoding or writing.
+                        let snapshot = Arc::new(receiver.borrow_and_update().clone());
                         if let Err(error) =
                             persist_with_retry(Arc::clone(&worker_store), snapshot).await
                         {
@@ -221,34 +231,37 @@ impl RoomRevisionPersistence {
         Self {
             sender,
             shutdown,
-            worker: Arc::new(AsyncMutex::new(Some(worker))),
+            worker: AsyncMutex::new(Some(worker)),
             store,
         }
     }
 
-    pub(crate) fn enqueue(&self, snapshot: Arc<RoomRegistry>) {
-        if self.sender.send(Some(snapshot)).is_err() {
+    // A coalesced update must retain cursors for other rooms, including
+    // empty rooms restored at startup. Only the changed cursor is replaced.
+    pub(super) fn enqueue(&self, room: Arc<RoomKey>, revision: u64) {
+        if self.sender.is_closed() {
             warn!("room registry persistence worker is unavailable");
+            return;
         }
+        self.sender.send_modify(|revisions| {
+            revisions.insert(room, revision);
+        });
     }
 
-    pub(crate) async fn shutdown_and_flush(
-        &self,
-        snapshot: Arc<RoomRegistry>,
-    ) -> anyhow::Result<()> {
+    pub(super) async fn shutdown_and_flush(&self, snapshot: RoomRevisions) -> anyhow::Result<()> {
         self.shutdown.send_replace(true);
         if let Some(worker) = self.worker.lock().await.take() {
             worker.await.map_err(|error| {
                 anyhow::anyhow!("room registry persistence worker failed: {error}")
             })?;
         }
-        persist_with_retry(Arc::clone(&self.store), snapshot).await
+        persist_with_retry(Arc::clone(&self.store), Arc::new(snapshot)).await
     }
 }
 
 async fn persist_with_retry(
     store: Arc<RoomRevisionStore>,
-    snapshot: Arc<RoomRegistry>,
+    snapshot: Arc<RoomRevisions>,
 ) -> anyhow::Result<()> {
     let mut last_error = None;
     for attempt in 1..=PERSIST_RETRY_ATTEMPTS {
@@ -292,8 +305,9 @@ mod tests {
         other_track.namespace.room_id = "other_room".into();
         registry.publish_track(&room("other_room"), other_track, Uuid::new_v4());
 
-        let encoded = serde_json::to_string(&RoomRevisionSnapshot::from_registry(&registry))
-            .expect("snapshot serializes");
+        let encoded =
+            serde_json::to_string(&RoomRevisionSnapshot::from_revisions(&registry.revisions()))
+                .expect("snapshot serializes");
         let restored = serde_json::from_str::<RoomRevisionSnapshot>(&encoded)
             .expect("snapshot deserializes")
             .into_registry()
@@ -314,14 +328,14 @@ mod tests {
         let path = room_revision_store_path("corrupt");
         fs::write(&path, b"not json").expect("write corrupt fixture");
 
-        assert!(RoomRevisionStore::load(&path).rooms.is_empty());
+        assert_eq!(RoomRevisionStore::load(&path).room_count(), 0);
         fs::remove_file(path).expect("remove corrupt fixture");
     }
 
     #[test]
     fn missing_room_revision_snapshot_starts_empty() {
         let path = room_revision_store_path("missing");
-        assert!(RoomRevisionStore::load(&path).rooms.is_empty());
+        assert_eq!(RoomRevisionStore::load(&path).room_count(), 0);
     }
 
     #[test]
@@ -374,7 +388,9 @@ mod tests {
             track("publisher-1", "camera/main/video"),
             Uuid::new_v4(),
         );
-        store.persist(&first).expect("persist first registry");
+        store
+            .persist(&first.revisions())
+            .expect("persist first registry");
 
         let mut second = RoomRegistry::default();
         let second_session = Uuid::new_v4();
@@ -389,7 +405,7 @@ mod tests {
             second_session,
         );
         store
-            .persist(&second)
+            .persist(&second.revisions())
             .expect("persist replacement registry");
 
         assert_eq!(
@@ -403,39 +419,32 @@ mod tests {
     #[tokio::test]
     async fn room_revision_persistence_writes_latest_pending_snapshot() {
         let path = room_revision_store_path("async-latest");
-        let persistence = RoomRevisionPersistence::start(Arc::new(RoomRevisionStore {
-            path: path.clone(),
-            write_lock: Mutex::new(()),
-        }));
-        let mut first = RoomRegistry::default();
-        first.publish_track(
-            &room("live_123"),
-            track("publisher-1", "camera/main/video"),
-            Uuid::new_v4(),
-        );
-        let mut latest = RoomRegistry::default();
-        let latest_session = Uuid::new_v4();
-        latest.publish_track(
-            &room("live_123"),
-            track("publisher-2", "screen/main/video"),
-            latest_session,
-        );
-        latest.publish_track(
-            &room("live_123"),
-            track("publisher-2", "microphone/main/audio"),
-            latest_session,
+        let history = Arc::new(room("history"));
+        let live = Arc::new(room("live_123"));
+        let other = Arc::new(room("other"));
+        let mut latest = RoomRevisions::from([(Arc::clone(&history), 7)]);
+        let persistence = RoomRevisionPersistence::start(
+            Arc::new(RoomRevisionStore {
+                path: path.clone(),
+                write_lock: Mutex::new(()),
+            }),
+            latest.clone(),
         );
 
-        persistence.enqueue(Arc::new(first));
+        persistence.enqueue(Arc::clone(&live), 1);
+        persistence.enqueue(Arc::clone(&other), 3);
+        persistence.enqueue(Arc::clone(&live), 2);
+        latest.insert(Arc::clone(&live), 2);
+        latest.insert(other, 3);
+        assert_eq!(*persistence.sender.borrow(), latest);
+
+        latest.insert(live, 4);
         persistence
-            .shutdown_and_flush(Arc::new(latest))
+            .shutdown_and_flush(latest.clone())
             .await
             .expect("flush latest registry snapshot");
 
-        assert_eq!(
-            RoomRevisionStore::load(&path).snapshot_with_revision(&room("live_123")),
-            Some((2, Vec::new()))
-        );
+        assert_eq!(RoomRevisionStore::load(&path).revisions(), latest);
         fs::remove_file(path).expect("remove snapshot fixture");
     }
 
@@ -459,11 +468,13 @@ mod tests {
             Uuid::new_v4(),
         );
         store
-            .persist(&registry)
+            .persist(&registry.revisions())
             .expect("persist populated registry");
 
         registry.remove_session_tracks(&room("live_123"), "publisher-1", first_session);
-        store.persist(&registry).expect("persist publisher cleanup");
+        store
+            .persist(&registry.revisions())
+            .expect("persist publisher cleanup");
 
         assert_eq!(
             RoomRevisionStore::load(&path).snapshot_with_revision(&room("live_123")),

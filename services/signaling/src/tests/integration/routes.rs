@@ -471,7 +471,7 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
         })
         .await
         .unwrap();
-        assert_eq!(state.catalog.registry_snapshot().unwrap().track_count(), 0);
+        assert_eq!(state.catalog.counts(), Some((0, 0)));
         drop(socket);
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();

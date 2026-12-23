@@ -2,12 +2,13 @@ use crate::room::RoomKey;
 use moqcast_core::protocol::{CatalogTrackEvent, TrackCatalogEntry};
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use uuid::Uuid;
 
-pub(crate) const MAX_BATCH_TRACKS: usize = 32;
+const MAX_BATCH_TRACKS: usize = 32;
 const MAX_ROOMS: usize = 8192;
 const MAX_TRACKS: usize = 8192;
 const MAX_ROOM_TRACKS: usize = 256;
@@ -16,27 +17,63 @@ const MAX_ROOM_BYTES: usize = 256 * 1024;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const KEYFRAME_COOLDOWN: Duration = Duration::from_secs(1);
 
+pub(super) type RoomRevisions = HashMap<Arc<RoomKey>, u64>;
+
+/// Readers share an immutable directory. On a concurrent write only the room
+/// index and the affected room need copying, never unrelated track entries.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RoomRegistry {
-    pub(crate) rooms: HashMap<RoomKey, RoomState>,
+pub(super) struct RoomRegistry {
+    rooms: HashMap<Arc<RoomKey>, Arc<RoomState>>,
+    active_rooms: usize,
+    track_count: usize,
+    total_bytes: usize,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RoomState {
-    pub(crate) revision: u64,
-    pub(crate) tracks: HashMap<String, OwnedTrack>,
+struct RoomState {
+    revision: u64,
+    tracks: HashMap<String, OwnedTrack>,
+    bytes: usize,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OwnedTrack {
-    pub(crate) entry: TrackCatalogEntry,
-    pub(crate) owner_session_id: Uuid,
+struct OwnedTrack {
+    entry: TrackCatalogEntry,
+    owner_session_id: Uuid,
     last_keyframe_request: Option<Instant>,
+}
+
+pub(crate) struct CatalogSnapshot(pub(super) Arc<RoomRegistry>);
+
+impl CatalogSnapshot {
+    pub(crate) fn active_rooms(
+        &self,
+    ) -> impl Iterator<Item = (&RoomKey, impl Iterator<Item = &TrackCatalogEntry>)> {
+        self.0
+            .rooms
+            .iter()
+            .filter(|(_, state)| !state.tracks.is_empty())
+            .map(|(room, state)| {
+                (
+                    room.as_ref(),
+                    state.tracks.values().map(|owned| &owned.entry),
+                )
+            })
+    }
+
+    pub(crate) fn publisher_publishes_track(
+        &self,
+        room: &RoomKey,
+        publisher_id: &str,
+        track: &str,
+    ) -> bool {
+        self.0.publisher_publishes_track(room, publisher_id, track)
+    }
 }
 
 impl RoomRegistry {
     /// Validate the complete batch against its projected final state before mutation.
-    pub(crate) fn can_publish(&self, room: &RoomKey, tracks: &[TrackCatalogEntry]) -> bool {
+    fn can_publish(&self, room: &RoomKey, tracks: &[TrackCatalogEntry]) -> bool {
         if tracks.is_empty()
             || tracks.len() > MAX_BATCH_TRACKS
             || (!self.rooms.contains_key(room) && self.rooms.len() >= MAX_ROOMS)
@@ -48,33 +85,19 @@ impl RoomRegistry {
         {
             return false;
         }
-        let mut projected: HashMap<String, &TrackCatalogEntry> = self
-            .rooms
-            .get(room)
-            .map(|r| {
-                r.tracks
-                    .iter()
-                    .map(|(k, v)| (k.clone(), &v.entry))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for track in tracks {
-            projected.insert(track_key(track), track);
+        // Validate the final entry for each key, including duplicates within a batch.
+        let current = self.rooms.get(room);
+        let previous_count = current.map_or(0, |state| state.tracks.len());
+        let previous_bytes = current.map_or(0, |state| state.bytes);
+        let mut projected = HashMap::with_capacity(previous_count + tracks.len());
+        for entry in current
+            .into_iter()
+            .flat_map(|state| state.tracks.values().map(|t| &t.entry))
+            .chain(tracks)
+        {
+            projected.insert((&entry.namespace.publisher_id, &entry.track), entry);
         }
-        let previous_count = self.rooms.get(room).map_or(0, |r| r.tracks.len());
-        let previous_bytes = self.rooms.get(room).map_or(0, |r| {
-            r.tracks
-                .values()
-                .map(|t| track_bytes(&t.entry))
-                .sum::<usize>()
-        });
         let bytes = projected.values().map(|t| track_bytes(t)).sum::<usize>();
-        let total_bytes = self
-            .rooms
-            .values()
-            .flat_map(|r| r.tracks.values())
-            .map(|t| track_bytes(&t.entry))
-            .sum::<usize>();
         let mut publishers = HashMap::new();
         for track in projected.values() {
             let count = publishers
@@ -87,11 +110,11 @@ impl RoomRegistry {
         }
         projected.len() <= MAX_ROOM_TRACKS
             && bytes <= MAX_ROOM_BYTES
-            && self.track_count() - previous_count + projected.len() <= MAX_TRACKS
-            && total_bytes - previous_bytes + bytes <= MAX_CATALOG_BYTES
+            && self.track_count - previous_count + projected.len() <= MAX_TRACKS
+            && self.total_bytes - previous_bytes + bytes <= MAX_CATALOG_BYTES
     }
 
-    pub(crate) fn allow_keyframe_request(
+    pub(super) fn allow_keyframe_request(
         &mut self,
         room: &RoomKey,
         publisher: &str,
@@ -99,7 +122,8 @@ impl RoomRegistry {
         now: Instant,
     ) -> bool {
         let Some(track) = self.rooms.get_mut(room).and_then(|r| {
-            r.tracks
+            Arc::make_mut(r)
+                .tracks
                 .values_mut()
                 .find(|t| t.entry.namespace.publisher_id == publisher && t.entry.track == name)
         }) else {
@@ -116,11 +140,11 @@ impl RoomRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn snapshot(&self, room: &RoomKey) -> Option<Vec<TrackCatalogEntry>> {
+    pub(super) fn snapshot(&self, room: &RoomKey) -> Option<Vec<TrackCatalogEntry>> {
         Some(self.snapshot_with_revision(room)?.1)
     }
 
-    pub(crate) fn snapshot_with_revision(
+    pub(super) fn snapshot_with_revision(
         &self,
         room: &RoomKey,
     ) -> Option<(u64, Vec<TrackCatalogEntry>)> {
@@ -134,7 +158,7 @@ impl RoomRegistry {
         Some((state.revision, tracks))
     }
 
-    pub(crate) fn publish_track(
+    pub(super) fn publish_track(
         &mut self,
         room: &RoomKey,
         track: TrackCatalogEntry,
@@ -146,7 +170,7 @@ impl RoomRegistry {
         self.publish_unchecked(room, track, owner_session_id)
     }
 
-    pub(crate) fn publish_tracks(
+    pub(super) fn publish_tracks(
         &mut self,
         room: &RoomKey,
         tracks: &[TrackCatalogEntry],
@@ -167,14 +191,30 @@ impl RoomRegistry {
         track: TrackCatalogEntry,
         owner_session_id: Uuid,
     ) -> Option<CatalogTrackEvent> {
-        let state = self.rooms.entry(room.clone()).or_default();
+        let state = match self.rooms.get_mut(room) {
+            Some(state) => state,
+            None => self.rooms.entry(Arc::new(room.clone())).or_default(),
+        };
         let key = track_key(&track);
         if state.tracks.get(&key).is_some_and(|current| {
             current.owner_session_id == owner_session_id && current.entry == track
         }) {
             return None;
         }
-        let last_keyframe_request = state.tracks.get(&key).and_then(|t| t.last_keyframe_request);
+        let state = Arc::make_mut(state);
+        let last_keyframe_request = if let Some(previous) = state.tracks.get(&key) {
+            let bytes = track_bytes(&previous.entry);
+            state.bytes -= bytes;
+            self.total_bytes -= bytes;
+            previous.last_keyframe_request
+        } else {
+            self.active_rooms += usize::from(state.tracks.is_empty());
+            self.track_count += 1;
+            None
+        };
+        let bytes = track_bytes(&track);
+        state.bytes += bytes;
+        self.total_bytes += bytes;
         state.revision = next_revision(state.revision);
         state.tracks.insert(
             key,
@@ -190,19 +230,47 @@ impl RoomRegistry {
         })
     }
 
-    pub(crate) fn unpublish_track(
+    pub(super) fn unpublish_track(
         &mut self,
         room: &RoomKey,
         track: &TrackCatalogEntry,
         owner_session_id: Uuid,
     ) -> Option<CatalogTrackEvent> {
+        self.remove_owned_track(room, &track_key(track), owner_session_id)
+    }
+
+    pub(super) fn unpublish_tracks(
+        &mut self,
+        room: &RoomKey,
+        tracks: &[TrackCatalogEntry],
+        owner: Uuid,
+    ) -> bool {
+        if tracks.is_empty() || tracks.len() > MAX_BATCH_TRACKS || !self.rooms.contains_key(room) {
+            return false;
+        }
+        for track in tracks {
+            self.unpublish_track(room, track, owner);
+        }
+        true
+    }
+
+    fn remove_owned_track(
+        &mut self,
+        room: &RoomKey,
+        key: &str,
+        owner: Uuid,
+    ) -> Option<CatalogTrackEvent> {
         let state = self.rooms.get_mut(room)?;
-        let key = track_key(track);
-        let owned = state.tracks.get(&key)?;
-        if owned.owner_session_id != owner_session_id {
+        if state.tracks.get(key)?.owner_session_id != owner {
             return None;
         }
-        let removed = state.tracks.remove(&key)?;
+        let state = Arc::make_mut(state);
+        let removed = state.tracks.remove(key)?;
+        let bytes = track_bytes(&removed.entry);
+        state.bytes -= bytes;
+        self.total_bytes -= bytes;
+        self.track_count -= 1;
+        self.active_rooms -= usize::from(state.tracks.is_empty());
         state.revision = next_revision(state.revision);
         Some(CatalogTrackEvent {
             revision: state.revision,
@@ -210,25 +278,8 @@ impl RoomRegistry {
         })
     }
 
-    /// Returns `true` when `publisher_id` is the owner of a track named
-    /// `track` in `room`.
-    ///
-    /// Multiple publishers in the same room can legitimately publish
-    /// tracks with the same name (e.g. several cameras all exposing
-    /// `camera/main/video`). The previous `find_map(|owned|
-    /// owned.entry.track == track)` returned whichever matching
-    /// publisher the `HashMap` happened to iterate first, which made
-    /// the result non-deterministic from the caller's point of view.
-    /// The QoE / keyframe request validators used the returned
-    /// publisher to compare against the subscriber's bound publisher
-    /// and would randomly reject reports/requests whenever the bound
-    /// publisher was not the one the HashMap surfaced first.
-    ///
-    /// The lookup is now scoped to a single `publisher_id` — the
-    /// predicate either confirms "this specific publisher publishes
-    /// this track in this room" or it doesn't, so the answer is
-    /// independent of catalog iteration order.
-    pub(crate) fn publisher_publishes_track(
+    /// Different publishers in a room can use the same track name.
+    pub(super) fn publisher_publishes_track(
         &self,
         room: &RoomKey,
         publisher_id: &str,
@@ -244,13 +295,13 @@ impl RoomRegistry {
             .unwrap_or(false)
     }
 
-    pub(crate) fn remove_session_tracks(
+    pub(super) fn remove_session_tracks(
         &mut self,
         room: &RoomKey,
         publisher_id: &str,
         owner_session_id: Uuid,
     ) -> Vec<CatalogTrackEvent> {
-        let Some(state) = self.rooms.get_mut(room) else {
+        let Some(state) = self.rooms.get(room) else {
             return Vec::new();
         };
         let mut keys = state
@@ -264,32 +315,39 @@ impl RoomRegistry {
             .collect::<Vec<_>>();
         keys.sort();
         keys.into_iter()
-            .filter_map(|key| {
-                let removed = state.tracks.remove(&key)?;
-                state.revision = next_revision(state.revision);
-                Some(CatalogTrackEvent {
-                    revision: state.revision,
-                    track: removed.entry,
-                })
-            })
+            .filter_map(|key| self.remove_owned_track(room, &key, owner_session_id))
             .collect()
     }
 
-    pub(crate) fn restore_revision(&mut self, room: RoomKey, revision: u64) {
+    pub(super) fn restore_revision(&mut self, room: RoomKey, revision: u64) {
         if self.rooms.contains_key(&room) || self.rooms.len() < MAX_ROOMS {
-            self.rooms.entry(room).or_default().revision = revision;
+            Arc::make_mut(self.rooms.entry(Arc::new(room)).or_default()).revision = revision;
         }
     }
 
-    pub(crate) fn active_room_count(&self) -> usize {
+    pub(super) fn revisions(&self) -> RoomRevisions {
         self.rooms
-            .values()
-            .filter(|room| !room.tracks.is_empty())
-            .count()
+            .iter()
+            .map(|(key, state)| (Arc::clone(key), state.revision))
+            .collect()
     }
 
-    pub(crate) fn track_count(&self) -> usize {
-        self.rooms.values().map(|room| room.tracks.len()).sum()
+    pub(super) fn revision_entry(&self, room: &RoomKey) -> Option<(Arc<RoomKey>, u64)> {
+        self.rooms
+            .get_key_value(room)
+            .map(|(key, state)| (Arc::clone(key), state.revision))
+    }
+
+    pub(super) fn room_count(&self) -> usize {
+        self.rooms.len()
+    }
+
+    pub(super) fn active_room_count(&self) -> usize {
+        self.active_rooms
+    }
+
+    pub(super) fn track_count(&self) -> usize {
+        self.track_count
     }
 }
 
@@ -387,15 +445,18 @@ mod tests {
         assert!(registry
             .publish_track(&room, track("other", "new"), owner)
             .is_none());
-        let full_room = registry.rooms[&room].clone();
-        for i in 1..32 {
-            registry.rooms.insert(
-                RoomKey {
-                    tenant_id: "demo".into(),
-                    room_id: format!("room-{i}"),
-                },
-                full_room.clone(),
-            );
+        for i in 1..MAX_TRACKS / MAX_ROOM_TRACKS {
+            let other = crate::tests::room(&format!("room-{i}"));
+            for publisher in 0..8 {
+                let tracks: Vec<_> = (0..32)
+                    .map(|n| {
+                        let mut entry = track(&format!("pub-{publisher}"), &format!("video/{n}"));
+                        entry.namespace.room_id.clone_from(&other.room_id);
+                        entry
+                    })
+                    .collect();
+                assert!(registry.publish_tracks(&other, &tracks, owner));
+            }
         }
         assert_eq!(registry.track_count(), MAX_TRACKS);
         let mut new_track = track("other", "new");

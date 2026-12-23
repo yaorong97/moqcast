@@ -78,7 +78,7 @@ impl RelayPressureAdapter {
         pressure_snapshot: &RelayPressureSnapshot,
     ) {
         let relay = &reading.snapshot;
-        let room_registry = match self.catalog.registry_snapshot() {
+        let catalog = match self.catalog.snapshot() {
             Some(registry) => registry,
             None => {
                 warn!("room registry read lock poisoned; skipping relay pressure update");
@@ -91,7 +91,7 @@ impl RelayPressureAdapter {
                 let Some((room, publisher_id)) = room_for_relay_namespace(&track.namespace) else {
                     continue;
                 };
-                if !room_registry.publisher_publishes_track(&room, &publisher_id, &track.track) {
+                if !catalog.publisher_publishes_track(&room, &publisher_id, &track.track) {
                     continue;
                 }
                 let subscribers = relay

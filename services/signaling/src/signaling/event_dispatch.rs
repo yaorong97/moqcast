@@ -331,19 +331,16 @@ mod tests {
     use crate::tests::{
         client_event_json, connection, publisher_telemetry_event, report, room, track,
     };
-    use crate::{
-        catalog::catalog_service::CatalogService, catalog::room_registry::RoomRegistry,
-        events::RoomEventHub,
-    };
+    use crate::{catalog::catalog_service::CatalogService, events::RoomEventHub};
     use std::sync::Arc;
     use uuid::Uuid;
 
-    fn catalog(registry: RoomRegistry) -> CatalogService {
-        CatalogService::new(registry, Arc::new(RoomEventHub::new(16)), None)
+    fn catalog() -> CatalogService {
+        CatalogService::new(Arc::new(RoomEventHub::new(16)), None)
     }
 
     fn catalog_with_track(publisher_id: &str) -> CatalogService {
-        let catalog = catalog(RoomRegistry::default());
+        let catalog = catalog();
         assert!(catalog.publish_track(
             &room("live_123"),
             Uuid::new_v4(),
@@ -375,7 +372,7 @@ mod tests {
 
     #[test]
     fn publisher_catalog_events_are_dispatched_to_the_room() {
-        let registry = catalog(RoomRegistry::default());
+        let registry = catalog();
         let controller = Mutex::new(QoeController::default());
         let publisher = connection("publisher", "publisher-1");
         let entry = track("publisher-1", "camera/main/video");
@@ -417,7 +414,7 @@ mod tests {
 
     #[test]
     fn publisher_catalog_events_cannot_cross_room_or_tenant_boundaries() {
-        let registry = catalog(RoomRegistry::default());
+        let registry = catalog();
         let publisher = connection("publisher", "publisher-1");
         for is_other_tenant in [false, true] {
             let mut entry = track("publisher-1", "camera/main/video");
@@ -436,7 +433,7 @@ mod tests {
             );
             assert!(matches!(outcome.forwarding, EventForwarding::None));
         }
-        assert_eq!(registry.registry_snapshot().unwrap().track_count(), 0);
+        assert_eq!(registry.counts(), Some((0, 0)));
     }
 
     #[test]
@@ -476,7 +473,7 @@ mod tests {
     #[test]
     fn qoe_dispatch_normalizes_identity_before_logging_and_adaptation() {
         let subscriber = connection("subscriber", "publisher-1");
-        let registry = catalog(RoomRegistry::default());
+        let registry = catalog();
         // Register the track on the bound publisher so the catalog
         // ownership check (which now scopes the lookup to the bound
         // publisher, not "any publisher in the room") accepts the
@@ -585,7 +582,7 @@ mod tests {
         let publisher = connection("publisher", "publisher-1");
         let wire = client_event_json(publisher_telemetry_event());
         let event = parse_client_event(&wire).expect("valid telemetry event");
-        let registry = catalog(RoomRegistry::default());
+        let registry = catalog();
         // Register the track on the bound publisher so the catalog
         // ownership check accepts the telemetry. Pre-fix the
         // permissive "no entry = accept" fallback would have
@@ -650,7 +647,7 @@ mod tests {
 
     #[test]
     fn subscriber_cannot_change_track_catalog() {
-        let registry = catalog(RoomRegistry::default());
+        let registry = catalog();
         let event = client_event_json(SignalingClientEvent::TrackPublished(
             moqcast_core::protocol::TrackEvent {
                 track: track("publisher-1", "camera/main/video"),
@@ -669,7 +666,7 @@ mod tests {
 
     #[test]
     fn publisher_cannot_publish_another_publishers_track() {
-        let registry = catalog(RoomRegistry::default());
+        let registry = catalog();
         let event = client_event_json(SignalingClientEvent::TrackPublished(
             moqcast_core::protocol::TrackEvent {
                 track: track("publisher-2", "camera/main/video"),

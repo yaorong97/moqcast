@@ -1,7 +1,7 @@
 use crate::{
     adaptation::relay_pressure_policy::relay_transport_state,
     adaptation::relay_pressure_window::RelayPressureSnapshot,
-    catalog::room_registry::RoomRegistry,
+    catalog::CatalogSnapshot,
     relay::stats::{RelayStatsSnapshot, RelaySubscriberStatsSnapshot, RelayTrackStatsSnapshot},
     session::auth::bearer_token,
     state::AppState,
@@ -90,30 +90,22 @@ pub(crate) async fn admin_overview(
     });
     let rooms = state
         .catalog
-        .registry_snapshot()
+        .snapshot()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(build_admin_overview(
-        rooms.as_ref(),
-        relay,
-        pressure.as_ref(),
-    )))
+    Ok(Json(build_admin_overview(&rooms, relay, pressure.as_ref())))
 }
 
-pub(crate) fn build_admin_overview(
-    rooms: &RoomRegistry,
+fn build_admin_overview(
+    rooms: &CatalogSnapshot,
     relay: Option<&RelayStatsSnapshot>,
     pressure: Option<&RelayPressureSnapshot>,
 ) -> AdminOverview {
     let relay_index = RelayStatsIndex::new(relay);
     let mut room_entries = rooms
-        .rooms
-        .iter()
-        .filter(|(_, state)| !state.tracks.is_empty())
-        .map(|(room, state)| {
-            let mut streams = state
-                .tracks
-                .values()
-                .map(|track| admin_stream_overview(&track.entry, &relay_index, pressure))
+        .active_rooms()
+        .map(|(room, tracks)| {
+            let mut streams = tracks
+                .map(|track| admin_stream_overview(track, &relay_index, pressure))
                 .collect::<Vec<_>>();
             streams.sort_by(|left, right| {
                 (&left.publisher_id, &left.track).cmp(&(&right.publisher_id, &right.track))
@@ -299,11 +291,11 @@ mod tests {
 
     #[test]
     fn admin_overview_joins_catalog_with_relay_viewers() {
-        let mut rooms = RoomRegistry::default();
+        let rooms = crate::tests::test_state().catalog;
         rooms.publish_track(
             &room("live_123"),
-            track("publisher-1", "camera/main/video"),
             uuid::Uuid::new_v4(),
+            track("publisher-1", "camera/main/video"),
         );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
@@ -346,7 +338,8 @@ mod tests {
         };
 
         let pressure = relay_pressure_after_zero_baseline(&relay);
-        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        let overview =
+            build_admin_overview(&rooms.snapshot().unwrap(), Some(&relay), Some(&pressure));
         let stream = &overview.rooms[0].streams[0];
         assert!(overview.relay_available);
         assert_eq!(overview.active_subscribers, 2);
@@ -360,16 +353,16 @@ mod tests {
 
     #[test]
     fn admin_overview_counts_transport_states() {
-        let mut rooms = RoomRegistry::default();
+        let rooms = crate::tests::test_state().catalog;
         rooms.publish_track(
             &room("live_123"),
-            track("publisher-1", "camera/main/video"),
             uuid::Uuid::new_v4(),
+            track("publisher-1", "camera/main/video"),
         );
         rooms.publish_track(
             &room("live_123"),
-            track("publisher-2", "screen/main/video"),
             uuid::Uuid::new_v4(),
+            track("publisher-2", "screen/main/video"),
         );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
@@ -394,7 +387,8 @@ mod tests {
         };
 
         let pressure = relay_pressure_after_zero_baseline(&relay);
-        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        let overview =
+            build_admin_overview(&rooms.snapshot().unwrap(), Some(&relay), Some(&pressure));
         assert_eq!(overview.transport_normal, 2);
         assert_eq!(overview.transport_guarded, 0);
         assert_eq!(overview.transport_congested, 0);
@@ -403,11 +397,11 @@ mod tests {
 
     #[test]
     fn admin_overview_uses_live_subscriber_queue_pressure() {
-        let mut rooms = RoomRegistry::default();
+        let rooms = crate::tests::test_state().catalog;
         rooms.publish_track(
             &room("live_123"),
-            track("publisher-1", "camera/main/video"),
             uuid::Uuid::new_v4(),
+            track("publisher-1", "camera/main/video"),
         );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
@@ -422,7 +416,8 @@ mod tests {
         };
 
         let pressure = relay_pressure_after_zero_baseline(&relay);
-        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        let overview =
+            build_admin_overview(&rooms.snapshot().unwrap(), Some(&relay), Some(&pressure));
         let stream = &overview.rooms[0].streams[0];
         assert_eq!(stream.transport_state, "severe");
         assert_eq!(overview.transport_severe, 1);
@@ -430,11 +425,11 @@ mod tests {
 
     #[test]
     fn admin_overview_does_not_treat_baseline_counters_as_current_pressure() {
-        let mut rooms = RoomRegistry::default();
+        let rooms = crate::tests::test_state().catalog;
         rooms.publish_track(
             &room("live_123"),
-            track("publisher-1", "camera/main/video"),
             uuid::Uuid::new_v4(),
+            track("publisher-1", "camera/main/video"),
         );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
@@ -450,7 +445,8 @@ mod tests {
         };
         let pressure = RelayPressureWindow::default().observe(&relay);
 
-        let overview = build_admin_overview(&rooms, Some(&relay), Some(&pressure));
+        let overview =
+            build_admin_overview(&rooms.snapshot().unwrap(), Some(&relay), Some(&pressure));
         assert_eq!(overview.rooms[0].streams[0].transport_state, "normal");
         assert_eq!(overview.transport_normal, 1);
     }
