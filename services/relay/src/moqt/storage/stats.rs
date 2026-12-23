@@ -1,8 +1,14 @@
 //! Read-only projections of the registry and its counters.
-use super::{expired, Registry, TrackCounters};
-use moqcast_core::protocol::{RelayReplayGroupStats, RelaySubscriberStats, RelayTrackStats};
+use super::{CacheEntry, CumulativeCounters, Key, Registry, TrackCounters, TrackSubscriber};
+use moqcast_core::protocol::{
+    RelayReplayGroupStats, RelayStatsResponse, RelaySubscriberStats, RelayTrackStats,
+};
 use moqcast_transport::moqt as wire;
-use std::{collections::BTreeMap, sync::atomic::Ordering, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::atomic::Ordering,
+    time::Instant,
+};
 
 fn namespace_string(namespace: &wire::Namespace) -> String {
     namespace
@@ -25,148 +31,136 @@ fn subscriber_id(session: uuid::Uuid, request: u64) -> u64 {
         .wrapping_add(request)
 }
 
+pub(in crate::moqt) struct RegistrySnapshot {
+    captured_at: Instant,
+    active_publishers: u64,
+    active_subscribers: u64,
+    sums: CumulativeCounters,
+    tracks: Vec<TrackSnapshot>,
+}
+
+struct TrackSnapshot {
+    key: Key,
+    counters: RelayTrackStats,
+    subscribers: Vec<RelaySubscriberStats>,
+    cache: VecDeque<CacheEntry>,
+}
+
 impl Registry {
-    pub(in crate::moqt) fn active_publishers(&self) -> u64 {
-        self.tracks.values().filter(|t| t.owner.is_some()).count() as u64
+    pub(in crate::moqt) fn capture_stats(&self) -> RegistrySnapshot {
+        let captured_at = Instant::now();
+        let tracks = self
+            .tracks
+            .iter()
+            .map(|(key, track)| TrackSnapshot {
+                key: key.clone(),
+                counters: track.counters.snapshot(),
+                subscribers: track
+                    .subscribers
+                    .iter()
+                    .map(|s| s.snapshot(captured_at))
+                    .collect(),
+                cache: track.order.clone(),
+            })
+            .collect();
+        RegistrySnapshot {
+            captured_at,
+            active_publishers: self.tracks.values().filter(|t| t.owner.is_some()).count() as u64,
+            active_subscribers: self.subscribers as u64,
+            sums: self.aggregate_sums(),
+            tracks,
+        }
     }
 
-    pub(in crate::moqt) fn active_subscribers(&self) -> u64 {
-        self.subscribers as u64
+    // Relay totals outlive individual tracks and their subscribers.
+    pub(super) fn aggregate_sums(&self) -> CumulativeCounters {
+        self.cumulative
     }
+}
 
-    /// Cached objects and payload bytes by group, excluding expired objects.
-    pub(in crate::moqt) fn replay_groups(&self) -> Vec<RelayReplayGroupStats> {
-        let mut result = Vec::new();
-        for (key, track) in &self.tracks {
-            let mut groups = BTreeMap::<u64, (u64, u64)>::new();
-            for stored in track
-                .objects
-                .values()
-                .filter(|s| !expired(s, &track.properties))
-            {
-                let group = groups.entry(stored.object.group_id).or_default();
-                group.0 += 1;
-                group.1 += stored.object.payload.len() as u64;
-            }
-            for (group_id, (objects, payload_bytes)) in groups {
-                result.push(RelayReplayGroupStats {
-                    namespace: namespace_string(&key.namespace),
-                    track: track_string(&key.track),
-                    group_id,
-                    objects,
-                    payload_bytes,
-                });
-            }
+impl RegistrySnapshot {
+    /// Format names and group cache entries after releasing the registry lock.
+    pub(in crate::moqt) fn into_response(
+        self,
+        mut result: RelayStatsResponse,
+    ) -> RelayStatsResponse {
+        result.schema_version = moqcast_core::PROTOCOL_SCHEMA_VERSION;
+        result.active_publishers = self.active_publishers;
+        result.active_subscribers = self.active_subscribers;
+        result.total_enqueued_fanout_objects = self.sums.total_enqueued_fanout_objects;
+        result.subscriber_queue_dropped_delta = self.sums.subscriber_queue_dropped_delta;
+        result.subscriber_queue_dropped_non_delta = self.sums.subscriber_queue_dropped_non_delta;
+        result.slow_subscribers = self.sums.slow_subscribers;
+        result.slow_subscriber_disconnects = self.sums.slow_subscriber_disconnects;
+        result.dropped_subscribers = self.sums.dropped_subscribers;
+        result.track_stats.reserve(self.tracks.len());
+        for track in self.tracks {
+            track.append_to(&mut result, self.captured_at);
         }
         result
     }
+}
 
-    /// Per-track counters, including registered tracks with no traffic yet.
-    pub(in crate::moqt) fn track_stats(&self) -> Vec<RelayTrackStats> {
-        self.tracks
-            .iter()
-            .map(|(key, track)| {
-                let snap = track.counters.snapshot();
-                RelayTrackStats {
-                    namespace: namespace_string(&key.namespace),
-                    track: track_string(&key.track),
-                    ingested_objects: snap.ingested_objects,
-                    ingested_bytes: snap.ingested_bytes,
-                    fanout_objects: snap.fanout_objects,
-                    fanout_bytes: snap.fanout_bytes,
-                    total_enqueued_fanout_objects: snap.total_enqueued_fanout_objects,
-                    subscriber_queue_dropped_delta: snap.subscriber_queue_dropped_delta,
-                    subscriber_queue_dropped_non_delta: snap.subscriber_queue_dropped_non_delta,
-                    // Track totals survive subscriber removal.
-                    slow_subscribers: snap.slow_subscribers,
-                    ingested_datagram_objects: snap.ingested_datagram_objects,
-                    ingested_datagram_bytes: snap.ingested_datagram_bytes,
-                    fanout_datagram_objects: snap.fanout_datagram_objects,
-                    fanout_datagram_send_failures: snap.fanout_datagram_send_failures,
-                    fanout_stream_objects: snap.fanout_stream_objects,
-                }
-            })
-            .collect()
-    }
+impl TrackSnapshot {
+    fn append_to(self, result: &mut RelayStatsResponse, captured_at: Instant) {
+        let namespace = namespace_string(&self.key.namespace);
+        let track = track_string(&self.key.track);
+        result
+            .subscriber_stats
+            .extend(self.subscribers.into_iter().map(|s| RelaySubscriberStats {
+                namespace: namespace.clone(),
+                track: track.clone(),
+                ..s
+            }));
 
-    /// Only attached subscribers appear here. Failed sends remove the subscriber
-    /// immediately, so drops and disconnects are reported in track and relay totals.
-    pub(in crate::moqt) fn subscriber_stats(&self) -> Vec<RelaySubscriberStats> {
-        let now = Instant::now();
-        let mut out = Vec::new();
-        for (key, track) in &self.tracks {
-            let namespace = namespace_string(&key.namespace);
-            let track_name = track_string(&key.track);
-            for subscriber in &track.subscribers {
-                let connected_seconds = now
-                    .saturating_duration_since(subscriber.connected_at)
-                    .as_secs();
-                out.push(RelaySubscriberStats {
-                    subscriber_id: subscriber_id(subscriber.session, subscriber.request),
-                    namespace: namespace.clone(),
-                    track: track_name.clone(),
-                    connected_seconds,
-                    pending_objects: subscriber.pending.objects.load(Ordering::Relaxed),
-                    // Payload-only basis — the signaling
-                    // `relay_track_pressure` compares this against
-                    // 262_144 / 786_432 byte thresholds. Exclude the
-                    // properties and fixed object overhead used for admission.
-                    pending_payload_bytes: subscriber.pending.payload_bytes.load(Ordering::Relaxed),
-                    total_enqueued_objects: subscriber.total_enqueued_objects,
-                    ..Default::default()
-                });
+        // Arrival order can interleave groups. Emit them in ascending group order.
+        let mut groups = BTreeMap::<u64, (u64, u64)>::new();
+        for entry in self.cache {
+            if entry
+                .expires_at
+                .is_some_and(|deadline| deadline < captured_at)
+            {
+                continue;
             }
+            let group = groups.entry(entry.location.group_id).or_default();
+            group.0 += 1;
+            group.1 += entry.payload_bytes;
         }
-        out
-    }
-
-    #[cfg(test)]
-    pub(in crate::moqt) fn test_cumulative(&self) -> AggregateSums {
-        self.aggregate_sums()
-    }
-
-    /// Process-wide cumulative sums of the per-track queue / slow
-    /// counters. The wire contract documents these as relay-level
-    /// counters — monotonic, from relay start, never reset.
-    ///
-    /// The accounting is duplicated on each `Track` (for the per-track
-    /// /stats breakdown) and on the `Registry` (so the totals survive
-    /// when a track is evicted under the `MAX_TRACKS` cap). Reads from
-    /// `self.cumulative` directly so the values never decrease just
-    /// because a track was reaped, and so the slow / drop / disconnect
-    /// deltas that the signaling `RelayStatsWindow` consumes stay
-    /// non-decreasing across evictions.
-    pub(in crate::moqt) fn aggregate_sums(&self) -> AggregateSums {
-        AggregateSums {
-            total_enqueued_fanout_objects: self.cumulative.total_enqueued_fanout_objects,
-            subscriber_queue_dropped_delta: self.cumulative.subscriber_queue_dropped_delta,
-            subscriber_queue_dropped_non_delta: self.cumulative.subscriber_queue_dropped_non_delta,
-            slow_subscribers: self.cumulative.slow_subscribers,
-            slow_subscriber_disconnects: self.cumulative.slow_subscriber_disconnects,
-            dropped_subscribers: self.cumulative.dropped_subscribers,
-        }
+        result.replay_groups.extend(groups.into_iter().map(
+            |(group_id, (objects, payload_bytes))| RelayReplayGroupStats {
+                namespace: namespace.clone(),
+                track: track.clone(),
+                group_id,
+                objects,
+                payload_bytes,
+            },
+        ));
+        result.track_stats.push(RelayTrackStats {
+            namespace,
+            track,
+            ..self.counters
+        });
     }
 }
 
-#[derive(Default, Clone, Copy)]
-pub(in crate::moqt) struct AggregateSums {
-    pub(in crate::moqt) total_enqueued_fanout_objects: u64,
-    pub(in crate::moqt) subscriber_queue_dropped_delta: u64,
-    pub(in crate::moqt) subscriber_queue_dropped_non_delta: u64,
-    pub(in crate::moqt) slow_subscribers: u64,
-    pub(in crate::moqt) slow_subscriber_disconnects: u64,
-    /// Subscribers removed after a failed media or control event delivery.
-    pub(in crate::moqt) dropped_subscribers: u64,
+impl TrackSubscriber {
+    fn snapshot(&self, now: Instant) -> RelaySubscriberStats {
+        // Disconnected subscribers have already been removed. Their drops
+        // remain in the per-track and process-wide counters.
+        RelaySubscriberStats {
+            subscriber_id: subscriber_id(self.session, self.request),
+            connected_seconds: now.saturating_duration_since(self.connected_at).as_secs(),
+            pending_objects: self.pending.objects.load(Ordering::Relaxed),
+            pending_payload_bytes: self.pending.payload_bytes.load(Ordering::Relaxed),
+            total_enqueued_objects: self.total_enqueued_objects,
+            ..Default::default()
+        }
+    }
 }
 
 impl TrackCounters {
-    /// Snapshot every counter into the wire-shaped struct. Reads use
-    /// `Relaxed` because the values are monotonic and the consumer
-    /// (`RelayTrackStats` projection in `Registry::track_stats`)
-    /// treats them as a point-in-time observation, not a
-    /// synchronising publish.
-    fn snapshot(&self) -> RelayTrackCountersSnapshot {
-        RelayTrackCountersSnapshot {
+    fn snapshot(&self) -> RelayTrackStats {
+        RelayTrackStats {
             ingested_objects: self.ingested_objects.load(Ordering::Relaxed),
             ingested_bytes: self.ingested_bytes.load(Ordering::Relaxed),
             fanout_objects: self.fanout_objects.load(Ordering::Relaxed),
@@ -188,27 +182,7 @@ impl TrackCounters {
                 .subscriber_queue_dropped_non_delta
                 .load(Ordering::Relaxed),
             slow_subscribers: self.slow_subscribers.load(Ordering::Relaxed),
+            ..Default::default()
         }
     }
-}
-
-/// Plain (non-atomic) snapshot of `TrackCounters`. Mirrors the wire
-/// fields used by `Registry::track_stats`. Cheap to clone and free of
-/// atomics, so a caller holding a snapshot doesn't keep the backing
-/// `Arc<TrackCounters>` alive.
-#[derive(Default, Clone, Copy)]
-struct RelayTrackCountersSnapshot {
-    ingested_objects: u64,
-    ingested_bytes: u64,
-    fanout_objects: u64,
-    fanout_bytes: u64,
-    ingested_datagram_objects: u64,
-    ingested_datagram_bytes: u64,
-    fanout_datagram_objects: u64,
-    fanout_datagram_send_failures: u64,
-    fanout_stream_objects: u64,
-    total_enqueued_fanout_objects: u64,
-    subscriber_queue_dropped_delta: u64,
-    subscriber_queue_dropped_non_delta: u64,
-    slow_subscribers: u64,
 }

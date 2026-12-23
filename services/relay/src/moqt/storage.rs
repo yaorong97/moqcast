@@ -221,6 +221,26 @@ pub(super) struct TrackMetadata {
     pub largest: Option<wire::Location>,
 }
 
+// Snapshotting the eviction queue copies only metadata. The cache and
+// snapshots never need separate indexes or shared ownership of payloads.
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    location: wire::Location,
+    payload_bytes: u64,
+    expires_at: Option<Instant>,
+}
+
+impl CacheEntry {
+    fn new(stored: &Stored, properties: &[wire::Property]) -> Self {
+        Self {
+            location: stored.object.location(),
+            payload_bytes: stored.object.payload.len() as u64,
+            expires_at: max_cache_duration(stored, properties)
+                .and_then(|ttl| stored.received.checked_add(ttl)),
+        }
+    }
+}
+
 struct Track {
     owner: Option<uuid::Uuid>,
     generation: uuid::Uuid,
@@ -230,7 +250,7 @@ struct Track {
     terminal: Option<wire::Location>,
     objects: BTreeMap<wire::Location, Arc<Stored>>,
     bytes: usize,
-    order: VecDeque<wire::Location>,
+    order: VecDeque<CacheEntry>,
     streams: HashSet<(u64, u64)>,
     closed_streams: HashSet<(u64, u64)>,
     expected: Option<u64>,
@@ -377,9 +397,9 @@ impl Track {
         if bytes > TRACK_BYTES {
             return;
         }
-        let location = stored.object.location();
-        self.objects.insert(location, stored);
-        self.order.push_back(location);
+        let entry = CacheEntry::new(&stored, &self.properties);
+        self.objects.insert(entry.location, stored);
+        self.order.push_back(entry);
         self.bytes += bytes;
         while self.bytes > TRACK_BYTES || self.objects.len() > TRACK_OBJECTS {
             if self.evict_oldest().is_none() {
@@ -389,7 +409,7 @@ impl Track {
     }
 
     fn evict_oldest(&mut self) -> Option<usize> {
-        let location = self.order.pop_front()?;
+        let location = self.order.pop_front()?.location;
         let bytes = self.objects.remove(&location)?.cache_bytes();
         self.bytes -= bytes;
         Some(bytes)
@@ -631,7 +651,11 @@ impl Registry {
 
     #[cfg(test)]
     pub fn test_properties(&mut self, key: &Key, properties: Vec<wire::Property>) {
-        self.tracks.get_mut(key).unwrap().properties = properties;
+        let track = self.tracks.get_mut(key).unwrap();
+        track.properties = properties;
+        for entry in &mut track.order {
+            *entry = CacheEntry::new(&track.objects[&entry.location], &track.properties);
+        }
     }
 
     #[cfg(test)]
@@ -1265,12 +1289,12 @@ mod tests {
         registry.ingest(&key, owner, Arc::new(stored)).unwrap();
 
         assert_eq!(registry.test_subscriber_count(&key), 0);
-        assert!(registry.subscriber_stats().is_empty());
-        let tracks = registry.track_stats();
+        let sums = registry.capture_stats().into_response(Default::default());
+        assert!(sums.subscriber_stats.is_empty());
+        let tracks = &sums.track_stats;
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].slow_subscribers, 1);
         assert_eq!(tracks[0].subscriber_queue_dropped_delta, 1);
-        let sums = registry.test_cumulative();
         assert_eq!(sums.slow_subscribers, 1);
         assert_eq!(sums.slow_subscriber_disconnects, 1);
         assert_eq!(sums.dropped_subscribers, 1);
@@ -1278,8 +1302,8 @@ mod tests {
         assert_eq!(sums.subscriber_queue_dropped_delta, 1);
 
         registry.test_remove_track(&key);
-        assert!(registry.track_stats().is_empty());
-        let after = registry.test_cumulative();
+        let after = registry.capture_stats().into_response(Default::default());
+        assert!(after.track_stats.is_empty());
         assert_eq!(after.slow_subscribers, 1);
         assert_eq!(after.slow_subscriber_disconnects, 1);
         assert_eq!(after.dropped_subscribers, 1);
@@ -1327,11 +1351,15 @@ mod tests {
         stored.header.as_mut().unwrap().priority = Some(200);
         registry.ingest(&key, owner, Arc::new(stored)).unwrap();
 
-        let stats = registry.subscriber_stats();
+        let stats = registry
+            .capture_stats()
+            .into_response(Default::default())
+            .subscriber_stats;
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].pending_payload_bytes, PAYLOAD_LEN as u64);
         drop(receiver.try_recv().expect("event enqueued"));
-        assert_eq!(registry.subscriber_stats()[0].pending_payload_bytes, 0);
+        let drained = registry.capture_stats().into_response(Default::default());
+        assert_eq!(drained.subscriber_stats[0].pending_payload_bytes, 0);
     }
 
     #[test]
@@ -1363,13 +1391,13 @@ mod tests {
             panic!("expected object");
         };
         assert_eq!(tracked_object.object.payload.len(), LIMIT - 1024);
-        assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 0);
+        assert_eq!(registry.aggregate_sums().slow_subscriber_disconnects, 0);
 
         let mut next = (*stored(4, 1)).clone();
         next.object.payload = vec![0xCD; 2048].into();
         registry.ingest(&key, owner, Arc::new(next)).unwrap();
         assert_eq!(registry.test_subscriber_count(&key), 0);
-        assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
+        assert_eq!(registry.aggregate_sums().slow_subscriber_disconnects, 1);
         drop(tracked_object);
     }
 
@@ -1382,8 +1410,8 @@ mod tests {
         registry.ingest(&key, owner, stored(1, 0)).unwrap();
         registry.finish_stream(&key, owner, 1, 7);
         assert_eq!(registry.test_subscriber_count(&key), 0);
-        assert_eq!(registry.test_cumulative().dropped_subscribers, 1);
-        assert_eq!(registry.test_cumulative().slow_subscriber_disconnects, 1);
+        assert_eq!(registry.aggregate_sums().dropped_subscribers, 1);
+        assert_eq!(registry.aggregate_sums().slow_subscriber_disconnects, 1);
         assert!(receiver.try_recv().is_ok());
         assert!(matches!(
             receiver.try_recv(),

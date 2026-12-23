@@ -30,23 +30,10 @@ impl MoqtRelayState {
 
     pub fn snapshot(&self) -> anyhow::Result<RelayStatsResponse> {
         let registry = self.lock_registry()?;
-        let mut result = self.counters().clone();
-        result.schema_version = moqcast_core::PROTOCOL_SCHEMA_VERSION;
-        result.active_publishers = registry.active_publishers();
-        result.active_subscribers = registry.active_subscribers();
-        result.track_stats = registry.track_stats();
-        result.subscriber_stats = registry.subscriber_stats();
-        result.replay_groups = registry.replay_groups();
-
-        // Relay totals survive the eviction of individual tracks.
-        let sums = registry.aggregate_sums();
-        result.total_enqueued_fanout_objects = sums.total_enqueued_fanout_objects;
-        result.subscriber_queue_dropped_delta = sums.subscriber_queue_dropped_delta;
-        result.subscriber_queue_dropped_non_delta = sums.subscriber_queue_dropped_non_delta;
-        result.slow_subscribers = sums.slow_subscribers;
-        result.slow_subscriber_disconnects = sums.slow_subscriber_disconnects;
-        result.dropped_subscribers = sums.dropped_subscribers;
-        Ok(result)
+        let snapshot = registry.capture_stats();
+        drop(registry);
+        let counters = self.counters().clone();
+        Ok(snapshot.into_response(counters))
     }
 }
 
