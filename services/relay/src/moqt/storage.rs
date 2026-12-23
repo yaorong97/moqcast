@@ -676,6 +676,24 @@ impl Registry {
         }
     }
 
+    pub(super) fn largest_location(&self, key: &Key) -> Option<wire::Location> {
+        self.tracks.get(key)?.largest
+    }
+
+    pub(super) fn publisher_priority(&self, key: &Key) -> anyhow::Result<u8> {
+        let track = self
+            .tracks
+            .get(key)
+            .ok_or_else(|| anyhow::anyhow!("unpublished priority"))?;
+        match property_value(&track.properties, property::DEFAULT_PUBLISHER_PRIORITY) {
+            Some(value) => {
+                u8::try_from(value).map_err(|_| anyhow::anyhow!("invalid publisher priority"))
+            }
+            None => Ok(wire::priority::DEFAULT_PUBLISHER),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn track_metadata(&self, key: &Key) -> Option<TrackMetadata> {
         self.tracks.get(key).map(Track::metadata)
     }

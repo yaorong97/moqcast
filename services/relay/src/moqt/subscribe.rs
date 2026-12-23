@@ -2,7 +2,7 @@ use super::{
     control::{reject, ControlReader},
     live_output::LiveOutput,
     storage::{self, Event, Key, TrackCounters, TrackMetadata},
-    validate_auth_parameters, RegisterError, Session, IO_TIMEOUT,
+    validate_auth_parameters, Session, TrackError, IO_TIMEOUT,
 };
 use moqcast_transport::moqt::{
     self as wire, group_order, parameter, property, protocol as p, publish_done, request_error,
@@ -32,17 +32,9 @@ impl Subscription {
             TrackMetadata,
             Arc<TrackCounters>,
         ),
-        RegisterError,
+        TrackError,
     > {
-        let (receiver, metadata, track_counters) = session
-            .registry()?
-            .subscribe(
-                &key,
-                session.id,
-                request,
-                session.state.limits.max_subscribers,
-            )
-            .map_err(RegisterError::Rejected)?;
+        let (receiver, metadata, track_counters) = session.subscribe_track(&key, request)?;
         Ok((
             Self {
                 session,
@@ -57,9 +49,7 @@ impl Subscription {
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Ok(mut registry) = self.session.registry() {
-            registry.unsubscribe(&self.key, self.session.id, self.request);
-        }
+        self.session.unsubscribe_track(&self.key, self.request);
     }
 }
 
@@ -165,7 +155,7 @@ pub(super) async fn subscribe(
         // lookup returns `None` and we additionally arm the global
         // `state.created` notify (woken by the publisher right after
         // it inserts the entry) so the rendezvous still progresses.
-        let notify = session.registry()?.track_notify(&key);
+        let notify = session.track_notify(&key)?;
         // Arm *both* the global and per-track notify futures before
         // `Subscription::register`. The arm must happen before the
         // call: a `notify_waiters()` that lands between the registry
@@ -177,7 +167,7 @@ pub(super) async fn subscribe(
         created_notified.as_mut().enable();
         match Subscription::register(session.clone(), key.clone(), request.request_id) {
             Ok(result) => break result,
-            Err(RegisterError::Rejected(request_error::DOES_NOT_EXIST)) if rendezvous > 0 => {
+            Err(TrackError::Rejected(request_error::DOES_NOT_EXIST)) if rendezvous > 0 => {
                 // The track entry is not yet present (or has no
                 // owner). Wait for either a "track was created"
                 // wake (publisher just registered), a per-track
@@ -233,7 +223,7 @@ pub(super) async fn subscribe(
                     RendezvousOutcome::PeerClosed => return Ok(()),
                 }
             }
-            Err(RegisterError::Rejected(request_error::DOES_NOT_EXIST)) => {
+            Err(TrackError::Rejected(request_error::DOES_NOT_EXIST)) => {
                 return reject(
                     &mut send,
                     request_error::DOES_NOT_EXIST,
@@ -241,10 +231,10 @@ pub(super) async fn subscribe(
                 )
                 .await
             }
-            Err(RegisterError::Rejected(code)) => {
+            Err(TrackError::Rejected(code)) => {
                 return reject(&mut send, code, "subscription rejected").await
             }
-            Err(RegisterError::State(error)) => return Err(error.into()),
+            Err(TrackError::State(error)) => return Err(error.into()),
         }
     };
     let mut filter = match Filter::parse(&request.parameters, metadata.largest) {
@@ -351,10 +341,7 @@ pub(super) async fn subscribe(
                     send.write_all(&p::encode_request_error(&p::RequestError { code: request_error::INVALID_FILTER, retry_interval: 0, reason: "MAX_FILTER_RANGES is zero".into(), details: vec![] })?).await?;
                     continue;
                 }
-                let largest = session
-                    .registry()?
-                    .track_metadata(&key)
-                    .and_then(|track| track.largest);
+                let largest = session.largest_location(&key)?;
                 let updated = match Filter::parse(&params, largest) {
                     Ok(filter) => filter,
                     Err(error) if matches!(error.downcast_ref::<wire::Error>(), Some(wire::Error::Protocol(_))) => {

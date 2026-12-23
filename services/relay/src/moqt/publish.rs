@@ -1,11 +1,11 @@
 use super::{
     control::{reject, ControlReader},
-    storage::{self, DatagramFlags, Key, Registry, Stored},
-    RegisterError, Session, StateUnavailable, IO_TIMEOUT,
+    storage::{self, DatagramFlags, Key, Stored},
+    Session, StateUnavailable, TrackError, IO_TIMEOUT,
 };
 use bytes::Bytes;
 use moqcast_transport::moqt::{
-    self as wire, parameter, property, protocol as p, request_error, session_error, stream_error,
+    self as wire, parameter, protocol as p, request_error, session_error, stream_error,
 };
 use std::sync::Arc;
 use wtransport::{
@@ -36,7 +36,7 @@ impl Publication {
         alias: u64,
         generation: uuid::Uuid,
         request: &p::Request,
-    ) -> Result<Self, RegisterError> {
+    ) -> Result<Self, TrackError> {
         let largest = request.parameters.iter().find_map(|p| {
             if let (parameter::LARGEST_OBJECT, p::ParameterValue::Location(l)) = (p.kind, &p.value)
             {
@@ -45,16 +45,7 @@ impl Publication {
                 None
             }
         });
-        session
-            .registry()?
-            .register_publication(
-                &key,
-                generation,
-                &request.track_properties,
-                largest,
-                &session.state.limits,
-            )
-            .map_err(RegisterError::Rejected)?;
+        session.register_publication(&key, generation, &request.track_properties, largest)?;
         Ok(Self {
             session,
             key,
@@ -64,19 +55,13 @@ impl Publication {
     }
 
     fn finish(&self, stream_count: u64) -> Result<(), StateUnavailable> {
-        self.session
-            .registry()?
-            .finish_publication(&self.key, stream_count);
-        Ok(())
+        self.session.finish_publication(&self.key, stream_count)
     }
 
     fn completion_waiter(
         &self,
     ) -> Result<Option<tokio::sync::futures::OwnedNotified>, StateUnavailable> {
-        Ok(self
-            .session
-            .registry()?
-            .publication_waiter(&self.key, self.generation))
+        self.session.publication_waiter(&self.key, self.generation)
     }
 }
 
@@ -85,9 +70,8 @@ impl Drop for Publication {
         if let Ok(mut aliases) = self.session.lock(&self.session.aliases, "track aliases") {
             aliases.insert(self.alias, TrackAlias::Retired);
         }
-        if let Ok(mut registry) = self.session.registry() {
-            registry.unregister_publication(&self.key, self.generation);
-        }
+        self.session
+            .unregister_publication(&self.key, self.generation);
     }
 }
 
@@ -139,10 +123,10 @@ pub(super) async fn publish(
     };
     let publication = match registered {
         Ok(publication) => publication,
-        Err(RegisterError::Rejected(code)) => {
+        Err(TrackError::Rejected(code)) => {
             return reject(&mut send, code, "publication rejected").await;
         }
-        Err(RegisterError::State(error)) => return Err(error.into()),
+        Err(TrackError::State(error)) => return Err(error.into()),
     };
     // Wake any subscribers blocked in the rendezvous loop waiting
     // for this track entry to exist. The per-track `Notify` cannot
@@ -157,13 +141,7 @@ pub(super) async fn publish(
     // case.
     session.state.created.notify_waiters();
     send.write_all(&p::encode_request_ok(&[], &[])?).await?;
-    // Wake only the waiters for *this* track. Under the registry
-    // lock so the waker (here) and the future-side waiter
-    // (`subscribe`'s `track.notify.notified()`) coordinate on the
-    // same `Arc<Notify>` — without the lock the `notified()`
-    // handle could be picked up before the `notify_waiters()` is
-    // issued and the wakeup would be lost.
-    session.registry()?.notify_track(&key);
+    session.notify_track(&key)?;
     let mut messages = ControlReader::spawn(recv);
     tokio::select! {
         _ = send.stopped() => {}
@@ -263,7 +241,7 @@ pub(super) async fn receive_stream(
                     None => anyhow::bail!("unknown incoming track alias"),
                 },
             };
-            for mut object in objects {
+            for object in objects {
                 // A stream can outlive its PUBLISH request. If the same session
                 // replaces the publication, discard bytes from the old generation
                 // without letting its cleanup path affect the replacement.
@@ -272,19 +250,11 @@ pub(super) async fn receive_stream(
                     recv.stop(VarInt::from_u32(stream_error::CANCELLED));
                     return Ok(());
                 }
-                if header.priority.is_none() {
-                    object.priority = publisher_priority(&*session.registry()?, k_ref)?;
-                }
                 if stream_guard.is_none() {
                     let subgroup = object
                         .subgroup_id
                         .ok_or_else(|| anyhow::anyhow!("missing incoming subgroup"))?;
-                    let opened = session.registry()?.open_stream(
-                        k_ref,
-                        *generation,
-                        object.group_id,
-                        subgroup,
-                    );
+                    let opened = session.open_stream(k_ref, *generation, object.group_id, subgroup);
                     if let Err(error) = opened {
                         if !publication_is_current(&session, alias, k_ref, *generation)? {
                             recv.stop(VarInt::from_u32(stream_error::CANCELLED));
@@ -301,47 +271,31 @@ pub(super) async fn receive_stream(
                         finished: false,
                     });
                 }
-                let stored = Arc::new(Stored {
+                let stored = Stored {
                     object,
                     header: Some(header.clone()),
                     datagram: None,
                     first: first && header.first_object,
                     received: std::time::Instant::now(),
-                });
+                };
                 storage::validate_properties(&stored.object.properties)?;
                 first = false;
-                let payload_len = stored.object.payload.len() as u64;
-                let ingested = session.registry()?.ingest(k_ref, *generation, stored);
-                let accepted = match ingested {
-                    Ok(accepted) => accepted,
-                    Err(error) => {
-                        if !publication_is_current(&session, alias, k_ref, *generation)? {
-                            recv.stop(VarInt::from_u32(stream_error::CANCELLED));
-                            return Ok(());
-                        }
-                        return Err(error);
+                if let Err(error) =
+                    session.ingest_object(k_ref, *generation, stored, header.priority.is_none())
+                {
+                    if !publication_is_current(&session, alias, k_ref, *generation)? {
+                        recv.stop(VarInt::from_u32(stream_error::CANCELLED));
+                        return Ok(());
                     }
-                };
-                if !accepted {
-                    continue;
+                    return Err(error);
                 }
-                let mut stats = session.state.counters();
-                stats.ingested_objects += 1;
-                stats.ingested_bytes += payload_len;
             }
         }
     }
     reader.finish()?;
     if let Some(mut guard) = stream_guard {
         guard.finished = true;
-        session.registry()?.finish_stream(
-            &guard.key,
-            guard.generation,
-            guard.group,
-            guard.subgroup,
-        );
-        // `finish_stream` wakes the per-track `Notify` itself; no
-        // global notifier to invoke here.
+        session.finish_stream(&guard.key, guard.generation, guard.group, guard.subgroup)?;
     }
     Ok(())
 }
@@ -379,10 +333,8 @@ impl Drop for IncomingStream {
         if self.finished {
             return;
         }
-        if let Ok(mut registry) = self.session.registry() {
-            // `reset_stream` wakes waiters when it removes the stream.
-            registry.reset_stream(&self.key, self.generation, self.group, self.subgroup);
-        }
+        self.session
+            .reset_stream(&self.key, self.generation, self.group, self.subgroup);
     }
 }
 pub(super) fn receive_datagram(session: &Session, bytes: &[u8]) -> anyhow::Result<()> {
@@ -400,22 +352,9 @@ fn ingest_datagram(
     session: &Session,
     key: &Key,
     generation: uuid::Uuid,
-    mut datagram: wire::Datagram<wire::StreamPayload>,
+    datagram: wire::Datagram<wire::StreamPayload>,
 ) -> anyhow::Result<()> {
-    let mut registry = session.registry()?;
-    if datagram.priority.is_none() {
-        datagram.object.priority = match publisher_priority(&registry, key) {
-            Ok(priority) => priority,
-            Err(_) if !registry.owns_publication(key, generation) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-    }
-    // Reuse the per-publish `Arc<Key>` from `session.aliases` rather
-    // than allocating a fresh `Key` copy per datagram. Hot tracks can
-    // deliver thousands of datagrams per second; copying the full
-    // namespace + track bytes on each one put the cache budget outside
-    // what `Stored::bytes()` actually accounts for.
-    let stored = Arc::new(Stored {
+    let stored = Stored {
         object: datagram.object,
         header: None,
         datagram: Some(DatagramFlags {
@@ -425,36 +364,8 @@ fn ingest_datagram(
         }),
         first: true,
         received: std::time::Instant::now(),
-    });
-    let payload_len = stored.object.payload.len() as u64;
-    let accepted = match registry.ingest(key, generation, stored) {
-        Ok(accepted) => accepted,
-        // The publication can retire after we resolve its alias.
-        Err(_) if !registry.owns_publication(key, generation) => return Ok(()),
-        Err(error) => return Err(error),
     };
-    drop(registry);
-    if !accepted {
-        return Ok(());
-    }
-    let mut stats = session.state.counters();
-    stats.ingested_objects += 1;
-    stats.ingested_bytes += payload_len;
-    stats.ingested_datagram_objects += 1;
-    stats.ingested_datagram_bytes += payload_len;
-    Ok(())
-}
-
-fn publisher_priority(registry: &Registry, key: &Key) -> anyhow::Result<u8> {
-    let metadata = registry
-        .track_metadata(key)
-        .ok_or_else(|| anyhow::anyhow!("unpublished priority"))?;
-    if let Some(v) =
-        storage::property_value(&metadata.properties, property::DEFAULT_PUBLISHER_PRIORITY)
-    {
-        return u8::try_from(v).map_err(|_| anyhow::anyhow!("invalid publisher priority"));
-    }
-    Ok(wire::priority::DEFAULT_PUBLISHER)
+    session.ingest_object(key, generation, stored, datagram.priority.is_none())
 }
 
 #[cfg(test)]

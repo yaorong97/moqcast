@@ -1,8 +1,8 @@
 //! A draft-23 relay that treats tuple names, properties and payloads as opaque.
 //!
 //! This module owns shared relay state, connection supervision and request dispatch.
-//! Request handlers use `control` for control streams and `storage` for track state
-//! and cache access; `subscribe` delegates live delivery to `live_output`.
+//! Request handlers use `control` for control streams and `tracks` for track state
+//! and cache access. `subscribe` delegates live delivery to `live_output`.
 
 mod control;
 mod fetch;
@@ -10,6 +10,7 @@ mod live_output;
 mod publish;
 mod storage;
 mod subscribe;
+mod tracks;
 
 #[cfg(feature = "bench")]
 pub use storage::bench;
@@ -27,6 +28,7 @@ use std::{
 };
 use storage::{Key, Registry};
 use tokio::{sync::Notify, task::JoinSet};
+use tracks::TrackError;
 use wtransport::{
     stream::{RecvStream, SendStream},
     Connection, VarInt,
@@ -56,43 +58,6 @@ pub struct MoqtRelayState {
     created: Notify,
 }
 impl MoqtRelayState {
-    pub fn snapshot(&self) -> anyhow::Result<RelayStatsResponse> {
-        let registry = lock_state(&self.inner, "track registry")?;
-        let mut result = self.counters().clone();
-        result.schema_version = moqcast_core::PROTOCOL_SCHEMA_VERSION;
-        result.active_publishers = registry.active_publishers();
-        result.active_subscribers = registry.active_subscribers();
-        // Per-track and per-subscriber counts: the signaling pressure
-        // controller and admin join on these arrays. Without them, the
-        // /stats endpoint looks healthy overall but every per-track
-        // adaptation signal resolves to zero.
-        result.track_stats = registry.track_stats();
-        result.subscriber_stats = registry.subscriber_stats();
-        result.replay_groups = registry.replay_groups();
-
-        // Top-level aggregates (`total_enqueued_fanout_objects`,
-        // `subscriber_queue_dropped_*`, `slow_subscribers`,
-        // `slow_subscriber_disconnects`, `dropped_subscribers`) are
-        // documented as process-wide cumulative counters. The relay's
-        // `MoqtRelayState::stats` is never bumped for these — only
-        // the per-track counters are. Project them here so `/stats` and
-        // admin overview views agree with the per-track breakdown
-        // instead of reporting zero totals. `dropped_subscribers`
-        // specifically surfaces in the web demo's `断开的观看者` column
-        // and is the relay's contract for "this subscriber was
-        // forcibly removed by the relay" (currently the union of the
-        // byte-budget overflow and delivery-channel-closed paths in
-        // `Registry::ingest`).
-        let sums = registry.aggregate_sums();
-        result.total_enqueued_fanout_objects = sums.total_enqueued_fanout_objects;
-        result.subscriber_queue_dropped_delta = sums.subscriber_queue_dropped_delta;
-        result.subscriber_queue_dropped_non_delta = sums.subscriber_queue_dropped_non_delta;
-        result.slow_subscribers = sums.slow_subscribers;
-        result.slow_subscriber_disconnects = sums.slow_subscriber_disconnects;
-        result.dropped_subscribers = sums.dropped_subscribers;
-        Ok(result)
-    }
-
     fn counters(&self) -> MutexGuard<'_, RelayStatsResponse> {
         // These counters are telemetry only. A partial update does not
         // affect admission, publication ownership, or delivery.
@@ -125,18 +90,6 @@ impl std::fmt::Display for StateUnavailable {
 }
 
 impl std::error::Error for StateUnavailable {}
-
-#[derive(Debug)]
-enum RegisterError {
-    Rejected(u64),
-    State(StateUnavailable),
-}
-
-impl From<StateUnavailable> for RegisterError {
-    fn from(error: StateUnavailable) -> Self {
-        Self::State(error)
-    }
-}
 
 fn lock_state<'a, T>(
     state: &'a Mutex<T>,
@@ -181,17 +134,12 @@ impl Session {
         state: &'a Mutex<T>,
         name: &'static str,
     ) -> Result<MutexGuard<'a, T>, StateUnavailable> {
-        lock_state(state, name).inspect_err(|error| {
-            tracing::error!(%error, session_id = %self.id, "closing relay session");
-            self.connection.close(
-                VarInt::from_u32(session_error::INTERNAL_ERROR),
-                b"relay state unavailable",
-            );
-        })
+        lock_state(state, name).inspect_err(|error| self.close_unavailable(error))
     }
 
-    fn registry(&self) -> Result<MutexGuard<'_, Registry>, StateUnavailable> {
-        self.lock(&self.state.inner, "track registry")
+    fn close_unavailable(&self, error: &StateUnavailable) {
+        tracing::error!(%error, session_id = %self.id, "closing relay session");
+        self.close_error(session_error::INTERNAL_ERROR, "relay state unavailable");
     }
 
     fn request_id(&self, id: u64) -> anyhow::Result<()> {

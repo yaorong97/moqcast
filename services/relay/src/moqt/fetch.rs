@@ -1,7 +1,7 @@
 use super::{
     control::reject,
     storage::{FetchSnapshot, Key, PlannedRecord},
-    MoqtRelayState, Session, IO_TIMEOUT,
+    MoqtRelayState, Session, TrackError, IO_TIMEOUT,
 };
 use moqcast_transport::moqt::{
     self as wire, group_order, parameter, protocol as p, request_error, stream_error,
@@ -33,10 +33,7 @@ pub(super) async fn fetch_request(
         namespace: fetch.namespace.clone(),
         track: fetch.track.clone(),
     };
-    let largest = session
-        .registry()?
-        .track_metadata(&key)
-        .and_then(|m| m.largest);
+    let largest = session.largest_location(&key)?;
     let filter = fetch
         .parameters
         .iter()
@@ -77,13 +74,12 @@ pub(super) async fn fetch_request(
             .await
         }
     };
-    let snapshot = {
-        let registry = session.registry()?;
-        registry.fetch_snapshot(&key, start, end)
-    };
-    let snapshot = match snapshot {
-        Ok(s) => s,
-        Err(code) => return reject(&mut send, code, "FETCH range unavailable").await,
+    let snapshot = match session.fetch_snapshot(&key, start, end) {
+        Ok(snapshot) => snapshot,
+        Err(TrackError::Rejected(code)) => {
+            return reject(&mut send, code, "FETCH range unavailable").await
+        }
+        Err(TrackError::State(error)) => return Err(error.into()),
     };
     let order = fetch
         .parameters()
@@ -262,14 +258,12 @@ pub(super) fn spawn_fill(
             if start > end {
                 return Ok(());
             }
-            let snapshot = session.registry()?.fetch_snapshot(key, start, end);
-            snapshot.and_then(|s| {
-                if s.track.generation == context.generation {
-                    Ok(s)
-                } else {
-                    Err(request_error::DOES_NOT_EXIST)
-                }
-            })
+            match session.fetch_snapshot(key, start, end) {
+                Ok(snapshot) if snapshot.track.generation == context.generation => Ok(snapshot),
+                Ok(_) => Err(request_error::DOES_NOT_EXIST),
+                Err(TrackError::Rejected(code)) => Err(code),
+                Err(TrackError::State(error)) => return Err(error.into()),
+            }
         }
         Err(_) => Err(request_error::INVALID_RANGE),
     };
