@@ -1,5 +1,6 @@
 use super::{
     control::{reject, ControlReader},
+    fetch::{spawn_fill, FillContext},
     live_output::LiveOutput,
     storage::{self, Event, Key, TrackCounters, TrackMetadata},
     validate_auth_parameters, Session, TrackError, IO_TIMEOUT,
@@ -8,45 +9,209 @@ use moqcast_transport::moqt::{
     self as wire, group_order, parameter, property, protocol as p, publish_done, request_error,
     session_error, stream_error,
 };
-use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{sync::mpsc, task::JoinSet};
 use wtransport::{
     stream::{RecvStream, SendStream},
     VarInt,
 };
 
+pub(super) async fn subscribe(
+    session: Arc<Session>,
+    mut send: SendStream,
+    recv: RecvStream,
+    request: p::Request,
+    key: Key,
+) -> anyhow::Result<()> {
+    let Some(mut subscription) =
+        Subscription::wait_for_publication(&session, &key, &request, &mut send).await?
+    else {
+        return Ok(());
+    };
+    let Some(mut delivery) = subscription.start(&mut send, &request.parameters).await? else {
+        return Ok(());
+    };
+    let mut messages = ControlReader::spawn(recv);
+    let mut maintenance = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        tokio::select! {
+            _ = delivery.fill_tasks.join_next(), if !delivery.fill_tasks.is_empty() => {},
+            _ = maintenance.tick() => delivery.output.reap_finished().await?,
+            _ = send.stopped() => break,
+            _ = session.connection.closed() => break,
+            next = messages.next() => {
+                let Ok(bytes) = next else { break };
+                delivery.handle_update(&subscription, &mut send, &bytes).await?;
+            }
+            event = subscription.events.recv() => match event {
+                Some(Event::Object(stored)) => {
+                    if delivery.filter.accepts(&stored.object) {
+                        delivery.output.send_fresh(&stored, &subscription.metadata.properties).await?;
+                    }
+                }
+                Some(Event::Fin { group, subgroup }) => delivery.output.finish(group, subgroup).await?,
+                Some(Event::Reset { group, subgroup }) => delivery.output.reset(group, subgroup),
+                Some(Event::Done) => {
+                    delivery.finish(&mut send).await?;
+                    break;
+                }
+                None => {
+                    let _ = send.reset(VarInt::from_u32(stream_error::EXCESSIVE_LOAD));
+                    break;
+                }
+            }
+        }
+    }
+    drop(delivery);
+    drop(subscription);
+    Ok(())
+}
+
 struct Subscription {
     session: Arc<Session>,
     key: Key,
     request: u64,
+    events: mpsc::Receiver<Event>,
+    metadata: TrackMetadata,
+    track_counters: Arc<TrackCounters>,
 }
+
 impl Subscription {
-    fn register(
-        session: Arc<Session>,
-        key: Key,
-        request: u64,
-    ) -> Result<
-        (
-            Self,
-            mpsc::Receiver<Event>,
-            TrackMetadata,
-            Arc<TrackCounters>,
-        ),
-        TrackError,
-    > {
-        let (receiver, metadata, track_counters) = session.subscribe_track(&key, request)?;
-        Ok((
-            Self {
-                session,
-                key,
-                request,
-            },
-            receiver,
+    fn register(session: &Arc<Session>, key: &Key, request: u64) -> Result<Self, TrackError> {
+        let (events, metadata, track_counters) = session.subscribe_track(key, request)?;
+        Ok(Self {
+            session: session.clone(),
+            key: key.clone(),
+            request,
+            events,
             metadata,
             track_counters,
-        ))
+        })
+    }
+
+    async fn wait_for_publication(
+        session: &Arc<Session>,
+        key: &Key,
+        request: &p::Request,
+        send: &mut SendStream,
+    ) -> anyhow::Result<Option<Self>> {
+        let timeout = request
+            .parameters
+            .iter()
+            .find_map(|p| match (p.kind, &p.value) {
+                (parameter::RENDEZVOUS_TIMEOUT, p::ParameterValue::VarInt(ms)) => {
+                    Some((*ms).min(15_000))
+                }
+                _ => None,
+            })
+            .unwrap_or(0);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
+        loop {
+            // Capture both notify_waiters generations before registration. A track
+            // that doesn't exist yet can only wake us through the creation notice.
+            let created = session.state.created.notified();
+            let changed = session
+                .track_notify(key)?
+                .map(|notify| notify.notified_owned());
+            match Self::register(session, key, request.request_id) {
+                Ok(subscription) => return Ok(Some(subscription)),
+                Err(TrackError::Rejected(request_error::DOES_NOT_EXIST)) if timeout > 0 => {}
+                Err(TrackError::Rejected(code)) => {
+                    let reason = if code == request_error::DOES_NOT_EXIST {
+                        "track is not registered"
+                    } else {
+                        "subscription rejected"
+                    };
+                    reject(send, code, reason).await?;
+                    return Ok(None);
+                }
+                Err(TrackError::State(error)) => return Err(error.into()),
+            }
+
+            tokio::select! {
+                _ = created => continue,
+                _ = async {
+                    match changed {
+                        Some(notified) => notified.await,
+                        None => std::future::pending().await,
+                    }
+                } => continue,
+                _ = tokio::time::sleep_until(deadline) => {
+                    reject(send, request_error::TIMEOUT, "publisher rendezvous timed out").await?;
+                    return Ok(None);
+                }
+                _ = send.stopped() => return Ok(None),
+                _ = session.connection.closed() => return Ok(None),
+            }
+        }
+    }
+
+    async fn start(
+        &self,
+        send: &mut SendStream,
+        params: &[p::Parameter],
+    ) -> anyhow::Result<Option<Delivery>> {
+        let largest = self.metadata.largest;
+        let Some(mut filter) = self.parse_filter(params, largest)? else {
+            reject(send, request_error::INVALID_RANGE, "invalid location range").await?;
+            return Ok(None);
+        };
+        if !params.iter().any(|p| p.kind == parameter::GROUP_ORDER) {
+            filter.group_order = storage::property_value(
+                &self.metadata.properties,
+                property::DEFAULT_PUBLISHER_GROUP_ORDER,
+            )
+            .unwrap_or(u64::from(group_order::ASCENDING)) as u8;
+        }
+        let alias = self.session.next_alias.fetch_add(1, Ordering::Relaxed);
+        send.write_all(&p::encode_subscribe_ok(
+            alias,
+            largest_parameter(largest).as_slice(),
+            &self.metadata.properties,
+        )?)
+        .await?;
+
+        let mut delivery = Delivery {
+            output: LiveOutput::new(
+                self.session.connection.clone(),
+                alias,
+                filter.priority,
+                self.session.state.clone(),
+                self.track_counters.clone(),
+            ),
+            filter,
+            fill_tasks: JoinSet::new(),
+            fill_count: Arc::new(AtomicU64::new(0)),
+        };
+        delivery.spawn_fill(self, params, self.request, largest)?;
+        Ok(Some(delivery))
+    }
+
+    fn parse_filter(
+        &self,
+        params: &[p::Parameter],
+        largest: Option<wire::Location>,
+    ) -> anyhow::Result<Option<Filter>> {
+        match Filter::parse(params, largest) {
+            Ok(filter) => Ok(Some(filter)),
+            Err(wire::Error::Protocol(_)) => Ok(None),
+            Err(error) => {
+                self.session.close_error(
+                    session_error::DELTA_ENCODING_OVERFLOW,
+                    "invalid location filter",
+                );
+                Err(error.into())
+            }
+        }
     }
 }
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.session.unsubscribe_track(&self.key, self.request);
@@ -62,7 +227,7 @@ struct Filter {
     group_order: u8,
 }
 impl Filter {
-    fn parse(params: &[p::Parameter], largest: Option<wire::Location>) -> anyhow::Result<Self> {
+    fn parse(params: &[p::Parameter], largest: Option<wire::Location>) -> wire::Result<Self> {
         let mut filter = Self {
             forward: true,
             priority: wire::priority::DEFAULT_SUBSCRIBER,
@@ -87,6 +252,20 @@ impl Filter {
         Ok(filter)
     }
 
+    fn apply_update(&mut self, params: &[p::Parameter], updated: Self) {
+        for param in params {
+            match param.kind {
+                parameter::PAUSED => self.forward = updated.forward,
+                parameter::SUBSCRIBER_PRIORITY => self.priority = updated.priority,
+                parameter::LOCATION_FILTER => {
+                    self.start = updated.start;
+                    self.end = updated.end;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn location_filter(&self) -> p::LocationFilter {
         match self.end {
             None => p::LocationFilter::AbsoluteStart(self.start),
@@ -105,312 +284,123 @@ impl Filter {
     }
 }
 
-/// Outcome of one iteration of the subscribe rendezvous loop.
-/// Distinguishes "the publisher is on its way" (`Woke`) from
-/// "we gave up waiting" (`TimedOut`, only arm that should call
-/// `reject(2, ...)`) from "the peer went away" (`PeerClosed`,
-/// which must return `Ok(())` so a normal client disconnect
-/// during rendezvous doesn't try to send a timeout error on a half-closed stream.
-enum RendezvousOutcome {
-    Woke,
-    TimedOut,
-    PeerClosed,
+struct Delivery {
+    output: LiveOutput,
+    filter: Filter,
+    fill_tasks: JoinSet<anyhow::Result<()>>,
+    fill_count: Arc<AtomicU64>,
 }
 
-pub(super) async fn subscribe(
-    session: Arc<Session>,
-    mut send: SendStream,
-    recv: RecvStream,
-    request: p::Request,
-    key: Key,
-) -> anyhow::Result<()> {
-    let rendezvous = request
-        .parameters
-        .iter()
-        .find_map(|p| {
-            if p.kind == parameter::RENDEZVOUS_TIMEOUT {
-                if let p::ParameterValue::VarInt(v) = p.value {
-                    Some(v.min(15000))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(rendezvous);
-    let (subscription, mut events, metadata, track_counters) = loop {
-        // Per-track rendezvous. Look up the `Arc<Notify>` for this
-        // key under the registry lock, drop the lock, and await the
-        // wake on the cloned handle. The publisher's `REQUEST_OK`
-        // and the `finish_stream` / `IncomingStream::drop` paths all
-        // notify *this* track's `Notify` so we don't get spurious
-        // wakeups for unrelated tracks that the prior global
-        // `Notify` design produced.
-        //
-        // The per-track `Notify` only exists once the track entry
-        // does — it lives on the `Track` struct. When a subscriber
-        // arrives before the publisher registers, the per-track
-        // lookup returns `None` and we additionally arm the global
-        // `state.created` notify (woken by the publisher right after
-        // it inserts the entry) so the rendezvous still progresses.
-        let notify = session.track_notify(&key)?;
-        // Arm *both* the global and per-track notify futures before
-        // `Subscription::register`. The arm must happen before the
-        // call: a `notify_waiters()` that lands between the registry
-        // read and the `enable()` would otherwise be lost. The
-        // `tokio::pin!` reborrows a fresh `Notified` future on every
-        // iteration so any prior `notify_waiters()` is honored.
-        let created_notified = session.state.created.notified();
-        tokio::pin!(created_notified);
-        created_notified.as_mut().enable();
-        match Subscription::register(session.clone(), key.clone(), request.request_id) {
-            Ok(result) => break result,
-            Err(TrackError::Rejected(request_error::DOES_NOT_EXIST)) if rendezvous > 0 => {
-                // The track entry is not yet present (or has no
-                // owner). Wait for either a "track was created"
-                // wake (publisher just registered), a per-track
-                // wake (publisher flipped `REQUEST_OK` or the
-                // entry was refreshed), the rendezvous deadline,
-                // or the connection closing. The loop retries
-                // `Subscription::register` on every iteration so
-                // any number of publishers can register in
-                // sequence and we only stop when one of them
-                // sticks.
-                //
-                // `PeerClosed` covers the two arms that mean
-                // "the subscriber went away" — `send.stopped()`
-                // (the bi-stream's send half is finished or
-                // reset) and `session.connection.closed()` (the
-                // whole QUIC connection is gone). Pre-refactor
-                // these were `return Ok(())`; collapsing them
-                // into the timeout arm produced a spurious
-                // "publisher rendezvous timed out" reject-write
-                // attempt on a half-closed stream and a
-                // `tracing::debug!(%error,"MOQT request ended")`
-                // log noise on every normal client disconnect.
-                let rendezvous_outcome = match notify.as_ref() {
-                    Some(track_notify) => {
-                        let track_notified = track_notify.notified();
-                        tokio::pin!(track_notified);
-                        track_notified.as_mut().enable();
-                        tokio::select! {
-                            _ = &mut created_notified => RendezvousOutcome::Woke,
-                            _ = &mut track_notified => RendezvousOutcome::Woke,
-                            _ = tokio::time::sleep_until(deadline) => RendezvousOutcome::TimedOut,
-                            _ = send.stopped() => RendezvousOutcome::PeerClosed,
-                            _ = session.connection.closed() => RendezvousOutcome::PeerClosed,
-                        }
-                    }
-                    None => tokio::select! {
-                        _ = &mut created_notified => RendezvousOutcome::Woke,
-                        _ = tokio::time::sleep_until(deadline) => RendezvousOutcome::TimedOut,
-                        _ = send.stopped() => RendezvousOutcome::PeerClosed,
-                        _ = session.connection.closed() => RendezvousOutcome::PeerClosed,
-                    },
-                };
-                match rendezvous_outcome {
-                    RendezvousOutcome::Woke => {} // loop and retry `Subscription::register`
-                    RendezvousOutcome::TimedOut => {
-                        return reject(
-                            &mut send,
-                            request_error::TIMEOUT,
-                            "publisher rendezvous timed out",
-                        )
-                        .await;
-                    }
-                    RendezvousOutcome::PeerClosed => return Ok(()),
-                }
-            }
-            Err(TrackError::Rejected(request_error::DOES_NOT_EXIST)) => {
-                return reject(
-                    &mut send,
-                    request_error::DOES_NOT_EXIST,
-                    "track is not registered",
-                )
-                .await
-            }
-            Err(TrackError::Rejected(code)) => {
-                return reject(&mut send, code, "subscription rejected").await
-            }
-            Err(TrackError::State(error)) => return Err(error.into()),
-        }
-    };
-    let mut filter = match Filter::parse(&request.parameters, metadata.largest) {
-        Ok(filter) => filter,
-        Err(error)
-            if matches!(
-                error.downcast_ref::<wire::Error>(),
-                Some(wire::Error::Protocol(_))
-            ) =>
-        {
-            return reject(
-                &mut send,
-                request_error::INVALID_RANGE,
-                "invalid location range",
-            )
-            .await
-        }
-        Err(error) => {
-            session.close_error(
-                session_error::DELTA_ENCODING_OVERFLOW,
-                "invalid location filter",
-            );
-            return Err(error);
-        }
-    };
-    if !request
-        .parameters
-        .iter()
-        .any(|p| p.kind == parameter::GROUP_ORDER)
-    {
-        filter.group_order = storage::property_value(
-            &metadata.properties,
-            property::DEFAULT_PUBLISHER_GROUP_ORDER,
+impl Delivery {
+    fn spawn_fill(
+        &mut self,
+        subscription: &Subscription,
+        params: &[p::Parameter],
+        id: u64,
+        largest: Option<wire::Location>,
+    ) -> anyhow::Result<()> {
+        spawn_fill(
+            &mut self.fill_tasks,
+            subscription.session.clone(),
+            &subscription.key,
+            params,
+            id,
+            !self.filter.forward,
+            FillContext {
+                largest,
+                generation: subscription.metadata.generation,
+                filter: Some(self.filter.location_filter()),
+                priority: self.filter.priority,
+                group_order: self.filter.group_order,
+                opened: self.fill_count.clone(),
+            },
         )
-        .unwrap_or(u64::from(group_order::ASCENDING)) as u8;
     }
-    let alias = session
-        .next_alias
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let params = metadata
-        .largest
-        .map(|l| {
-            vec![p::Parameter {
-                kind: parameter::LARGEST_OBJECT,
-                value: p::ParameterValue::Location(l),
-            }]
-        })
-        .unwrap_or_default();
-    send.write_all(&p::encode_subscribe_ok(
-        alias,
-        &params,
-        &metadata.properties,
-    )?)
-    .await?;
-    let mut fill_tasks = tokio::task::JoinSet::new();
-    let fill_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    super::fetch::spawn_fill(
-        &mut fill_tasks,
-        session.clone(),
-        &key,
-        &request.parameters,
-        request.request_id,
-        !filter.forward,
-        super::fetch::FillContext {
-            largest: metadata.largest,
-            generation: metadata.generation,
-            filter: Some(filter.location_filter()),
-            priority: filter.priority,
-            group_order: filter.group_order,
-            opened: fill_count.clone(),
-        },
-    )?;
-    let mut output = LiveOutput::new(
-        session.connection.clone(),
-        alias,
-        filter.priority,
-        session.state.clone(),
-        track_counters,
-    );
-    let mut messages = ControlReader::spawn(recv);
-    let mut maintenance = tokio::time::interval(Duration::from_millis(25));
-    loop {
-        tokio::select! {
-            _ = fill_tasks.join_next(), if !fill_tasks.is_empty() => {},
-            _ = maintenance.tick() => output.reap_finished().await?,
-            _ = send.stopped() => break,
-            _ = session.connection.closed() => break,
-            next = messages.next() => {
-                let bytes = match next {
-                    Ok(b) => b,
-                    Err(_) => break,
-                };
-                if p::decode_control_type(&bytes)? != p::REQUEST_UPDATE {
-                    session.close_protocol("unexpected subscription message");
-                    anyhow::bail!("unexpected subscription message");
-                }
-                let (id, params) = p::decode_request_update(&bytes).inspect_err(|e| session.close_error(e.session_error_code(session_error::MALFORMED_MESSAGE), "invalid request update"))?;
-                session.request_id(id)?;
-                if validate_auth_parameters(&params).is_err() {
-                    send.write_all(&p::encode_request_error(&p::RequestError { code: request_error::UNAUTHORIZED, retry_interval: 0, reason: "authorization update not supported".into(), details: vec![] })?).await?;
-                    continue;
-                }
-                if super::has_range_filters(&params) {
-                    send.write_all(&p::encode_request_error(&p::RequestError { code: request_error::INVALID_FILTER, retry_interval: 0, reason: "MAX_FILTER_RANGES is zero".into(), details: vec![] })?).await?;
-                    continue;
-                }
-                let largest = session.largest_location(&key)?;
-                let updated = match Filter::parse(&params, largest) {
-                    Ok(filter) => filter,
-                    Err(error) if matches!(error.downcast_ref::<wire::Error>(), Some(wire::Error::Protocol(_))) => {
-                        send.write_all(&p::encode_request_error(&p::RequestError { code: request_error::INVALID_RANGE, retry_interval: 0, reason: "invalid location range".into(), details: vec![] })?).await?;
-                        continue;
-                    }
-                    Err(error) => { session.close_error(session_error::DELTA_ENCODING_OVERFLOW, "invalid location filter"); return Err(error); }
-                };
-                let was_forward = filter.forward;
-                for p in &params {
-                    match p.kind {
-                        parameter::PAUSED => filter.forward = updated.forward,
-                        parameter::SUBSCRIBER_PRIORITY => filter.priority = updated.priority,
-                        parameter::LOCATION_FILTER => {
-                            filter.start = updated.start;
-                            filter.end = updated.end;
-                        }
-                        _ => {}
-                    }
-                }
-                output.set_priority(filter.priority);
-                let resumed_at = if !was_forward && filter.forward {
-                    largest
-                } else {
-                    None
-                };
-                super::fetch::spawn_fill(&mut fill_tasks, session.clone(), &key, &params, id, !filter.forward,
-                    super::fetch::FillContext { largest, generation: metadata.generation, filter: Some(filter.location_filter()),
-                        priority: filter.priority, group_order: filter.group_order, opened: fill_count.clone() })?;
-                let ack = resumed_at.or_else(|| if filter.forward && params.iter().any(|p| p.kind == parameter::FILL_PARAMETERS) { largest } else { None })
-                    .map(|l| {
-                        vec![p::Parameter {
-                            kind: parameter::LARGEST_OBJECT,
-                            value: p::ParameterValue::Location(l),
-                        }]
-                    })
-                    .unwrap_or_default();
-                send.write_all(&p::encode_request_ok(&ack, &[])?).await?;
-            }
-            event = events.recv() => match event {
-                Some(Event::Object(stored)) => {
-                    if filter.accepts(&stored.object) {
-                        output.send_fresh(&stored, &metadata.properties).await?;
-                    }
-                }
-                Some(Event::Fin { group, subgroup }) => output.finish(group, subgroup).await?,
-                Some(Event::Reset { group, subgroup }) => output.reset(group, subgroup),
-                Some(Event::Done) => {
-                    output.finish_all().await?;
-                    while let Some(result) = fill_tasks.join_next().await {
-                        let _ = result;
-                    }
-                    send.write_all(&p::encode_publish_done(&p::PublishDone {
-                        status_code: publish_done::TRACK_ENDED,
-                        stream_count: output.stream_count() + fill_count.load(std::sync::atomic::Ordering::Relaxed),
-                        reason: "upstream publication ended".into(),
-                    })?)
-                    .await?;
-                    tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
-                    break;
-                }
-                None => {
-                    let _ = send.reset(VarInt::from_u32(stream_error::EXCESSIVE_LOAD));
-                    break;
-                }
-            }
+
+    async fn handle_update(
+        &mut self,
+        subscription: &Subscription,
+        send: &mut SendStream,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let session = &subscription.session;
+        if p::decode_control_type(bytes)? != p::REQUEST_UPDATE {
+            session.close_protocol("unexpected subscription message");
+            anyhow::bail!("unexpected subscription message");
         }
+        let (id, params) = p::decode_request_update(bytes).inspect_err(|e| {
+            session.close_error(
+                e.session_error_code(session_error::MALFORMED_MESSAGE),
+                "invalid request update",
+            )
+        })?;
+        session.request_id(id)?;
+        if validate_auth_parameters(&params).is_err() {
+            return reject_update(
+                send,
+                request_error::UNAUTHORIZED,
+                "authorization update not supported",
+            )
+            .await;
+        }
+        if super::has_range_filters(&params) {
+            return reject_update(
+                send,
+                request_error::INVALID_FILTER,
+                "MAX_FILTER_RANGES is zero",
+            )
+            .await;
+        }
+        let largest = session.largest_location(&subscription.key)?;
+        let Some(updated) = subscription.parse_filter(&params, largest)? else {
+            return reject_update(send, request_error::INVALID_RANGE, "invalid location range")
+                .await;
+        };
+
+        let was_forward = self.filter.forward;
+        self.filter.apply_update(&params, updated);
+        self.output.set_priority(self.filter.priority);
+        self.spawn_fill(subscription, &params, id, largest)?;
+
+        let fill_requested = params.iter().any(|p| p.kind == parameter::FILL_PARAMETERS);
+        let ack = largest.filter(|_| self.filter.forward && (!was_forward || fill_requested));
+        send.write_all(&p::encode_request_ok(
+            largest_parameter(ack).as_slice(),
+            &[],
+        )?)
+        .await?;
+        Ok(())
     }
-    drop(output);
-    drop(subscription);
+
+    async fn finish(&mut self, send: &mut SendStream) -> anyhow::Result<()> {
+        self.output.finish_all().await?;
+        while self.fill_tasks.join_next().await.is_some() {}
+        send.write_all(&p::encode_publish_done(&p::PublishDone {
+            status_code: publish_done::TRACK_ENDED,
+            stream_count: self.output.stream_count() + self.fill_count.load(Ordering::Relaxed),
+            reason: "upstream publication ended".into(),
+        })?)
+        .await?;
+        tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
+        Ok(())
+    }
+}
+
+fn largest_parameter(largest: Option<wire::Location>) -> Option<p::Parameter> {
+    largest.map(|location| p::Parameter {
+        kind: parameter::LARGEST_OBJECT,
+        value: p::ParameterValue::Location(location),
+    })
+}
+
+// Reject only this update. The subscription stream stays open.
+async fn reject_update(send: &mut SendStream, code: u64, reason: &str) -> anyhow::Result<()> {
+    send.write_all(&p::encode_request_error(&p::RequestError {
+        code,
+        retry_interval: 0,
+        reason: reason.into(),
+        details: Vec::new(),
+    })?)
+    .await?;
     Ok(())
 }
