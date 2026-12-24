@@ -13,6 +13,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::OwnedSemaphorePermit;
 use wtransport::{
     stream::{RecvStream, SendStream},
     VarInt,
@@ -234,16 +235,15 @@ pub(super) fn spawn_fill(
     if paused {
         return Ok(());
     }
-    let snapshot = match prepare_fill(&session, key, fill, &context) {
+    let prepared = match prepare_fill(&session, key, fill, &context) {
         Ok(None) => return Ok(()),
-        Ok(Some(snapshot)) => Ok(snapshot),
+        Ok(Some(prepared)) => Ok(prepared),
         Err(TrackError::Rejected(code)) => Err(code),
         Err(TrackError::State(error)) => return Err(error.into()),
     };
     let descending = group_order(fill).unwrap_or(context.group_order) == group_order::DESCENDING;
     let priority = subscriber_priority(fill).unwrap_or(context.priority);
     let timeout = fill_timeout(fill);
-    let slot = session.state.fetch_slots.clone().try_acquire_owned();
     tasks.spawn(async move {
         tokio::time::timeout(timeout, async {
             let mut output = FillStream {
@@ -252,7 +252,7 @@ pub(super) fn spawn_fill(
             };
             context.opened.fetch_add(1, Ordering::Relaxed);
             output.stream.set_priority(255 - i32::from(priority));
-            if let (Ok(_slot), Ok(snapshot)) = (slot, snapshot) {
+            if let Ok((snapshot, _slot)) = prepared {
                 send_fetch(&mut output.stream, id, snapshot, descending, &session.state).await?;
             } else {
                 let header = wire::FetchWriter::new(
@@ -279,7 +279,7 @@ fn prepare_fill(
     key: &Key,
     fill: &[p::Parameter],
     context: &FillContext,
-) -> Result<Option<FetchSnapshot>, TrackError> {
+) -> Result<Option<(FetchSnapshot, OwnedSemaphorePermit)>, TrackError> {
     let Some(largest) = context.largest else {
         return Ok(None);
     };
@@ -300,11 +300,18 @@ fn prepare_fill(
         return Ok(None);
     }
 
+    // Reserve capacity before scanning the cache and hold it through the transfer.
+    let slot = session
+        .state
+        .fetch_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| TrackError::Rejected(request_error::INTERNAL_ERROR))?;
     let snapshot = session.fetch_snapshot(key, start, end)?;
     if snapshot.track.generation != context.generation {
         return Err(TrackError::Rejected(request_error::DOES_NOT_EXIST));
     }
-    Ok(Some(snapshot))
+    Ok(Some((snapshot, slot)))
 }
 
 fn fill_timeout(fill: &[p::Parameter]) -> Duration {
