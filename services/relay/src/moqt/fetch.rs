@@ -6,7 +6,13 @@ use super::{
 use moqcast_transport::moqt::{
     self as wire, group_order, parameter, protocol as p, request_error, stream_error,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use wtransport::{
     stream::{RecvStream, SendStream},
     VarInt,
@@ -15,34 +21,23 @@ use wtransport::{
 pub(super) async fn fetch_request(
     session: Arc<Session>,
     mut send: SendStream,
-    mut recv: RecvStream,
+    recv: RecvStream,
     fetch: p::Fetch,
 ) -> anyhow::Result<()> {
-    let _permit = match FetchPermit::new(session.clone()) {
-        Some(p) => p,
-        None => {
-            return reject(
-                &mut send,
-                request_error::INTERNAL_ERROR,
-                "FETCH concurrency limit",
-            )
-            .await
-        }
+    let Some(_permit) = FetchPermit::new(session.clone()) else {
+        return reject(
+            &mut send,
+            request_error::INTERNAL_ERROR,
+            "FETCH concurrency limit",
+        )
+        .await;
     };
     let key = Key {
         namespace: fetch.namespace.clone(),
         track: fetch.track.clone(),
     };
     let largest = session.largest_location(&key)?;
-    let filter = fetch
-        .parameters
-        .iter()
-        .find_map(|p| match &p.value {
-            p::ParameterValue::LocationFilter(f) if p.kind == parameter::LOCATION_FILTER => Some(f),
-            _ => None,
-        })
-        .cloned()
-        .unwrap_or(p::LocationFilter::None);
+    let filter = location_filter(&fetch.parameters).unwrap_or(&p::LocationFilter::None);
     let (start, end) = match filter.resolve(largest, true) {
         Ok(v) => v,
         Err(_) => {
@@ -63,16 +58,13 @@ pub(super) async fn fetch_request(
         )
         .await;
     }
-    let _global_slot = match session.state.fetch_slots.clone().try_acquire_owned() {
-        Ok(slot) => slot,
-        Err(_) => {
-            return reject(
-                &mut send,
-                request_error::INTERNAL_ERROR,
-                "relay FETCH capacity exhausted",
-            )
-            .await
-        }
+    let Ok(_global_slot) = session.state.fetch_slots.clone().try_acquire_owned() else {
+        return reject(
+            &mut send,
+            request_error::INTERNAL_ERROR,
+            "relay FETCH capacity exhausted",
+        )
+        .await;
     };
     let snapshot = match session.fetch_snapshot(&key, start, end) {
         Ok(snapshot) => snapshot,
@@ -81,35 +73,37 @@ pub(super) async fn fetch_request(
         }
         Err(TrackError::State(error)) => return Err(error.into()),
     };
-    let order = fetch
-        .parameters()
-        .iter()
-        .find_map(|p| {
-            if p.kind == parameter::GROUP_ORDER {
-                if let p::ParameterValue::Uint8(v) = p.value {
-                    Some(v)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .unwrap_or(group_order::ASCENDING);
-    let priority = fetch
-        .parameters()
-        .iter()
-        .find_map(|p| {
-            if let (parameter::SUBSCRIBER_PRIORITY, p::ParameterValue::Uint8(v)) =
-                (p.kind, &p.value)
-            {
-                Some(*v)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(wire::priority::DEFAULT_SUBSCRIBER);
-    let response = p::encode_fetch_ok(&p::FetchOk {
+    let response = fetch_response(&snapshot, start, end)?;
+    transfer_fetch(&session, send, recv, &fetch, snapshot, response).await
+}
+
+fn location_filter(params: &[p::Parameter]) -> Option<&p::LocationFilter> {
+    params.iter().find_map(|p| match (p.kind, &p.value) {
+        (parameter::LOCATION_FILTER, p::ParameterValue::LocationFilter(filter)) => Some(filter),
+        _ => None,
+    })
+}
+
+fn group_order(params: &[p::Parameter]) -> Option<u8> {
+    params.iter().find_map(|p| match (p.kind, &p.value) {
+        (parameter::GROUP_ORDER, p::ParameterValue::Uint8(order)) => Some(*order),
+        _ => None,
+    })
+}
+
+fn subscriber_priority(params: &[p::Parameter]) -> Option<u8> {
+    params.iter().find_map(|p| match (p.kind, &p.value) {
+        (parameter::SUBSCRIBER_PRIORITY, p::ParameterValue::Uint8(priority)) => Some(*priority),
+        _ => None,
+    })
+}
+
+fn fetch_response(
+    snapshot: &FetchSnapshot,
+    start: wire::Location,
+    end: wire::Location,
+) -> wire::Result<Vec<u8>> {
+    p::encode_fetch_ok(&p::FetchOk {
         parameters: snapshot
             .track
             .largest
@@ -122,7 +116,20 @@ pub(super) async fn fetch_request(
             })
             .unwrap_or_default(),
         track_properties: snapshot.track.properties.clone(),
-    })?;
+    })
+}
+
+async fn transfer_fetch(
+    session: &Session,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    fetch: &p::Fetch,
+    snapshot: FetchSnapshot,
+    response: Vec<u8>,
+) -> anyhow::Result<()> {
+    let order = group_order(fetch.parameters()).unwrap_or(group_order::ASCENDING);
+    let priority =
+        subscriber_priority(fetch.parameters()).unwrap_or(wire::priority::DEFAULT_SUBSCRIBER);
     let stopped = send.quic_stream().stopped();
     let mut output = None;
     // Cover admission-held setup as well as payload transfer. In particular,
@@ -168,18 +175,13 @@ async fn monitor_fetch_request(recv: &mut RecvStream) {
         std::future::pending::<()>().await;
     }
 }
+
 struct FetchPermit(Arc<Session>);
 impl FetchPermit {
     fn new(session: Arc<Session>) -> Option<Self> {
         let limit = session.state.limits.max_fetch_requests_per_subscriber;
-        if session
-            .fetches
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            >= limit
-        {
-            session
-                .fetches
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if session.fetches.fetch_add(1, Ordering::Relaxed) >= limit {
+            session.fetches.fetch_sub(1, Ordering::Relaxed);
             None
         } else {
             Some(Self(session))
@@ -188,18 +190,17 @@ impl FetchPermit {
 }
 impl Drop for FetchPermit {
     fn drop(&mut self) {
-        self.0
-            .fetches
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.fetches.fetch_sub(1, Ordering::Relaxed);
     }
 }
+
 pub(super) struct FillContext {
     pub largest: Option<wire::Location>,
     pub generation: uuid::Uuid,
     pub filter: Option<p::LocationFilter>,
     pub group_order: u8,
     pub priority: u8,
-    pub opened: Arc<std::sync::atomic::AtomicU64>,
+    pub opened: Arc<AtomicU64>,
 }
 
 // Aborting the subscription task must RESET its unfinished fill streams.
@@ -233,65 +234,15 @@ pub(super) fn spawn_fill(
     if paused {
         return Ok(());
     }
-    let Some(largest) = context.largest else {
-        return Ok(());
+    let snapshot = match prepare_fill(&session, key, fill, &context) {
+        Ok(None) => return Ok(()),
+        Ok(Some(snapshot)) => Ok(snapshot),
+        Err(TrackError::Rejected(code)) => Err(code),
+        Err(TrackError::State(error)) => return Err(error.into()),
     };
-    let filter = fill
-        .iter()
-        .find_map(|p| match &p.value {
-            p::ParameterValue::LocationFilter(f) if p.kind == parameter::LOCATION_FILTER => {
-                Some(f.clone())
-            }
-            _ => None,
-        })
-        .or(context.filter)
-        .unwrap_or(p::LocationFilter::None);
-    // Empty fills open no stream, including an inherited NextObject filter.
-    if let Ok((start, end)) = filter.resolve(Some(largest), false) {
-        if start > end.unwrap_or(largest).min(largest) {
-            return Ok(());
-        }
-    }
-    let snapshot = match filter.resolve(Some(largest), true) {
-        Ok((start, end)) => {
-            let end = end.unwrap_or(largest).min(largest);
-            if start > end {
-                return Ok(());
-            }
-            match session.fetch_snapshot(key, start, end) {
-                Ok(snapshot) if snapshot.track.generation == context.generation => Ok(snapshot),
-                Ok(_) => Err(request_error::DOES_NOT_EXIST),
-                Err(TrackError::Rejected(code)) => Err(code),
-                Err(TrackError::State(error)) => return Err(error.into()),
-            }
-        }
-        Err(_) => Err(request_error::INVALID_RANGE),
-    };
-    let descending = fill
-        .iter()
-        .find_map(|p| match (p.kind, &p.value) {
-            (parameter::GROUP_ORDER, p::ParameterValue::Uint8(v)) => Some(*v),
-            _ => None,
-        })
-        .unwrap_or(context.group_order)
-        == group_order::DESCENDING;
-    let priority = fill
-        .iter()
-        .find_map(|p| match (p.kind, &p.value) {
-            (parameter::SUBSCRIBER_PRIORITY, p::ParameterValue::Uint8(v)) => Some(*v),
-            _ => None,
-        })
-        .unwrap_or(context.priority);
-    let timeout = fill
-        .iter()
-        .find_map(|p| match (p.kind, &p.value) {
-            (parameter::FILL_TIMEOUT, p::ParameterValue::VarInt(v)) if *v > 0 => {
-                Some(Duration::from_millis(*v))
-            }
-            _ => None,
-        })
-        .unwrap_or(IO_TIMEOUT)
-        .min(IO_TIMEOUT);
+    let descending = group_order(fill).unwrap_or(context.group_order) == group_order::DESCENDING;
+    let priority = subscriber_priority(fill).unwrap_or(context.priority);
+    let timeout = fill_timeout(fill);
     let slot = session.state.fetch_slots.clone().try_acquire_owned();
     tasks.spawn(async move {
         tokio::time::timeout(timeout, async {
@@ -299,9 +250,7 @@ pub(super) fn spawn_fill(
                 stream: session.connection.open_uni().await?.await?,
                 complete: false,
             };
-            context
-                .opened
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            context.opened.fetch_add(1, Ordering::Relaxed);
             output.stream.set_priority(255 - i32::from(priority));
             if let (Ok(_slot), Ok(snapshot)) = (slot, snapshot) {
                 send_fetch(&mut output.stream, id, snapshot, descending, &session.state).await?;
@@ -323,6 +272,51 @@ pub(super) fn spawn_fill(
         Ok(())
     });
     Ok(())
+}
+
+fn prepare_fill(
+    session: &Session,
+    key: &Key,
+    fill: &[p::Parameter],
+    context: &FillContext,
+) -> Result<Option<FetchSnapshot>, TrackError> {
+    let Some(largest) = context.largest else {
+        return Ok(None);
+    };
+    let filter = location_filter(fill)
+        .or(context.filter.as_ref())
+        .unwrap_or(&p::LocationFilter::None);
+    // Empty fills open no stream, including an inherited NextObject filter.
+    if let Ok((start, end)) = filter.resolve(Some(largest), false) {
+        if start > end.unwrap_or(largest).min(largest) {
+            return Ok(None);
+        }
+    }
+    let (start, end) = filter
+        .resolve(Some(largest), true)
+        .map_err(|_| TrackError::Rejected(request_error::INVALID_RANGE))?;
+    let end = end.unwrap_or(largest).min(largest);
+    if start > end {
+        return Ok(None);
+    }
+
+    let snapshot = session.fetch_snapshot(key, start, end)?;
+    if snapshot.track.generation != context.generation {
+        return Err(TrackError::Rejected(request_error::DOES_NOT_EXIST));
+    }
+    Ok(Some(snapshot))
+}
+
+fn fill_timeout(fill: &[p::Parameter]) -> Duration {
+    fill.iter()
+        .find_map(|p| match (p.kind, &p.value) {
+            (parameter::FILL_TIMEOUT, p::ParameterValue::VarInt(v)) if *v > 0 => {
+                Some(Duration::from_millis(*v))
+            }
+            _ => None,
+        })
+        .unwrap_or(IO_TIMEOUT)
+        .min(IO_TIMEOUT)
 }
 
 async fn send_fetch(
