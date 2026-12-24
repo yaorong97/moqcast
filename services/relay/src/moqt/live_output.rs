@@ -5,7 +5,7 @@ use super::{
 use moqcast_transport::moqt as wire;
 use std::{
     collections::{hash_map::Entry, HashMap},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 use wtransport::{stream::SendStream, Connection, VarInt};
@@ -19,17 +19,7 @@ pub(super) struct LiveOutput {
     pending_fin: HashMap<(u64, u64), OutgoingFin>,
     deadlines: HashMap<(u64, u64), tokio::time::Instant>,
     stream_count: u64,
-    /// Shared per-track `TrackCounters` stashed here at
-    /// `LiveOutput::new` time. Lets `send_object` bump
-    /// `fanout_objects` / `fanout_bytes` /
-    /// `fanout_datagram_*` / `fanout_stream_objects` /
-    /// `fanout_datagram_send_failures` with a single
-    /// `Relaxed` fetch_add — no registry lock. The same
-    /// `Arc` lives on `Track::counters`, so a slow-drop
-    /// branch in `Registry::ingest` and a fanout
-    /// success/failure branch in `LiveOutput::send_object`
-    /// coordinate through plain atomic increments on a
-    /// shared allocation, not a Mutex.
+    /// Shared with the track so sends can update counters without locking the registry.
     track_counters: Arc<TrackCounters>,
 }
 impl LiveOutput {
@@ -103,13 +93,36 @@ impl LiveOutput {
     async fn send_object(&mut self, stored: &Stored) -> anyhow::Result<()> {
         self.reap_finished().await?;
         match stored.datagram {
-            Some(flags) => self.send_datagram(stored, flags),
-            None => self.send_stream(stored).await,
+            Some(flags) => self.send_datagram(stored, flags)?,
+            None => self.send_stream(stored).await?,
         }
+        self.record_fanout(stored);
+        Ok(())
+    }
+
+    fn record_fanout(&self, stored: &Stored) {
+        let payload_bytes = stored.object.payload.len() as u64;
+        let track = &self.track_counters;
+        let transport_counter = {
+            let mut stats = self.state.counters();
+            stats.fanout_objects += 1;
+            stats.fanout_bytes += payload_bytes;
+            if stored.datagram.is_some() {
+                stats.fanout_datagram_objects += 1;
+                &track.fanout_datagram_objects
+            } else {
+                stats.fanout_stream_objects += 1;
+                &track.fanout_stream_objects
+            }
+        };
+        track.fanout_objects.fetch_add(1, Ordering::Relaxed);
+        track
+            .fanout_bytes
+            .fetch_add(payload_bytes, Ordering::Relaxed);
+        transport_counter.fetch_add(1, Ordering::Relaxed);
     }
 
     fn send_datagram(&self, stored: &Stored, flags: DatagramFlags) -> anyhow::Result<()> {
-        let payload_bytes = stored.object.payload.len() as u64;
         let datagram = wire::Datagram {
             track_alias: self.alias,
             object: stored.object.clone().map_payload(|p| p.to_bytes()),
@@ -126,30 +139,14 @@ impl LiveOutput {
         {
             self.track_counters
                 .fanout_datagram_send_failures
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(1, Ordering::Relaxed);
             self.state.counters().fanout_datagram_send_failures += 1;
             anyhow::bail!("datagram send failed");
         }
-        {
-            let mut stats = self.state.counters();
-            stats.fanout_objects += 1;
-            stats.fanout_bytes += payload_bytes;
-            stats.fanout_datagram_objects += 1;
-        }
-        self.track_counters
-            .fanout_objects
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.track_counters
-            .fanout_bytes
-            .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
-        self.track_counters
-            .fanout_datagram_objects
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
     async fn send_stream(&mut self, stored: &Stored) -> anyhow::Result<()> {
-        let payload_bytes = stored.object.payload.len() as u64;
         let subgroup = stored
             .object
             .subgroup_id
@@ -183,23 +180,6 @@ impl LiveOutput {
         // Send the cached payload by reference. The timeout path resets the
         // stream if a partial write is cancelled, just as for write_all.
         send.quic_stream_mut().write_all_chunks(&mut chunks).await?;
-        let mut stats = self.state.counters();
-        stats.fanout_objects += 1;
-        stats.fanout_bytes += payload_bytes;
-        stats.fanout_stream_objects += 1;
-        drop(stats);
-        // Lock-free fanout counter bumps via the shared
-        // `Arc<TrackCounters>`. No more `state.inner.lock()`
-        // per subscriber per object on the hot path.
-        self.track_counters
-            .fanout_objects
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.track_counters
-            .fanout_bytes
-            .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
-        self.track_counters
-            .fanout_stream_objects
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
