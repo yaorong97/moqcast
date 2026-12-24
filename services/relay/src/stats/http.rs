@@ -57,7 +57,7 @@ fn management_router(
     token: Option<String>,
     certificate_hash: [u8; 32],
 ) -> Router {
-    crate::peer::router(peers)
+    super::forwarding_router(peers)
         .route(
             "/v1/media/certificate-hash",
             get(move || async move { ([(CACHE_CONTROL, "no-store")], Json(certificate_hash)) }),

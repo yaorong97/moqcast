@@ -1,4 +1,7 @@
-use crate::peer::{router, Direction, PeerManager, PeerSpec};
+use crate::{
+    peer::{Direction, PeerManager, PeerSpec},
+    stats::forwarding_router,
+};
 use moqcast_core::{Namespace, RoomId, UserId};
 use moqcast_relay::MoqtRelayState;
 use serde_json::Value;
@@ -110,7 +113,9 @@ pub(super) async fn api(manager: Arc<PeerManager>) -> (String, Task) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/forwarding", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
-        axum::serve(listener, router(manager)).await.unwrap();
+        axum::serve(listener, forwarding_router(manager))
+            .await
+            .unwrap();
     });
     (url, Task(task))
 }

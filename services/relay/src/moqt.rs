@@ -15,7 +15,7 @@ mod tracks;
 #[cfg(feature = "bench")]
 pub use storage::bench;
 
-use crate::state::RelayLimits;
+use crate::RelayLimits;
 use control::{establish_control, read_control, reject, ControlReader};
 use moqcast_core::{protocol::RelayStatsResponse, Namespace, SessionRole};
 use moqcast_transport::moqt::{

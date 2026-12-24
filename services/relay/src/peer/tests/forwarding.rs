@@ -1,5 +1,8 @@
 use super::support::*;
-use crate::peer::{connect_publisher, connect_subscriber, Direction, PeerManager};
+use crate::peer::{
+    bridge::{connect_publisher, connect_subscriber},
+    Direction, PeerManager,
+};
 use axum::http::StatusCode;
 use moqcast_transport::moqt::{Object, ObjectStatus};
 use std::{sync::Arc, time::Duration};
