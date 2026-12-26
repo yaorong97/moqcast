@@ -1,7 +1,7 @@
 //! Cache snapshots for FETCH and the records needed to describe a requested range.
 use super::{Key, Registry, Stored, TrackMetadata};
 use moqcast_transport::moqt::{self as wire, request_error};
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc};
 
 impl Registry {
     pub(in crate::moqt) fn fetch_snapshot(
@@ -18,15 +18,8 @@ impl Registry {
         {
             return Err(request_error::INVALID_RANGE);
         }
-        let requested_end = end;
-        let actual = requested_end.min(largest);
-        let now = Instant::now();
-        let objects = t
-            .objects
-            .range(start..=actual)
-            .filter(|(_, object)| object.expires_at.is_none_or(|deadline| deadline >= now))
-            .map(|(_, object)| object.clone())
-            .collect();
+        let actual = end.min(largest);
+        let objects = t.cache.snapshot_range(start, actual);
         Ok(FetchSnapshot {
             track: t.metadata(),
             end: actual,

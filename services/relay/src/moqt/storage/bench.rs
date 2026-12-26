@@ -123,8 +123,8 @@ impl QueueBench {
             dropped_delta: totals.subscriber_queue_dropped_delta,
             dropped_non_delta: totals.subscriber_queue_dropped_non_delta,
             disconnected_subscribers: totals.slow_subscriber_disconnects,
-            cached_objects: track.objects.len(),
-            cache_budget_bytes: track.bytes,
+            cached_objects: track.cache.len(),
+            cache_budget_bytes: track.cache.bytes(),
             queue_limit_objects: QUEUE_OBJECTS,
             queue_limit_budget_bytes: QUEUE_BYTES,
         }

@@ -2,7 +2,7 @@ use crate::RelayLimits;
 use moqcast_transport::media::object_priority;
 use moqcast_transport::moqt::{self as wire, request_error};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -13,19 +13,19 @@ use tokio::sync::{futures::OwnedNotified, mpsc, Notify};
 
 #[cfg(feature = "bench")]
 pub mod bench;
+mod cache;
 mod properties;
 mod replay;
 mod stats;
 mod subscriber;
 
+use cache::TrackCache;
 pub(super) use properties::{property_value, validate_track_properties};
 pub(super) use replay::{FetchSnapshot, PlannedRecord};
 pub(super) use subscriber::Event;
 use subscriber::TrackSubscriber;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
-const TRACK_BYTES: usize = 8 * 1024 * 1024;
-const TRACK_OBJECTS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
@@ -138,30 +138,6 @@ pub(super) struct TrackMetadata {
     pub largest: Option<wire::Location>,
 }
 
-// Snapshotting the eviction queue copies only metadata. The cache and
-// snapshots never need separate indexes or shared ownership of payloads.
-#[derive(Clone, Copy)]
-struct CacheEntry {
-    location: wire::Location,
-    // Both sizes fit within TRACK_BYTES. Keep the eviction queue compact for stats snapshots.
-    payload_bytes: u32,
-    cache_bytes: u32,
-    expires_at: Option<Instant>,
-}
-
-impl CacheEntry {
-    fn new(stored: &Stored, cache_bytes: usize) -> Self {
-        const { assert!(TRACK_BYTES <= u32::MAX as usize) };
-        debug_assert!(stored.object.payload.len() <= cache_bytes && cache_bytes <= TRACK_BYTES);
-        Self {
-            location: stored.object.location(),
-            payload_bytes: stored.object.payload.len() as u32,
-            cache_bytes: cache_bytes as u32,
-            expires_at: stored.expires_at,
-        }
-    }
-}
-
 struct Track {
     owner: Option<uuid::Uuid>,
     generation: uuid::Uuid,
@@ -170,9 +146,7 @@ struct Track {
     largest: Option<wire::Location>,
     ended: bool,
     terminal: Option<wire::Location>,
-    objects: BTreeMap<wire::Location, Arc<Stored>>,
-    bytes: usize,
-    order: VecDeque<CacheEntry>,
+    cache: TrackCache,
     streams: HashSet<(u64, u64)>,
     closed_streams: HashSet<(u64, u64)>,
     expected: Option<u64>,
@@ -216,7 +190,7 @@ impl Track {
             anyhow::bail!("publisher no longer owns track")
         }
         let location = stored.object.location();
-        if let Some(previous) = self.objects.get(&location) {
+        if let Some(previous) = self.cache.get(&location) {
             if previous.object != stored.object {
                 anyhow::bail!("immutable object was modified")
             }
@@ -318,29 +292,6 @@ impl Track {
         disconnected
     }
 
-    fn cache_object(&mut self, stored: Arc<Stored>, bytes: usize) {
-        if bytes > TRACK_BYTES {
-            return;
-        }
-        let entry = CacheEntry::new(&stored, bytes);
-        self.objects.insert(entry.location, stored);
-        self.order.push_back(entry);
-        self.bytes += bytes;
-        while self.bytes > TRACK_BYTES || self.objects.len() > TRACK_OBJECTS {
-            if self.evict_oldest().is_none() {
-                break;
-            }
-        }
-    }
-
-    fn evict_oldest(&mut self) -> Option<usize> {
-        let entry = self.order.pop_front()?;
-        self.objects.remove(&entry.location)?;
-        let bytes = entry.cache_bytes as usize;
-        self.bytes -= bytes;
-        Some(bytes)
-    }
-
     fn empty() -> Self {
         Self {
             owner: None,
@@ -350,9 +301,7 @@ impl Track {
             largest: None,
             ended: false,
             terminal: None,
-            objects: BTreeMap::new(),
-            bytes: 0,
-            order: VecDeque::new(),
+            cache: TrackCache::default(),
             streams: HashSet::new(),
             closed_streams: HashSet::new(),
             expected: None,
@@ -412,11 +361,11 @@ impl Registry {
                     && t.owner.is_none()
                     && t.subscribers.is_empty()
             })
-            .min_by_key(|(_, t)| t.bytes)
+            .min_by_key(|(_, t)| t.cache.bytes())
             .map(|(k, _)| k.clone())
             .ok_or(request_error::INTERNAL_ERROR)?;
         if let Some(track) = self.tracks.remove(&unused) {
-            self.bytes -= track.bytes;
+            self.bytes -= track.cache.bytes();
             self.eviction_order.retain(|k| k != &unused);
         }
         Ok(())
@@ -434,13 +383,9 @@ impl Registry {
             if previous.owner.is_some() {
                 return Err(request_error::MOQCAST_DUPLICATE_TRACK_REQUEST);
             }
-            let bytes = previous.bytes;
-            previous.objects.clear();
-            previous.order.clear();
-            previous.bytes = 0;
+            self.bytes -= previous.cache.clear();
             // Old subscription guards still release their own admission slots.
             previous.subscribers.clear();
-            self.bytes -= bytes;
             self.eviction_order.retain(|entry| entry != key);
         } else {
             self.make_room_for_track(key, limits)?;
@@ -612,7 +557,7 @@ impl Registry {
     #[cfg(test)]
     pub fn test_remove_track(&mut self, key: &Key) {
         if let Some(track) = self.tracks.remove(key) {
-            self.bytes = self.bytes.saturating_sub(track.bytes);
+            self.bytes = self.bytes.saturating_sub(track.cache.bytes());
             self.eviction_order.retain(|k| k != key);
         }
     }
@@ -721,10 +666,10 @@ impl Registry {
         let size = stored.size();
         track.fanout(&stored, size.queue_bytes, &mut self.cumulative);
 
-        let previous_bytes = track.bytes;
-        track.cache_object(stored, size.cache_bytes);
-        self.bytes = self.bytes - previous_bytes + track.bytes;
-        if previous_bytes == 0 && track.bytes > 0 {
+        let previous_bytes = track.cache.bytes();
+        track.cache.insert(stored, size.cache_bytes);
+        self.bytes = self.bytes - previous_bytes + track.cache.bytes();
+        if previous_bytes == 0 && !track.cache.is_empty() {
             self.note_track_has_objects(key);
         }
         self.enforce_cache_budget();
@@ -740,11 +685,11 @@ impl Registry {
             let Some(track) = self.tracks.get_mut(&key) else {
                 continue;
             };
-            let Some(bytes) = track.evict_oldest() else {
+            let Some(bytes) = track.cache.evict_oldest() else {
                 continue;
             };
             self.bytes -= bytes;
-            if !track.objects.is_empty() {
+            if !track.cache.is_empty() {
                 self.eviction_order.push_back(key);
             }
         }

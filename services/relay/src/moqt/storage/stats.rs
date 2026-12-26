@@ -1,5 +1,5 @@
 //! Read-only projections of the registry and its counters.
-use super::{CacheEntry, CumulativeCounters, Key, Registry, TrackCounters};
+use super::{cache::CacheEntry, CumulativeCounters, Key, Registry, TrackCounters};
 use moqcast_core::protocol::{
     RelayReplayGroupStats, RelayStatsResponse, RelaySubscriberStats, RelayTrackStats,
 };
@@ -51,7 +51,7 @@ impl Registry {
                     .iter()
                     .map(|s| s.snapshot(captured_at))
                     .collect(),
-                cache: track.order.clone(),
+                cache: track.cache.snapshot_entries(),
             })
             .collect();
         RegistrySnapshot {
