@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{futures::OwnedNotified, mpsc, Notify};
 
@@ -18,7 +18,7 @@ mod properties;
 mod replay;
 mod stats;
 
-pub(super) use properties::{expired, max_cache_duration, property_value, validate_properties};
+pub(super) use properties::{property_value, validate_properties};
 pub(super) use replay::{FetchSnapshot, PlannedRecord};
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -45,7 +45,8 @@ pub(super) struct Stored {
     pub header: Option<wire::SubgroupHeader>,
     pub datagram: Option<DatagramFlags>,
     pub first: bool,
-    pub received: std::time::Instant,
+    pub received: Instant,
+    pub expires_at: Option<Instant>,
 }
 
 struct ObjectSize {
@@ -238,15 +239,14 @@ struct CacheEntry {
 }
 
 impl CacheEntry {
-    fn new(stored: &Stored, properties: &[wire::Property], cache_bytes: usize) -> Self {
+    fn new(stored: &Stored, cache_bytes: usize) -> Self {
         const { assert!(TRACK_BYTES <= u32::MAX as usize) };
         debug_assert!(stored.object.payload.len() <= cache_bytes && cache_bytes <= TRACK_BYTES);
         Self {
             location: stored.object.location(),
             payload_bytes: stored.object.payload.len() as u32,
             cache_bytes: cache_bytes as u32,
-            expires_at: max_cache_duration(stored, properties)
-                .and_then(|ttl| stored.received.checked_add(ttl)),
+            expires_at: stored.expires_at,
         }
     }
 }
@@ -255,6 +255,7 @@ struct Track {
     owner: Option<uuid::Uuid>,
     generation: uuid::Uuid,
     properties: Vec<wire::Property>,
+    max_cache_duration: Option<Duration>,
     largest: Option<wire::Location>,
     ended: bool,
     terminal: Option<wire::Location>,
@@ -410,7 +411,7 @@ impl Track {
         if bytes > TRACK_BYTES {
             return;
         }
-        let entry = CacheEntry::new(&stored, &self.properties, bytes);
+        let entry = CacheEntry::new(&stored, bytes);
         self.objects.insert(entry.location, stored);
         self.order.push_back(entry);
         self.bytes += bytes;
@@ -434,6 +435,7 @@ impl Track {
             owner: None,
             generation: uuid::Uuid::nil(),
             properties: Vec::new(),
+            max_cache_duration: None,
             largest: None,
             ended: false,
             terminal: None,
@@ -536,6 +538,7 @@ impl Registry {
         track.owner = Some(generation);
         track.generation = generation;
         track.properties = properties.to_vec();
+        track.max_cache_duration = properties::max_cache_duration(properties);
         track.largest = largest;
         track.ended = false;
         track.terminal = None;
@@ -661,19 +664,6 @@ impl Registry {
             .unwrap()
             .streams
             .contains(&(group, subgroup))
-    }
-
-    #[cfg(test)]
-    pub fn test_properties(&mut self, key: &Key, properties: Vec<wire::Property>) {
-        let track = self.tracks.get_mut(key).unwrap();
-        track.properties = properties;
-        for entry in &mut track.order {
-            *entry = CacheEntry::new(
-                &track.objects[&entry.location],
-                &track.properties,
-                entry.cache_bytes as usize,
-            );
-        }
     }
 
     #[cfg(test)]
@@ -804,7 +794,7 @@ impl Registry {
         &mut self,
         key: &Key,
         owner: uuid::Uuid,
-        stored: Arc<Stored>,
+        mut stored: Arc<Stored>,
     ) -> anyhow::Result<bool> {
         let track = self
             .tracks
@@ -812,6 +802,12 @@ impl Registry {
             .ok_or_else(|| anyhow::anyhow!("unpublished track"))?;
         if !track.accept_object(owner, &stored)? {
             return Ok(false);
+        }
+        let expires_at = properties::max_cache_duration(&stored.object.properties)
+            .or(track.max_cache_duration)
+            .and_then(|ttl| stored.received.checked_add(ttl));
+        if stored.expires_at != expires_at {
+            Arc::make_mut(&mut stored).expires_at = expires_at;
         }
         let size = stored.size();
         track.fanout(&stored, size.queue_bytes, &mut self.cumulative);
@@ -1107,17 +1103,24 @@ mod tests {
 
     #[test]
     fn cache_expiry_removes_payload_and_reports_unknown() {
-        let (mut registry, owner, key) = registry();
+        let mut registry = Registry::default();
+        let owner = uuid::Uuid::new_v4();
+        let key = key();
+        registry
+            .register_publication(
+                &key,
+                owner,
+                &[Property {
+                    kind: property::MAX_CACHE_DURATION,
+                    value: PropertyValue::VarInt(10),
+                }],
+                None,
+                &crate::RelayLimits::default(),
+            )
+            .unwrap();
         let mut object = (*stored(8, 0)).clone();
         object.received = std::time::Instant::now() - Duration::from_secs(1);
         registry.ingest(&key, owner, Arc::new(object)).unwrap();
-        registry.test_properties(
-            &key,
-            vec![Property {
-                kind: property::MAX_CACHE_DURATION,
-                value: PropertyValue::VarInt(10),
-            }],
-        );
         let snapshot = registry
             .fetch_snapshot(
                 &key,

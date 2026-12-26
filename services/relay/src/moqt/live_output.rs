@@ -1,5 +1,5 @@
 use super::{
-    storage::{self, DatagramFlags, Stored, TrackCounters},
+    storage::{DatagramFlags, Stored, TrackCounters},
     MoqtRelayState, IO_TIMEOUT, MAX_OBJECT_STREAMS,
 };
 use moqcast_transport::moqt as wire;
@@ -51,13 +51,9 @@ impl LiveOutput {
         self.stream_count
     }
 
-    pub(super) async fn send_fresh(
-        &mut self,
-        stored: &Stored,
-        properties: &[wire::Property],
-    ) -> anyhow::Result<()> {
-        let remaining = if let Some(ttl) = storage::max_cache_duration(stored, properties) {
-            let Some(remaining) = ttl.checked_sub(stored.received.elapsed()) else {
+    pub(super) async fn send_fresh(&mut self, stored: &Stored) -> anyhow::Result<()> {
+        let remaining = if let Some(deadline) = stored.expires_at {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return Ok(());
             };
             Some(remaining)
@@ -320,6 +316,7 @@ mod tests {
                             datagram: None,
                             first: object.object_id == first.object_id,
                             received: std::time::Instant::now(),
+                            expires_at: None,
                         })
                         .await
                         .unwrap();

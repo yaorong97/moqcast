@@ -96,6 +96,7 @@ impl QueueBench {
             datagram: None,
             first: true,
             received: Instant::now(),
+            expires_at: None,
         }))
     }
 

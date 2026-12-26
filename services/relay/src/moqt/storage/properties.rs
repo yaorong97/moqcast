@@ -1,4 +1,3 @@
-use super::Stored;
 use moqcast_transport::moqt::{self as wire, group_order, property};
 use std::{collections::HashSet, time::Duration};
 
@@ -106,15 +105,6 @@ fn validate_property_scope(
     Ok(())
 }
 
-pub(in crate::moqt) fn max_cache_duration(
-    stored: &Stored,
-    properties: &[wire::Property],
-) -> Option<Duration> {
-    property_value(&stored.object.properties, property::MAX_CACHE_DURATION)
-        .or_else(|| property_value(properties, property::MAX_CACHE_DURATION))
-        .map(Duration::from_millis)
-}
-
-pub(in crate::moqt) fn expired(stored: &Stored, properties: &[wire::Property]) -> bool {
-    max_cache_duration(stored, properties).is_some_and(|ttl| stored.received.elapsed() > ttl)
+pub(super) fn max_cache_duration(properties: &[wire::Property]) -> Option<Duration> {
+    property_value(properties, property::MAX_CACHE_DURATION).map(Duration::from_millis)
 }

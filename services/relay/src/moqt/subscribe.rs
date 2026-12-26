@@ -52,7 +52,7 @@ pub(super) async fn subscribe(
             event = subscription.events.recv() => match event {
                 Some(Event::Object(stored)) => {
                     if delivery.filter.accepts(&stored.object) {
-                        delivery.output.send_fresh(&stored, &subscription.metadata.properties).await?;
+                        delivery.output.send_fresh(&stored).await?;
                     }
                 }
                 Some(Event::Fin { group, subgroup }) => delivery.output.finish(group, subgroup).await?,

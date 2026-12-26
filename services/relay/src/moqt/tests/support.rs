@@ -63,6 +63,7 @@ pub(in crate::moqt) fn stored(group: u64, id: u64) -> Arc<Stored> {
         datagram: None,
         first: true,
         received: std::time::Instant::now(),
+        expires_at: None,
     })
 }
 

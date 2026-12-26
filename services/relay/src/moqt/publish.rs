@@ -277,6 +277,7 @@ pub(super) async fn receive_stream(
                     datagram: None,
                     first: first && header.first_object,
                     received: std::time::Instant::now(),
+                    expires_at: None,
                 };
                 storage::validate_properties(&stored.object.properties)?;
                 first = false;
@@ -364,6 +365,7 @@ fn ingest_datagram(
         }),
         first: true,
         received: std::time::Instant::now(),
+        expires_at: None,
     };
     session.ingest_object(key, generation, stored, datagram.priority.is_none())
 }
