@@ -32,7 +32,9 @@ pub(super) fn publisher_priority(properties: &[wire::Property]) -> anyhow::Resul
     }
 }
 
-pub(in crate::moqt) fn validate_properties(properties: &[wire::Property]) -> anyhow::Result<()> {
+pub(in crate::moqt) fn validate_track_properties(
+    properties: &[wire::Property],
+) -> anyhow::Result<()> {
     validate_property_scope(properties, false, &mut HashSet::new())
 }
 

@@ -18,7 +18,7 @@ mod properties;
 mod replay;
 mod stats;
 
-pub(super) use properties::{property_value, validate_properties};
+pub(super) use properties::{property_value, validate_track_properties};
 pub(super) use replay::{FetchSnapshot, PlannedRecord};
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -855,7 +855,7 @@ struct CumulativeCounters {
 
 #[cfg(test)]
 mod tests {
-    use super::{property_value, validate_properties, Event, Key, Registry};
+    use super::{property_value, validate_track_properties, Event, Key, Registry};
     use crate::moqt::tests::support::{key, object, stored};
     use moqcast_transport::moqt::{
         self as wire, property, Location, ObjectStatus, Property, PropertyValue,
@@ -1155,12 +1155,12 @@ mod tests {
             kind: property::IMMUTABLE_PROPERTIES,
             value: PropertyValue::Bytes(nested),
         }];
-        validate_properties(&properties).unwrap();
+        validate_track_properties(&properties).unwrap();
         assert_eq!(
             property_value(&properties, property::DEFAULT_PUBLISHER_PRIORITY),
             Some(17)
         );
-        assert!(validate_properties(&[Property {
+        assert!(validate_track_properties(&[Property {
             kind: property::DEFAULT_PUBLISHER_PRIORITY,
             value: PropertyValue::VarInt(256)
         }])
@@ -1231,7 +1231,7 @@ mod tests {
             kind: property::DEFAULT_PUBLISHER_PRIORITY,
             value: PropertyValue::VarInt(60),
         };
-        assert!(validate_properties(&[property.clone(), property.clone()]).is_err());
+        assert!(validate_track_properties(&[property.clone(), property.clone()]).is_err());
         let (mut registry, owner, key) = registry();
         let mut invalid = (*stored(4, 0)).clone();
         invalid.object.properties = vec![property];
@@ -1245,7 +1245,7 @@ mod tests {
                 PropertyValue::Bytes(vec![])
             },
         };
-        assert!(validate_properties(&[unknown.clone(), unknown]).is_ok());
+        assert!(validate_track_properties(&[unknown.clone(), unknown]).is_ok());
     }
 
     #[test]

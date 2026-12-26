@@ -82,7 +82,7 @@ pub(super) async fn publish(
     request: p::Request,
     key: Key,
 ) -> anyhow::Result<()> {
-    if storage::validate_properties(&request.track_properties).is_err() {
+    if storage::validate_track_properties(&request.track_properties).is_err() {
         return reject(
             &mut send,
             request_error::MOQCAST_INVALID_TRACK_PROPERTIES,
@@ -279,7 +279,6 @@ pub(super) async fn receive_stream(
                     received: std::time::Instant::now(),
                     expires_at: None,
                 };
-                storage::validate_properties(&stored.object.properties)?;
                 first = false;
                 if let Err(error) =
                     session.ingest_object(k_ref, *generation, stored, header.priority.is_none())
