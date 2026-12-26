@@ -1,5 +1,6 @@
 //! In-process access to the production registry and subscriber event queues.
 //! Publication setup is synthetic; ingestion and subscription use server code.
+use super::subscriber::{QUEUE_BYTES, QUEUE_OBJECTS};
 use super::*;
 use std::sync::Mutex;
 

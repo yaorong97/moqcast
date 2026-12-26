@@ -3,7 +3,6 @@ use moqcast_transport::media::object_priority;
 use moqcast_transport::moqt::{self as wire, request_error};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    ops::Deref,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -17,15 +16,16 @@ pub mod bench;
 mod properties;
 mod replay;
 mod stats;
+mod subscriber;
 
 pub(super) use properties::{property_value, validate_track_properties};
 pub(super) use replay::{FetchSnapshot, PlannedRecord};
+pub(super) use subscriber::Event;
+use subscriber::TrackSubscriber;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const TRACK_BYTES: usize = 8 * 1024 * 1024;
 const TRACK_OBJECTS: usize = 4096;
-const QUEUE_BYTES: usize = 1024 * 1024;
-const QUEUE_OBJECTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
@@ -70,95 +70,6 @@ impl Stored {
             queue_bytes: self.object.payload.len() + overhead,
             cache_bytes: self.object.payload.estimated_storage_bytes() + overhead,
         }
-    }
-}
-
-#[derive(Default)]
-struct PendingCounters {
-    // The byte limit includes object overhead, while pressure stats use payload bytes.
-    bytes: AtomicU64,
-    payload_bytes: AtomicU64,
-    objects: AtomicU64,
-}
-
-pub(super) struct TrackedObject {
-    stored: Arc<Stored>,
-    // Pending objects can outlive the subscriber's registry entry.
-    pending: Arc<PendingCounters>,
-    // This object's payload length plus estimated overhead for the byte limit.
-    bytes: usize,
-    payload_bytes: u64,
-}
-impl Deref for TrackedObject {
-    type Target = Stored;
-    fn deref(&self) -> &Stored {
-        &self.stored
-    }
-}
-impl Drop for TrackedObject {
-    fn drop(&mut self) {
-        self.pending
-            .bytes
-            .fetch_sub(self.bytes as u64, Ordering::Relaxed);
-        self.pending
-            .payload_bytes
-            .fetch_sub(self.payload_bytes, Ordering::Relaxed);
-        self.pending.objects.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-pub(super) enum Event {
-    Object(TrackedObject),
-    Fin { group: u64, subgroup: u64 },
-    Reset { group: u64, subgroup: u64 },
-    Done,
-}
-struct TrackSubscriber {
-    session: uuid::Uuid,
-    request: u64,
-    sender: mpsc::Sender<Event>,
-    pending: Arc<PendingCounters>,
-    total_enqueued_objects: u64,
-    connected_at: Instant,
-}
-
-impl TrackSubscriber {
-    fn new(session: uuid::Uuid, request: u64, sender: mpsc::Sender<Event>) -> Self {
-        Self {
-            session,
-            request,
-            sender,
-            pending: Arc::default(),
-            total_enqueued_objects: 0,
-            connected_at: Instant::now(),
-        }
-    }
-
-    fn try_enqueue(&mut self, stored: &Arc<Stored>, queue_bytes: usize) -> bool {
-        let bytes = queue_bytes as u64;
-        let previous = self.pending.bytes.fetch_add(bytes, Ordering::Relaxed);
-        if previous + bytes > QUEUE_BYTES as u64 {
-            self.pending.bytes.fetch_sub(bytes, Ordering::Relaxed);
-            return false;
-        }
-
-        // Charge before publishing. TrackedObject::drop releases the reservation
-        // both on a failed send and when the consumer finishes with the object.
-        let payload_bytes = stored.object.payload.len() as u64;
-        self.pending.objects.fetch_add(1, Ordering::Relaxed);
-        self.pending
-            .payload_bytes
-            .fetch_add(payload_bytes, Ordering::Relaxed);
-        let object = TrackedObject {
-            stored: Arc::clone(stored),
-            pending: Arc::clone(&self.pending),
-            bytes: queue_bytes,
-            payload_bytes,
-        };
-        if self.sender.try_send(Event::Object(object)).is_err() {
-            return false;
-        }
-        self.total_enqueued_objects += 1;
-        true
     }
 }
 
@@ -379,7 +290,7 @@ impl Track {
         event: impl Fn() -> Event,
     ) {
         self.send_to_subscribers(cumulative, |subscriber| {
-            subscriber.sender.try_send(event()).is_ok()
+            subscriber.try_send_control(event())
         });
     }
 
@@ -622,15 +533,13 @@ impl Registry {
         if track
             .subscribers
             .iter()
-            .any(|subscriber| subscriber.session == session_id)
+            .any(|subscriber| subscriber.belongs_to(session_id))
         {
             return Err(request_error::MOQCAST_DUPLICATE_TRACK_REQUEST);
         }
         let metadata = track.metadata();
-        let (sender, receiver) = mpsc::channel(QUEUE_OBJECTS);
-        track
-            .subscribers
-            .push(TrackSubscriber::new(session_id, request, sender));
+        let (subscriber, receiver) = TrackSubscriber::channel(session_id, request);
+        track.subscribers.push(subscriber);
         self.subscribers += 1;
         let counters = Arc::clone(&track.counters);
         Ok((receiver, metadata, counters))
@@ -638,9 +547,9 @@ impl Registry {
 
     pub(super) fn unsubscribe(&mut self, key: &Key, session_id: uuid::Uuid, request: u64) {
         if let Some(track) = self.tracks.get_mut(key) {
-            track.subscribers.retain(|subscriber| {
-                !(subscriber.session == session_id && subscriber.request == request)
-            });
+            track
+                .subscribers
+                .retain(|subscriber| !subscriber.matches_request(session_id, request));
         }
         self.subscribers = self.subscribers.saturating_sub(1);
     }

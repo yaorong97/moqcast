@@ -1,5 +1,5 @@
 //! Read-only projections of the registry and its counters.
-use super::{CacheEntry, CumulativeCounters, Key, Registry, TrackCounters, TrackSubscriber};
+use super::{CacheEntry, CumulativeCounters, Key, Registry, TrackCounters};
 use moqcast_core::protocol::{
     RelayReplayGroupStats, RelayStatsResponse, RelaySubscriberStats, RelayTrackStats,
 };
@@ -20,15 +20,6 @@ fn namespace_string(namespace: &wire::Namespace) -> String {
 
 fn track_string(track: &wire::TrackName) -> String {
     String::from_utf8_lossy(track).into_owned()
-}
-
-fn subscriber_id(session: uuid::Uuid, request: u64) -> u64 {
-    let id = session.to_u128_le();
-    let lo = id as u64;
-    let hi = (id >> 64) as u64;
-    lo.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(hi)
-        .wrapping_add(request)
 }
 
 pub(in crate::moqt) struct RegistrySnapshot {
@@ -140,21 +131,6 @@ impl TrackSnapshot {
             track,
             ..self.counters
         });
-    }
-}
-
-impl TrackSubscriber {
-    fn snapshot(&self, now: Instant) -> RelaySubscriberStats {
-        // Disconnected subscribers have already been removed. Their drops
-        // remain in the per-track and process-wide counters.
-        RelaySubscriberStats {
-            subscriber_id: subscriber_id(self.session, self.request),
-            connected_seconds: now.saturating_duration_since(self.connected_at).as_secs(),
-            pending_objects: self.pending.objects.load(Ordering::Relaxed),
-            pending_payload_bytes: self.pending.payload_bytes.load(Ordering::Relaxed),
-            total_enqueued_objects: self.total_enqueued_objects,
-            ..Default::default()
-        }
     }
 }
 
