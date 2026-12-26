@@ -47,9 +47,16 @@ pub(super) struct Stored {
     pub first: bool,
     pub received: std::time::Instant,
 }
+
+struct ObjectSize {
+    queue_bytes: usize,
+    cache_bytes: usize,
+}
+
 impl Stored {
-    fn object_overhead(&self) -> usize {
-        self.object
+    fn size(&self) -> ObjectSize {
+        let overhead = self
+            .object
             .properties
             .iter()
             .map(|p| match &p.value {
@@ -57,15 +64,11 @@ impl Stored {
                 _ => 32,
             })
             .sum::<usize>()
-            + 256
-    }
-
-    fn queue_bytes(&self) -> usize {
-        self.object.payload.len() + self.object_overhead()
-    }
-
-    fn cache_bytes(&self) -> usize {
-        self.object.payload.estimated_storage_bytes() + self.object_overhead()
+            + 256;
+        ObjectSize {
+            queue_bytes: self.object.payload.len() + overhead,
+            cache_bytes: self.object.payload.estimated_storage_bytes() + overhead,
+        }
     }
 }
 
@@ -228,15 +231,20 @@ pub(super) struct TrackMetadata {
 #[derive(Clone, Copy)]
 struct CacheEntry {
     location: wire::Location,
-    payload_bytes: u64,
+    // Both sizes fit within TRACK_BYTES. Keep the eviction queue compact for stats snapshots.
+    payload_bytes: u32,
+    cache_bytes: u32,
     expires_at: Option<Instant>,
 }
 
 impl CacheEntry {
-    fn new(stored: &Stored, properties: &[wire::Property]) -> Self {
+    fn new(stored: &Stored, properties: &[wire::Property], cache_bytes: usize) -> Self {
+        const { assert!(TRACK_BYTES <= u32::MAX as usize) };
+        debug_assert!(stored.object.payload.len() <= cache_bytes && cache_bytes <= TRACK_BYTES);
         Self {
             location: stored.object.location(),
-            payload_bytes: stored.object.payload.len() as u64,
+            payload_bytes: stored.object.payload.len() as u32,
+            cache_bytes: cache_bytes as u32,
             expires_at: max_cache_duration(stored, properties)
                 .and_then(|ttl| stored.received.checked_add(ttl)),
         }
@@ -331,11 +339,15 @@ impl Track {
         Ok(true)
     }
 
-    fn fanout(&mut self, stored: &Arc<Stored>, cumulative: &mut CumulativeCounters) {
+    fn fanout(
+        &mut self,
+        stored: &Arc<Stored>,
+        queue_bytes: usize,
+        cumulative: &mut CumulativeCounters,
+    ) {
         if self.subscribers.is_empty() {
             return;
         }
-        let queue_bytes = stored.queue_bytes();
         let dropped = self.send_to_subscribers(cumulative, |subscriber| {
             subscriber.try_enqueue(stored, queue_bytes)
         });
@@ -394,12 +406,11 @@ impl Track {
         disconnected
     }
 
-    fn cache_object(&mut self, stored: Arc<Stored>) {
-        let bytes = stored.cache_bytes();
+    fn cache_object(&mut self, stored: Arc<Stored>, bytes: usize) {
         if bytes > TRACK_BYTES {
             return;
         }
-        let entry = CacheEntry::new(&stored, &self.properties);
+        let entry = CacheEntry::new(&stored, &self.properties, bytes);
         self.objects.insert(entry.location, stored);
         self.order.push_back(entry);
         self.bytes += bytes;
@@ -411,8 +422,9 @@ impl Track {
     }
 
     fn evict_oldest(&mut self) -> Option<usize> {
-        let location = self.order.pop_front()?.location;
-        let bytes = self.objects.remove(&location)?.cache_bytes();
+        let entry = self.order.pop_front()?;
+        self.objects.remove(&entry.location)?;
+        let bytes = entry.cache_bytes as usize;
         self.bytes -= bytes;
         Some(bytes)
     }
@@ -656,7 +668,11 @@ impl Registry {
         let track = self.tracks.get_mut(key).unwrap();
         track.properties = properties;
         for entry in &mut track.order {
-            *entry = CacheEntry::new(&track.objects[&entry.location], &track.properties);
+            *entry = CacheEntry::new(
+                &track.objects[&entry.location],
+                &track.properties,
+                entry.cache_bytes as usize,
+            );
         }
     }
 
@@ -797,10 +813,11 @@ impl Registry {
         if !track.accept_object(owner, &stored)? {
             return Ok(false);
         }
-        track.fanout(&stored, &mut self.cumulative);
+        let size = stored.size();
+        track.fanout(&stored, size.queue_bytes, &mut self.cumulative);
 
         let previous_bytes = track.bytes;
-        track.cache_object(stored);
+        track.cache_object(stored, size.cache_bytes);
         self.bytes = self.bytes - previous_bytes + track.bytes;
         if previous_bytes == 0 && track.bytes > 0 {
             self.note_track_has_objects(key);

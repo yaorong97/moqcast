@@ -124,7 +124,7 @@ impl TrackSnapshot {
             }
             let group = groups.entry(entry.location.group_id).or_default();
             group.0 += 1;
-            group.1 += entry.payload_bytes;
+            group.1 += u64::from(entry.payload_bytes);
         }
         result.replay_groups.extend(groups.into_iter().map(
             |(group_id, (objects, payload_bytes))| RelayReplayGroupStats {
