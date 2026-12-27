@@ -42,7 +42,7 @@ python3 tests/runtest.py check
 | `e2e` / `e2e-web` / `e2e-native` | 自动构建并启动本机服务，运行 `clear` 健康网络场景 | 默认 Web；Native 需要 Linux 和 GStreamer 媒体插件 |
 | `weak` / `weak-web` / `weak-native` | 自动构建并启动本机服务，运行现有弱网矩阵 | 默认 Web、UDP 后端、每场景一次；可选 netem 和重复次数 |
 | `relay` | 自动启动独立回环 Relay，执行 MOQT 内部探针和两种小规模压测 | Rust；使用 release 构建，默认每种压测 10 秒 |
-| `check` | 原有 `scripts/ci/check.sh`，包含格式、Clippy、协议漂移和 release 构建等检查 | 与当前通用 CI 相同 |
+| `check` | 原有 `scripts/ci/check.sh`，包含格式、Clippy、协议漂移和 release 构建等检查 | 本地完整检查，不启动 Docker 容器 |
 
 运行器调用原有脚本和组件测试，不复制测试实现。Web 集合自动执行 `npm ci` 和协议生成，
 浏览器测试会安装锁定版本 Playwright 对应的 Chromium；使用 `--chromium /absolute/path`
@@ -105,7 +105,7 @@ tests/
 ## 常用入口
 
 ```sh
-# 与默认 CI 的通用任务一致；CLI 测试需手动运行。
+# 本地完整检查，CLI 测试需手动运行。
 python3 tests/runtest.py check
 
 # 只验证测试基础设施；不启动真实服务、不修改网络。
@@ -124,7 +124,7 @@ Python 测试入口与当前工作目录无关，也可通过
 macOS 会跳过 Linux 调度、网络命名空间及 Native 驱动用例；Linux CI 运行完整集合。
 
 GitHub Actions 的 [CI](../.github/workflows/ci.yml) 在 PR 和推送到 `main`、`feature/**`、
-`fix/**`、`chore/**` 时执行通用检查及服务端镜像构建检查。
+`fix/**`、`chore/**` 时执行 `verify` 源码检查和 `images` 镜像验证。后者启动四个容器，检查 Relay 和 Signaling 的健康状态、Signaling 就绪状态、两个前端的首页、运行时配置和目录查询代理。
 CLI、浏览器 E2E、弱网、MOQT 探针和压测均通过本地命令手动运行，
 目前没有对应的专项工作流或定时测试任务。报告和日志保存在执行测试的机器上。
 

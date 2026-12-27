@@ -101,8 +101,9 @@ npm run dev --workspace @moqcast/web-demo
 npm run dev --workspace @moqcast/admin-console
 ```
 
-`npm run check`（或 `sh scripts/ci/check.sh`）与 CI 使用同一入口，包含 Rust 格式、测试、
+`npm run check`（或 `sh scripts/ci/check.sh`）执行本地完整检查，包含 Rust 格式、测试、
 检查、服务端 release 构建，以及 Python 测试基础设施回归、npm 安装、协议漂移检查、Web lint、格式检查、构建和测试。
+CI 的 `verify` 保留源码检查、SDK 类型检查和测试，`images` 在构建四个镜像时完成服务端 release 编译和前端打包，并启动容器做冒烟测试。
 GStreamer CLI 单测需按平台文档手动运行，不纳入当前 CI。
 平台构建方法见 [Linux](../platforms/linux.md)和 [macOS](../platforms/macos.md)，
 通用用法见 [MoqCast CLI](../../apps/cli/README.md)。

@@ -28,10 +28,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify Rust, web applications, and test infrastructure
-        run: sh scripts/ci/check.sh
+      - name: Test Python infrastructure
+        run: sh tests/runners/test-infra.sh
+      - name: Check and test Rust
+        run: sh scripts/ci/check.sh rust
+      - name: Check protocol, SDK types and web tests
+        run: sh scripts/ci/check.sh web
 
-  server-images:
+  images:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -42,15 +46,35 @@ jobs:
           context: .
           file: services/Dockerfile
           target: signaling
-          push: false
           platforms: linux/amd64
+          load: true
+          tags: moqcast-signaling:ci
           cache-from: type=gha,scope=server
           cache-to: type=gha,scope=server,mode=max
-      - name: Build relay using the same Buildx builder
+      - name: Build relay on the same builder
         uses: docker/build-push-action@v6
         with:
           context: .
           file: services/Dockerfile
           target: relay
-          push: false
           platforms: linux/amd64
+          load: true
+          tags: moqcast-relay:ci
+      - name: Build Web Demo
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/web-demo/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: moqcast-web:ci
+      - name: Build Admin Console
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/admin-console/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: moqcast-admin:ci
+      - name: Smoke test all four images
+        run: sh scripts/ci/smoke-images.sh
