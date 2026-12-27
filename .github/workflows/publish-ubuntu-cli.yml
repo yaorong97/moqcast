@@ -1,0 +1,83 @@
+name: Publish Ubuntu CLI
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  ubuntu-client-deb:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Resolve and validate release version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          . scripts/release/version.sh
+          VERSION="$(workspace_version "$GITHUB_WORKSPACE")"
+          validate_release_tag "$VERSION" "$RELEASE_TAG"
+          DEB_VERSION="$(debian_version "$VERSION")"
+          printf 'cargo=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+          printf 'debian=%s\n' "$DEB_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'package=artifacts/packages/linux-client/out/moqcast-linux-client_%s_amd64.deb\n' "$DEB_VERSION" >> "$GITHUB_OUTPUT"
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - name: Verify and install nFPM
+        working-directory: ${{ runner.temp }}
+        env:
+          NFPM_VERSION: 2.41.3
+          NFPM_SHA256: 22aa6d3bc2ec239d62d3d190bcb036a47f2b24e0c3c6edfccebb6a55fbb2078e
+        run: |
+          curl -fsSL --retry 3 -o nfpm.tar.gz \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "$NFPM_SHA256  nfpm.tar.gz" | sha256sum --check
+          mkdir -p nfpm-bin
+          tar -xzf nfpm.tar.gz -C nfpm-bin nfpm
+          echo "$PWD/nfpm-bin" >> "$GITHUB_PATH"
+      - name: Test CLI with the package build profile
+        run: cargo test --locked --release --target x86_64-unknown-linux-gnu -p moqcast-cli
+      - name: Build Ubuntu amd64 package
+        env:
+          LINUX_TARGET: linux-x64
+          VERSION: ${{ steps.version.outputs.cargo }}
+        run: sh scripts/release/package-linux-cli-deb.sh "$VERSION"
+      - name: Verify package metadata and contents
+        env:
+          PACKAGE: ${{ steps.version.outputs.package }}
+          DEB_VERSION: ${{ steps.version.outputs.debian }}
+        run: |
+          dpkg-deb --info "$PACKAGE"
+          test "$(dpkg-deb -f "$PACKAGE" Package)" = moqcast-linux-client
+          test "$(dpkg-deb -f "$PACKAGE" Version)" = "$DEB_VERSION"
+          test "$(dpkg-deb -f "$PACKAGE" Architecture)" = amd64
+          root=$(mktemp -d)
+          dpkg-deb -x "$PACKAGE" "$root"
+          for tool in watch publish; do
+            "$root/usr/bin/moqcast-$tool" --help
+            cmp "apps/cli/config/$tool.toml" "$root/etc/moqcast/linux/$tool.toml.example"
+          done
+          cd "$(dirname "$PACKAGE")"
+          sha256sum "$(basename "$PACKAGE")" > "$(basename "$PACKAGE").sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moqcast-linux-client-deb-amd64
+          if-no-files-found: error
+          path: &release-files |
+            ${{ steps.version.outputs.package }}
+            ${{ steps.version.outputs.package }}.sha256
+      - name: Publish GitHub release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: *release-files
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(steps.version.outputs.cargo, '-') }}

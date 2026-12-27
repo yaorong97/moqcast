@@ -13,60 +13,50 @@ on:
           - minor
           - major
 
-permissions:
-  contents: write
-
 concurrency:
   group: create-release-tag-main
   cancel-in-progress: false
 
 jobs:
   create-release-tag:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@1.88.0
-      - name: Require release token
+      - name: Create and push release tag
+        id: release
         env:
-          RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
+          BUMP: ${{ inputs.bump }}
         run: |
-          if [ -z "$RELEASE_TAG_TOKEN" ]; then
-            echo 'Set a RELEASE_TAG_TOKEN secret with contents:write permission so the pushed tag can trigger release workflows.' >&2
-            exit 1
-          fi
-      - name: Bump workspace version
-        id: version
-        run: |
-          sh scripts/release/bump-version.sh '${{ inputs.bump }}'
-          VERSION="$(sh -c '. scripts/release/version.sh; workspace_version "$PWD"')"
-          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
-      - name: Commit version bump and push tag
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          sh scripts/release/create-release-tag.sh "$BUMP" --push
+          . scripts/release/version.sh
+          VERSION="$(workspace_version "$PWD")"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  # Pushes authenticated with GITHUB_TOKEN do not trigger push workflows.
+  dispatch:
+    needs: create-release-tag
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        workflow: [ci.yml, publish-images.yml, publish-ubuntu-cli.yml]
+    steps:
+      - name: Run ${{ matrix.workflow }} on ${{ needs.create-release-tag.outputs.tag }}
         env:
-          RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
-        run: |
-          if [ -z "$RELEASE_TAG_TOKEN" ]; then
-            echo 'Set a RELEASE_TAG_TOKEN secret with contents:write permission so the pushed tag can trigger release workflows.' >&2
-            exit 1
-          fi
-
-          VERSION='${{ steps.version.outputs.version }}'
-          TAG="v$VERSION"
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag already exists locally: $TAG" >&2
-            exit 1
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "Tag already exists on origin: $TAG" >&2
-            exit 1
-          fi
-
-          git add Cargo.toml Cargo.lock
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "chore(release): $TAG"
-          git tag -a "$TAG" -m "$TAG"
-          git remote set-url origin "https://x-access-token:${RELEASE_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push origin HEAD:main
-          git push origin "$TAG"
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.create-release-tag.outputs.tag }}
+        run: gh workflow run "${{ matrix.workflow }}" --ref "$TAG"

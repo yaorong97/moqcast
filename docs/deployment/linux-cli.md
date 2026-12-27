@@ -33,7 +33,7 @@ sudo apt install ./moqcast-linux-client_<version>_amd64.deb
 ## GitHub Release 与版本映射
 
 与根目录 [Cargo.toml](../../Cargo.toml) 版本匹配的 `v*` tag 会触发
-[Release Ubuntu CLI](../../.github/workflows/release.yml)，在 Ubuntu 24.04
+[Publish Ubuntu CLI](../../.github/workflows/publish-ubuntu-cli.yml)，在 Ubuntu 24.04
 构建 amd64 包并附加到 GitHub Release。标签创建方式见[统一版本与发布标签](server.md#统一版本和发布标签)。
 Debian 版本使用 `~` 表示预发布版本，使它排在正式版之前。
 

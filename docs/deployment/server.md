@@ -294,7 +294,10 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 服务端镜像、Linux 客户端及 `.deb` 发布构建均使用 `cargo build --locked`；
 `Cargo.lock` 与 manifest 不一致时立即失败，不在构建时自动修正锁文件。
 
-手动发版 workflow 需要仓库 Secrets 中配置 `RELEASE_TAG_TOKEN`，使用具备 `contents:write` 权限的 fine-grained PAT。只使用默认 `GITHUB_TOKEN` 推送 tag 时，GitHub 通常不会继续触发镜像和 `.deb` 发布 workflow。
+网页发版时选择 `main` 分支。工作流使用内置的 `GITHUB_TOKEN` 推送提交和 tag，
+随后在同一个 tag 上并行触发 CI、镜像发布和 Ubuntu CLI 发布，无需配置个人令牌。
+如触发步骤失败，选择 **Re-run failed jobs** 仅重试失败的任务，避免再次递增版本。
+如果下游工作流执行失败，在对应工作流中重试。
 
 当前 workflow 不执行 SSH 或自动部署。服务器需要预装 Docker Engine 和 Docker Compose
 plugin，并由运维人员准备 Compose 文件、证书和运行时 secret 后执行 `pull` / `up`。
