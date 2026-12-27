@@ -33,19 +33,24 @@ jobs:
 
   server-images:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        server: [relay, signaling]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Build server image without publishing
+      - name: Build signaling and cache the shared Rust stage
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: services/${{ matrix.server }}/Dockerfile
+          file: services/Dockerfile
+          target: signaling
           push: false
           platforms: linux/amd64
-          cache-from: type=gha,scope=${{ matrix.server }}
-          cache-to: type=gha,scope=${{ matrix.server }},mode=max
+          cache-from: type=gha,scope=server
+          cache-to: type=gha,scope=server,mode=max
+      - name: Build relay using the same Buildx builder
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/Dockerfile
+          target: relay
+          push: false
+          platforms: linux/amd64

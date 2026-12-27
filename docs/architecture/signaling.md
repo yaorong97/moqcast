@@ -174,7 +174,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | 文件 | 作用 |
 |---|---|
 | [`Cargo.toml`](../../services/signaling/Cargo.toml) | 定义 `moqcast-signaling` crate、二进制入口和依赖；生产侧使用 Axum/Tokio/Reqwest，测试侧补充 WebSocket 与 Router 测试工具。 |
-| [`Dockerfile`](../../services/signaling/Dockerfile) | 多阶段容器构建：编译 release 二进制，在精简 Debian 镜像中通过 `-c` 指定配置文件启动。 |
+| [共享 Dockerfile](../../services/Dockerfile) | 与 Relay 共用编译阶段，`signaling` 目标只打包信令服务。 |
 | [`src/main.rs`](../../services/signaling/src/main.rs) | 初始化日志、加载配置和目录、构建 `AppState`，调用 [`src/router.rs`](../../services/signaling/src/router.rs) 注册路由，启动后台任务并处理优雅关闭。 |
 | [`src/config.rs`](../../services/signaling/src/config.rs) | 从 `-c / --config` 指定的 YAML 文件加载启动配置：监听地址、Relay endpoint/证书/token、可信网关和管理密钥、stats/压力控制、视频上限、目录持久化。 |
 | [`src/room.rs`](../../services/signaling/src/room.rs) | 定义跨模块共享的 `RoomKey`，标识 tenant 与 room；不包含 catalog 状态。 |

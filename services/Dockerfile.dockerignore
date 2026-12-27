@@ -1,0 +1,13 @@
+**
+!Cargo.toml
+!Cargo.lock
+
+!crates/*/Cargo.toml
+!crates/*/src/**
+
+!services/*/Cargo.toml
+!services/*/src/**
+
+!apps/cli/Cargo.toml
+!tools/*/Cargo.toml
+!tools/protocol-schema/src/main.rs
