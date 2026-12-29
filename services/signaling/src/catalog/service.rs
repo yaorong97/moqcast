@@ -1,20 +1,21 @@
-use super::{persistence::RoomRevisionPersistence, registry::RoomRegistry, CatalogSnapshot};
+use super::{
+    persistence::RoomRevisionPersistence,
+    registry::{CatalogCounts, RoomRegistry, SharedRegistry},
+    CatalogSnapshot,
+};
 use crate::{
     events::{RoomEvent, RoomEventHub},
     room::RoomKey,
 };
 use moqcast_core::protocol::{RoomSnapshot, ServerSignalingEvent, TrackCatalogEntry};
-use std::{
-    path::PathBuf,
-    sync::{Arc, RwLock, RwLockWriteGuard},
-};
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 /// Mutations, broadcasts and persistence enqueues share one write lock.
 /// The persistence worker performs serialization and disk I/O separately.
 pub(crate) struct CatalogService {
     /// Readers retain a consistent view without holding the registry lock.
-    registry: RwLock<Arc<RoomRegistry>>,
+    registry: SharedRegistry,
     events: Arc<RoomEventHub>,
     persistence: Option<RoomRevisionPersistence>,
 }
@@ -26,10 +27,10 @@ impl CatalogService {
                 let (registry, persistence) = RoomRevisionPersistence::open(path);
                 (registry, Some(persistence))
             }
-            None => (RoomRegistry::default(), None),
+            None => (SharedRegistry::default(), None),
         };
         Self {
-            registry: RwLock::new(Arc::new(registry)),
+            registry,
             events,
             persistence,
         }
@@ -103,7 +104,7 @@ impl CatalogService {
             self.broadcast(room, ServerSignalingEvent::TrackUnpublished(mutation));
         }
         if count > 0 {
-            self.enqueue_revision(&guard, room);
+            self.enqueue_revision();
         }
         count
     }
@@ -151,9 +152,8 @@ impl CatalogService {
         Some(CatalogSnapshot(Arc::clone(&registry)))
     }
 
-    pub(crate) fn counts(&self) -> Option<(usize, usize)> {
-        let registry = self.registry.read().ok()?;
-        Some((registry.active_room_count(), registry.track_count()))
+    pub(crate) fn counts(&self) -> Option<CatalogCounts> {
+        Some(self.registry.read().ok()?.counts())
     }
 
     pub(crate) fn is_available(&self) -> bool {
@@ -190,7 +190,7 @@ impl CatalogService {
             return false;
         };
         self.broadcast(room, event);
-        self.enqueue_revision(&guard, room);
+        self.enqueue_revision();
         true
     }
 
@@ -219,11 +219,9 @@ impl CatalogService {
         });
     }
 
-    fn enqueue_revision(&self, guard: &RwLockWriteGuard<'_, Arc<RoomRegistry>>, room: &RoomKey) {
+    fn enqueue_revision(&self) {
         if let Some(persistence) = &self.persistence {
-            if let Some((key, revision)) = guard.revision_entry(room) {
-                persistence.enqueue(key, revision);
-            }
+            persistence.enqueue();
         }
     }
 }
@@ -249,7 +247,8 @@ mod tests {
         assert!(catalog.publish_track(&room, owner, second));
         assert!(view.publisher_publishes_track(&room, "publisher-1", "camera/main/video"));
         assert!(!view.publisher_publishes_track(&room, "publisher-1", "microphone/main/audio"));
-        assert_eq!(catalog.counts(), Some((1, 2)));
+        let counts = catalog.counts().unwrap();
+        assert_eq!((counts.active_rooms, counts.tracks), (1, 2));
 
         for expected_revision in [1, 2] {
             let envelope = receiver.recv().await.expect("receive catalog event");

@@ -1,5 +1,7 @@
 use crate::{
-    adaptation::AdaptationService, catalog::CatalogService, relay::RelayCertificateHash,
+    adaptation::AdaptationService,
+    catalog::{CatalogCounts, CatalogService, MAX_ROOMS},
+    relay::RelayCertificateHash,
     session::SessionManager,
 };
 use axum::{extract::State, http::StatusCode};
@@ -34,7 +36,12 @@ pub(crate) async fn readyz(
 
 pub(crate) async fn metrics(State(state): State<Arc<Observability>>) -> String {
     let active_sessions = state.sessions.session_count().unwrap_or_default();
-    let (rooms, tracks) = state.catalog.counts().unwrap_or_default();
+    let CatalogCounts {
+        active_rooms: rooms,
+        tracks,
+        idle_rooms,
+        evictions,
+    } = state.catalog.counts().unwrap_or_default();
     let qoe_track_windows = state.adaptation.track_window_count().unwrap_or_default();
     format!(
         "# HELP moqcast_signaling_active_sessions Active in-memory signaling sessions.\n\
@@ -43,6 +50,15 @@ pub(crate) async fn metrics(State(state): State<Arc<Observability>>) -> String {
          # HELP moqcast_signaling_rooms Active room catalog entries.\n\
          # TYPE moqcast_signaling_rooms gauge\n\
          moqcast_signaling_rooms {rooms}\n\
+         # HELP moqcast_signaling_room_history Empty rooms with retained revision cursors.\n\
+         # TYPE moqcast_signaling_room_history gauge\n\
+         moqcast_signaling_room_history {idle_rooms}\n\
+         # HELP moqcast_signaling_room_capacity Total capacity for active and empty rooms.\n\
+         # TYPE moqcast_signaling_room_capacity gauge\n\
+         moqcast_signaling_room_capacity {MAX_ROOMS}\n\
+         # HELP moqcast_signaling_room_history_evictions_total Empty room cursors evicted since startup.\n\
+         # TYPE moqcast_signaling_room_history_evictions_total counter\n\
+         moqcast_signaling_room_history_evictions_total {evictions}\n\
          # HELP moqcast_signaling_tracks Published track catalog entries.\n\
          # TYPE moqcast_signaling_tracks gauge\n\
          moqcast_signaling_tracks {tracks}\n\
@@ -78,6 +94,15 @@ mod tests {
         assert!(output.contains("moqcast_signaling_rooms 1"));
         assert!(output.contains("moqcast_signaling_tracks 1"));
         assert!(output.contains("moqcast_signaling_qoe_track_windows 1"));
+        assert!(output.contains("moqcast_signaling_room_history 0"));
+        assert!(output.contains("moqcast_signaling_room_capacity 8192"));
+        assert!(output.contains("moqcast_signaling_room_history_evictions_total 0"));
+        state
+            .catalog
+            .remove_session_tracks(&room("live_123"), "publisher-1", session_id);
+        let output = metrics(State(state.observability())).await;
+        assert!(output.contains("moqcast_signaling_rooms 0"));
+        assert!(output.contains("moqcast_signaling_room_history 1"));
     }
 
     #[tokio::test]

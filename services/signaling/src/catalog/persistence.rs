@@ -1,13 +1,13 @@
 //! Durable room revision cursors and their asynchronous persistence worker.
 
-use super::registry::{RoomRegistry, RoomRevisions};
+use super::registry::{RoomRegistry, RoomRevisions, SharedRegistry};
 use crate::room::RoomKey;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 use tokio::{
     sync::{watch, Mutex as AsyncMutex},
@@ -22,6 +22,8 @@ const PERSIST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_milli
 #[derive(Debug, Deserialize, Serialize)]
 struct RoomRevisionSnapshot {
     version: u32,
+    #[serde(default)]
+    revision_floor: u64,
     rooms: Vec<PersistedRoomRevision>,
 }
 
@@ -57,7 +59,7 @@ struct RoomRevisionStore {
 }
 
 pub(super) struct RoomRevisionPersistence {
-    sender: watch::Sender<RoomRevisions>,
+    sender: watch::Sender<()>,
     shutdown: watch::Sender<bool>,
     worker: AsyncMutex<Option<JoinHandle<()>>>,
     store: Arc<RoomRevisionStore>,
@@ -65,19 +67,17 @@ pub(super) struct RoomRevisionPersistence {
 
 impl RoomRevisionSnapshot {
     fn from_revisions(revisions: &RoomRevisions) -> Self {
-        let mut rooms = revisions
+        let rooms = revisions
+            .rooms
             .iter()
-            .map(|(key, &revision)| PersistedRoomRevision {
+            .map(|(key, revision)| PersistedRoomRevision {
                 key: key.as_ref().clone(),
-                revision,
+                revision: *revision,
             })
-            .collect::<Vec<_>>();
-        rooms.sort_by(|left, right| {
-            (&left.key.tenant_id, &left.key.room_id)
-                .cmp(&(&right.key.tenant_id, &right.key.room_id))
-        });
+            .collect();
         Self {
             version: ROOM_REVISION_SNAPSHOT_VERSION,
+            revision_floor: revisions.floor,
             rooms,
         }
     }
@@ -91,6 +91,7 @@ impl RoomRevisionSnapshot {
             );
         }
         let mut registry = RoomRegistry::default();
+        registry.restore_floor(self.revision_floor);
         for room in self.rooms {
             registry.restore_revision(room.key, room.revision);
         }
@@ -185,18 +186,19 @@ impl RoomRevisionStore {
 }
 
 impl RoomRevisionPersistence {
-    pub(super) fn open(path: PathBuf) -> (RoomRegistry, Self) {
-        let registry = RoomRevisionStore::load(&path);
+    pub(super) fn open(path: PathBuf) -> (SharedRegistry, Self) {
+        let restored = RoomRevisionStore::load(&path);
+        let registry = Arc::new(RwLock::new(Arc::new(restored)));
         let store = Arc::new(RoomRevisionStore {
             path,
             write_lock: Mutex::new(()),
         });
-        let persistence = Self::start(store, registry.revisions());
+        let persistence = Self::start(store, Arc::clone(&registry));
         (registry, persistence)
     }
 
-    fn start(store: Arc<RoomRevisionStore>, revisions: RoomRevisions) -> Self {
-        let (sender, mut receiver) = watch::channel(revisions);
+    fn start(store: Arc<RoomRevisionStore>, registry: SharedRegistry) -> Self {
+        let (sender, mut receiver) = watch::channel(());
         let (shutdown, mut shutdown_receiver) = watch::channel(false);
         let worker_store = Arc::clone(&store);
         let worker = tokio::spawn(async move {
@@ -211,8 +213,18 @@ impl RoomRevisionPersistence {
                         if result.is_err() {
                             break;
                         }
-                        // Release the watch borrow before sorting, encoding or writing.
-                        let snapshot = Arc::new(receiver.borrow_and_update().clone());
+                        // Coalesce notifications, then read one consistent set of live
+                        // cursors, idle cursors and the floor. Release the registry view
+                        // before disk I/O so slow writes never pin the catalog.
+                        let view = match registry.read() {
+                            Ok(guard) => Arc::clone(&guard),
+                            Err(_) => {
+                                warn!("room registry lock poisoned; skipping revision snapshot");
+                                continue;
+                            }
+                        };
+                        let snapshot = Arc::new(view.revisions());
+                        drop(view);
                         if let Err(error) =
                             persist_with_retry(Arc::clone(&worker_store), snapshot).await
                         {
@@ -234,16 +246,10 @@ impl RoomRevisionPersistence {
         }
     }
 
-    // A coalesced update must retain cursors for other rooms, including
-    // empty rooms restored at startup. Only the changed cursor is replaced.
-    pub(super) fn enqueue(&self, room: Arc<RoomKey>, revision: u64) {
-        if self.sender.is_closed() {
+    pub(super) fn enqueue(&self) {
+        if self.sender.send(()).is_err() {
             warn!("room registry persistence worker is unavailable");
-            return;
         }
-        self.sender.send_modify(|revisions| {
-            revisions.insert(room, revision);
-        });
     }
 
     pub(super) async fn shutdown_and_flush(&self, snapshot: RoomRevisions) -> anyhow::Result<()> {
@@ -417,32 +423,73 @@ mod tests {
     #[tokio::test]
     async fn room_revision_persistence_writes_latest_pending_snapshot() {
         let path = room_revision_store_path("async-latest");
-        let history = Arc::new(room("history"));
-        let live = Arc::new(room("live_123"));
-        let other = Arc::new(room("other"));
-        let mut latest = RoomRevisions::from([(Arc::clone(&history), 7)]);
-        let persistence = RoomRevisionPersistence::start(
-            Arc::new(RoomRevisionStore {
-                path: path.clone(),
-                write_lock: Mutex::new(()),
-            }),
-            latest.clone(),
+        // Old v2 snapshots have no floor. Fill one to exercise the first
+        // eviction, background flush and restart with the new format.
+        let mut old = serde_json::json!({"version": 2, "rooms": []});
+        for i in 0..crate::catalog::MAX_ROOMS {
+            old["rooms"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "key": room(&format!("r-{i}")),
+                    "revision": if i == 0 { 87 } else { 3 },
+                }));
+        }
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (registry, persistence) = RoomRevisionPersistence::open(path.clone());
+        let owner = Uuid::new_v4();
+        for name in ["video", "audio"] {
+            let mut guard = registry.write().unwrap();
+            let event = Arc::make_mut(&mut guard)
+                .publish_track(&room("live_123"), track("publisher-1", name), owner)
+                .unwrap();
+            assert!(event.revision > 87);
+            persistence.enqueue();
+        }
+        let latest = registry.read().unwrap().revisions();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !path.exists() || RoomRevisionStore::load(&path).revisions() != latest {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("persist coalesced revision updates");
+
+        Arc::make_mut(&mut registry.write().unwrap()).remove_session_tracks(
+            &room("live_123"),
+            "publisher-1",
+            owner,
         );
-
-        persistence.enqueue(Arc::clone(&live), 1);
-        persistence.enqueue(Arc::clone(&other), 3);
-        persistence.enqueue(Arc::clone(&live), 2);
-        latest.insert(Arc::clone(&live), 2);
-        latest.insert(other, 3);
-        assert_eq!(*persistence.sender.borrow(), latest);
-
-        latest.insert(live, 4);
+        let latest = registry.read().unwrap().revisions();
         persistence
             .shutdown_and_flush(latest.clone())
             .await
             .expect("flush latest registry snapshot");
 
-        assert_eq!(RoomRevisionStore::load(&path).revisions(), latest);
+        let mut restored = RoomRevisionStore::load(&path);
+        assert_eq!(restored.revisions(), latest);
+        assert_eq!(restored.room_count(), crate::catalog::MAX_ROOMS);
+        assert_eq!(
+            restored.snapshot_with_revision(&room("r-0")),
+            Some((87, vec![]))
+        );
+        assert_eq!(
+            restored.snapshot_with_revision(&room("r-1")),
+            Some((3, vec![]))
+        );
+        let mut returning = track("publisher-1", "video");
+        returning.namespace.room_id = "r-0".into();
+        assert_eq!(
+            restored
+                .publish_track(&room("r-0"), returning, owner)
+                .unwrap()
+                .revision,
+            88
+        );
+        assert_eq!(
+            restored.snapshot_with_revision(&room("r-1")),
+            Some((87, vec![]))
+        );
         fs::remove_file(path).expect("remove snapshot fixture");
     }
 

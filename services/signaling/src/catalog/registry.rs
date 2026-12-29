@@ -1,15 +1,15 @@
 use crate::room::RoomKey;
 use moqcast_core::protocol::{CatalogTrackEvent, TrackCatalogEntry};
 use std::{
-    collections::HashMap,
-    sync::Arc,
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
 use uuid::Uuid;
 
 const MAX_BATCH_TRACKS: usize = 32;
-const MAX_ROOMS: usize = 8192;
+pub(crate) const MAX_ROOMS: usize = 8192;
 const MAX_TRACKS: usize = 8192;
 const MAX_ROOM_TRACKS: usize = 256;
 const MAX_PUBLISHER_TRACKS: usize = 32;
@@ -17,14 +17,69 @@ const MAX_ROOM_BYTES: usize = 256 * 1024;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const KEYFRAME_COOLDOWN: Duration = Duration::from_secs(1);
 
-pub(super) type RoomRevisions = HashMap<Arc<RoomKey>, u64>;
+pub(super) type SharedRegistry = Arc<RwLock<Arc<RoomRegistry>>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RoomRevisions {
+    pub(super) floor: u64,
+    // Oldest idle rooms first. Active rooms become idle on restart.
+    pub(super) rooms: Vec<(Arc<RoomKey>, u64)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RoomHistory {
+    by_room: HashMap<Arc<RoomKey>, u64>,
+    by_age: BTreeMap<u64, (Arc<RoomKey>, u64)>,
+    sequence: u64,
+    // Unknown rooms may have been evicted. Their snapshots and next publish
+    // must both respect the highest revision we've discarded.
+    floor: u64,
+    evictions: u64,
+}
+
+impl RoomHistory {
+    fn insert(&mut self, key: Arc<RoomKey>, revision: u64) {
+        self.sequence += 1;
+        self.by_room.insert(Arc::clone(&key), self.sequence);
+        self.by_age.insert(self.sequence, (key, revision));
+    }
+
+    fn revision(&self, room: &RoomKey) -> Option<u64> {
+        match self.by_room.get(room) {
+            Some(sequence) => self.by_age.get(sequence).map(|(_, revision)| *revision),
+            None => (self.floor > 0).then_some(self.floor),
+        }
+    }
+
+    fn activate(&mut self, room: &RoomKey, full: bool) -> (Arc<RoomKey>, u64) {
+        if let Some(entry) = self
+            .by_room
+            .remove(room)
+            .and_then(|seq| self.by_age.remove(&seq))
+        {
+            return entry;
+        }
+        if full {
+            self.evict_oldest();
+        }
+        (Arc::new(room.clone()), self.floor)
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, (key, revision))) = self.by_age.pop_first() {
+            self.by_room.remove(&key);
+            self.floor = self.floor.max(revision);
+            self.evictions += 1;
+        }
+    }
+}
 
 /// Readers share an immutable directory. On a concurrent write only the room
 /// index and the affected room need copying, never unrelated track entries.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RoomRegistry {
     rooms: HashMap<Arc<RoomKey>, Arc<RoomState>>,
-    active_rooms: usize,
+    history: Arc<RoomHistory>,
     track_count: usize,
     total_bytes: usize,
 }
@@ -43,22 +98,26 @@ struct OwnedTrack {
     last_keyframe_request: Option<Instant>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct CatalogCounts {
+    pub(crate) active_rooms: usize,
+    pub(crate) tracks: usize,
+    pub(crate) idle_rooms: usize,
+    pub(crate) evictions: u64,
+}
+
 pub(crate) struct CatalogSnapshot(pub(super) Arc<RoomRegistry>);
 
 impl CatalogSnapshot {
     pub(crate) fn active_rooms(
         &self,
     ) -> impl Iterator<Item = (&RoomKey, impl Iterator<Item = &TrackCatalogEntry>)> {
-        self.0
-            .rooms
-            .iter()
-            .filter(|(_, state)| !state.tracks.is_empty())
-            .map(|(room, state)| {
-                (
-                    room.as_ref(),
-                    state.tracks.values().map(|owned| &owned.entry),
-                )
-            })
+        self.0.rooms.iter().map(|(room, state)| {
+            (
+                room.as_ref(),
+                state.tracks.values().map(|owned| &owned.entry),
+            )
+        })
     }
 
     pub(crate) fn publisher_publishes_track(
@@ -76,7 +135,7 @@ impl RoomRegistry {
     fn can_publish(&self, room: &RoomKey, tracks: &[TrackCatalogEntry]) -> bool {
         if tracks.is_empty()
             || tracks.len() > MAX_BATCH_TRACKS
-            || (!self.rooms.contains_key(room) && self.rooms.len() >= MAX_ROOMS)
+            || (self.rooms.len() >= MAX_ROOMS && !self.rooms.contains_key(room))
             || tracks.iter().any(|t| {
                 !valid_track(t)
                     || t.namespace.tenant_id != room.tenant_id
@@ -148,7 +207,9 @@ impl RoomRegistry {
         &self,
         room: &RoomKey,
     ) -> Option<(u64, Vec<TrackCatalogEntry>)> {
-        let state = self.rooms.get(room)?;
+        let Some(state) = self.rooms.get(room) else {
+            return Some((self.history.revision(room)?, Vec::new()));
+        };
         let mut tracks = state
             .tracks
             .values()
@@ -193,7 +254,16 @@ impl RoomRegistry {
     ) -> Option<CatalogTrackEvent> {
         let state = match self.rooms.get_mut(room) {
             Some(state) => state,
-            None => self.rooms.entry(Arc::new(room.clone())).or_default(),
+            None => {
+                let full = self.room_count() >= MAX_ROOMS;
+                let (key, revision) = Arc::make_mut(&mut self.history).activate(room, full);
+                self.rooms.entry(key).or_insert_with(|| {
+                    Arc::new(RoomState {
+                        revision,
+                        ..RoomState::default()
+                    })
+                })
+            }
         };
         let key = track_key(&track);
         if state.tracks.get(&key).is_some_and(|current| {
@@ -208,7 +278,6 @@ impl RoomRegistry {
             self.total_bytes -= bytes;
             previous.last_keyframe_request
         } else {
-            self.active_rooms += usize::from(state.tracks.is_empty());
             self.track_count += 1;
             None
         };
@@ -245,7 +314,10 @@ impl RoomRegistry {
         tracks: &[TrackCatalogEntry],
         owner: Uuid,
     ) -> bool {
-        if tracks.is_empty() || tracks.len() > MAX_BATCH_TRACKS || !self.rooms.contains_key(room) {
+        if tracks.is_empty()
+            || tracks.len() > MAX_BATCH_TRACKS
+            || (!self.rooms.contains_key(room) && !self.history.by_room.contains_key(room))
+        {
             return false;
         }
         for track in tracks {
@@ -270,10 +342,14 @@ impl RoomRegistry {
         state.bytes -= bytes;
         self.total_bytes -= bytes;
         self.track_count -= 1;
-        self.active_rooms -= usize::from(state.tracks.is_empty());
         state.revision = next_revision(state.revision);
+        let revision = state.revision;
+        if state.tracks.is_empty() {
+            let (key, _) = self.rooms.remove_entry(room)?;
+            Arc::make_mut(&mut self.history).insert(key, revision);
+        }
         Some(CatalogTrackEvent {
-            revision: state.revision,
+            revision,
             track: removed.entry,
         })
     }
@@ -319,35 +395,52 @@ impl RoomRegistry {
             .collect()
     }
 
+    pub(super) fn restore_floor(&mut self, floor: u64) {
+        Arc::make_mut(&mut self.history).floor = floor;
+    }
+
     pub(super) fn restore_revision(&mut self, room: RoomKey, revision: u64) {
-        if self.rooms.contains_key(&room) || self.rooms.len() < MAX_ROOMS {
-            Arc::make_mut(self.rooms.entry(Arc::new(room)).or_default()).revision = revision;
+        let full = self.room_count() >= MAX_ROOMS;
+        let history = Arc::make_mut(&mut self.history);
+        if let Some((_, current)) = history
+            .by_room
+            .get(&room)
+            .and_then(|seq| history.by_age.get_mut(seq))
+        {
+            *current = (*current).max(revision);
+            return;
         }
+        if full {
+            history.evict_oldest();
+        }
+        history.insert(Arc::new(room), revision);
     }
 
     pub(super) fn revisions(&self) -> RoomRevisions {
-        self.rooms
-            .iter()
-            .map(|(key, state)| (Arc::clone(key), state.revision))
-            .collect()
-    }
-
-    pub(super) fn revision_entry(&self, room: &RoomKey) -> Option<(Arc<RoomKey>, u64)> {
-        self.rooms
-            .get_key_value(room)
-            .map(|(key, state)| (Arc::clone(key), state.revision))
+        let mut rooms = Vec::with_capacity(self.room_count());
+        rooms.extend(self.history.by_age.values().cloned());
+        rooms.extend(
+            self.rooms
+                .iter()
+                .map(|(key, state)| (Arc::clone(key), state.revision)),
+        );
+        RoomRevisions {
+            floor: self.history.floor,
+            rooms,
+        }
     }
 
     pub(super) fn room_count(&self) -> usize {
-        self.rooms.len()
+        self.rooms.len() + self.history.by_room.len()
     }
 
-    pub(super) fn active_room_count(&self) -> usize {
-        self.active_rooms
-    }
-
-    pub(super) fn track_count(&self) -> usize {
-        self.track_count
+    pub(super) fn counts(&self) -> CatalogCounts {
+        CatalogCounts {
+            active_rooms: self.rooms.len(),
+            tracks: self.track_count,
+            idle_rooms: self.history.by_room.len(),
+            evictions: self.history.evictions,
+        }
     }
 }
 
@@ -441,7 +534,7 @@ mod tests {
                 .collect();
             assert!(registry.publish_tracks(&room, &tracks, owner));
         }
-        assert_eq!(registry.track_count(), MAX_ROOM_TRACKS);
+        assert_eq!(registry.track_count, MAX_ROOM_TRACKS);
         assert!(registry
             .publish_track(&room, track("other", "new"), owner)
             .is_none());
@@ -458,7 +551,7 @@ mod tests {
                 assert!(registry.publish_tracks(&other, &tracks, owner));
             }
         }
-        assert_eq!(registry.track_count(), MAX_TRACKS);
+        assert_eq!(registry.track_count, MAX_TRACKS);
         let mut new_track = track("other", "new");
         new_track.namespace.room_id = "new-room".into();
         let new_room = RoomKey {
@@ -476,11 +569,39 @@ mod tests {
                 10,
             );
         }
+        let oldest = crate::tests::room("r-0");
+        let next = crate::tests::room("r-1");
+        let video = track("publisher-1", "video");
+        assert!(!registry.publish_tracks(&room, &[], owner));
+        assert_eq!(registry.counts().evictions, 0);
         assert!(registry
-            .publish_track(&room, track("publisher-1", "video"), owner)
-            .is_none());
-        registry.restore_revision(room, 10);
-        assert_eq!(registry.rooms.len(), MAX_ROOMS);
+            .publish_track(&room, video.clone(), owner)
+            .is_some());
+        assert_eq!(registry.room_count(), MAX_ROOMS);
+        assert_eq!(registry.counts().active_rooms, 1);
+        assert_eq!(registry.counts().evictions, 1);
+        assert!(!registry.history.by_room.contains_key(&oldest));
+        assert_eq!(registry.snapshot_with_revision(&oldest), Some((10, vec![])));
+
+        let mut other = video.clone();
+        other.namespace.room_id.clone_from(&next.room_id);
+        assert!(registry.publish_tracks(&next, &[other.clone()], owner));
+        assert_eq!(registry.counts().evictions, 1);
+        assert_eq!(
+            registry
+                .unpublish_track(&next, &other, owner)
+                .unwrap()
+                .revision,
+            12
+        );
+        other.namespace.room_id.clone_from(&oldest.room_id);
+        let event = registry.publish_track(&oldest, other, owner).unwrap();
+        assert!(event.revision > 10);
+        assert_eq!(registry.snapshot_with_revision(&next), Some((12, vec![])));
+        assert_eq!(registry.snapshot(&room), Some(vec![video]));
+        assert_eq!(registry.room_count(), MAX_ROOMS);
+        assert_eq!(registry.counts().evictions, 2);
+        assert_eq!(registry.history.by_age.len(), MAX_ROOMS - 2);
     }
 
     #[test]
@@ -505,9 +626,9 @@ mod tests {
                         entry
                     })
                     .collect();
-                let before = registry.track_count();
+                let before = registry.track_count;
                 if !registry.publish_tracks(&room, &tracks, owner) {
-                    assert_eq!(registry.track_count(), before);
+                    assert_eq!(registry.track_count, before);
                     if publisher == 0 {
                         total_limit_hit = true;
                     } else {
@@ -524,7 +645,7 @@ mod tests {
             assert!(registry.rooms[&room].tracks.len() < MAX_ROOM_TRACKS);
         }
         assert!(total_limit_hit);
-        assert!(registry.track_count() < MAX_TRACKS);
+        assert!(registry.track_count < MAX_TRACKS);
     }
 
     #[test]

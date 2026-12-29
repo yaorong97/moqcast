@@ -429,7 +429,10 @@ mod tests {
             );
             assert!(matches!(outcome.forwarding, EventForwarding::None));
         }
-        assert_eq!(registry.counts(), Some((0, 0)));
+        assert_eq!(
+            registry.counts().map(|c| (c.active_rooms, c.tracks)),
+            Some((0, 0))
+        );
     }
 
     #[test]

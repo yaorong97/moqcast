@@ -464,14 +464,17 @@ async fn websocket_size_and_rate_limits_close_and_clean_up_the_session() {
         }
         tokio::time::timeout(Duration::from_secs(2), async {
             while state.sessions.session_count() != Some(0)
-                || state.catalog.counts() != Some((0, 0))
+                || state.catalog.counts().map(|c| (c.active_rooms, c.tracks)) != Some((0, 0))
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(state.catalog.counts(), Some((0, 0)));
+        assert_eq!(
+            state.catalog.counts().map(|c| (c.active_rooms, c.tracks)),
+            Some((0, 0))
+        );
         drop(socket);
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();

@@ -141,8 +141,9 @@ ticket 认领连接，获得由服务端记录生成的 `AuthenticatedConnection
 分配、canonical 事件广播和持久化入队；单条变更广播 `track.*` 增量，批量变更广播一次
 完整 `room.snapshot`。每条实际变更仍递增 revision，因此并发提交的事件顺序与 snapshot
 revision 一致。每条 track 都记录发布它的 `owner_session_id`；旧 WebSocket/session 的延迟
-清理不能删除同一 Publisher 新 session 重新发布的 track。房间清空后仍保留 revision，避免
-下一次发布把序号重置为 1。
+清理不能删除同一 Publisher 新 session 重新发布的 track。最后一条 track 移除后，房间只保留
+revision 游标。活跃房间和空房间合计达到 8192 个时，新房间优先回收最早清空的房间游标。
+已回收游标的最大值作为未知房间的 revision 下限，仍有记录的房间继续使用各自的游标。
 
 `room.snapshot` 和服务端 `track.published`/`track.unpublished` 都携带 revision。客户端以首个
 snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订阅 broadcast 后再取 snapshot
@@ -150,7 +151,7 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 客户端也会忽略队列中 revision 较旧的增量。
 
 所有会话、连接、活跃目录和 QoE 窗口均为单进程内存状态。可选的 v2 registry 文件只保存
-每个房间的 revision 游标，不保存活跃 track，因为进程重启后原 session 和 WebSocket 已经
+保留的房间游标及 revision 下限，不保存活跃 track，因为进程重启后原 session 和 WebSocket 已经
 失效。Publisher 重连后必须重新发布 track。加载 v1 文件时会丢弃旧 track，并把含 track 的
 房间 revision 前移一次，显式表示目录已转为空。当前实现没有多实例共享状态、跨进程广播或
 故障转移能力。
@@ -192,8 +193,8 @@ snapshot 建立基线，并忽略不大于当前 revision 的增量，这样订�
 | [`src/events.rs`](../../services/signaling/src/events.rs) | 管理按 room 划分的广播 channel 和类型化事件，支持定向发送给指定 Publisher。 |
 | [`src/catalog/service.rs`](../../services/signaling/src/catalog/service.rs) | 按序提交目录变更、广播事件并将 revision 入队。管理接口和 Relay 压力控制通过只读 [`CatalogSnapshot`](../../services/signaling/src/catalog/registry.rs) 遍历目录，无需持有读锁。 |
 | [`src/catalog/api.rs`](../../services/signaling/src/catalog/api.rs) | `GET /v1/catalog`：只注入 `CatalogService`，验证 tenant/room 标识并返回目录快照，让观看端在创建 session 前发现目标 publisher。 |
-| [`src/catalog/registry.rs`](../../services/signaling/src/catalog/registry.rs) | 记录轨道归属，按 owner 清理轨道，保留空房间的 revision。增量维护活跃房间数、轨道数和估算字节数，写入时按需复制房间索引和受影响的房间。 |
-| [`src/catalog/persistence.rs`](../../services/signaling/src/catalog/persistence.rs) | 按房间更新 revision 游标，后台合并后原子写入完整的 v2 JSON 快照。支持 v1 迁移、重试和停机写盘，不恢复活跃 track。 |
+| [`src/catalog/registry.rs`](../../services/signaling/src/catalog/registry.rs) | 记录轨道归属，按 owner 清理轨道，分开维护活跃房间和按清空顺序回收的历史游标。增量维护轨道数和估算字节数。 |
+| [`src/catalog/persistence.rs`](../../services/signaling/src/catalog/persistence.rs) | 后台合并变更通知，从同一份目录快照读取游标和 revision 下限，原子写入 v2 JSON 文件。支持 v1 迁移、重试和停机写盘，不恢复活跃 track。 |
 | [`src/adaptation/qoe_signal.rs`](../../services/signaling/src/adaptation/qoe_signal.rs) | 把 Subscriber QoE 或 Relay 压力指标分类为统一的 typed pressure signal，并生成原因和评分。 |
 | [`src/adaptation/qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) | 由 [`AdaptationService`](../../services/signaling/src/adaptation/service.rs) 管理，按 `(room, publisher, track)` 聚合压力信号，处理样本过期、连续异常判断、节流和自适应建议。 |
 | [`src/adaptation/adaptation_request.rs`](../../services/signaling/src/adaptation/adaptation_request.rs) | 把 typed QoE suggestion 映射成统一的 `publisher.adaptation.request`，并定向发布给目标 Publisher。 |

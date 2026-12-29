@@ -124,8 +124,9 @@ Relay 转发规则通过 `PUT/GET/DELETE /v1/forwarding/{rule_id}` 动态管理�
 - catalog 每批最多 32 条、每发布者 32 条、每房间 256 条、全进程 8192 条 track；
   每房间估算内存预算 256 KiB、全进程 8 MiB。track 名最长 256 字节、kind 32 字节、
   codec 128 字节。批量更新超限时整批拒绝，不产生部分更新或广播。
-- 房间 revision 历史最多保留 8192 个房间；达到上限后拒绝新房间的 catalog 发布，
-  已有房间仍可更新。保留已有 revision，避免客户端同步游标倒退。
+- 活跃房间与空房间的 revision 记录合计最多 8192 条。满额时，新房间通过发布校验后
+  回收最早清空的房间记录。全部房间都活跃时，仍会拒绝新房间发布。已回收的房间
+  重新发布时从已回收记录的最高 revision 继续递增。
 - WebSocket 单帧和单消息最大 64 KiB；每连接每秒补充 32 条消息/128 KiB，允许瞬时
   64 条/256 KiB。无效 JSON、二进制和控制消息也计入；超速以 1008 policy close 关闭，
   并清理会话及其发布的 track。单次发送最多等待 5 秒。
@@ -477,12 +478,15 @@ docker compose -f deploy/docker-compose.public.yml up -d
 
 #### Signaling metrics
 
-`/metrics` 当前暴露四个 gauge：
+`/metrics` 暴露以下指标。
 
 | 指标 | 含义 |
 |---|---|
 | `moqcast_signaling_active_sessions` | 内存中的活跃 signaling session 数 |
-| `moqcast_signaling_rooms` | room catalog 数 |
+| `moqcast_signaling_rooms` | 至少有一条已发布 track 的房间数 |
+| `moqcast_signaling_room_history` | 仍保留 revision 的空房间数 |
+| `moqcast_signaling_room_capacity` | 活跃房间与空房间记录的总容量 |
+| `moqcast_signaling_room_history_evictions_total` | 本进程启动以来累计回收的空房间记录数 |
 | `moqcast_signaling_tracks` | track catalog entry 数 |
 | `moqcast_signaling_qoe_track_windows` | 活跃 QoE 聚合窗口数 |
 

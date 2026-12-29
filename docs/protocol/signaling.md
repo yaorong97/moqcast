@@ -224,7 +224,7 @@ MVP 当前 WebSocket 行为：
 - 客户端连接 `/v1/ws?session_id=...&ticket=...` 后，服务端消费 session 响应中一次性的 `signaling_ticket`，并只从 server-side session record 取得 tenant、room、role 和 publisher 身份；缺失、失效、不匹配或已使用的 ticket 会收到 `401`。媒体 token 不会再出现在 WebSocket URL 中。验证成功后服务端立即发送当前房间的 `room.snapshot`，其中包含单调递增的 `revision`；客户端可将后续 `track.*` 视为目录增量，并在重连或接收滞后后以 snapshot 重新同步。
 - 服务端按 `tenant_id + room_id` 隔离事件。经认证和授权后，服务端用 canonical 协议对象重新编码事件；不会把客户端原始文本直接转发给其他连接。
 - Signaling 服务端维护每个房间的活跃 track catalog。设置 `registry_path=/data/moqcast/registry.json` 时，v2 文件只保存 revision 游标，并在 track 发布、取消发布和 Publisher 断连清理后以原子替换方式写回。文件缺失、损坏或版本不支持时会记录告警并以空状态启动；v1 文件中的旧 track 会被丢弃。
-- 单条 Publisher 目录变更广播带 revision 的 `track.published` / `track.unpublished`；批量 `tracks.published` / `tracks.unpublished` 完成后广播一次 `room.snapshot`。session 清理仍按 track 广播 `track.unpublished`。每条实际目录变更递增一次 revision，批次可以跨越多个 revision，房间变空时 revision 也不会重置。
+- 单条 Publisher 目录变更广播带 revision 的 `track.published` / `track.unpublished`。批量变更完成后广播一次 `room.snapshot`，session 清理仍按 track 广播 `track.unpublished`。房间变空时 revision 不重置。历史游标被回收后，未知房间的空快照使用已回收游标的最大值，首次发布的 revision 可能大于 1。客户端应按大小比较 revision，允许序号跳跃。
 - 客户端以 `room.snapshot.revision` 建立目录基线，并忽略 revision 小于或等于当前值的 `track.*`，避免订阅和首个 snapshot 之间的重复事件被应用两次。
 - 只有 Publisher session 可以变更 track catalog，且 event 中 namespace 必须和该 session 的 room/publisher 完全一致；Subscriber 的 keyframe request 和 QoE report 也只能指向其 session 绑定的 publisher。
 - 每个 track 还绑定发布它的 session。Publisher WebSocket 断开时只清理该 session 拥有的 track；旧连接的延迟清理不会删除同一 Publisher 新 session 的 track。
