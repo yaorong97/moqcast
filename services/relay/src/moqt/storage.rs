@@ -26,6 +26,7 @@ pub(super) use subscriber::Event;
 use subscriber::TrackSubscriber;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLOSED_STREAMS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
@@ -138,6 +139,31 @@ pub(super) struct TrackMetadata {
     pub largest: Option<wire::Location>,
 }
 
+// FINs can arrive out of group order. Keep the most recently finished
+// subgroups for duplicate detection, leaving RESETs eligible for reopening.
+#[derive(Default)]
+struct ClosedStreams {
+    ids: HashSet<(u64, u64)>,
+    order: VecDeque<(u64, u64)>,
+}
+
+impl ClosedStreams {
+    fn contains(&self, id: &(u64, u64)) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn record(&mut self, id: (u64, u64)) {
+        // Only an open stream can finish, so this ID cannot already be present.
+        if self.order.len() == MAX_CLOSED_STREAMS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+        self.ids.insert(id);
+        self.order.push_back(id);
+    }
+}
+
 struct Track {
     owner: Option<uuid::Uuid>,
     generation: uuid::Uuid,
@@ -148,7 +174,7 @@ struct Track {
     terminal: Option<wire::Location>,
     cache: TrackCache,
     streams: HashSet<(u64, u64)>,
-    closed_streams: HashSet<(u64, u64)>,
+    closed_streams: ClosedStreams,
     expected: Option<u64>,
     completed_streams: u64,
     subscribers: Vec<TrackSubscriber>,
@@ -303,7 +329,7 @@ impl Track {
             terminal: None,
             cache: TrackCache::default(),
             streams: HashSet::new(),
-            closed_streams: HashSet::new(),
+            closed_streams: ClosedStreams::default(),
             expected: None,
             completed_streams: 0,
             subscribers: Vec::new(),
@@ -399,7 +425,6 @@ impl Registry {
         track.ended = false;
         track.terminal = None;
         track.streams.clear();
-        track.closed_streams.clear();
         track.expected = None;
         track.completed_streams = 0;
         Ok(())
@@ -442,6 +467,7 @@ impl Registry {
         if let Some(track) = self.tracks.get_mut(key) {
             if track.owner == Some(generation) {
                 track.owner = None;
+                track.closed_streams = ClosedStreams::default();
                 track.broadcast_control(&mut self.cumulative, || Event::Done);
             }
             track.notify.notify_waiters();
@@ -607,18 +633,12 @@ impl Registry {
 
     pub fn finish_stream(&mut self, key: &Key, owner: uuid::Uuid, group: u64, subgroup: u64) {
         if let Some(t) = self.tracks.get_mut(key) {
-            if t.owner != Some(owner) {
+            let id = (group, subgroup);
+            if t.owner != Some(owner) || !t.streams.remove(&id) {
                 return;
             }
-            if t.streams.remove(&(group, subgroup)) {
-                t.completed_streams += 1;
-            }
-            t.closed_streams.insert((group, subgroup));
-            if t.closed_streams.len() > 4096 {
-                let keep = t.closed_streams.iter().copied().max();
-                t.closed_streams.clear();
-                t.closed_streams.extend(keep);
-            }
+            t.completed_streams += 1;
+            t.closed_streams.record(id);
             t.broadcast_control(&mut self.cumulative, || Event::Fin { group, subgroup });
             let done = t
                 .expected
@@ -1024,9 +1044,24 @@ mod tests {
     #[test]
     fn stale_publication_generation_cannot_ingest_fin_or_reset_new_publication() {
         let (mut registry, old, key) = registry();
-        registry.open_stream(&key, old, 1, 7).unwrap();
+        let oldest = super::MAX_CLOSED_STREAMS as u64 + 1;
+        for group in (1..=oldest).rev() {
+            registry.open_stream(&key, old, group, 7).unwrap();
+            registry.finish_stream(&key, old, group, 7);
+        }
+        // Duplicate FINs must not displace another entry from the window.
+        registry.finish_stream(&key, old, 1, 7);
+        assert!(registry.open_stream(&key, old, 1, 7).is_err());
+        assert!(registry.open_stream(&key, old, oldest - 1, 7).is_err());
+        registry.open_stream(&key, old, oldest, 7).unwrap();
+        registry.reset_stream(&key, old, oldest, 7);
+        registry.open_stream(&key, old, oldest, 7).unwrap();
+
+        registry.unregister_publication(&key, old);
         let new = uuid::Uuid::new_v4();
-        registry.test_publish(key.clone(), new);
+        registry
+            .register_publication(&key, new, &[], None, &crate::RelayLimits::default())
+            .unwrap();
         registry.open_stream(&key, new, 2, 7).unwrap();
         assert!(registry.ingest(&key, old, stored(1, 0)).is_err());
         registry.finish_stream(&key, old, 2, 7);
