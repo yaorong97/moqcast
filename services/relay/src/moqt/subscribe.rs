@@ -1,6 +1,6 @@
 use super::{
     control::{reject, write_control, ControlReader},
-    fetch::{spawn_fill, FillContext},
+    fetch::{spawn_fill, FillAdmission, FillContext},
     live_output::LiveOutput,
     storage::{self, Event, Key, TrackCounters, TrackMetadata},
     validate_auth_parameters, Session, TrackError,
@@ -189,7 +189,7 @@ impl Subscription {
             fill_tasks: JoinSet::new(),
             fill_count: Arc::new(AtomicU64::new(0)),
         };
-        delivery.spawn_fill(self, params, self.request, largest)?;
+        delivery.spawn_fill(self, params, self.request, largest, &filter)?;
         Ok(Some(delivery))
     }
 
@@ -218,7 +218,7 @@ impl Drop for Subscription {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct Filter {
     start: wire::Location,
     end: Option<wire::Location>,
@@ -287,7 +287,7 @@ impl Filter {
 struct Delivery {
     output: LiveOutput,
     filter: Filter,
-    fill_tasks: JoinSet<anyhow::Result<()>>,
+    fill_tasks: JoinSet<()>,
     fill_count: Arc<AtomicU64>,
 }
 
@@ -298,20 +298,21 @@ impl Delivery {
         params: &[p::Parameter],
         id: u64,
         largest: Option<wire::Location>,
-    ) -> anyhow::Result<()> {
+        filter: &Filter,
+    ) -> anyhow::Result<FillAdmission> {
         spawn_fill(
             &mut self.fill_tasks,
             subscription.session.clone(),
             &subscription.key,
             params,
             id,
-            !self.filter.forward,
+            !filter.forward,
             FillContext {
                 largest,
                 generation: subscription.metadata.generation,
-                filter: Some(self.filter.location_filter()),
-                priority: self.filter.priority,
-                group_order: self.filter.group_order,
+                filter: Some(filter.location_filter()),
+                priority: filter.priority,
+                group_order: filter.group_order,
                 opened: self.fill_count.clone(),
             },
         )
@@ -357,13 +358,22 @@ impl Delivery {
                 .await;
         };
 
-        let was_forward = self.filter.forward;
-        self.filter.apply_update(&params, updated);
-        self.output.set_priority(self.filter.priority);
-        self.spawn_fill(subscription, &params, id, largest)?;
-
+        let mut next = self.filter;
+        next.apply_update(&params, updated);
+        if let FillAdmission::AtCapacity =
+            self.spawn_fill(subscription, &params, id, largest, &next)?
+        {
+            return reject_update(
+                send,
+                request_error::INTERNAL_ERROR,
+                "FILL concurrency limit",
+            )
+            .await;
+        }
         let fill_requested = params.iter().any(|p| p.kind == parameter::FILL_PARAMETERS);
-        let ack = largest.filter(|_| self.filter.forward && (!was_forward || fill_requested));
+        let ack = largest.filter(|_| next.forward && (!self.filter.forward || fill_requested));
+        self.filter = next;
+        self.output.set_priority(next.priority);
         let response = p::encode_request_ok(largest_parameter(ack).as_slice(), &[])?;
         write_control(send, &response, false).await
     }

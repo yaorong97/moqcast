@@ -1,5 +1,7 @@
 use super::support::{key, loopback, object, stored, test_session};
-use crate::moqt::{control::read_control, handle_request, MoqtRelayState};
+use crate::moqt::{
+    control::read_control, fetch::MAX_FILL_TASKS_PER_SUBSCRIPTION, handle_request, MoqtRelayState,
+};
 use moqcast_transport::moqt::{self as wire, protocol as p};
 use std::{sync::Arc, time::Duration};
 use wtransport::{stream::RecvStream, VarInt};
@@ -208,6 +210,7 @@ async fn cancelling_subscription_resets_an_open_fill() {
         let (se, mut config) = super::support::loopback_endpoints();
         let mut transport = wtransport::config::QuicTransportConfig::default();
         transport.stream_receive_window(1024u32.into());
+        transport.max_concurrent_uni_streams(2u32.into());
         config
             .quic_config_mut()
             .transport_config(Arc::new(transport));
@@ -245,6 +248,38 @@ async fn cancelling_subscription_resets_an_open_fill() {
         let mut header = [0; 2];
         stream.read_exact(&mut header).await.unwrap();
         assert_eq!(header, [5, 0]);
+
+        // The initial transfer holds the only available uni stream. Error
+        // responses waiting for stream credit must count toward the same cap.
+        let held = state.fetch_slots.clone().try_acquire_many_owned(7).unwrap();
+        let limit = MAX_FILL_TASKS_PER_SUBSCRIPTION as u64;
+        for id in 1..limit {
+            send.write_all(&p::encode_request_update(id * 2, &[fill()]).unwrap())
+                .await
+                .unwrap();
+            ack(&mut recv).await;
+        }
+        drop(held);
+        let pause = |value| p::Parameter {
+            kind: wire::parameter::PAUSED,
+            value: p::ParameterValue::Uint8(value),
+        };
+        send.write_all(&p::encode_request_update(limit * 2, &[pause(1), fill()]).unwrap())
+            .await
+            .unwrap();
+        ack(&mut recv).await;
+        send.write_all(&p::encode_request_update(limit * 2 + 2, &[pause(0), fill()]).unwrap())
+            .await
+            .unwrap();
+        let error = p::decode_request_error(&read_control(&mut recv).await.unwrap()).unwrap();
+        assert_eq!(error.code, wire::request_error::INTERNAL_ERROR);
+        assert_eq!(state.fetch_slots.available_permits(), 7);
+
+        // The rejected resume must leave the subscription paused.
+        send.write_all(&p::encode_request_update(limit * 2 + 4, &[fill()]).unwrap())
+            .await
+            .unwrap();
+        ack(&mut recv).await;
         recv.stop(VarInt::from_u32(1));
         let _ = send.reset(VarInt::from_u32(1));
         handler.await.unwrap().unwrap();

@@ -195,6 +195,14 @@ impl Drop for FetchPermit {
     }
 }
 
+// Error responses also wait for stream credit, but hold no global FETCH permit.
+pub(super) const MAX_FILL_TASKS_PER_SUBSCRIPTION: usize = 8;
+
+pub(super) enum FillAdmission {
+    Accepted,
+    AtCapacity,
+}
+
 pub(super) struct FillContext {
     pub largest: Option<wire::Location>,
     pub generation: uuid::Uuid,
@@ -218,26 +226,36 @@ impl Drop for FillStream {
 }
 
 pub(super) fn spawn_fill(
-    tasks: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+    tasks: &mut tokio::task::JoinSet<()>,
     session: Arc<Session>,
     key: &Key,
     parameters: &[p::Parameter],
     id: u64,
     paused: bool,
     context: FillContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<FillAdmission> {
     let Some(fill) = parameters.iter().find_map(|p| match &p.value {
         p::ParameterValue::Parameters(v) if p.kind == parameter::FILL_PARAMETERS => Some(v),
         _ => None,
     }) else {
-        return Ok(());
+        return Ok(FillAdmission::Accepted);
     };
     if paused {
-        return Ok(());
+        return Ok(FillAdmission::Accepted);
     }
-    let prepared = match prepare_fill(&session, key, fill, &context) {
-        Ok(None) => return Ok(()),
-        Ok(Some(prepared)) => Ok(prepared),
+    let Some(range) = fill_range(fill, &context).transpose() else {
+        return Ok(FillAdmission::Accepted);
+    };
+    // Completed tasks remain in the set until joined. Never wait for a slot
+    // here, since the subscription must continue forwarding live objects.
+    while tasks.try_join_next().is_some() {}
+    if tasks.len() >= MAX_FILL_TASKS_PER_SUBSCRIPTION {
+        return Ok(FillAdmission::AtCapacity);
+    }
+    let prepared =
+        range.and_then(|(start, end)| prepare_fill(&session, key, start, end, context.generation));
+    let prepared = match prepared {
+        Ok(prepared) => Ok(prepared),
         Err(TrackError::Rejected(code)) => Err(code),
         Err(TrackError::State(error)) => return Err(error.into()),
     };
@@ -245,7 +263,7 @@ pub(super) fn spawn_fill(
     let priority = subscriber_priority(fill).unwrap_or(context.priority);
     let timeout = fill_timeout(fill);
     tasks.spawn(async move {
-        tokio::time::timeout(timeout, async {
+        let result = tokio::time::timeout(timeout, async {
             let mut output = FillStream {
                 stream: session.connection.open_uni().await?.await?,
                 complete: false,
@@ -268,18 +286,20 @@ pub(super) fn spawn_fill(
             output.complete = true;
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
-        Ok(())
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(request_id = id, %error, "FILL failed"),
+            Err(_) => tracing::debug!(request_id = id, ?timeout, "FILL timed out"),
+        }
     });
-    Ok(())
+    Ok(FillAdmission::Accepted)
 }
 
-fn prepare_fill(
-    session: &Session,
-    key: &Key,
+fn fill_range(
     fill: &[p::Parameter],
     context: &FillContext,
-) -> Result<Option<(FetchSnapshot, OwnedSemaphorePermit)>, TrackError> {
+) -> Result<Option<(wire::Location, wire::Location)>, TrackError> {
     let Some(largest) = context.largest else {
         return Ok(None);
     };
@@ -296,10 +316,16 @@ fn prepare_fill(
         .resolve(Some(largest), true)
         .map_err(|_| TrackError::Rejected(request_error::INVALID_RANGE))?;
     let end = end.unwrap_or(largest).min(largest);
-    if start > end {
-        return Ok(None);
-    }
+    Ok((start <= end).then_some((start, end)))
+}
 
+fn prepare_fill(
+    session: &Session,
+    key: &Key,
+    start: wire::Location,
+    end: wire::Location,
+    generation: uuid::Uuid,
+) -> Result<(FetchSnapshot, OwnedSemaphorePermit), TrackError> {
     // Reserve capacity before scanning the cache and hold it through the transfer.
     let slot = session
         .state
@@ -308,10 +334,10 @@ fn prepare_fill(
         .try_acquire_owned()
         .map_err(|_| TrackError::Rejected(request_error::INTERNAL_ERROR))?;
     let snapshot = session.fetch_snapshot(key, start, end)?;
-    if snapshot.track.generation != context.generation {
+    if snapshot.track.generation != generation {
         return Err(TrackError::Rejected(request_error::DOES_NOT_EXIST));
     }
-    Ok(Some((snapshot, slot)))
+    Ok((snapshot, slot))
 }
 
 fn fill_timeout(fill: &[p::Parameter]) -> Duration {
