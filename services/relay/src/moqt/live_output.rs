@@ -5,7 +5,7 @@ use super::{
 use moqcast_transport::moqt as wire;
 use std::{
     collections::{hash_map::Entry, HashMap},
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     time::Duration,
 };
 use wtransport::{stream::SendStream, Connection, VarInt};
@@ -100,25 +100,17 @@ impl LiveOutput {
     }
 
     fn record_fanout(&self, stored: &Stored) {
-        let payload_bytes = stored.object.payload.len() as u64;
-        let track = &self.track_counters;
-        let transport_counter = {
+        {
             let mut stats = self.state.counters();
             stats.fanout_objects += 1;
-            stats.fanout_bytes += payload_bytes;
+            stats.fanout_bytes += stored.object.payload.len() as u64;
             if stored.datagram.is_some() {
                 stats.fanout_datagram_objects += 1;
-                &track.fanout_datagram_objects
             } else {
                 stats.fanout_stream_objects += 1;
-                &track.fanout_stream_objects
             }
-        };
-        track.fanout_objects.fetch_add(1, Ordering::Relaxed);
-        track
-            .fanout_bytes
-            .fetch_add(payload_bytes, Ordering::Relaxed);
-        transport_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        self.track_counters.record_fanout(stored);
     }
 
     fn send_datagram(&self, stored: &Stored, flags: DatagramFlags) -> anyhow::Result<()> {
@@ -136,9 +128,7 @@ impl LiveOutput {
             .send_datagram(datagram.encode(wire::Limits::default())?)
             .is_err()
         {
-            self.track_counters
-                .fanout_datagram_send_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.track_counters.record_datagram_failure();
             self.state.counters().fanout_datagram_send_failures += 1;
             anyhow::bail!("datagram send failed");
         }

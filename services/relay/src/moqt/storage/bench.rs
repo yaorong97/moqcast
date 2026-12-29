@@ -48,7 +48,7 @@ impl QueueBench {
         registry.tracks.insert(
             key.as_ref().clone(),
             Track {
-                owner: Some(owner),
+                publication: Some(PublicationStreams::default()),
                 generation: owner,
                 ..Track::default()
             },

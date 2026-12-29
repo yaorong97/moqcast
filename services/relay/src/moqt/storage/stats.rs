@@ -1,14 +1,45 @@
-//! Read-only projections of the registry and its counters.
-use super::{cache::CacheEntry, CumulativeCounters, Key, Registry, TrackCounters};
+//! Per-track counters, relay queue totals and registry snapshots.
+use super::{cache::CacheEntry, Key, Registry, Stored};
 use moqcast_core::protocol::{
     RelayReplayGroupStats, RelayStatsResponse, RelaySubscriberStats, RelayTrackStats,
 };
-use moqcast_transport::moqt as wire;
+use moqcast_transport::{media::object_priority, moqt as wire};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
+
+/// Process-wide totals for media delivery and forced disconnects.
+#[derive(Default, Clone, Copy)]
+pub(super) struct CumulativeCounters {
+    pub(super) total_enqueued_fanout_objects: u64,
+    pub(super) subscriber_queue_dropped_delta: u64,
+    pub(super) subscriber_queue_dropped_non_delta: u64,
+    pub(super) slow_subscribers: u64,
+    pub(super) slow_subscriber_disconnects: u64,
+    pub(super) dropped_subscribers: u64,
+}
+
+/// Ingest updates these under the registry lock. LiveOutput shares the
+/// counters through an Arc and records sends without taking that lock.
+/// Relaxed loads suffice for the instantaneous /stats snapshot.
+#[derive(Default)]
+pub(in crate::moqt) struct TrackCounters {
+    ingested_objects: AtomicU64,
+    ingested_bytes: AtomicU64,
+    fanout_objects: AtomicU64,
+    fanout_bytes: AtomicU64,
+    ingested_datagram_objects: AtomicU64,
+    ingested_datagram_bytes: AtomicU64,
+    fanout_datagram_objects: AtomicU64,
+    fanout_datagram_send_failures: AtomicU64,
+    fanout_stream_objects: AtomicU64,
+    total_enqueued_fanout_objects: AtomicU64,
+    subscriber_queue_dropped_delta: AtomicU64,
+    subscriber_queue_dropped_non_delta: AtomicU64,
+    slow_subscribers: AtomicU64,
+}
 
 fn namespace_string(namespace: &wire::Namespace) -> String {
     namespace
@@ -56,7 +87,7 @@ impl Registry {
             .collect();
         RegistrySnapshot {
             captured_at,
-            active_publishers: self.tracks.values().filter(|t| t.owner.is_some()).count() as u64,
+            active_publishers: self.tracks.values().filter(|t| t.is_published()).count() as u64,
             active_subscribers: self.subscribers as u64,
             sums: self.aggregate_sums(),
             tracks,
@@ -135,6 +166,75 @@ impl TrackSnapshot {
 }
 
 impl TrackCounters {
+    pub(super) fn record_ingest(&self, stored: &Stored) {
+        // Ingress stats use payload bytes, excluding queue and cache overhead.
+        let payload_bytes = stored.object.payload.len() as u64;
+        self.ingested_objects.fetch_add(1, Ordering::Relaxed);
+        self.ingested_bytes
+            .fetch_add(payload_bytes, Ordering::Relaxed);
+        if stored.datagram.is_some() {
+            self.ingested_datagram_objects
+                .fetch_add(1, Ordering::Relaxed);
+            self.ingested_datagram_bytes
+                .fetch_add(payload_bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_enqueue(
+        &self,
+        cumulative: &mut CumulativeCounters,
+        priority: u8,
+        enqueued: u64,
+        dropped: u64,
+    ) {
+        self.total_enqueued_fanout_objects
+            .fetch_add(enqueued, Ordering::Relaxed);
+        cumulative.total_enqueued_fanout_objects += enqueued;
+        if dropped == 0 {
+            return;
+        }
+        if priority >= object_priority::RELAY_DELTA_MIN {
+            self.subscriber_queue_dropped_delta
+                .fetch_add(dropped, Ordering::Relaxed);
+            cumulative.subscriber_queue_dropped_delta += dropped;
+        } else {
+            self.subscriber_queue_dropped_non_delta
+                .fetch_add(dropped, Ordering::Relaxed);
+            cumulative.subscriber_queue_dropped_non_delta += dropped;
+        }
+    }
+
+    pub(super) fn record_disconnects(
+        &self,
+        cumulative: &mut CumulativeCounters,
+        disconnected: u64,
+    ) {
+        if disconnected > 0 {
+            self.slow_subscribers
+                .fetch_add(disconnected, Ordering::Relaxed);
+            cumulative.slow_subscribers += disconnected;
+            cumulative.slow_subscriber_disconnects += disconnected;
+            cumulative.dropped_subscribers += disconnected;
+        }
+    }
+
+    pub(in crate::moqt) fn record_fanout(&self, stored: &Stored) {
+        self.fanout_objects.fetch_add(1, Ordering::Relaxed);
+        self.fanout_bytes
+            .fetch_add(stored.object.payload.len() as u64, Ordering::Relaxed);
+        let transport_counter = if stored.datagram.is_some() {
+            &self.fanout_datagram_objects
+        } else {
+            &self.fanout_stream_objects
+        };
+        transport_counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(in crate::moqt) fn record_datagram_failure(&self) {
+        self.fanout_datagram_send_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> RelayTrackStats {
         RelayTrackStats {
             ingested_objects: self.ingested_objects.load(Ordering::Relaxed),

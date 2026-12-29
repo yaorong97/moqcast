@@ -56,21 +56,15 @@ impl Session {
             .map_err(TrackError::Rejected)
     }
 
-    pub(super) fn finish_publication(
-        &self,
-        key: &Key,
-        stream_count: u64,
-    ) -> Result<(), StateUnavailable> {
-        self.lock_tracks()?.finish_publication(key, stream_count);
-        Ok(())
-    }
-
     pub(super) fn publication_waiter(
         &self,
         key: &Key,
         generation: Uuid,
+        stream_count: u64,
     ) -> Result<Option<OwnedNotified>, StateUnavailable> {
-        Ok(self.lock_tracks()?.publication_waiter(key, generation))
+        Ok(self
+            .lock_tracks()?
+            .publication_waiter(key, generation, stream_count))
     }
 
     pub(super) fn unregister_publication(&self, key: &Key, generation: Uuid) {

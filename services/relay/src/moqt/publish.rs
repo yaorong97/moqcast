@@ -54,14 +54,12 @@ impl Publication {
         })
     }
 
-    fn finish(&self, stream_count: u64) -> Result<(), StateUnavailable> {
-        self.session.finish_publication(&self.key, stream_count)
-    }
-
     fn completion_waiter(
         &self,
+        stream_count: u64,
     ) -> Result<Option<tokio::sync::futures::OwnedNotified>, StateUnavailable> {
-        self.session.publication_waiter(&self.key, self.generation)
+        self.session
+            .publication_waiter(&self.key, self.generation, stream_count)
     }
 }
 
@@ -152,9 +150,8 @@ pub(super) async fn publish(
                     anyhow::bail!("unexpected publication message");
                 }
                 let done = p::decode_publish_done(&bytes)?;
-                publication.finish(done.stream_count)?;
                 let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
-                while let Some(notified) = publication.completion_waiter()? {
+                while let Some(notified) = publication.completion_waiter(done.stream_count)? {
                     tokio::select! {
                         _ = notified => {},
                         _ = tokio::time::sleep_until(deadline) => break,
