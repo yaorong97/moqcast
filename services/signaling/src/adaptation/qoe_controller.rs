@@ -29,13 +29,16 @@ struct TrackQoeWindow {
 
 struct QoeSample {
     reported_at: Instant,
-    pressure: QoePressure,
-    source: &'static str,
-    reason: &'static str,
-    score: u32,
+    signal: PressureSignal,
     consecutive_bad_reports: u32,
     consecutive_severe_reports: u32,
     counters: Option<QoeCounters>,
+}
+
+impl QoeSample {
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.duration_since(self.reported_at) <= QOE_SAMPLE_TTL
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -111,6 +114,7 @@ pub(crate) struct QoeSuggestion {
     pub(crate) avg_score: u32,
 }
 
+#[derive(Default)]
 struct WindowObservation {
     consecutive_bad_reports: u32,
     consecutive_severe_reports: u32,
@@ -131,9 +135,7 @@ impl QoeController {
 
     pub(super) fn prune_stale(&mut self, now: Instant) {
         self.tracks.retain(|_, window| {
-            window
-                .samples
-                .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
+            window.prune_stale(now);
             !window.samples.is_empty()
         });
     }
@@ -163,7 +165,7 @@ impl QoeController {
             .tracks
             .get(&track_key)
             .and_then(|window| window.samples.get(&subscriber))
-            .filter(|sample| sample.reported_at.elapsed() <= QOE_SAMPLE_TTL)
+            .filter(|sample| sample.is_fresh(Instant::now()))
             .and_then(|sample| sample.counters)
             .unwrap_or_default();
         counters.apply_deltas(&mut report);
@@ -289,17 +291,17 @@ impl QoeController {
         let previous = window
             .samples
             .get(&sample_key)
-            .filter(|sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
+            .filter(|sample| sample.is_fresh(now));
         let consecutive_bad_reports = if signal.pressure >= QoePressure::Congested {
             previous
-                .filter(|sample| sample.pressure >= QoePressure::Congested)
+                .filter(|sample| sample.signal.pressure >= QoePressure::Congested)
                 .map_or(1, |sample| sample.consecutive_bad_reports.saturating_add(1))
         } else {
             0
         };
         let consecutive_severe_reports = if signal.pressure == QoePressure::Severe {
             previous
-                .filter(|sample| sample.pressure == QoePressure::Severe)
+                .filter(|sample| sample.signal.pressure == QoePressure::Severe)
                 .map_or(1, |sample| {
                     sample.consecutive_severe_reports.saturating_add(1)
                 })
@@ -311,56 +313,12 @@ impl QoeController {
             QoeSample {
                 counters,
                 reported_at: now,
-                pressure: signal.pressure,
-                source: signal.source,
-                reason: signal.reason,
-                score: signal.score,
+                signal,
                 consecutive_bad_reports,
                 consecutive_severe_reports,
             },
         );
-        window
-            .samples
-            .retain(|_, sample| now.duration_since(sample.reported_at) <= QOE_SAMPLE_TTL);
-        if window
-            .last_adaptation_at
-            .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
-        {
-            return None;
-        }
-        let sample_count = window.samples.len();
-        (sample_count > 0).then(|| WindowObservation {
-            consecutive_bad_reports,
-            consecutive_severe_reports,
-            subscriber_sample_count: window
-                .samples
-                .keys()
-                .filter(|key| !key.starts_with("relay:"))
-                .count(),
-            bad_sample_count: window
-                .samples
-                .values()
-                .filter(|sample| sample.pressure >= QoePressure::Congested)
-                .count(),
-            severe_sample_count: window
-                .samples
-                .values()
-                .filter(|sample| sample.pressure == QoePressure::Severe)
-                .count(),
-            max_score: window
-                .samples
-                .values()
-                .map(|sample| sample.score)
-                .max()
-                .unwrap_or_default(),
-            avg_score: average_qoe_score(&window.samples),
-            has_hard_severe: window.samples.values().any(|sample| {
-                sample.pressure == QoePressure::Severe
-                    && matches!(sample.reason, "decode_errors" | "relay_queue_severe")
-            }),
-            dominant_signal: dominant_signal(&window.samples, QoePressure::Congested),
-            sample_count,
-        })
+        window.summarize(now, consecutive_bad_reports, consecutive_severe_reports)
     }
 
     fn mark_adaptation(&mut self, track_key: &QoeTrackKey) {
@@ -370,32 +328,64 @@ impl QoeController {
     }
 }
 
-fn average_qoe_score(samples: &HashMap<String, QoeSample>) -> u32 {
-    if samples.is_empty() {
-        return 0;
+impl TrackQoeWindow {
+    fn prune_stale(&mut self, now: Instant) {
+        self.samples.retain(|_, sample| sample.is_fresh(now));
     }
-    let total: u32 = samples.values().map(|sample| sample.score).sum();
-    total / samples.len() as u32
-}
 
-fn dominant_signal(
-    samples: &HashMap<String, QoeSample>,
-    minimum_pressure: QoePressure,
-) -> Option<PressureSignal> {
-    samples
-        .values()
-        .filter(|sample| sample.pressure >= minimum_pressure)
-        .max_by(|left, right| {
-            left.pressure
-                .cmp(&right.pressure)
-                .then_with(|| left.reported_at.cmp(&right.reported_at))
-        })
-        .map(|sample| PressureSignal {
-            pressure: sample.pressure,
-            source: sample.source,
-            reason: sample.reason,
-            score: sample.score,
-        })
+    fn summarize(
+        &mut self,
+        now: Instant,
+        consecutive_bad_reports: u32,
+        consecutive_severe_reports: u32,
+    ) -> Option<WindowObservation> {
+        if self
+            .last_adaptation_at
+            .is_some_and(|last| now.duration_since(last) < QOE_ADAPTATION_MIN_INTERVAL)
+        {
+            self.prune_stale(now);
+            return None;
+        }
+
+        let mut observation = WindowObservation {
+            consecutive_bad_reports,
+            consecutive_severe_reports,
+            ..Default::default()
+        };
+        let mut total_score = 0u64;
+        let mut dominant_rank = None;
+        self.samples.retain(|key, sample| {
+            if !sample.is_fresh(now) {
+                return false;
+            }
+
+            let signal = sample.signal;
+            observation.subscriber_sample_count += usize::from(!key.starts_with("relay:"));
+            observation.max_score = observation.max_score.max(signal.score);
+            total_score += u64::from(signal.score);
+            if signal.pressure >= QoePressure::Congested {
+                observation.bad_sample_count += 1;
+                let rank = (signal.pressure, sample.reported_at);
+                if dominant_rank.is_none_or(|best| rank >= best) {
+                    dominant_rank = Some(rank);
+                    observation.dominant_signal = Some(signal);
+                }
+            }
+            if signal.pressure == QoePressure::Severe {
+                observation.severe_sample_count += 1;
+                observation.has_hard_severe |=
+                    matches!(signal.reason, "decode_errors" | "relay_queue_severe");
+            }
+            true
+        });
+
+        if self.samples.is_empty() {
+            return None;
+        }
+        observation.sample_count = self.samples.len();
+        observation.avg_score = (total_score / observation.sample_count as u64) as u32;
+        Some(observation)
+    }
 }
 
 #[cfg(test)]
@@ -674,7 +664,7 @@ mod relay_pressure_tests {
                 .observe_report(room("live_123"), sample.clone())
                 .is_none());
             let window = controller.tracks.values().next().unwrap();
-            assert_eq!(window.samples["subscriber-1"].pressure, expected);
+            assert_eq!(window.samples["subscriber-1"].signal.pressure, expected);
         }
         sample.relay.relay_subscriber_slow_strikes = Some(1);
         assert!(controller
