@@ -36,8 +36,26 @@ pub(super) struct SessionRecord {
     last_seen_at: Mutex<Instant>,
 }
 
+#[derive(Default)]
+struct TenantSessionCounts {
+    total: usize,
+    rooms: HashMap<String, usize>,
+    // A user's quota spans all rooms within this tenant.
+    users: HashMap<String, usize>,
+}
+
+fn decrement(counts: &mut HashMap<String, usize>, key: &str) {
+    if let Some(count) = counts.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
 pub(super) struct SessionRegistry {
     sessions: HashMap<Uuid, SessionRecord>,
+    tenants: HashMap<String, TenantSessionCounts>,
     creation_rate: TokenBucket,
 }
 
@@ -45,6 +63,7 @@ impl Default for SessionRegistry {
     fn default() -> Self {
         Self {
             sessions: HashMap::new(),
+            tenants: HashMap::new(),
             creation_rate: TokenBucket::new(200, 100),
         }
     }
@@ -67,23 +86,24 @@ impl SessionRegistry {
         if self.sessions.len() >= MAX_SESSIONS {
             return Err(AdmissionError::CapacityExceeded);
         }
-        let tenant = self
-            .sessions
-            .values()
-            .filter(|s| s.room.tenant_id == request.tenant_id);
-        let tenant_count = tenant.clone().count();
-        let room_count = tenant
-            .clone()
-            .filter(|s| s.room.room_id == request.room_id.0)
-            .count();
-        let user_count = tenant.filter(|s| s.user_id == request.user_id.0).count();
-        if tenant_count >= MAX_TENANT_SESSIONS {
+        let Some(tenant) = self.tenants.get(&request.tenant_id) else {
+            return Ok(());
+        };
+        if tenant.total >= MAX_TENANT_SESSIONS {
             return Err(AdmissionError::TenantQuotaExceeded);
         }
-        if room_count >= MAX_ROOM_SESSIONS {
+        if tenant
+            .rooms
+            .get(&request.room_id.0)
+            .is_some_and(|&n| n >= MAX_ROOM_SESSIONS)
+        {
             return Err(AdmissionError::RoomQuotaExceeded);
         }
-        if user_count >= MAX_USER_SESSIONS {
+        if tenant
+            .users
+            .get(&request.user_id.0)
+            .is_some_and(|&n| n >= MAX_USER_SESSIONS)
+        {
             return Err(AdmissionError::UserQuotaExceeded);
         }
         Ok(())
@@ -95,23 +115,46 @@ impl SessionRegistry {
         response: &CreateSessionResponse,
         expires_at: Instant,
     ) {
-        self.sessions.insert(
-            response.session_id,
-            SessionRecord {
-                session_id: response.session_id,
-                room: RoomKey {
-                    tenant_id: request.tenant_id.clone(),
-                    room_id: request.room_id.0.clone(),
-                },
-                role: request.role,
-                publisher_id: response.namespace.publisher_id.0.clone(),
-                user_id: request.user_id.0.clone(),
-                signaling_ticket: Some(response.signaling_ticket.clone()),
-                active_connection_id: None,
-                expires_at,
-                last_seen_at: Mutex::new(Instant::now()),
+        self.insert_record(SessionRecord {
+            session_id: response.session_id,
+            room: RoomKey {
+                tenant_id: request.tenant_id.clone(),
+                room_id: request.room_id.0.clone(),
             },
-        );
+            role: request.role,
+            publisher_id: response.namespace.publisher_id.0.clone(),
+            user_id: request.user_id.0.clone(),
+            signaling_ticket: Some(response.signaling_ticket.clone()),
+            active_connection_id: None,
+            expires_at,
+            last_seen_at: Mutex::new(Instant::now()),
+        });
+    }
+
+    fn insert_record(&mut self, record: SessionRecord) {
+        let tenant = self
+            .tenants
+            .entry(record.room.tenant_id.clone())
+            .or_default();
+        tenant.total += 1;
+        *tenant.rooms.entry(record.room.room_id.clone()).or_default() += 1;
+        *tenant.users.entry(record.user_id.clone()).or_default() += 1;
+        if let Some(previous) = self.sessions.insert(record.session_id, record) {
+            self.release_quota(&previous);
+        }
+    }
+
+    fn release_quota(&mut self, record: &SessionRecord) {
+        let tenant_id = &record.room.tenant_id;
+        if let Some(tenant) = self.tenants.get_mut(tenant_id) {
+            tenant.total -= 1;
+            if tenant.total == 0 {
+                self.tenants.remove(tenant_id);
+            } else {
+                decrement(&mut tenant.rooms, &record.room.room_id);
+                decrement(&mut tenant.users, &record.user_id);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -142,7 +185,9 @@ impl SessionRegistry {
     }
 
     pub(super) fn remove(&mut self, session_id: &Uuid) -> Option<SessionRecord> {
-        self.sessions.remove(session_id)
+        let record = self.sessions.remove(session_id)?;
+        self.release_quota(&record);
+        Some(record)
     }
 
     pub(super) fn claim_connection_with_ticket(
@@ -170,11 +215,10 @@ impl SessionRegistry {
         session_id: &Uuid,
         connection_id: Uuid,
     ) -> Option<SessionRecord> {
-        let is_owner = self
-            .sessions
-            .get(session_id)
-            .is_some_and(|record| record.active_connection_id == Some(connection_id));
-        is_owner.then(|| self.sessions.remove(session_id)).flatten()
+        if !self.is_current_connection(session_id, connection_id) {
+            return None;
+        }
+        self.remove(session_id)
     }
 
     /// Remove and return records whose `expires_at` has passed AND that
@@ -195,7 +239,7 @@ impl SessionRegistry {
             .collect::<Vec<_>>();
         expired
             .into_iter()
-            .filter_map(|session_id| self.sessions.remove(&session_id))
+            .filter_map(|session_id| self.remove(&session_id))
             .collect()
     }
 
@@ -236,7 +280,7 @@ impl SessionRegistry {
             })
             .collect::<Vec<_>>();
         idle.into_iter()
-            .filter_map(|session_id| self.sessions.remove(&session_id))
+            .filter_map(|session_id| self.remove(&session_id))
             .collect()
     }
 }
@@ -288,15 +332,39 @@ mod tests {
                 if count == MAX_SESSIONS {
                     record.room.tenant_id = format!("tenant-{i}");
                 }
-                registry.sessions.insert(id, record);
+                registry.insert_record(record);
             }
-            assert_eq!(registry.admit(&request, Instant::now()), Err(expected));
+            assert_eq!(
+                registry.admit(&request, Instant::now()).unwrap_err(),
+                expected
+            );
+            if count != MAX_SESSIONS {
+                let mut other = request.clone();
+                other.tenant_id = "other".into();
+                assert!(registry.admit(&other, Instant::now()).is_ok());
+            }
             if count == MAX_USER_SESSIONS {
-                let id = *registry.sessions.keys().next().unwrap();
-                assert!(registry.remove(&id).is_some());
-                assert!(registry.remove(&id).is_none());
-                assert!(registry.admit(&request, Instant::now()).is_ok());
+                let mut other = request.clone();
+                other.room_id.0 = "other".into();
+                assert_eq!(
+                    registry.admit(&other, Instant::now()).unwrap_err(),
+                    expected
+                );
             }
+            let id = *registry.sessions.keys().next().unwrap();
+            let removed = registry.remove(&id).unwrap();
+            assert!(registry.remove(&id).is_none());
+            assert!(registry.admit(&request, Instant::now()).is_ok());
+            if count == MAX_TENANT_SESSIONS {
+                let tenant = &registry.tenants[&request.tenant_id];
+                assert!(!tenant.rooms.contains_key(&removed.room.room_id));
+                assert!(!tenant.users.contains_key(&removed.user_id));
+            }
+            registry.insert_record(removed);
+            assert_eq!(
+                registry.admit(&request, Instant::now()).unwrap_err(),
+                expected
+            );
         }
     }
 
@@ -323,10 +391,11 @@ mod tests {
         let first_connection = Uuid::new_v4();
         let second_connection = Uuid::new_v4();
         let mut registry = SessionRegistry::default();
-        registry.sessions.insert(
+        registry.insert_record(session_record(
             session_id,
-            session_record(session_id, SessionRole::Publisher, "publisher-1"),
-        );
+            SessionRole::Publisher,
+            "publisher-1",
+        ));
 
         registry
             .claim_connection_with_ticket(&session_id, "test-ticket", first_connection)
@@ -361,7 +430,7 @@ mod tests {
                     now + Duration::from_secs(60)
                 };
                 record.active_connection_id = connected.then(Uuid::new_v4);
-                registry.sessions.insert(id, record);
+                registry.insert_record(record);
                 if expired {
                     assert!(registry.get(&id).is_none());
                     assert_eq!(registry.get_raw(&id).unwrap().session_id, id);
@@ -383,6 +452,7 @@ mod tests {
         assert_eq!(registry.sessions.len(), 3);
         assert!(!registry.sessions.contains_key(&expected[0]));
         assert!(registry.drain_expired(now).is_empty());
+        assert_eq!(registry.tenants["demo"].total, 3);
     }
 
     #[test]
@@ -393,7 +463,7 @@ mod tests {
         let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
         record.expires_at = Instant::now();
         record.active_connection_id = Some(connection_id);
-        registry.sessions.insert(session_id, record);
+        registry.insert_record(record);
 
         assert!(registry.get(&session_id).is_none());
         assert_eq!(
@@ -412,17 +482,22 @@ mod tests {
         let mut registry = SessionRegistry::default();
         let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
         record.active_connection_id = Some(connection_id);
-        registry.sessions.insert(session_id, record);
+        registry.insert_record(record);
 
+        assert!(registry
+            .remove_if_connection(&session_id, Uuid::new_v4())
+            .is_none());
+        assert_eq!(registry.tenants["demo"].total, 1);
         let removed = registry.remove_if_connection(&session_id, connection_id);
         assert!(removed.is_some());
         assert!(registry.sessions.is_empty());
+        assert!(registry.tenants.is_empty());
 
         // The ticket is no longer held, so a second claim succeeds
         // (mimics the user retrying after a failed upgrade).
         let mut record = session_record(session_id, SessionRole::Publisher, "publisher-1");
         record.signaling_ticket = Some("test-ticket".into());
-        registry.sessions.insert(session_id, record);
+        registry.insert_record(record);
         assert!(registry
             .claim_connection_with_ticket(&session_id, "test-ticket", Uuid::new_v4())
             .is_some());
@@ -440,7 +515,7 @@ mod tests {
                 let mut record = session_record(id, SessionRole::Publisher, "publisher-1");
                 *record.last_seen_at.lock().unwrap() = now - Duration::from_secs(age);
                 record.active_connection_id = connected.then(Uuid::new_v4);
-                registry.sessions.insert(id, record);
+                registry.insert_record(record);
 
                 let should_remove = connected && age >= 30;
                 expected.push((id, should_remove, connected, age));
@@ -448,6 +523,10 @@ mod tests {
         }
         let removed = registry.drain_idle(now, threshold);
         assert_eq!(removed.len(), 2);
+        let tenant = &registry.tenants["demo"];
+        assert_eq!(tenant.total, 8);
+        assert_eq!(tenant.rooms["live_123"], 8);
+        assert_eq!(tenant.users["test-user"], 8);
         for (id, should_remove, connected, age) in expected {
             assert_eq!(
                 removed.iter().any(|record| record.session_id == id),
@@ -464,7 +543,7 @@ mod tests {
         let id = Uuid::new_v4();
         let record = session_record(id, SessionRole::Publisher, "publisher-1");
         *record.last_seen_at.lock().unwrap() = Instant::now() - Duration::from_secs(60);
-        registry.sessions.insert(id, record);
+        registry.insert_record(record);
 
         let before = Instant::now();
         registry.touch(&id);
@@ -486,7 +565,7 @@ mod tests {
         let id = Uuid::new_v4();
         let record = session_record(id, SessionRole::Publisher, "publisher-1");
         *record.last_seen_at.lock().unwrap() = Instant::now() - Duration::from_secs(60);
-        registry.sessions.insert(id, record);
+        registry.insert_record(record);
 
         let claimed = registry
             .claim_connection_with_ticket(&id, "test-ticket", Uuid::new_v4())
