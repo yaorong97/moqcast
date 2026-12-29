@@ -53,6 +53,12 @@ pub(crate) async fn ws_handler(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
+    // Subscribe before claiming the session. Axum runs the upgrade in a
+    // separate task, which may start after the HTTP server has stopped.
+    let shutdown = state.shutdown.subscribe();
+    if *shutdown.borrow() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let session_id = query
         .session_id
         .as_deref()
@@ -82,26 +88,26 @@ pub(crate) async fn ws_handler(
             warn!(%error, "signaling websocket upgrade failed");
             sessions.close_connection(session_id, connection_id);
         })
-        .on_upgrade(move |socket| handle_socket(socket, state, connection)))
+        .on_upgrade(move |socket| handle_socket(socket, state, connection, shutdown)))
 }
 
 async fn handle_socket(
     mut socket: WebSocket,
     state: Arc<WsState>,
     connection: AuthenticatedConnection,
+    mut shutdown: watch::Receiver<bool>,
 ) {
-    // Includes malformed text, binary and control messages, before JSON parsing.
-    let mut messages = TokenBucket::new(64, 32);
-    let mut bytes = TokenBucket::new(256 * 1024, 128 * 1024);
-    let events = Arc::clone(&state.events);
-    let mut receiver = events.subscribe(&connection.room);
-    let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
         state
             .sessions
             .close_connection(connection.session_id, connection.connection_id);
         return;
     }
+    // Includes malformed text, binary and control messages, before JSON parsing.
+    let mut messages = TokenBucket::new(64, 32);
+    let mut bytes = TokenBucket::new(256 * 1024, 128 * 1024);
+    let events = Arc::clone(&state.events);
+    let mut receiver = events.subscribe(&connection.room);
     let mut ownership_check = tokio::time::interval(Duration::from_secs(5));
     // Application-level heartbeat. The WS protocol already has
     // Ping/Pong (RFC 6455), but the half-open-connection case

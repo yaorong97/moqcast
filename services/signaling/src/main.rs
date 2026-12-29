@@ -207,6 +207,9 @@ async fn serve(server: SignalingServer) -> anyhow::Result<()> {
     if let Err(error) = janitor_task.await {
         tracing::warn!(%error, "state janitor task failed during shutdown");
     }
+    // HTTP and background tasks have released their receivers. Each remaining
+    // WebSocket holds one through session cleanup, which advances room revisions.
+    state.shutdown.closed().await;
     state.catalog.shutdown_and_flush().await?;
     server_result?;
     info!("MoqCast signaling server stopped");
