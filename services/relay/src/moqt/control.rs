@@ -117,16 +117,37 @@ pub(super) async fn read_control(stream: &mut RecvStream) -> anyhow::Result<Vec<
     Ok(out)
 }
 
+/// A final reply shares one deadline with its FIN acknowledgement.
+pub(super) async fn write_control(
+    send: &mut SendStream,
+    message: &[u8],
+    finish: bool,
+) -> anyhow::Result<()> {
+    let write = async {
+        send.write_all(message).await?;
+        if finish {
+            send.finish().await?;
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(IO_TIMEOUT, write).await {
+        Ok(result) => result,
+        Err(error) => {
+            // A cancelled write may have sent only part of the control frame.
+            let _ = send.reset(VarInt::from_u32(wire::stream_error::CANCELLED));
+            Err(error.into())
+        }
+    }
+}
+
 pub(super) async fn reject(send: &mut SendStream, code: u64, reason: &str) -> anyhow::Result<()> {
-    send.write_all(&p::encode_request_error(&p::RequestError {
+    let response = p::encode_request_error(&p::RequestError {
         code,
         retry_interval: 0,
         reason: reason.into(),
         details: Vec::new(),
-    })?)
-    .await?;
-    tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
-    Ok(())
+    })?;
+    write_control(send, &response, true).await
 }
 
 #[cfg(test)]

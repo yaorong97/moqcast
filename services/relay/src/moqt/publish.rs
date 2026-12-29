@@ -1,5 +1,5 @@
 use super::{
-    control::{reject, ControlReader},
+    control::{reject, write_control, ControlReader},
     storage::{self, DatagramFlags, Key, Stored},
     Session, StateUnavailable, TrackError, IO_TIMEOUT,
 };
@@ -140,7 +140,7 @@ pub(super) async fn publish(
     // existed), this one covers the "subscriber arrived first"
     // case.
     session.state.created.notify_waiters();
-    send.write_all(&p::encode_request_ok(&[], &[])?).await?;
+    write_control(&mut send, &p::encode_request_ok(&[], &[])?, false).await?;
     session.notify_track(&key)?;
     let mut messages = ControlReader::spawn(recv);
     tokio::select! {

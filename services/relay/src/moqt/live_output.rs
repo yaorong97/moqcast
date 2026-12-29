@@ -73,10 +73,13 @@ impl LiveOutput {
                 .entry((stored.object.group_id, subgroup))
                 .or_insert(tokio::time::Instant::now() + remaining + ack_grace);
         }
-        let timeout = remaining.unwrap_or(IO_TIMEOUT);
+        // Expiring media only cancels its subgroup. A stalled transport ends
+        // the subscription even when the publisher specifies a longer TTL.
+        let freshness_timeout = remaining.filter(|ttl| *ttl <= IO_TIMEOUT);
+        let timeout = freshness_timeout.unwrap_or(IO_TIMEOUT);
         match tokio::time::timeout(timeout, self.send_object(stored)).await {
             Ok(result) => result,
-            Err(_) if remaining.is_some() => {
+            Err(_) if freshness_timeout.is_some() => {
                 if let Some(subgroup) = subgroup {
                     self.reset(stored.object.group_id, subgroup);
                 }
@@ -209,9 +212,12 @@ impl LiveOutput {
             // ACKed here serializes unrelated subgroups at one object per RTT.
             send.quic_stream_mut().finish()?;
             let stopped = send.quic_stream().stopped();
-            let live_deadline = self.deadlines.remove(&(group, subgroup));
-            let deadline =
-                live_deadline.unwrap_or_else(|| tokio::time::Instant::now() + IO_TIMEOUT);
+            let io_deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+            let live_deadline = self
+                .deadlines
+                .remove(&(group, subgroup))
+                .filter(|deadline| *deadline <= io_deadline);
+            let deadline = live_deadline.unwrap_or(io_deadline);
             let handle = tokio::spawn(async move {
                 let stopped = match tokio::time::timeout_at(deadline, stopped).await {
                     Ok(result) => result?,

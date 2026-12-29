@@ -1,9 +1,9 @@
 use super::{
-    control::{reject, ControlReader},
+    control::{reject, write_control, ControlReader},
     fetch::{spawn_fill, FillContext},
     live_output::LiveOutput,
     storage::{self, Event, Key, TrackCounters, TrackMetadata},
-    validate_auth_parameters, Session, TrackError, IO_TIMEOUT,
+    validate_auth_parameters, Session, TrackError,
 };
 use moqcast_transport::moqt::{
     self as wire, group_order, parameter, property, protocol as p, publish_done, request_error,
@@ -170,12 +170,12 @@ impl Subscription {
             .unwrap_or(u64::from(group_order::ASCENDING)) as u8;
         }
         let alias = self.session.next_alias.fetch_add(1, Ordering::Relaxed);
-        send.write_all(&p::encode_subscribe_ok(
+        let response = p::encode_subscribe_ok(
             alias,
             largest_parameter(largest).as_slice(),
             &self.metadata.properties,
-        )?)
-        .await?;
+        )?;
+        write_control(send, &response, false).await?;
 
         let mut delivery = Delivery {
             output: LiveOutput::new(
@@ -364,25 +364,19 @@ impl Delivery {
 
         let fill_requested = params.iter().any(|p| p.kind == parameter::FILL_PARAMETERS);
         let ack = largest.filter(|_| self.filter.forward && (!was_forward || fill_requested));
-        send.write_all(&p::encode_request_ok(
-            largest_parameter(ack).as_slice(),
-            &[],
-        )?)
-        .await?;
-        Ok(())
+        let response = p::encode_request_ok(largest_parameter(ack).as_slice(), &[])?;
+        write_control(send, &response, false).await
     }
 
     async fn finish(&mut self, send: &mut SendStream) -> anyhow::Result<()> {
         self.output.finish_all().await?;
         while self.fill_tasks.join_next().await.is_some() {}
-        send.write_all(&p::encode_publish_done(&p::PublishDone {
+        let response = p::encode_publish_done(&p::PublishDone {
             status_code: publish_done::TRACK_ENDED,
             stream_count: self.output.stream_count() + self.fill_count.load(Ordering::Relaxed),
             reason: "upstream publication ended".into(),
-        })?)
-        .await?;
-        tokio::time::timeout(IO_TIMEOUT, send.finish()).await??;
-        Ok(())
+        })?;
+        write_control(send, &response, true).await
     }
 }
 
@@ -395,12 +389,11 @@ fn largest_parameter(largest: Option<wire::Location>) -> Option<p::Parameter> {
 
 // Reject only this update. The subscription stream stays open.
 async fn reject_update(send: &mut SendStream, code: u64, reason: &str) -> anyhow::Result<()> {
-    send.write_all(&p::encode_request_error(&p::RequestError {
+    let response = p::encode_request_error(&p::RequestError {
         code,
         retry_interval: 0,
         reason: reason.into(),
         details: Vec::new(),
-    })?)
-    .await?;
-    Ok(())
+    })?;
+    write_control(send, &response, false).await
 }
