@@ -25,13 +25,20 @@
 /.local/
 /dev-certs/
 /deploy/certs/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
 /logs/
 /artifacts/
 # Legacy Web E2E output; new runs default to .local/test-output/.
 /apps/web-demo/artifacts/
 .env
-.env.local
-.env.public
+.env.*
+!.env.example
+!.env.*.example
 .test/
 
 # Python test runner caches.

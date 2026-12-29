@@ -10,4 +10,12 @@ packages/web-sdk/src/generated
 .local
 dev-certs
 deploy/certs
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore
 *.log
