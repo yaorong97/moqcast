@@ -1,5 +1,5 @@
 use super::Stored;
-use moqcast_core::protocol::RelaySubscriberStats;
+use moqcast_core::protocol::{RelayQueuePressure, RelaySubscriberStats};
 use std::{
     ops::Deref,
     sync::{
@@ -125,11 +125,18 @@ impl TrackSubscriber {
     pub(super) fn snapshot(&self, now: Instant) -> RelaySubscriberStats {
         // Disconnected subscribers have already been removed. Their drops
         // remain in the per-track and process-wide counters.
+        let pending_objects = self.pending.objects.load(Ordering::Relaxed);
+        let pending_payload_bytes = self.pending.payload_bytes.load(Ordering::Relaxed);
         RelaySubscriberStats {
             subscriber_id: subscriber_id(self.session, self.request),
             connected_seconds: now.saturating_duration_since(self.connected_at).as_secs(),
-            pending_objects: self.pending.objects.load(Ordering::Relaxed),
-            pending_payload_bytes: self.pending.payload_bytes.load(Ordering::Relaxed),
+            pending_objects,
+            pending_payload_bytes,
+            slow_strikes: RelayQueuePressure::from_metrics(
+                pending_objects,
+                pending_payload_bytes,
+                0,
+            ) as u32,
             total_enqueued_objects: self.total_enqueued_objects,
             ..Default::default()
         }

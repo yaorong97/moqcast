@@ -34,6 +34,7 @@ type Overview = {
   relay_available: boolean;
   active_publishers: number;
   active_subscribers: number;
+  slow_viewers?: number;
   ingested_objects: number;
   ingested_bytes: number;
   fanout_objects: number;
@@ -90,7 +91,7 @@ function render() {
           ${card("活跃发布", overview.active_publishers)}
           ${card("实时观看", overview.active_subscribers)}
           ${card("已发布流", streams.length)}
-          ${card("慢观看者", overview.slow_subscribers)}
+          ${card("当前慢订阅", overview.relay_available ? overview.slow_viewers : undefined)}
           ${card("Normal", overview.transport_normal)}
           ${card("Guarded", overview.transport_guarded)}
           ${card("Congested", overview.transport_congested)}
@@ -114,8 +115,8 @@ function render() {
   });
 }
 
-function card(label: string, value: number) {
-  return `<article class="card"><span>${label}</span><strong>${value.toLocaleString()}</strong></article>`;
+function card(label: string, value: number | undefined) {
+  return `<article class="card"><span>${label}</span><strong>${value?.toLocaleString() ?? "—"}</strong></article>`;
 }
 
 function roomView(room: Overview["rooms"][number]) {
@@ -129,10 +130,9 @@ function roomView(room: Overview["rooms"][number]) {
 }
 
 function streamView(stream: Stream) {
-  const risk =
-    stream.slow_viewers || stream.slow_subscribers
-      ? `<span class="risk">${stream.slow_viewers || stream.slow_subscribers} 慢观看者</span>`
-      : `<span class="healthy">正常</span>`;
+  const risk = stream.slow_viewers
+    ? `<span class="risk">${stream.slow_viewers} 慢订阅</span>`
+    : `<span class="healthy">正常</span>`;
   const transportClass = `transport ${stream.transport_state}`;
   return `<tr>
     <td><strong>${escapeHtml(stream.publisher_id)}</strong><small>${escapeHtml(stream.track)}</small></td>
@@ -141,7 +141,7 @@ function streamView(stream: Stream) {
     <td>${stream.queued_objects} objects<br/><small>${formatBytes(stream.queued_bytes)}</small></td>
     <td>${formatBytes(stream.ingested_bytes)} ingest<br/><small>${formatBytes(stream.fanout_bytes)} fanout</small></td>
     <td><span class="${transportClass}">${escapeHtml(stream.transport_state)}</span><br/><small>${stream.ingested_datagram_objects} datagram in · ${stream.fanout_datagram_objects} datagram out · ${stream.fanout_datagram_send_failures} fail · ${stream.fanout_stream_objects} stream</small></td>
-    <td>${risk}</td>
+    <td>${state.overview?.relay_available ? `${risk}<br/><small>累计断开 ${stream.slow_subscribers}</small>` : "—"}</td>
   </tr>`;
 }
 

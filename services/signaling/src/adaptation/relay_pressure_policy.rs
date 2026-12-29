@@ -1,6 +1,6 @@
 use super::{qoe_signal::QoePressure, relay_pressure_window::RelayTrackPressureSample};
 use crate::{relay::RelaySubscriberStatsSnapshot, room::RoomKey};
-use moqcast_core::MediaCongestionState;
+use moqcast_core::{protocol::RelayQueuePressure, MediaCongestionState};
 
 pub(super) fn room_for_relay_namespace(namespace: &str) -> Option<(RoomKey, String)> {
     let parts = namespace.split('/').collect::<Vec<_>>();
@@ -39,24 +39,17 @@ pub(crate) fn relay_transport_state<'a>(
     let (mut viewers, mut severe, mut congested) = (0usize, 0usize, 0usize);
     for subscriber in subscribers {
         viewers += 1;
-        if subscriber.pending_objects >= 48
-            || subscriber.pending_payload_bytes >= 786_432
-            || subscriber.slow_strikes >= 8
-        {
-            severe += 1;
-        }
-        if subscriber.pending_objects >= 16
-            || subscriber.pending_payload_bytes >= 262_144
-            || subscriber.slow_strikes > 0
-        {
-            congested += 1;
+        match subscriber.queue_pressure() {
+            RelayQueuePressure::Severe => severe += 1,
+            RelayQueuePressure::Congested => congested += 1,
+            RelayQueuePressure::Normal => {}
         }
     }
     let majority = viewers / 2 + 1;
     if severe >= majority {
         return MediaCongestionState::Severe;
     }
-    if congested >= majority {
+    if congested + severe >= majority {
         return MediaCongestionState::Congested;
     }
     // Track-wide delivery failures cannot identify the affected subscriber.

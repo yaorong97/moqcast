@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use moqcast_core::protocol::TrackCatalogEntry;
+use moqcast_core::protocol::{RelayQueuePressure, TrackCatalogEntry};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -30,6 +30,7 @@ pub(crate) struct AdminOverview {
     relay_available: bool,
     active_publishers: u64,
     active_subscribers: u64,
+    slow_viewers: usize,
     ingested_objects: u64,
     ingested_bytes: u64,
     fanout_objects: u64,
@@ -140,6 +141,11 @@ fn build_admin_overview(
         relay_available,
         active_publishers: relay.active_publishers,
         active_subscribers: relay.active_subscribers,
+        slow_viewers: relay
+            .subscriber_stats
+            .iter()
+            .filter(|s| !s.closed && s.queue_pressure() != RelayQueuePressure::Normal)
+            .count(),
         ingested_objects: relay.ingested_objects,
         ingested_bytes: relay.ingested_bytes,
         fanout_objects: relay.fanout_objects,
@@ -179,7 +185,7 @@ fn admin_stream_overview(
         viewers += 1;
         queued_objects += subscriber.pending_objects as usize;
         queued_bytes += subscriber.pending_payload_bytes as usize;
-        slow_viewers += usize::from(subscriber.slow_strikes > 0);
+        slow_viewers += usize::from(subscriber.queue_pressure() != RelayQueuePressure::Normal);
     }
     AdminStreamOverview {
         publisher_id: track.namespace.publisher_id.clone(),
@@ -266,6 +272,7 @@ mod tests {
         let stream = &overview.rooms[0].streams[0];
         assert!(overview.relay_available);
         assert_eq!(overview.active_subscribers, 2);
+        assert_eq!(overview.slow_viewers, 1);
         assert_eq!(stream.viewers, 2);
         assert_eq!(stream.queued_objects, 5);
         assert_eq!(stream.queued_bytes, 500);
@@ -343,6 +350,8 @@ mod tests {
             build_admin_overview(&rooms.snapshot().unwrap(), Some(&relay), Some(&pressure));
         let stream = &overview.rooms[0].streams[0];
         assert_eq!(stream.transport_state, "severe");
+        assert_eq!(stream.slow_viewers, 1);
+        assert_eq!(overview.slow_viewers, 1);
         assert_eq!(overview.transport_severe, 1);
     }
 
@@ -356,6 +365,14 @@ mod tests {
         );
         let relay = RelayStatsSnapshot {
             schema_version: moqcast_core::PROTOCOL_SCHEMA_VERSION,
+            slow_subscribers: 100,
+            subscriber_stats: vec![RelaySubscriberStatsSnapshot {
+                namespace: "tenant/demo/room/live_123/publisher/publisher-1".to_string(),
+                track: "camera/main/video".to_string(),
+                slow_strikes: 8,
+                closed: true,
+                ..Default::default()
+            }],
             track_stats: vec![RelayTrackStatsSnapshot {
                 slow_subscribers: 100,
                 ingested_datagram_objects: 1_000,
@@ -371,6 +388,9 @@ mod tests {
         let overview =
             build_admin_overview(&rooms.snapshot().unwrap(), Some(&relay), Some(&pressure));
         assert_eq!(overview.rooms[0].streams[0].transport_state, "normal");
+        assert_eq!(overview.rooms[0].streams[0].slow_viewers, 0);
+        assert_eq!(overview.slow_viewers, 0);
+        assert_eq!(overview.slow_subscribers, 100);
         assert_eq!(overview.transport_normal, 1);
     }
 }

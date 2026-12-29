@@ -512,8 +512,10 @@ docker compose -f deploy/docker-compose.public.yml up -d
 
 - `active_publishers`、`active_subscribers` 是当前活跃数量；
 - `replay_groups` 是当前缓存 group 列表及对象/字节数；
-- `subscriber_stats` 是当前 subscriber 列表；其中 `pending_objects`、`pending_payload_bytes`、
-  `slow_strikes` 和 `closed` 是当前状态，其余为该 subscriber 生命周期累计值。
+- `subscriber_stats` 中的 `slow_strikes` 表示快照时的队列压力。待发送对象达到 16 个或
+  payload 达到 256 KiB 时为 1，达到 48 个或 768 KiB 时为 8，低于两项预警阈值时归零。
+  该值随队列变化，与采样次数无关。`slow_subscribers` 和 `slow_subscriber_disconnects`
+  仍累计记录发送失败后移除的订阅，队列积压本身不会增加断开次数。
 
 `namespace` 使用 `tenant/{tenant}/room/{room}/publisher/{publisher}`，`track` 是应用
 track 名。Track Alias 是 session-local wire 值，不出现在该接口中。
@@ -527,9 +529,10 @@ track 名。Track Alias 是 session-local wire 值，不出现在该接口中。
 - room registry 不可用时返回 503；
 - 成功时返回当前 catalog 与最近 Relay cache 的投影。
 
-顶层包含 Relay 可用状态、活跃 publisher/subscriber、ingest/fanout、慢观看者、四种
-transport state 计数和 `rooms`。每个 stream 包含 publisher、track、codec、观看人数、
-当前队列、累计传输计数及 `normal|guarded|congested|severe`。
+顶层包含 Relay 可用状态、活跃 publisher/subscriber、ingest/fanout、四种 transport state
+计数和 `rooms`。每个 stream 包含 publisher、track、codec、观看人数、当前队列、累计传输
+计数及 `normal|guarded|congested|severe`。顶层和每个 stream 的 `slow_viewers` 统计当前
+队列拥塞或严重拥塞的活跃订阅数，按订阅计数。同一通配订阅在顶层只计一次。
 
 Admin 请求不访问 Relay。Signaling 每 2 秒轮询一次共享 stats 来源；连续 6 秒没有
 成功快照时 `relay_available=false`，Relay 派生字段回退为零，但 room/track catalog

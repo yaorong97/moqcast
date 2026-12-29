@@ -15,7 +15,7 @@ impl<'a> RelayStatsIndex<'a> {
                 .or_insert(track);
         }
         let mut subscribers = HashMap::new();
-        for subscriber in &relay.subscriber_stats {
+        for subscriber in relay.subscriber_stats.iter().filter(|s| !s.closed) {
             subscribers
                 .entry((subscriber.namespace.as_str(), subscriber.track.as_str()))
                 .or_insert_with(Vec::new)

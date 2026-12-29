@@ -26,7 +26,8 @@ export function renderRelayStats(state: ClientRelayStatsState, relayStatsUrl: st
   updateText("#relayQueuedFanoutObjects", String(stats.total_enqueued_fanout_objects ?? 0));
   updateText("#relayQueueDroppedDelta", String(stats.subscriber_queue_dropped_delta ?? 0));
   updateText("#relayQueueDroppedNonDelta", String(stats.subscriber_queue_dropped_non_delta ?? 0));
-  updateText("#relaySlowSubscribers", String(stats.slow_subscribers ?? 0));
+  const slowSubscribers = stats.subscriber_stats?.filter((s) => !s.closed && s.slow_strikes > 0);
+  updateText("#relaySlowSubscribers", String(slowSubscribers?.length ?? 0));
   updateText("#relaySlowSubscriberDisconnects", String(stats.slow_subscriber_disconnects ?? 0));
   updateText(
     "#relayDatagramIngest",
@@ -61,7 +62,7 @@ function relayTrackStatsHtml(stats: RelayStatsResponse) {
         stream ${track.fanout_stream_objects ?? 0}，
         drop delta ${track.subscriber_queue_dropped_delta}，
         dgram fail ${track.fanout_datagram_send_failures ?? 0}，
-        slow ${track.slow_subscribers}
+        slow disconnects ${track.slow_subscribers}
       </p>
     `,
     )

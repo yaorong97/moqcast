@@ -1,4 +1,4 @@
-use moqcast_core::protocol::SubscriberQoeReport;
+use moqcast_core::protocol::{RelayQueuePressure, SubscriberQoeReport};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum QoePressure {
@@ -53,18 +53,20 @@ pub(super) fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSigna
         .audio_jitter_underflow_frames
         .unwrap_or_default();
     let audio_jitter_dropped_frames = report.audio.audio_jitter_dropped_frames.unwrap_or_default();
-    let relay_queued_objects = report
-        .relay
-        .relay_subscriber_queued_objects
-        .unwrap_or_default();
-    let relay_queued_bytes = report
-        .relay
-        .relay_subscriber_queued_bytes
-        .unwrap_or_default();
-    let relay_slow_strikes = report
-        .relay
-        .relay_subscriber_slow_strikes
-        .unwrap_or_default();
+    let relay_queue = RelayQueuePressure::from_metrics(
+        report
+            .relay
+            .relay_subscriber_queued_objects
+            .unwrap_or_default(),
+        report
+            .relay
+            .relay_subscriber_queued_bytes
+            .unwrap_or_default(),
+        report
+            .relay
+            .relay_subscriber_slow_strikes
+            .unwrap_or_default(),
+    );
     let relay_track_dropped_delta = report.relay.relay_track_dropped_delta.unwrap_or_default();
     let relay_track_slow_subscribers = report
         .relay
@@ -104,7 +106,7 @@ pub(super) fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSigna
             "audio_jitter_underflow_severe",
         );
     }
-    if relay_slow_strikes >= 8 || relay_queued_objects >= 48 || relay_queued_bytes >= 786_432 {
+    if relay_queue == RelayQueuePressure::Severe {
         return pressure_signal(
             QoePressure::Severe,
             "subscriber_relay_queue",
@@ -163,9 +165,7 @@ pub(super) fn qoe_pressure_signal(report: &SubscriberQoeReport) -> PressureSigna
     }
     if relay_track_dropped_delta > 0
         || relay_track_slow_subscribers > 0
-        || relay_slow_strikes > 0
-        || relay_queued_objects >= 16
-        || relay_queued_bytes >= 262_144
+        || relay_queue == RelayQueuePressure::Congested
     {
         return pressure_signal(
             QoePressure::Congested,

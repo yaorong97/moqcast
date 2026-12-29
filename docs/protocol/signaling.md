@@ -288,8 +288,8 @@ profile 的分辨率、帧率和码率。信令服务可用 YAML 配置字段设
 | `relay_subscriber_slow_strikes >= 8` | Severe |
 | `relay_subscriber_queued_objects >= 48` | Severe |
 | `relay_subscriber_queued_bytes >= 786432` | Severe |
-| `relay_track_dropped_delta > 0` | Congested |
-| `relay_track_slow_subscribers > 0` | Congested |
+| 本周期 `relay_track_dropped_delta` 增量大于 0 | Congested |
+| 本周期 `relay_track_slow_subscribers` 增量大于 0 | Congested |
 | `relay_subscriber_slow_strikes > 0` | Congested |
 | `relay_subscriber_queued_objects >= 16` | Congested |
 | `relay_subscriber_queued_bytes >= 262144` | Congested |
@@ -320,4 +320,6 @@ Relay 压力感知和通知默认持续运行，与管理后台统一使用 `rel
 未成功更新时，管理 API 将 `relay_available` 设为 `false`；成功轮询后自动恢复。
 
 Relay 的累计 datagram/stream/slow 指标必须先转换为相邻快照差值，避免历史累计值在
-每次轮询时重复触发压力。队列 objects/bytes 和 slow strikes 是当前状态，直接参与判定。
+每次轮询时重复触发压力。队列 objects/bytes 和 `slow_strikes` 是当前状态，直接参与判定。
+Relay 按上表的队列阈值将 Normal、Congested、Severe 分别编码为 0、1、8。
+QoE 连续上报相同的非零 `relay_subscriber_slow_strikes` 时，持续计入当前压力。

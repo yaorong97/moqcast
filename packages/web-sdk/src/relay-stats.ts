@@ -93,7 +93,7 @@ export function relayPressureForTrack(
     (entry) => entry.track === track && entry.namespace === namespaceText,
   );
   const subscriberStats = stats?.subscriber_stats
-    ?.filter((entry) => entry.track === track && entry.namespace === namespaceText)
+    ?.filter((entry) => !entry.closed && entry.track === track && entry.namespace === namespaceText)
     .sort((left, right) => {
       if (right.slow_strikes !== left.slow_strikes) {
         return right.slow_strikes - left.slow_strikes;

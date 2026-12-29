@@ -174,8 +174,8 @@ export function shellHtml(selectedTrack: string, profileSummary: string) {
           <div><span>Fanout 入队</span><strong id="relayQueuedFanoutObjects">0</strong></div>
           <div><span>队列丢 Delta</span><strong id="relayQueueDroppedDelta">0</strong></div>
           <div><span>队列丢关键</span><strong id="relayQueueDroppedNonDelta">0</strong></div>
-          <div><span>慢观看者</span><strong id="relaySlowSubscribers">0</strong></div>
-          <div><span>慢观看断开</span><strong id="relaySlowSubscriberDisconnects">0</strong></div>
+          <div><span>当前慢订阅</span><strong id="relaySlowSubscribers">0</strong></div>
+          <div><span>慢订阅累计断开</span><strong id="relaySlowSubscriberDisconnects">0</strong></div>
           <div><span>Datagram 上行</span><strong id="relayDatagramIngest">0</strong></div>
           <div><span>Datagram 下发</span><strong id="relayDatagramFanout">0</strong></div>
           <div><span>Datagram 失败</span><strong id="relayDatagramFailures">0</strong></div>

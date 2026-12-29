@@ -73,3 +73,35 @@ pub struct RelaySubscriberStats {
     pub slow_events: u64,
     pub closed: bool,
 }
+
+// The v1 slow_strikes field encodes current queue pressure. Its values match
+// the existing > 0 and >= 8 thresholds, independent of the stats polling rate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum RelayQueuePressure {
+    Normal = 0,
+    Congested = 1,
+    Severe = 8,
+}
+
+impl RelayQueuePressure {
+    pub fn from_metrics(objects: u64, payload_bytes: u64, slow_strikes: u64) -> Self {
+        if objects >= 48 || payload_bytes >= 786_432 || slow_strikes >= Self::Severe as u64 {
+            Self::Severe
+        } else if objects >= 16 || payload_bytes >= 262_144 || slow_strikes > 0 {
+            Self::Congested
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+impl RelaySubscriberStats {
+    pub fn queue_pressure(&self) -> RelayQueuePressure {
+        RelayQueuePressure::from_metrics(
+            self.pending_objects,
+            self.pending_payload_bytes,
+            self.slow_strikes.into(),
+        )
+    }
+}

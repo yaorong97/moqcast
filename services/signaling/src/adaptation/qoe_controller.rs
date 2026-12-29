@@ -35,7 +35,7 @@ struct QoeSample {
     score: u32,
     consecutive_bad_reports: u32,
     consecutive_severe_reports: u32,
-    counters: Option<[u64; 8]>,
+    counters: Option<[u64; 7]>,
 }
 
 pub(crate) struct QoeSuggestion {
@@ -108,7 +108,6 @@ impl QoeController {
             report.audio.audio_jitter_dropped_frames.unwrap_or(0),
             report.relay.relay_track_dropped_delta.unwrap_or(0),
             report.relay.relay_track_slow_subscribers.unwrap_or(0),
-            report.relay.relay_subscriber_slow_strikes.unwrap_or(0),
         ];
         if let Some(previous) = self
             .tracks
@@ -136,8 +135,11 @@ impl QoeController {
                 report.relay.relay_track_dropped_delta.map(|_| delta(5));
             report.relay.relay_track_slow_subscribers =
                 report.relay.relay_track_slow_subscribers.map(|_| delta(6));
-            report.relay.relay_subscriber_slow_strikes =
-                report.relay.relay_subscriber_slow_strikes.map(|_| delta(7));
+        } else {
+            // Track totals can predate this viewer. Only queue depth and
+            // slow_strikes describe current pressure on the first report.
+            report.relay.relay_track_dropped_delta = None;
+            report.relay.relay_track_slow_subscribers = None;
         }
         let signal = qoe_pressure_signal(&report);
         let observation = self.observe_signal(&track_key, subscriber.clone(), signal);
@@ -617,6 +619,21 @@ mod relay_pressure_tests {
 
     #[test]
     fn relay_queue_pressure_requires_confirmation_unless_hard_severe() {
+        let mut controller = QoeController::default();
+        let mut sample = report("subscriber-1", "camera/main/video");
+        sample.relay.relay_track_slow_subscribers = Some(100);
+        assert!(controller
+            .observe_report(room("live_123"), sample.clone())
+            .is_none());
+        sample.relay.relay_subscriber_slow_strikes = Some(1);
+        assert!(controller
+            .observe_report(room("live_123"), sample.clone())
+            .is_none());
+        let suggestion = controller
+            .observe_report(room("live_123"), sample)
+            .expect("unchanged slow_strikes still indicates live pressure");
+        assert_eq!(suggestion.target_state, MediaCongestionState::Congested);
+
         for (hard_severe, state, reason) in [
             (
                 false,

@@ -1107,7 +1107,7 @@ mod tests {
         let (mut registry, owner, key) = registry();
         let (sender, mut receiver) = mpsc::channel::<Event>(64);
         registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 5);
-        const PAYLOAD_LEN: usize = 1024;
+        const PAYLOAD_LEN: usize = 256 * 1024;
         let mut stored = (*stored(4, 0)).clone();
         stored.object.priority = 200;
         stored.object.payload = vec![0xAB; PAYLOAD_LEN].into();
@@ -1124,9 +1124,12 @@ mod tests {
             .subscriber_stats;
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].pending_payload_bytes, PAYLOAD_LEN as u64);
+        assert_eq!(stats[0].slow_strikes, 1);
         drop(receiver.try_recv().expect("event enqueued"));
         let drained = registry.capture_stats().into_response(Default::default());
         assert_eq!(drained.subscriber_stats[0].pending_payload_bytes, 0);
+        assert_eq!(drained.subscriber_stats[0].slow_strikes, 0);
+        assert_eq!(drained.slow_subscribers, 0);
     }
 
     #[test]
@@ -1152,6 +1155,9 @@ mod tests {
         large.object = decoded.pop().unwrap();
         assert!(large.object.payload.estimated_storage_bytes() > LIMIT);
         registry.ingest(&key, owner, Arc::new(large)).unwrap();
+        let queued = registry.capture_stats().into_response(Default::default());
+        assert_eq!(queued.subscriber_stats[0].slow_strikes, 8);
+        assert_eq!(queued.slow_subscribers, 0);
 
         let Event::Object(tracked_object) = receiver.try_recv().expect("large frame enqueued")
         else {
