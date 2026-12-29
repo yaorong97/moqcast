@@ -231,19 +231,21 @@ impl RoomRegistry {
         self.publish_unchecked(room, track, owner_session_id)
     }
 
+    /// Returns the number of mutations, or None if the batch was rejected.
     pub(super) fn publish_tracks(
         &mut self,
         room: &RoomKey,
         tracks: &[TrackCatalogEntry],
         owner: Uuid,
-    ) -> bool {
+    ) -> Option<usize> {
         if !self.can_publish(room, tracks) {
-            return false;
+            return None;
         }
-        for track in tracks {
-            self.publish_unchecked(room, track.clone(), owner);
-        }
-        true
+        let changed = tracks
+            .iter()
+            .filter_map(|track| self.publish_unchecked(room, track.clone(), owner))
+            .count();
+        Some(changed)
     }
 
     fn publish_unchecked(
@@ -308,22 +310,24 @@ impl RoomRegistry {
         self.remove_owned_track(room, &track_key(track), owner_session_id)
     }
 
+    /// Returns the number of mutations, or None if the batch was rejected.
     pub(super) fn unpublish_tracks(
         &mut self,
         room: &RoomKey,
         tracks: &[TrackCatalogEntry],
         owner: Uuid,
-    ) -> bool {
+    ) -> Option<usize> {
         if tracks.is_empty()
             || tracks.len() > MAX_BATCH_TRACKS
             || (!self.rooms.contains_key(room) && !self.history.by_room.contains_key(room))
         {
-            return false;
+            return None;
         }
-        for track in tracks {
-            self.unpublish_track(room, track, owner);
-        }
-        true
+        let changed = tracks
+            .iter()
+            .filter_map(|track| self.unpublish_track(room, track, owner))
+            .count();
+        Some(changed)
     }
 
     fn remove_owned_track(
@@ -496,11 +500,11 @@ mod tests {
         let room = room("live_123");
         let owner = Uuid::new_v4();
         let mut tracks = vec![track("publisher-1", "video"); MAX_BATCH_TRACKS + 1];
-        assert!(!registry.publish_tracks(&room, &tracks, owner));
+        assert_eq!(registry.publish_tracks(&room, &tracks, owner), None);
         assert!(registry.rooms.is_empty());
         tracks.truncate(2);
         tracks[1].codec = "x".repeat(129);
-        assert!(!registry.publish_tracks(&room, &tracks, owner));
+        assert_eq!(registry.publish_tracks(&room, &tracks, owner), None);
         assert!(registry.rooms.is_empty());
     }
 
@@ -512,14 +516,21 @@ mod tests {
         let tracks: Vec<_> = (0..MAX_PUBLISHER_TRACKS)
             .map(|i| track("publisher-1", &format!("video/{i}")))
             .collect();
-        assert!(registry.publish_tracks(&room, &tracks, owner));
+        assert_eq!(
+            registry.publish_tracks(&room, &tracks, owner),
+            Some(tracks.len())
+        );
+        assert_eq!(registry.publish_tracks(&room, &tracks, owner), Some(0));
         let mut update = tracks[0].clone();
         update.codec = "h264".into();
         assert!(registry
             .publish_track(&room, update.clone(), owner)
             .is_some());
         let before = registry.snapshot_with_revision(&room).unwrap();
-        assert!(!registry.publish_tracks(&room, &[track("publisher-1", "new"), update], owner));
+        assert_eq!(
+            registry.publish_tracks(&room, &[track("publisher-1", "new"), update], owner),
+            None
+        );
         assert_eq!(registry.snapshot_with_revision(&room).unwrap(), before);
     }
 
@@ -532,7 +543,10 @@ mod tests {
             let tracks: Vec<_> = (0..32)
                 .map(|i| track(&format!("pub-{publisher}"), &format!("video/{i}")))
                 .collect();
-            assert!(registry.publish_tracks(&room, &tracks, owner));
+            assert_eq!(
+                registry.publish_tracks(&room, &tracks, owner),
+                Some(tracks.len())
+            );
         }
         assert_eq!(registry.track_count, MAX_ROOM_TRACKS);
         assert!(registry
@@ -548,7 +562,10 @@ mod tests {
                         entry
                     })
                     .collect();
-                assert!(registry.publish_tracks(&other, &tracks, owner));
+                assert_eq!(
+                    registry.publish_tracks(&other, &tracks, owner),
+                    Some(tracks.len())
+                );
             }
         }
         assert_eq!(registry.track_count, MAX_TRACKS);
@@ -572,7 +589,7 @@ mod tests {
         let oldest = crate::tests::room("r-0");
         let next = crate::tests::room("r-1");
         let video = track("publisher-1", "video");
-        assert!(!registry.publish_tracks(&room, &[], owner));
+        assert_eq!(registry.publish_tracks(&room, &[], owner), None);
         assert_eq!(registry.counts().evictions, 0);
         assert!(registry
             .publish_track(&room, video.clone(), owner)
@@ -585,7 +602,10 @@ mod tests {
 
         let mut other = video.clone();
         other.namespace.room_id.clone_from(&next.room_id);
-        assert!(registry.publish_tracks(&next, &[other.clone()], owner));
+        assert_eq!(
+            registry.publish_tracks(&next, std::slice::from_ref(&other), owner),
+            Some(1)
+        );
         assert_eq!(registry.counts().evictions, 1);
         assert_eq!(
             registry
@@ -627,7 +647,7 @@ mod tests {
                     })
                     .collect();
                 let before = registry.track_count;
-                if !registry.publish_tracks(&room, &tracks, owner) {
+                if registry.publish_tracks(&room, &tracks, owner).is_none() {
                     assert_eq!(registry.track_count, before);
                     if publisher == 0 {
                         total_limit_hit = true;

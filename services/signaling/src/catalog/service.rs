@@ -197,10 +197,10 @@ impl CatalogService {
     fn commit_batch(
         &self,
         room: &RoomKey,
-        mutation: impl FnOnce(&mut RoomRegistry) -> bool,
+        mutation: impl FnOnce(&mut RoomRegistry) -> Option<usize>,
     ) -> bool {
         self.commit(room, |registry| {
-            if !mutation(registry) {
+            if mutation(registry)? == 0 {
                 return None;
             }
             let (revision, tracks) = registry.snapshot_with_revision(room)?;
@@ -257,7 +257,30 @@ mod tests {
             };
             assert_eq!(event.revision, expected_revision);
         }
+        let (revision, mut tracks) = catalog.snapshot_with_revision(&room).unwrap();
+        assert_eq!(revision, 2);
+
+        let stale_owner = Uuid::new_v4();
+        assert!(!catalog.publish_tracks(&room, owner, &tracks));
+        assert!(!catalog.unpublish_tracks(&room, stale_owner, &tracks));
+        assert!(receiver.is_empty());
         assert_eq!(catalog.snapshot_with_revision(&room).unwrap().0, 2);
+
+        // Process the entire batch, including changes after an unchanged entry.
+        tracks[0].codec = "h264".into();
+        tracks.push(track("publisher-1", "screen/main/video"));
+        assert!(catalog.publish_tracks(&room, owner, &tracks));
+        assert!(catalog.unpublish_tracks(&room, owner, &tracks));
+        assert!(!catalog.unpublish_tracks(&room, owner, &tracks));
+        for (revision, expected) in [(4, tracks), (7, Vec::new())] {
+            let event = receiver.try_recv().expect("one snapshot per changed batch");
+            let ServerSignalingEvent::RoomSnapshot(snapshot) = event.event else {
+                panic!("expected room.snapshot event");
+            };
+            assert_eq!(snapshot.revision, revision);
+            assert_eq!(snapshot.tracks, expected);
+        }
+        assert!(receiver.is_empty());
     }
 
     /// P1 #3 regression: `remove_session_tracks` (the publisher
