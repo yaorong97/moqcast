@@ -35,7 +35,66 @@ struct QoeSample {
     score: u32,
     consecutive_bad_reports: u32,
     consecutive_severe_reports: u32,
-    counters: Option<[u64; 7]>,
+    counters: Option<QoeCounters>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct QoeCounters {
+    decode_errors: u64,
+    decode_gaps: u64,
+    av_sync_corrections: u64,
+    underflow_frames: u64,
+    dropped_frames: u64,
+    track_dropped_delta: Option<u64>,
+    track_slow_subscribers: Option<u64>,
+}
+
+impl QoeCounters {
+    fn apply_deltas(&mut self, report: &mut SubscriberQoeReport) {
+        // A lower reading indicates a reset. Missing readings leave the baseline intact.
+        fn delta(current: u64, previous: u64) -> u64 {
+            current.checked_sub(previous).unwrap_or(current)
+        }
+
+        fn viewer_delta(current: u64, previous: &mut u64) -> u64 {
+            delta(current, std::mem::replace(previous, current))
+        }
+
+        // Track totals can predate the viewer. The first value of each
+        // counter only establishes its baseline, even if it arrives late.
+        fn track_delta(reading: Option<u64>, previous: &mut Option<u64>) -> Option<u64> {
+            let current = reading?;
+            let baseline = previous.replace(current)?;
+            Some(delta(current, baseline))
+        }
+
+        let video = &mut report.video;
+        video.decode_errors = viewer_delta(video.decode_errors, &mut self.decode_errors);
+        video.video_decode_gap_count = video
+            .video_decode_gap_count
+            .map(|n| viewer_delta(n, &mut self.decode_gaps));
+
+        let audio = &mut report.audio;
+        audio.av_sync_corrections = audio
+            .av_sync_corrections
+            .map(|n| viewer_delta(n, &mut self.av_sync_corrections));
+        audio.audio_jitter_underflow_frames = audio
+            .audio_jitter_underflow_frames
+            .map(|n| viewer_delta(n, &mut self.underflow_frames));
+        audio.audio_jitter_dropped_frames = audio
+            .audio_jitter_dropped_frames
+            .map(|n| viewer_delta(n, &mut self.dropped_frames));
+
+        let relay = &mut report.relay;
+        relay.relay_track_dropped_delta = track_delta(
+            relay.relay_track_dropped_delta,
+            &mut self.track_dropped_delta,
+        );
+        relay.relay_track_slow_subscribers = track_delta(
+            relay.relay_track_slow_subscribers,
+            &mut self.track_slow_subscribers,
+        );
+    }
 }
 
 pub(crate) struct QoeSuggestion {
@@ -100,57 +159,16 @@ impl QoeController {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("anonymous:{}", report.context.track));
-        let counters = [
-            report.video.decode_errors,
-            report.video.video_decode_gap_count.unwrap_or(0),
-            report.audio.av_sync_corrections.unwrap_or(0),
-            report.audio.audio_jitter_underflow_frames.unwrap_or(0),
-            report.audio.audio_jitter_dropped_frames.unwrap_or(0),
-            report.relay.relay_track_dropped_delta.unwrap_or(0),
-            report.relay.relay_track_slow_subscribers.unwrap_or(0),
-        ];
-        if let Some(previous) = self
+        let mut counters = self
             .tracks
             .get(&track_key)
             .and_then(|window| window.samples.get(&subscriber))
             .filter(|sample| sample.reported_at.elapsed() <= QOE_SAMPLE_TTL)
             .and_then(|sample| sample.counters)
-        {
-            let delta = |i: usize| {
-                if counters[i] >= previous[i] {
-                    counters[i] - previous[i]
-                } else {
-                    counters[i]
-                }
-            };
-            report.video.decode_errors = delta(0);
-            report.video.video_decode_gap_count =
-                report.video.video_decode_gap_count.map(|_| delta(1));
-            report.audio.av_sync_corrections = report.audio.av_sync_corrections.map(|_| delta(2));
-            report.audio.audio_jitter_underflow_frames =
-                report.audio.audio_jitter_underflow_frames.map(|_| delta(3));
-            report.audio.audio_jitter_dropped_frames =
-                report.audio.audio_jitter_dropped_frames.map(|_| delta(4));
-            report.relay.relay_track_dropped_delta =
-                report.relay.relay_track_dropped_delta.map(|_| delta(5));
-            report.relay.relay_track_slow_subscribers =
-                report.relay.relay_track_slow_subscribers.map(|_| delta(6));
-        } else {
-            // Track totals can predate this viewer. Only queue depth and
-            // slow_strikes describe current pressure on the first report.
-            report.relay.relay_track_dropped_delta = None;
-            report.relay.relay_track_slow_subscribers = None;
-        }
+            .unwrap_or_default();
+        counters.apply_deltas(&mut report);
         let signal = qoe_pressure_signal(&report);
-        let observation = self.observe_signal(&track_key, subscriber.clone(), signal);
-        if let Some(sample) = self
-            .tracks
-            .get_mut(&track_key)
-            .and_then(|window| window.samples.get_mut(&subscriber))
-        {
-            sample.counters = Some(counters);
-        }
-        let observation = observation?;
+        let observation = self.observe_signal(&track_key, subscriber, signal, Some(counters))?;
         let is_single_subscriber = observation.subscriber_sample_count == 1;
         let bad_threshold = (observation.sample_count / 2 + 1).max(2);
         let dominant_signal = observation.dominant_signal.unwrap_or(PressureSignal {
@@ -209,8 +227,12 @@ impl QoeController {
             track: track.clone(),
         };
         let sample_key = format!("relay:{track}");
-        let observation =
-            self.observe_signal(&track_key, sample_key, relay_pressure_signal(pressure))?;
+        let observation = self.observe_signal(
+            &track_key,
+            sample_key,
+            relay_pressure_signal(pressure),
+            None,
+        )?;
         let bad_threshold = (observation.sample_count / 2 + 1).max(2);
         let dominant_signal = observation.dominant_signal.unwrap_or(PressureSignal {
             pressure: QoePressure::Congested,
@@ -260,6 +282,7 @@ impl QoeController {
         track_key: &QoeTrackKey,
         sample_key: String,
         signal: PressureSignal,
+        counters: Option<QoeCounters>,
     ) -> Option<WindowObservation> {
         let now = Instant::now();
         let window = self.tracks.entry(track_key.clone()).or_default();
@@ -286,7 +309,7 @@ impl QoeController {
         window.samples.insert(
             sample_key,
             QoeSample {
-                counters: None,
+                counters,
                 reported_at: now,
                 pressure: signal.pressure,
                 source: signal.source,
@@ -549,6 +572,22 @@ mod tests {
             .expect("confirmed audio underflow should trigger adaptation");
 
         assert_eq!(suggestion.target_state, MediaCongestionState::Congested);
+
+        // A missing reading preserves the baseline. An actual reset starts at zero.
+        let mut controller = QoeController::default();
+        for frames in [Some(960), None, Some(961), Some(1921)] {
+            let mut sample = report("subscriber-1", "camera/main/video");
+            sample.audio.audio_jitter_underflow_frames = frames;
+            assert!(controller
+                .observe_report(room("live_123"), sample)
+                .is_none());
+        }
+        let mut reset = report("subscriber-1", "camera/main/video");
+        reset.audio.audio_jitter_underflow_frames = Some(960);
+        let suggestion = controller
+            .observe_report(room("live_123"), reset)
+            .expect("two consecutive underflows across a counter reset");
+        assert_eq!(suggestion.reason, "audio_jitter_congested");
     }
 
     #[test]
@@ -621,10 +660,22 @@ mod relay_pressure_tests {
     fn relay_queue_pressure_requires_confirmation_unless_hard_severe() {
         let mut controller = QoeController::default();
         let mut sample = report("subscriber-1", "camera/main/video");
-        sample.relay.relay_track_slow_subscribers = Some(100);
-        assert!(controller
-            .observe_report(room("live_123"), sample.clone())
-            .is_none());
+        // Each track total can first appear late or be omitted between reports.
+        for (total, expected) in [
+            (None, QoePressure::Normal),
+            (Some(100), QoePressure::Normal),
+            (None, QoePressure::Normal),
+            (Some(100), QoePressure::Normal),
+            (Some(101), QoePressure::Congested),
+            (Some(101), QoePressure::Normal),
+        ] {
+            sample.relay.relay_track_slow_subscribers = total;
+            assert!(controller
+                .observe_report(room("live_123"), sample.clone())
+                .is_none());
+            let window = controller.tracks.values().next().unwrap();
+            assert_eq!(window.samples["subscriber-1"].pressure, expected);
+        }
         sample.relay.relay_subscriber_slow_strikes = Some(1);
         assert!(controller
             .observe_report(room("live_123"), sample.clone())
