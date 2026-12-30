@@ -106,3 +106,77 @@ impl TrackCache {
         std::mem::take(&mut self.bytes)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{test_registry, Registry};
+    use crate::moqt::tests::support::{key, stored};
+    use moqcast_transport::moqt::{self as wire, property, Location, Property, PropertyValue};
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn per_track_cache_is_bounded() {
+        let (mut registry, owner, key) = test_registry();
+        for id in 0..5000 {
+            registry.ingest(&key, owner, stored(1, id)).unwrap();
+        }
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 1,
+                    object_id: u64::MAX,
+                },
+            )
+            .unwrap();
+        assert!(snapshot.objects.len() <= super::TRACK_OBJECTS);
+        assert!(snapshot.objects.first().unwrap().object.object_id > 0);
+    }
+
+    #[test]
+    fn cache_expiry_removes_payload_and_reports_unknown() {
+        let mut registry = Registry::default();
+        let owner = uuid::Uuid::new_v4();
+        let key = key();
+        registry
+            .register_publication(
+                &key,
+                owner,
+                &[Property {
+                    kind: property::MAX_CACHE_DURATION,
+                    value: PropertyValue::VarInt(10),
+                }],
+                None,
+                &crate::RelayLimits::default(),
+            )
+            .unwrap();
+        let mut object = (*stored(8, 0)).clone();
+        object.received = std::time::Instant::now() - Duration::from_secs(1);
+        registry.ingest(&key, owner, Arc::new(object)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert!(snapshot.objects.is_empty());
+        assert!(matches!(
+            snapshot.records(false)[0],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::Unknown,
+                ..
+            }
+        ));
+    }
+}

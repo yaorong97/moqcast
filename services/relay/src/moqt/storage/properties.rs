@@ -110,3 +110,58 @@ fn validate_property_scope(
 pub(super) fn max_cache_duration(properties: &[wire::Property]) -> Option<Duration> {
     property_value(properties, property::MAX_CACHE_DURATION).map(Duration::from_millis)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_registry;
+    use super::{property_value, validate_track_properties};
+    use crate::moqt::tests::support::stored;
+    use moqcast_transport::moqt::{self as wire, property, Property, PropertyValue};
+    use std::sync::Arc;
+
+    #[test]
+    fn inherited_priority_inside_immutable_properties_and_invalid_values() {
+        let nested = wire::encode_properties(&[Property {
+            kind: property::DEFAULT_PUBLISHER_PRIORITY,
+            value: PropertyValue::VarInt(17),
+        }])
+        .unwrap();
+        let properties = vec![Property {
+            kind: property::IMMUTABLE_PROPERTIES,
+            value: PropertyValue::Bytes(nested),
+        }];
+        validate_track_properties(&properties).unwrap();
+        assert_eq!(
+            property_value(&properties, property::DEFAULT_PUBLISHER_PRIORITY),
+            Some(17)
+        );
+        assert!(validate_track_properties(&[Property {
+            kind: property::DEFAULT_PUBLISHER_PRIORITY,
+            value: PropertyValue::VarInt(256)
+        }])
+        .is_err());
+    }
+
+    #[test]
+    fn draft23_property_scope_duplicates_and_grease() {
+        let property = Property {
+            kind: property::DEFAULT_PUBLISHER_PRIORITY,
+            value: PropertyValue::VarInt(60),
+        };
+        assert!(validate_track_properties(&[property.clone(), property.clone()]).is_err());
+        let (mut registry, owner, key) = test_registry();
+        let mut invalid = (*stored(4, 0)).clone();
+        invalid.object.properties = vec![property];
+        assert!(registry.ingest(&key, owner, Arc::new(invalid)).is_err());
+        let grease = (0x4000..=0x7fff).find(|v| (*v - 0x9d) % 0x7f == 0).unwrap();
+        let unknown = Property {
+            kind: grease,
+            value: if grease % 2 == 0 {
+                PropertyValue::VarInt(0)
+            } else {
+                PropertyValue::Bytes(vec![])
+            },
+        };
+        assert!(validate_track_properties(&[unknown.clone(), unknown]).is_ok());
+    }
+}

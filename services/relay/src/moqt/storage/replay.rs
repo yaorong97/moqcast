@@ -164,3 +164,167 @@ impl FetchSnapshot {
         records
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_registry;
+    use crate::moqt::tests::support::{object, stored};
+    use moqcast_transport::moqt::{self as wire, Location, ObjectStatus};
+    use std::sync::Arc;
+
+    #[test]
+    fn fetch_end_is_inclusive_including_object_zero() {
+        let (mut registry, owner, key) = test_registry();
+        for id in 0..4 {
+            registry.ingest(&key, owner, stored(8, id)).unwrap();
+        }
+        registry.ingest(&key, owner, stored(9, 0)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 1,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .objects
+                .iter()
+                .map(|o| o.object.object_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.objects.len(), 1);
+    }
+
+    #[test]
+    fn sparse_cache_never_asserts_holes_do_not_exist() {
+        let (mut registry, owner, key) = test_registry();
+        registry.ingest(&key, owner, stored(8, 2)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: u64::MAX,
+                },
+            )
+            .unwrap();
+        let records = snapshot.records(false);
+        assert!(matches!(
+            records[0],
+            wire::FetchRecord::EndOfRange {
+                kind: wire::RangeKind::Unknown,
+                location: Location {
+                    group_id: 8,
+                    object_id: 1
+                }
+            }
+        ));
+        assert!(
+            matches!(&records[1], wire::FetchRecord::Object(o) if o.payload == object(8, 2).payload)
+        );
+    }
+
+    #[test]
+    fn ascending_and_descending_fetch_keep_properties_and_subgroups() {
+        let (mut registry, owner, key) = test_registry();
+        for (group, id) in [(2, 0), (2, 2), (4, 0)] {
+            registry.ingest(&key, owner, stored(group, id)).unwrap();
+        }
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 2,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 4,
+                    object_id: 0,
+                },
+            )
+            .unwrap();
+        for descending in [false, true] {
+            let order = if descending {
+                wire::GroupOrder::Descending
+            } else {
+                wire::GroupOrder::Ascending
+            };
+            let mut writer = wire::FetchWriter::new(0, order, wire::Limits::default());
+            let mut bytes = writer.header_bytes().to_vec();
+            for record in snapshot.records(descending) {
+                writer.write_record(&record, &mut bytes).unwrap();
+            }
+            let mut reader = wire::FetchReader::new(order, wire::Limits::default());
+            let records = reader.push(&bytes).unwrap();
+            reader.finish().unwrap();
+            let objects = records
+                .into_iter()
+                .filter_map(|r| {
+                    if let wire::FetchRecord::Object(o) = r {
+                        Some(o)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expected = if descending {
+                vec![object(4, 0), object(2, 0), object(2, 2)]
+            } else {
+                vec![object(2, 0), object(2, 2), object(4, 0)]
+            };
+            assert_eq!(objects, expected);
+        }
+    }
+
+    #[test]
+    fn fetch_terminal_status_becomes_end_indicator_not_empty_payload() {
+        let (mut registry, owner, key) = test_registry();
+        registry.ingest(&key, owner, stored(8, 0)).unwrap();
+        let mut terminal = (*stored(8, 1)).clone();
+        terminal.object.status = ObjectStatus::EndOfGroup;
+        terminal.object.payload.clear();
+        terminal.object.properties.clear();
+        registry.ingest(&key, owner, Arc::new(terminal)).unwrap();
+        let snapshot = registry
+            .fetch_snapshot(
+                &key,
+                Location {
+                    group_id: 8,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 8,
+                    object_id: u64::MAX,
+                },
+            )
+            .unwrap();
+        let records = snapshot.records(false);
+        assert!(matches!(records[0], wire::FetchRecord::Object(_)));
+        assert!(matches!(records[1], wire::FetchRecord::EndOfGroup));
+    }
+}

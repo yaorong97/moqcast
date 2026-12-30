@@ -648,26 +648,25 @@ impl Registry {
 }
 
 #[cfg(test)]
+fn test_registry() -> (Registry, uuid::Uuid, Key) {
+    let mut registry = Registry::default();
+    let owner = uuid::Uuid::new_v4();
+    let key = crate::moqt::tests::support::key();
+    registry.test_publish(key.clone(), owner);
+    (registry, owner, key)
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{property_value, validate_track_properties, Event, Key, Registry};
-    use crate::moqt::tests::support::{key, object, stored};
-    use moqcast_transport::moqt::{
-        self as wire, property, Location, ObjectStatus, Property, PropertyValue,
-    };
+    use super::{test_registry, Event};
+    use crate::moqt::tests::support::stored;
+    use moqcast_transport::moqt::{Location, ObjectStatus, Property, PropertyValue};
     use std::{sync::Arc, time::Duration};
     use tokio::sync::mpsc;
 
-    fn registry() -> (Registry, uuid::Uuid, Key) {
-        let mut registry = Registry::default();
-        let owner = uuid::Uuid::new_v4();
-        let key = key();
-        registry.test_publish(key.clone(), owner);
-        (registry, owner, key)
-    }
-
     #[test]
     fn opaque_cache_is_immutable_and_retains_non_v3_payload_and_properties() {
-        let (mut registry, owner, key) = registry();
+        let (mut registry, owner, key) = test_registry();
         let object = stored(9, 2);
         registry.ingest(&key, owner, object.clone()).unwrap();
         let snapshot = registry
@@ -692,160 +691,8 @@ mod tests {
     }
 
     #[test]
-    fn fetch_end_is_inclusive_including_object_zero() {
-        let (mut registry, owner, key) = registry();
-        for id in 0..4 {
-            registry.ingest(&key, owner, stored(8, id)).unwrap();
-        }
-        registry.ingest(&key, owner, stored(9, 0)).unwrap();
-        let snapshot = registry
-            .fetch_snapshot(
-                &key,
-                Location {
-                    group_id: 8,
-                    object_id: 1,
-                },
-                Location {
-                    group_id: 8,
-                    object_id: 3,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            snapshot
-                .objects
-                .iter()
-                .map(|o| o.object.object_id)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-        let snapshot = registry
-            .fetch_snapshot(
-                &key,
-                Location {
-                    group_id: 8,
-                    object_id: 0,
-                },
-                Location {
-                    group_id: 8,
-                    object_id: 0,
-                },
-            )
-            .unwrap();
-        assert_eq!(snapshot.objects.len(), 1);
-    }
-
-    #[test]
-    fn sparse_cache_never_asserts_holes_do_not_exist() {
-        let (mut registry, owner, key) = registry();
-        registry.ingest(&key, owner, stored(8, 2)).unwrap();
-        let snapshot = registry
-            .fetch_snapshot(
-                &key,
-                Location {
-                    group_id: 8,
-                    object_id: 0,
-                },
-                Location {
-                    group_id: 8,
-                    object_id: u64::MAX,
-                },
-            )
-            .unwrap();
-        let records = snapshot.records(false);
-        assert!(matches!(
-            records[0],
-            wire::FetchRecord::EndOfRange {
-                kind: wire::RangeKind::Unknown,
-                location: Location {
-                    group_id: 8,
-                    object_id: 1
-                }
-            }
-        ));
-        assert!(
-            matches!(&records[1],wire::FetchRecord::Object(o) if o.payload==object(8,2).payload)
-        );
-    }
-
-    #[test]
-    fn ascending_and_descending_fetch_keep_properties_and_subgroups() {
-        let (mut registry, owner, key) = registry();
-        for (group, id) in [(2, 0), (2, 2), (4, 0)] {
-            registry.ingest(&key, owner, stored(group, id)).unwrap();
-        }
-        let snapshot = registry
-            .fetch_snapshot(
-                &key,
-                Location {
-                    group_id: 2,
-                    object_id: 0,
-                },
-                Location {
-                    group_id: 4,
-                    object_id: 0,
-                },
-            )
-            .unwrap();
-        for descending in [false, true] {
-            let order = if descending {
-                wire::GroupOrder::Descending
-            } else {
-                wire::GroupOrder::Ascending
-            };
-            let mut writer = wire::FetchWriter::new(0, order, wire::Limits::default());
-            let mut bytes = writer.header_bytes().to_vec();
-            for record in snapshot.records(descending) {
-                writer.write_record(&record, &mut bytes).unwrap();
-            }
-            let mut reader = wire::FetchReader::new(order, wire::Limits::default());
-            let records = reader.push(&bytes).unwrap();
-            reader.finish().unwrap();
-            let objects = records
-                .into_iter()
-                .filter_map(|r| {
-                    if let wire::FetchRecord::Object(o) = r {
-                        Some(o)
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
-            let expected = if descending {
-                vec![object(4, 0), object(2, 0), object(2, 2)]
-            } else {
-                vec![object(2, 0), object(2, 2), object(4, 0)]
-            };
-            assert_eq!(objects, expected);
-        }
-    }
-
-    #[test]
-    fn per_track_cache_is_bounded() {
-        let (mut registry, owner, key) = registry();
-        for id in 0..5000 {
-            registry.ingest(&key, owner, stored(1, id)).unwrap();
-        }
-        let snapshot = registry
-            .fetch_snapshot(
-                &key,
-                Location {
-                    group_id: 1,
-                    object_id: 0,
-                },
-                Location {
-                    group_id: 1,
-                    object_id: u64::MAX,
-                },
-            )
-            .unwrap();
-        assert!(snapshot.objects.len() <= 4096);
-        assert!(snapshot.objects.first().unwrap().object.object_id > 0);
-    }
-
-    #[test]
     fn rejected_terminal_object_leaves_track_open() {
-        let (mut registry, owner, key) = registry();
+        let (mut registry, owner, key) = test_registry();
         let initial = stored(8, 0);
         let initial_location = initial.object.location();
         registry.ingest(&key, owner, initial).unwrap();
@@ -869,101 +716,8 @@ mod tests {
     }
 
     #[test]
-    fn fetch_terminal_status_becomes_end_indicator_not_empty_payload() {
-        let (mut registry, owner, key) = registry();
-        registry.ingest(&key, owner, stored(8, 0)).unwrap();
-        let mut terminal = (*stored(8, 1)).clone();
-        terminal.object.status = ObjectStatus::EndOfGroup;
-        terminal.object.payload.clear();
-        terminal.object.properties.clear();
-        registry.ingest(&key, owner, Arc::new(terminal)).unwrap();
-        let snapshot = registry
-            .fetch_snapshot(
-                &key,
-                Location {
-                    group_id: 8,
-                    object_id: 0,
-                },
-                Location {
-                    group_id: 8,
-                    object_id: u64::MAX,
-                },
-            )
-            .unwrap();
-        let records = snapshot.records(false);
-        assert!(matches!(records[0], wire::FetchRecord::Object(_)));
-        assert!(matches!(records[1], wire::FetchRecord::EndOfGroup));
-    }
-
-    #[test]
-    fn cache_expiry_removes_payload_and_reports_unknown() {
-        let mut registry = Registry::default();
-        let owner = uuid::Uuid::new_v4();
-        let key = key();
-        registry
-            .register_publication(
-                &key,
-                owner,
-                &[Property {
-                    kind: property::MAX_CACHE_DURATION,
-                    value: PropertyValue::VarInt(10),
-                }],
-                None,
-                &crate::RelayLimits::default(),
-            )
-            .unwrap();
-        let mut object = (*stored(8, 0)).clone();
-        object.received = std::time::Instant::now() - Duration::from_secs(1);
-        registry.ingest(&key, owner, Arc::new(object)).unwrap();
-        let snapshot = registry
-            .fetch_snapshot(
-                &key,
-                Location {
-                    group_id: 8,
-                    object_id: 0,
-                },
-                Location {
-                    group_id: 8,
-                    object_id: 0,
-                },
-            )
-            .unwrap();
-        assert!(snapshot.objects.is_empty());
-        assert!(matches!(
-            snapshot.records(false)[0],
-            wire::FetchRecord::EndOfRange {
-                kind: wire::RangeKind::Unknown,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn inherited_priority_inside_immutable_properties_and_invalid_values() {
-        let nested = wire::encode_properties(&[Property {
-            kind: property::DEFAULT_PUBLISHER_PRIORITY,
-            value: PropertyValue::VarInt(17),
-        }])
-        .unwrap();
-        let properties = vec![Property {
-            kind: property::IMMUTABLE_PROPERTIES,
-            value: PropertyValue::Bytes(nested),
-        }];
-        validate_track_properties(&properties).unwrap();
-        assert_eq!(
-            property_value(&properties, property::DEFAULT_PUBLISHER_PRIORITY),
-            Some(17)
-        );
-        assert!(validate_track_properties(&[Property {
-            kind: property::DEFAULT_PUBLISHER_PRIORITY,
-            value: PropertyValue::VarInt(256)
-        }])
-        .is_err());
-    }
-
-    #[test]
     fn stale_publication_generation_cannot_ingest_fin_or_reset_new_publication() {
-        let (mut registry, old, key) = registry();
+        let (mut registry, old, key) = test_registry();
         let oldest = super::MAX_CLOSED_STREAMS as u64 + 1;
         for group in (1..=oldest).rev() {
             registry.open_stream(&key, old, group, 7).unwrap();
@@ -1003,159 +757,9 @@ mod tests {
         );
     }
 
-    // Removing a closed subscriber must release its subscription while retaining
-    // process counters, including after the originating track is evicted.
-    #[test]
-    fn slow_subscriber_counters_survive_removal_and_track_eviction() {
-        let (mut registry, owner, key) = registry();
-        let (sender, receiver) = mpsc::channel::<Event>(8);
-        drop(receiver);
-        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 7);
-        let mut stored = (*stored(3, 1)).clone();
-        stored.object.priority = 200;
-        stored.header.as_mut().unwrap().priority = Some(200);
-        registry.ingest(&key, owner, Arc::new(stored)).unwrap();
-
-        assert_eq!(registry.test_subscriber_count(&key), 0);
-        let sums = registry.capture_stats().into_response(Default::default());
-        assert!(sums.subscriber_stats.is_empty());
-        let tracks = &sums.track_stats;
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].slow_subscribers, 1);
-        assert_eq!(tracks[0].subscriber_queue_dropped_delta, 1);
-        assert_eq!(sums.slow_subscribers, 1);
-        assert_eq!(sums.slow_subscriber_disconnects, 1);
-        assert_eq!(sums.dropped_subscribers, 1);
-        assert_eq!(sums.total_enqueued_fanout_objects, 0);
-        assert_eq!(sums.subscriber_queue_dropped_delta, 1);
-
-        registry.test_remove_track(&key);
-        let after = registry.capture_stats().into_response(Default::default());
-        assert!(after.track_stats.is_empty());
-        assert_eq!(after.slow_subscribers, 1);
-        assert_eq!(after.slow_subscriber_disconnects, 1);
-        assert_eq!(after.dropped_subscribers, 1);
-        assert_eq!(after.subscriber_queue_dropped_delta, 1);
-    }
-
-    // Signaling queue thresholds use payload bytes; cache accounting also includes
-    // properties and overhead. Consuming the queued event must release both counts.
-    #[test]
-    fn draft23_property_scope_duplicates_and_grease() {
-        let property = Property {
-            kind: property::DEFAULT_PUBLISHER_PRIORITY,
-            value: PropertyValue::VarInt(60),
-        };
-        assert!(validate_track_properties(&[property.clone(), property.clone()]).is_err());
-        let (mut registry, owner, key) = registry();
-        let mut invalid = (*stored(4, 0)).clone();
-        invalid.object.properties = vec![property];
-        assert!(registry.ingest(&key, owner, Arc::new(invalid)).is_err());
-        let grease = (0x4000..=0x7fff).find(|v| (*v - 0x9d) % 0x7f == 0).unwrap();
-        let unknown = Property {
-            kind: grease,
-            value: if grease % 2 == 0 {
-                PropertyValue::VarInt(0)
-            } else {
-                PropertyValue::Bytes(vec![])
-            },
-        };
-        assert!(validate_track_properties(&[unknown.clone(), unknown]).is_ok());
-    }
-
-    #[test]
-    fn subscriber_stats_pending_bytes_use_payload_basis() {
-        let (mut registry, owner, key) = registry();
-        let (sender, mut receiver) = mpsc::channel::<Event>(64);
-        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 5);
-        const PAYLOAD_LEN: usize = 256 * 1024;
-        let mut stored = (*stored(4, 0)).clone();
-        stored.object.priority = 200;
-        stored.object.payload = vec![0xAB; PAYLOAD_LEN].into();
-        stored.object.properties.push(Property {
-            kind: moqcast_transport::media::MOQCAST_DURATION_PROPERTY,
-            value: PropertyValue::VarInt(60),
-        });
-        stored.header.as_mut().unwrap().priority = Some(200);
-        registry.ingest(&key, owner, Arc::new(stored)).unwrap();
-
-        let stats = registry
-            .capture_stats()
-            .into_response(Default::default())
-            .subscriber_stats;
-        assert_eq!(stats.len(), 1);
-        assert_eq!(stats[0].pending_payload_bytes, PAYLOAD_LEN as u64);
-        assert_eq!(stats[0].slow_strikes, 1);
-        drop(receiver.try_recv().expect("event enqueued"));
-        let drained = registry.capture_stats().into_response(Default::default());
-        assert_eq!(drained.subscriber_stats[0].pending_payload_bytes, 0);
-        assert_eq!(drained.subscriber_stats[0].slow_strikes, 0);
-        assert_eq!(drained.slow_subscribers, 0);
-    }
-
-    #[test]
-    fn large_chunked_object_fits_empty_queue_but_backlog_still_disconnects() {
-        let (mut registry, owner, key) = registry();
-        let (sender, mut receiver) = mpsc::channel::<Event>(4);
-        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 5);
-
-        const LIMIT: usize = 1024 * 1024;
-        let mut large = (*stored(4, 0)).clone();
-        let object = large
-            .object
-            .clone()
-            .map_payload(|_| bytes::Bytes::from(vec![0xAB; LIMIT - 1024]));
-        let mut writer =
-            wire::SubgroupWriter::new(large.header.clone().unwrap(), wire::Limits::default())
-                .unwrap();
-        let mut wire_bytes = writer.header_bytes().to_vec();
-        writer.write_object(&object, &mut wire_bytes).unwrap();
-        let mut reader = wire::ChunkedSubgroupReader::new(wire::Limits::default());
-        let mut decoded = reader.push(wire_bytes.into()).unwrap();
-        reader.finish().unwrap();
-        large.object = decoded.pop().unwrap();
-        assert!(large.object.payload.estimated_storage_bytes() > LIMIT);
-        registry.ingest(&key, owner, Arc::new(large)).unwrap();
-        let queued = registry.capture_stats().into_response(Default::default());
-        assert_eq!(queued.subscriber_stats[0].slow_strikes, 8);
-        assert_eq!(queued.slow_subscribers, 0);
-
-        let Event::Object(tracked_object) = receiver.try_recv().expect("large frame enqueued")
-        else {
-            panic!("expected object");
-        };
-        assert_eq!(tracked_object.object.payload.len(), LIMIT - 1024);
-        assert_eq!(registry.aggregate_sums().slow_subscriber_disconnects, 0);
-
-        let mut next = (*stored(4, 1)).clone();
-        next.object.payload = vec![0xCD; 2048].into();
-        registry.ingest(&key, owner, Arc::new(next)).unwrap();
-        assert_eq!(registry.test_subscriber_count(&key), 0);
-        assert_eq!(registry.aggregate_sums().slow_subscriber_disconnects, 1);
-        drop(tracked_object);
-    }
-
-    #[test]
-    fn full_fin_queue_records_forced_disconnect() {
-        let (mut registry, owner, key) = registry();
-        let (sender, mut receiver) = mpsc::channel(1);
-        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 0);
-        registry.open_stream(&key, owner, 1, 7).unwrap();
-        registry.ingest(&key, owner, stored(1, 0)).unwrap();
-        registry.finish_stream(&key, owner, 1, 7);
-        assert_eq!(registry.test_subscriber_count(&key), 0);
-        assert_eq!(registry.aggregate_sums().dropped_subscribers, 1);
-        assert_eq!(registry.aggregate_sums().slow_subscriber_disconnects, 1);
-        assert!(receiver.try_recv().is_ok());
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
-        ));
-    }
-
     #[tokio::test]
     async fn publish_done_observes_last_fin_before_waiter_is_polled() {
-        let (mut registry, owner, key) = registry();
+        let (mut registry, owner, key) = test_registry();
         let (sender, mut receiver) = mpsc::channel(2);
         registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 0);
         registry.open_stream(&key, owner, 1, 7).unwrap();

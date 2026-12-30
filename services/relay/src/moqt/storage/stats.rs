@@ -262,3 +262,46 @@ impl TrackCounters {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{test_registry, Event};
+    use crate::moqt::tests::support::stored;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    // Removing a closed subscriber must release its subscription while retaining
+    // process counters, including after the originating track is evicted.
+    #[test]
+    fn slow_subscriber_counters_survive_removal_and_track_eviction() {
+        let (mut registry, owner, key) = test_registry();
+        let (sender, receiver) = mpsc::channel::<Event>(8);
+        drop(receiver);
+        registry.test_add_subscriber(&key, sender, uuid::Uuid::new_v4(), 7);
+        let mut stored = (*stored(3, 1)).clone();
+        stored.object.priority = 200;
+        stored.header.as_mut().unwrap().priority = Some(200);
+        registry.ingest(&key, owner, Arc::new(stored)).unwrap();
+
+        assert_eq!(registry.test_subscriber_count(&key), 0);
+        let sums = registry.capture_stats().into_response(Default::default());
+        assert!(sums.subscriber_stats.is_empty());
+        let tracks = &sums.track_stats;
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].slow_subscribers, 1);
+        assert_eq!(tracks[0].subscriber_queue_dropped_delta, 1);
+        assert_eq!(sums.slow_subscribers, 1);
+        assert_eq!(sums.slow_subscriber_disconnects, 1);
+        assert_eq!(sums.dropped_subscribers, 1);
+        assert_eq!(sums.total_enqueued_fanout_objects, 0);
+        assert_eq!(sums.subscriber_queue_dropped_delta, 1);
+
+        registry.test_remove_track(&key);
+        let after = registry.capture_stats().into_response(Default::default());
+        assert!(after.track_stats.is_empty());
+        assert_eq!(after.slow_subscribers, 1);
+        assert_eq!(after.slow_subscriber_disconnects, 1);
+        assert_eq!(after.dropped_subscribers, 1);
+        assert_eq!(after.subscriber_queue_dropped_delta, 1);
+    }
+}
