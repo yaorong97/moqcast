@@ -1,20 +1,27 @@
-import type { ClientAppState } from "../app/client-state";
-import type { CongestionState } from "../media/publisher-send-controller";
+import type { ClientCodecState } from "../media/codecs/state";
+import type { ClientAudioPlaybackState } from "../media/playback-state";
+import type { CongestionState } from "../media/publisher-congestion-policy";
+import type { ClientAdaptationState, ClientPublisherSendState } from "../media/publisher/state";
+import type { ClientTransportState } from "../media/transport/state";
+import type { ClientMediaCountersState } from "../observability/metrics";
+import type { ClientTelemetryState } from "../observability/telemetry-state";
 import { formatBytes, formatMetric, formatOptionalNumber } from "./display-format";
 import { updateText } from "./dom";
+import type { ClientViewState } from "./view-state";
+
+export type ClientMetricsViewState = {
+  transport: ClientTransportState;
+  publisherSend: ClientPublisherSendState;
+  counters: ClientMediaCountersState;
+  codec: ClientCodecState;
+  audio: ClientAudioPlaybackState;
+  view: ClientViewState;
+  adaptation: ClientAdaptationState;
+  telemetry: ClientTelemetryState;
+};
 
 export function renderClientMetrics(
-  state: Pick<
-    ClientAppState,
-    | "transport"
-    | "publisherSend"
-    | "counters"
-    | "codec"
-    | "audio"
-    | "view"
-    | "adaptation"
-    | "telemetry"
-  >,
+  state: ClientMetricsViewState,
   videoProfileLabel: string,
   congestionLabel: (value: CongestionState) => string,
 ) {

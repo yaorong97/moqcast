@@ -1,5 +1,5 @@
 import type { ObjectPriority, PayloadKind } from "./media-protocol";
-import type { Namespace, SessionResponse } from "./types";
+import type { Namespace, SessionResponse } from "./protocol/types";
 
 /**
  * `groupId`/`objectId` form the MOQT Location. Object IDs are scoped to their

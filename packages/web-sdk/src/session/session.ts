@@ -1,6 +1,5 @@
 import { BrowserSignalingConnection } from "../signaling/connection";
 import { BrowserMediaConnection } from "../transport/connection";
-import type { MoqCastBrowserClient } from "./client";
 import {
   type SessionRole,
   type SessionResponse,
@@ -13,6 +12,11 @@ import { BrowserPublisher } from "../publisher/publisher";
 import { BrowserSubscriber } from "../subscriber/subscriber";
 import { mediaDeadline } from "../transport/requests";
 
+export type BrowserSessionClient = {
+  connectSignalingSocket(session: SessionResponse): WebSocket;
+  closeSession(session: SessionResponse): Promise<Response>;
+};
+
 /** Session handle exposed to embeddable Web Client components. */
 export class MoqCastBrowserSession {
   private signaling?: BrowserSignalingConnection;
@@ -22,7 +26,7 @@ export class MoqCastBrowserSession {
   private closePromise?: Promise<Response>;
 
   constructor(
-    readonly client: MoqCastBrowserClient,
+    readonly client: BrowserSessionClient,
     readonly role: SessionRole,
     readonly session: SessionResponse,
   ) {}

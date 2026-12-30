@@ -1,33 +1,42 @@
 import { connectionNamespace, type ConnectionConfig } from "../app/client-config";
-import { formatLogEntry } from "./client-logs";
+import type { ClientCaptureState } from "../media/capture-state";
+import type { ClientCodecState } from "../media/codecs/state";
+import type { ClientAudioPlaybackState } from "../media/playback-state";
+import type { CongestionState } from "../media/publisher-congestion-policy";
+import type { ClientAdaptationState, ClientPublisherSendState } from "../media/publisher/state";
+import type { ClientTransportState } from "../media/transport/state";
 import {
   VIDEO_CODEC,
   type VideoDeltaTransportMode,
   type VideoProfile,
 } from "../media/video-profiles";
-import { escapeHtml } from "./display-format";
+import type { ClientMediaCountersState } from "../observability/metrics";
+import type { ClientRelayStatsState } from "../observability/relay-stats";
+import type { ClientTelemetryState } from "../observability/telemetry-state";
+import type { ClientSessionState } from "../session/state";
+import type { ClientTrackCatalogState } from "../session/track-catalog";
+import { formatLogEntry } from "./client-logs";
 import { renderClientMetrics } from "./client-metrics-view";
+import { escapeHtml } from "./display-format";
 import { setButtonDisabled, updateText } from "./dom";
 import { renderRelayStats } from "./relay-stats-view";
 import { shellHtml } from "./ui-shell";
-import type { ClientAppState } from "../app/client-state";
-import type { CongestionState } from "../media/publisher-send-controller";
+import type { ClientViewState } from "./view-state";
 
-export type UiRenderState = Pick<
-  ClientAppState,
-  | "session"
-  | "capture"
-  | "audio"
-  | "transport"
-  | "counters"
-  | "codec"
-  | "publisherSend"
-  | "adaptation"
-  | "telemetry"
-  | "view"
-  | "catalog"
-  | "relayStats"
->;
+export type UiRenderState = {
+  session: ClientSessionState;
+  capture: ClientCaptureState;
+  audio: ClientAudioPlaybackState;
+  transport: ClientTransportState;
+  counters: ClientMediaCountersState;
+  codec: ClientCodecState;
+  publisherSend: ClientPublisherSendState;
+  adaptation: ClientAdaptationState;
+  telemetry: ClientTelemetryState;
+  view: ClientViewState;
+  catalog: ClientTrackCatalogState;
+  relayStats: ClientRelayStatsState;
+};
 
 type UiRendererOptions = {
   state: () => UiRenderState;
