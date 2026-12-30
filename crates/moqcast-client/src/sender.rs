@@ -130,15 +130,22 @@ impl NativeSenderController {
         signals: MediaCongestionSignals,
     ) -> NativeSenderControllerDecision {
         let congestion = self.policy.decide(signals);
-        let prefer_datagram = payload_kind == PayloadKind::EncodedAudioBatch
-            || (priority == ObjectPriority::VideoDelta
-                && self.config.video_delta_transport_mode
-                    == VideoDeltaTransportMode::DatagramFirst);
+        let prefer_datagram = self.prefers_datagram(priority, payload_kind);
         NativeSenderControllerDecision {
             prefer_datagram,
             fallback_to_stream: prefer_datagram && payload_bytes > max_datagram_size,
             congestion,
         }
+    }
+
+    pub(crate) fn prefers_datagram(
+        &self,
+        priority: ObjectPriority,
+        payload_kind: PayloadKind,
+    ) -> bool {
+        payload_kind == PayloadKind::EncodedAudioBatch
+            || (priority == ObjectPriority::VideoDelta
+                && self.config.video_delta_transport_mode == VideoDeltaTransportMode::DatagramFirst)
     }
 
     pub fn congestion_decision(&self, signals: MediaCongestionSignals) -> MediaCongestionDecision {

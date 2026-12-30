@@ -1,11 +1,9 @@
-//! MOQT publication, transport metrics, and sender policy application.
+//! MOQT publication, live media delivery and subgroup lifecycle.
 
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
 use moqcast_core::{
-    MediaCongestionDecision, MediaCongestionPolicy, MediaCongestionSignals, MediaCongestionState,
-    MediaCongestionTracker, MediaRateControlMode, MediaRateController, MediaRateEstimate,
-    MediaRateObservation, MediaRatePolicy, Namespace, ObjectPriority, TrackName,
+    MediaCongestionState, MediaCongestionUpdate, Namespace, ObjectPriority, TrackName,
 };
 use moqcast_transport::{media::MediaObject, moqt};
 use moqt::{self as standard, protocol};
@@ -13,14 +11,17 @@ use std::time::{Duration, Instant};
 use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, Endpoint};
 
 use crate::{
-    object_age_ms, packet_loss_per_mille, percentile_ms, NativeDropReason, NativeObjectTransport,
-    NativePendingMedia, NativePublishOutcome, NativeSenderController, NativeTransportFeedback,
-    NativeTransportMetrics, MAX_PENDING_MEDIA_BYTES,
+    object_age_ms, NativeDropReason, NativeObjectTransport, NativePendingMedia,
+    NativePublishOutcome, NativeSenderController, MAX_PENDING_MEDIA_BYTES,
 };
 
+mod feedback;
 mod media_tasks;
 
 use super::{read_control_message, MoqtControlStreams, NativeConnection};
+use feedback::{Adaptation, TransportSampler};
+
+const MAX_PENDING_MEDIA_TASKS: usize = 128;
 
 impl NativeConnection {
     pub(crate) async fn into_publisher(
@@ -40,33 +41,14 @@ impl NativeConnection {
             pending_fin_tasks: Vec::new(),
             media_tasks: Vec::new(),
             media_groups: std::collections::HashMap::new(),
-            media_acked_bytes: 0,
-            media_ack_sample_at: Instant::now(),
-            media_goodput_kbps: None,
+            transport: TransportSampler::new(),
             first_fin_error: None,
             request_ids: moqt::RequestIdAllocator::client(),
             requests: std::collections::HashMap::new(),
             responses: Vec::new(),
             subgroup_stream_counts: std::collections::HashMap::new(),
-            congestion_tracker: MediaCongestionTracker::new(0),
-            transport_baseline: None,
-            transport_min_rtt_ms: None,
-            transport_rtt_samples: std::collections::VecDeque::new(),
-            transport_rate_baseline: None,
-            transport_metrics_sample_at: None,
-            latest_transport_metrics: NativeTransportMetrics::default(),
-            transport_feedback: NativeTransportFeedback::default(),
-            write_samples_ms: Vec::new(),
-            media_rate_controller: MediaRateController::new(
-                MediaRatePolicy::default(),
-                congestion_policy,
-            ),
-            media_rate_control_mode: MediaRateControlMode::Shadow,
-            current_video_bitrate_bps: MediaRatePolicy::default().max_bitrate_bps,
+            adaptation: Adaptation::new(congestion_policy),
             pending_media: NativePendingMedia::default(),
-            latest_media_rate_estimate: None,
-            last_media_rate_observation_at: None,
-            congestion_clock: Instant::now(),
             awaiting_keyframe: AwaitingKeyframe::default(),
             _control_streams: self.control_streams,
         })
@@ -94,9 +76,6 @@ pub struct Publisher {
     pending_fin_tasks: Vec<FinTask>,
     media_tasks: Vec<media_tasks::MediaTask>,
     media_groups: std::collections::HashMap<TrackName, u64>,
-    media_acked_bytes: u64,
-    media_ack_sample_at: Instant,
-    media_goodput_kbps: Option<u32>,
     /// First FIN-ack error observed since the publisher was constructed.
     /// Set by `reap_fin_tasks` (during streaming) or by the in-place
     /// await loop in `finish()` (during shutdown), and only taken at the
@@ -110,24 +89,8 @@ pub struct Publisher {
     requests: std::collections::HashMap<TrackName, wtransport::stream::SendStream>,
     responses: Vec<wtransport::stream::RecvStream>,
     subgroup_stream_counts: std::collections::HashMap<TrackName, u64>,
-    congestion_tracker: MediaCongestionTracker,
-    transport_baseline: Option<(u64, u64)>,
-    transport_min_rtt_ms: Option<u64>,
-    transport_rtt_samples: std::collections::VecDeque<(Instant, u64)>,
-    transport_rate_baseline: Option<(Instant, u64)>,
-    transport_metrics_sample_at: Option<Instant>,
-    latest_transport_metrics: NativeTransportMetrics,
-    transport_feedback: NativeTransportFeedback,
-    write_samples_ms: Vec<u64>,
-    media_rate_controller: MediaRateController,
-    media_rate_control_mode: MediaRateControlMode,
-    current_video_bitrate_bps: u32,
-    latest_media_rate_estimate: Option<MediaRateEstimate>,
-    last_media_rate_observation_at: Option<Instant>,
-    /// Monotonic anchor for the congestion tracker and the rate controller.
-    /// Both controllers take `now_ms` as a u64 delta, so a single anchor
-    /// per publisher keeps their clocks aligned.
-    congestion_clock: Instant,
+    transport: TransportSampler,
+    adaptation: Adaptation,
     pending_media: NativePendingMedia,
     /// Tracks waiting for a fresh keyframe after a severe or dependency
     /// drop. Mirrors the Web sender's `state.adaptation.video
@@ -160,70 +123,6 @@ impl Drop for OpaqueWriteGuard<'_> {
 }
 
 impl Publisher {
-    /// Returns normalized QUIC path metrics available from wtransport/quinn.
-    /// Packet loss is calculated over the interval since the previous sample.
-    pub fn transport_metrics(&mut self) -> NativeTransportMetrics {
-        let now = Instant::now();
-        if self
-            .transport_metrics_sample_at
-            .is_some_and(|sampled_at| now.duration_since(sampled_at) < Duration::from_secs(1))
-        {
-            return self.latest_transport_metrics;
-        }
-        let stats = self.connection.quic_connection().stats();
-        let sent = stats.path.sent_packets;
-        let lost = stats.path.lost_packets;
-        let packet_loss_per_mille = packet_loss_per_mille(self.transport_baseline, sent, lost);
-        self.transport_baseline = Some((sent, lost));
-        let rtt_ms = stats.path.rtt.as_millis() as u64;
-        self.transport_rtt_samples.push_back((now, rtt_ms));
-        while self
-            .transport_rtt_samples
-            .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(10))
-        {
-            self.transport_rtt_samples.pop_front();
-        }
-        self.transport_min_rtt_ms = self.transport_rtt_samples.iter().map(|(_, rtt)| *rtt).min();
-        let send_rate_kbps =
-            self.transport_rate_baseline
-                .and_then(|(previous_at, previous_bytes)| {
-                    let elapsed_ms = now.duration_since(previous_at).as_millis() as u64;
-                    let delta_bytes = stats.udp_tx.bytes.saturating_sub(previous_bytes);
-                    (elapsed_ms > 0)
-                        .then(|| ((delta_bytes.saturating_mul(8_000)) / elapsed_ms / 1_000) as u32)
-                });
-        self.transport_rate_baseline = Some((now, stats.udp_tx.bytes));
-        let metrics = NativeTransportMetrics {
-            smoothed_rtt_ms: Some(rtt_ms),
-            min_rtt_ms: self.transport_min_rtt_ms,
-            queue_delay_ms: self
-                .transport_min_rtt_ms
-                .map(|min| rtt_ms.saturating_sub(min)),
-            packet_loss_per_mille,
-            congestion_window_bytes: Some(stats.path.cwnd),
-            congestion_events: Some(stats.path.congestion_events),
-            send_rate_kbps,
-            acknowledged_goodput_kbps: self
-                .transport_feedback
-                .acknowledged_goodput_kbps
-                .or(self.media_goodput_kbps),
-            at_send_capacity: self.transport_feedback.at_send_capacity,
-            pto_count: self.transport_feedback.pto_count,
-        };
-        self.transport_metrics_sample_at = Some(now);
-        self.latest_transport_metrics = metrics;
-        metrics
-    }
-
-    pub fn transport_signals(&mut self) -> moqcast_core::MediaTransportSignals {
-        self.transport_metrics().congestion_signals()
-    }
-
-    pub fn set_current_video_bitrate_bps(&mut self, bitrate_bps: u32) {
-        self.current_video_bitrate_bps = bitrate_bps.max(1);
-    }
-
     pub fn set_pending_media(&mut self, pending: NativePendingMedia) {
         self.pending_media = pending;
     }
@@ -232,97 +131,17 @@ impl Publisher {
         self.media_pending()
     }
 
-    pub fn set_transport_feedback(&mut self, feedback: NativeTransportFeedback) {
-        self.transport_feedback = feedback;
-        self.transport_metrics_sample_at = None;
-    }
-
-    pub fn set_media_rate_control_mode(&mut self, mode: MediaRateControlMode) {
-        self.media_rate_control_mode = mode;
-        if mode == MediaRateControlMode::Off {
-            self.latest_media_rate_estimate = None;
-            self.last_media_rate_observation_at = None;
-        }
-    }
-
-    pub fn set_media_rate_policy(&mut self, policy: MediaRatePolicy) {
-        self.current_video_bitrate_bps = self
-            .current_video_bitrate_bps
-            .clamp(policy.min_bitrate_bps, policy.max_bitrate_bps);
-        self.media_rate_controller = MediaRateController::new(policy, self.controller.policy());
-        self.latest_media_rate_estimate = None;
-        self.last_media_rate_observation_at = None;
-    }
-
-    pub fn media_rate_estimate(&self) -> Option<&MediaRateEstimate> {
-        self.latest_media_rate_estimate.as_ref()
-    }
-
-    pub fn congestion_state(&self) -> MediaCongestionState {
-        self.congestion_tracker.state()
-    }
-
-    pub fn congestion_decision(&self) -> MediaCongestionDecision {
-        self.controller
-            .policy()
-            .decision_for_state(self.congestion_tracker.state())
-    }
-
-    pub fn congestion_decision_for_state(
-        &self,
-        state: MediaCongestionState,
-    ) -> MediaCongestionDecision {
-        self.controller.policy().decision_for_state(state)
-    }
-
-    pub fn congestion_policy(&self) -> MediaCongestionPolicy {
-        self.controller.policy()
-    }
-
     pub async fn send_with_outcome(
         &mut self,
         object: &MediaObject,
     ) -> Result<NativePublishOutcome> {
-        // Drive the congestion tracker and the rate controller on every
-        // object. Without these two calls the policy would always read as
-        // `Normal` and the rate estimate would stay `None`; audio would
-        // also miss the datagram fast path below.
         self.reap_media();
         let pending_media = self.media_pending();
-        let transport_metrics = self.transport_metrics();
-        let now_ms = self.congestion_clock.elapsed().as_millis() as u64;
-        let congestion_signals = MediaCongestionSignals {
-            write_p95_ms: percentile_ms(&self.write_samples_ms, 0.95),
-            pending_objects: pending_media.objects,
-            oldest_object_age_ms: pending_media
-                .oldest_age_ms
-                .max(object_age_ms(object.header.timing.capture_timestamp_us)),
-        };
-        let update = self.controller.observe_congestion(
-            &mut self.congestion_tracker,
-            now_ms,
-            congestion_signals,
-            transport_metrics.congestion_signals(),
-        );
-        if self.media_rate_control_mode != MediaRateControlMode::Off {
-            let rate_sample_due = self
-                .last_media_rate_observation_at
-                .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(1));
-            if rate_sample_due {
-                self.last_media_rate_observation_at = Some(Instant::now());
-                self.latest_media_rate_estimate =
-                    Some(self.media_rate_controller.observe(MediaRateObservation {
-                        now_ms,
-                        current_bitrate_bps: self.current_video_bitrate_bps,
-                        congestion: congestion_signals,
-                        transport: transport_metrics.rate_signals(),
-                    }));
-            }
-        }
-        // Drop stale deltas before paying the wire cost. The decision comes
-        // from the tracker just observed above, so this reflects the
-        // current `video_delta_max_age_ms` policy.
         let age_ms = object_age_ms(object.header.timing.capture_timestamp_us);
+        let transport = self.transport_metrics();
+        let update = self
+            .adaptation
+            .observe(&self.controller, transport, pending_media, age_ms);
         if object.header.priority == ObjectPriority::Audio && age_ms >= 200 {
             return Ok(NativePublishOutcome::DroppedMedia {
                 priority: ObjectPriority::Audio,
@@ -331,88 +150,24 @@ impl Publisher {
                 congestion: update.decision,
             });
         }
-        // Per-track dependency gate: after a severe or dependency drop the
-        // shell is asked for a new keyframe. Until it produces one, any
-        // additional video delta for the same track is dropped so the wire
-        // never advertises a frame the decoder cannot decode. Mirrors the
-        // Web sender's `state.adaptation.video.dropDeltasUntilKeyframe`.
-        if object.header.priority == ObjectPriority::VideoDelta
-            && self.awaiting_keyframe.is_awaiting(&object.header.track)
-        {
-            return Ok(NativePublishOutcome::DroppedVideoDelta {
-                age_ms,
-                reason: NativeDropReason::Dependency,
-                congestion: update.decision,
-            });
+        if object.header.priority == ObjectPriority::VideoDelta {
+            if let Some(reason) =
+                self.maybe_drop_video_delta(object, &update, age_ms, pending_media)
+            {
+                return Ok(NativePublishOutcome::DroppedVideoDelta {
+                    age_ms,
+                    reason,
+                    congestion: update.decision,
+                });
+            }
         }
-        if object.header.priority == ObjectPriority::VideoDelta
-            && update
-                .decision
-                .video_delta_max_age_ms
-                .is_some_and(|max_age_ms| age_ms >= max_age_ms)
-        {
-            self.shed_pending_video_after_drop(&object.header.track);
-            return Ok(NativePublishOutcome::DroppedVideoDelta {
-                age_ms,
-                reason: NativeDropReason::ObjectAge,
-                congestion: update.decision,
-            });
-        }
-        // Apply the shared pending-bytes and pending-objects limits in
-        // addition to age. This closes the previous gap where the Web sender
-        // dropped on a 2 MB byte ceiling and the native sender did not.
-        if object.header.priority == ObjectPriority::VideoDelta
-            && (pending_media.objects + 1
-                > update.decision.pending_limit.min(
-                    self.controller
-                        .policy()
-                        .queue_limits
-                        .max_pending_objects
-                        .saturating_sub(1),
-                )
-                || pending_media.bytes.saturating_add(object.payload.len())
-                    > MAX_PENDING_MEDIA_BYTES)
-        {
-            self.shed_pending_video_after_drop(&object.header.track);
-            return Ok(NativePublishOutcome::DroppedVideoDelta {
-                age_ms,
-                reason: NativeDropReason::PendingLimit,
-                congestion: update.decision,
-            });
-        }
-        // Severe congestion: drop every video delta in the group and force the
-        // shell to request a keyframe. This matches the Web sender's
-        // `shedSevereCongestion` semantics so both sides self-recover the
-        // same way instead of waiting on a remote keyframe request.
-        if object.header.priority == ObjectPriority::VideoDelta
-            && update.decision.state == MediaCongestionState::Severe
-            && update.desired_state == MediaCongestionState::Severe
-        {
-            self.shed_pending_video_after_drop(&object.header.track);
-            return Ok(NativePublishOutcome::DroppedVideoDelta {
-                age_ms,
-                reason: NativeDropReason::Dependency,
-                congestion: update.decision,
-            });
-        }
-        let alias = if let Some(alias) = self.aliases.get(&object.header.track) {
-            *alias
-        } else {
-            let alias = self.aliases.len() as u64;
-            self.publish_track(object.header.track.clone(), alias, &[])
-                .await?;
-            self.aliases.insert(object.header.track.clone(), alias);
-            alias
-        };
+
+        let alias = self.ensure_published(&object.header.track).await?;
         let max_datagram_size = self.connection.max_datagram_size().unwrap_or(0);
-        let decision = self.controller.decide_with_congestion(
-            object.header.priority,
-            object.header.payload_kind,
-            object.payload.len(),
-            max_datagram_size,
-            congestion_signals,
-        );
-        if decision.prefer_datagram {
+        let prefer_datagram = self
+            .controller
+            .prefers_datagram(object.header.priority, object.header.payload_kind);
+        if prefer_datagram {
             let encoded = object.encode_object_datagram(alias)?;
             if encoded.len() <= max_datagram_size {
                 let started = Instant::now();
@@ -427,7 +182,7 @@ impl Publisher {
         }
         // Hard bounds include unacknowledged bytes, but healthy ACK flight
         // time does not count as a stalled application write.
-        if self.media_tasks.len() >= 128
+        if self.media_tasks.len() >= MAX_PENDING_MEDIA_TASKS
             || pending_media.bytes.saturating_add(object.payload.len()) > MAX_PENDING_MEDIA_BYTES
         {
             if object.header.priority == ObjectPriority::VideoKeyframe {
@@ -440,10 +195,6 @@ impl Publisher {
                 congestion: update.decision,
             });
         }
-        // Stream fallback: encode, hand to the per-track subgroup pipeline,
-        // and report whether the controller had wanted a datagram. A true
-        // `prefer_datagram` that did not fit becomes a `datagram_fallback`
-        // for telemetry; a `StreamFirst` decision reports `false`.
         let bytes = object.encode_subgroup(alias)?;
         let wire_bytes = bytes.len();
         self.queue_media(object, bytes)?;
@@ -452,11 +203,35 @@ impl Publisher {
         }
         Ok(NativePublishOutcome::Sent {
             transport: NativeObjectTransport::Stream {
-                datagram_fallback: decision.prefer_datagram,
+                datagram_fallback: prefer_datagram,
             },
             wire_bytes,
             congestion: update.decision,
         })
+    }
+
+    fn maybe_drop_video_delta(
+        &mut self,
+        object: &MediaObject,
+        update: &MediaCongestionUpdate,
+        age_ms: u64,
+        pending: NativePendingMedia,
+    ) -> Option<NativeDropReason> {
+        let track = &object.header.track;
+        // A previous drop already retired this track's pending writes.
+        if self.awaiting_keyframe.is_awaiting(track) {
+            return Some(NativeDropReason::Dependency);
+        }
+        let reason = self
+            .controller
+            .video_delta_drop_reason(&update.decision, age_ms, pending, object.payload.len())
+            .or_else(|| {
+                (update.decision.state == MediaCongestionState::Severe
+                    && update.desired_state == MediaCongestionState::Severe)
+                    .then_some(NativeDropReason::Dependency)
+            })?;
+        self.shed_pending_video_after_drop(track);
+        Some(reason)
     }
 
     /// Publishes an application-independent object using the draft-23 wire format.
@@ -466,17 +241,10 @@ impl Publisher {
     /// `finish_subgroup` or `finish`. The publisher rejects writes to a
     /// `(group_id, subgroup_id)` it has already finished using its
     /// per-track `ClosedSubgroups` set, which mirrors the relay's
-    /// `track.closed_streams` so a duplicate is caught client-side before
+    /// closed stream history so a duplicate is caught client-side before
     /// the relay closes the connection.
     pub async fn send(&mut self, track: &TrackName, object: &standard::Object) -> Result<()> {
-        let alias = if let Some(alias) = self.aliases.get(track) {
-            *alias
-        } else {
-            let alias = self.aliases.len() as u64;
-            self.publish_track(track.clone(), alias, &[]).await?;
-            self.aliases.insert(track.clone(), alias);
-            alias
-        };
+        let alias = self.ensure_published(track).await?;
         let limits = standard::Limits::default();
         if object.subgroup_id.is_none() {
             let bytes = standard::Datagram {
@@ -617,25 +385,6 @@ impl Publisher {
         Ok(())
     }
 
-    pub(crate) fn record_write_sample(&mut self, elapsed: Duration) {
-        self.write_samples_ms.push(elapsed.as_millis() as u64);
-        const WRITE_SAMPLE_WINDOW: usize = 64;
-        if self.write_samples_ms.len() > WRITE_SAMPLE_WINDOW {
-            self.write_samples_ms.remove(0);
-        }
-        // One stalled write that crosses the severe p95 threshold promotes
-        // the state without waiting for `promote_hold_ms`. The next delta is
-        // then dropped by the pre-send severe guard so the shell's encoder
-        // can re-key without piling more objects on the wire.
-        let severe_p95 = self.controller.policy().thresholds.severe_write_p95_ms;
-        let sample_ms = elapsed.as_millis() as u64;
-        if sample_ms >= severe_p95
-            && self.congestion_tracker.state() != MediaCongestionState::Severe
-        {
-            self.promote_severe_after_writer_stall();
-        }
-    }
-
     /// Explicitly register a track before sending objects, retaining its opaque
     /// track properties. An existing publication cannot change properties.
     pub async fn publish(
@@ -644,10 +393,15 @@ impl Publisher {
         properties: &[standard::Property],
     ) -> Result<()> {
         anyhow::ensure!(!self.aliases.contains_key(track), "track already published");
-        let alias = self.aliases.len() as u64;
-        self.publish_track(track.clone(), alias, properties).await?;
-        self.aliases.insert(track.clone(), alias);
+        self.publish_track(track, properties).await?;
         Ok(())
+    }
+
+    async fn ensure_published(&mut self, track: &TrackName) -> Result<u64> {
+        if let Some(&alias) = self.aliases.get(track) {
+            return Ok(alias);
+        }
+        self.publish_track(track, &[]).await
     }
 
     /// Abandon an open subgroup without converting RESET into a successful FIN.
@@ -683,10 +437,10 @@ impl Publisher {
 
     async fn publish_track(
         &mut self,
-        track: TrackName,
-        alias: u64,
+        track: &TrackName,
         properties: &[standard::Property],
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let alias = self.aliases.len() as u64;
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
         request
             .write_all(&protocol::encode_publish(&protocol::Request {
@@ -700,8 +454,9 @@ impl Publisher {
             .await?;
         protocol::decode_request_ok(&read_control_message(&mut response).await?)?;
         self.responses.push(response);
-        self.requests.insert(track, request);
-        Ok(())
+        self.requests.insert(track.clone(), request);
+        self.aliases.insert(track.clone(), alias);
+        Ok(alias)
     }
 
     pub async fn finish(&mut self) -> Result<()> {
@@ -825,13 +580,7 @@ impl Publisher {
     /// from `request_local_keyframe` so the two write-stall vs. explicit
     /// events remain observable in logs and metrics.
     pub fn promote_severe_after_writer_stall(&mut self) -> bool {
-        let now_ms = self.congestion_clock.elapsed().as_millis() as u64;
-        let before = self.congestion_tracker.state();
-        let update = self.congestion_tracker.promote_immediately(
-            &self.controller.policy(),
-            now_ms,
-            MediaCongestionState::Severe,
-        );
+        let update = self.adaptation.promote_severe(&self.controller.policy());
         if !update.changed {
             return false;
         }
@@ -840,7 +589,7 @@ impl Publisher {
             self.shed_pending_video_after_drop(&track);
         }
         tracing::info!(
-            before = before.as_str(),
+            before = update.previous_state.as_str(),
             "native publisher promoted congestion to severe after writer stall"
         );
         true
@@ -1090,6 +839,36 @@ mod tests {
             let track = TrackName("video".into());
             publisher.add_test_alias(track.clone(), 0);
             publisher.add_test_alias(TrackName("audio".into()), 1);
+            // A queue drop retires this group even after the backlog clears.
+            let delta = media_object(
+                "video",
+                0,
+                1,
+                0,
+                Some(33_333),
+                ObjectPriority::VideoDelta,
+                PayloadKind::EncodedVideoChunk,
+                vec![0; 100],
+            );
+            publisher.set_pending_media(NativePendingMedia {
+                bytes: MAX_PENDING_MEDIA_BYTES,
+                ..Default::default()
+            });
+            assert!(matches!(
+                publisher.send_with_outcome(&delta).await?,
+                NativePublishOutcome::DroppedVideoDelta {
+                    reason: NativeDropReason::PendingLimit,
+                    ..
+                }
+            ));
+            publisher.set_pending_media(NativePendingMedia::default());
+            assert!(matches!(
+                publisher.send_with_outcome(&delta).await?,
+                NativePublishOutcome::DroppedVideoDelta {
+                    reason: NativeDropReason::Dependency,
+                    ..
+                }
+            ));
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_micros() as u64;
@@ -1109,6 +888,7 @@ mod tests {
             )
             .await??;
             assert_eq!(publisher.media_tasks.len(), 1);
+            assert!(!publisher.is_awaiting_keyframe_for_test(&track));
             let audio = media_object(
                 "audio",
                 0,

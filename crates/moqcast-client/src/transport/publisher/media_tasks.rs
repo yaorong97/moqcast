@@ -40,6 +40,7 @@ impl Publisher {
         let mut i = 0;
         let mut failed = Vec::new();
         let mut write_samples = Vec::new();
+        let mut acknowledged_bytes = 0;
         while i < self.media_tasks.len() {
             let task = &mut self.media_tasks[i];
             let outcome = task
@@ -67,7 +68,7 @@ impl Publisher {
                 .context("live media task failed")
                 .and_then(|result| result)
             {
-                Ok(true) => self.media_acked_bytes += task.bytes as u64,
+                Ok(true) => acknowledged_bytes += task.bytes as u64,
                 Ok(false) => {
                     if task.video {
                         failed.push((task.track.clone(), task.group));
@@ -90,13 +91,7 @@ impl Publisher {
                 self.shed_pending_video_after_drop(&track);
             }
         }
-        let elapsed_ms = self.media_ack_sample_at.elapsed().as_millis() as u64;
-        if elapsed_ms >= 1_000 {
-            self.media_goodput_kbps =
-                Some((self.media_acked_bytes.saturating_mul(8) / elapsed_ms) as u32);
-            self.media_acked_bytes = 0;
-            self.media_ack_sample_at = Instant::now();
-        }
+        self.transport.record_acknowledged(acknowledged_bytes);
     }
 
     pub(super) fn media_pending(&self) -> NativePendingMedia {
@@ -142,7 +137,7 @@ impl Publisher {
 
     pub(super) fn queue_media(&mut self, object: &MediaObject, bytes: Vec<u8>) -> Result<()> {
         anyhow::ensure!(
-            self.media_tasks.len() < 128,
+            self.media_tasks.len() < MAX_PENDING_MEDIA_TASKS,
             "too many pending media streams"
         );
         let closed = self
@@ -169,7 +164,7 @@ impl Publisher {
             - i32::from(moqcast_transport::media::priority_to_moq(
                 object.header.priority,
             ));
-        let rtt = self.latest_transport_metrics.smoothed_rtt_ms.unwrap_or(0);
+        let rtt = self.transport.smoothed_rtt_ms();
         let budget_ms = if object.header.priority == ObjectPriority::VideoKeyframe {
             1_000
         } else {
