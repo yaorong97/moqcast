@@ -1,413 +1,155 @@
 # MoqCast Web SDK
 
-`packages/web-sdk` 提供浏览器侧的 session、信令、WebTransport 和 MOQT API。它面向仓库内 Web Demo 以及其他需要嵌入 MoqCast 的页面或组件。
+**English** · [Simplified Chinese](README.zh-CN.md) · [Documentation](../../docs/README.md)
 
-SDK 负责：
+Use [`@moqcast/web-sdk`](src/index.ts) to create browser sessions, announce tracks and exchange MOQT draft-23 objects over WebTransport. Your application supplies encoded media, playback, queue management and reconnect logic. See the [Web Demo](../../apps/web-demo/src) for a complete implementation.
 
-- 创建、校验和关闭 signaling session；
-- 管理版本化 WebSocket signaling envelope；
-- 建立 WebTransport 和 MOQT control session；
-- 发布、订阅、初始 fill 与独立 FETCH；
-- 编解码标准 MOQT object，并以 opaque payload 交给应用层解释；
-- 提供媒体 payload、延迟、WebTransport stats、与 Native SDK 对齐的媒体速率估算，以及 Relay stats helper。
+## Set up the workspace
 
-SDK 不负责设备采集、WebCodecs 生命周期、播放渲染、页面状态、自动重连或完整的拥塞队列策略。这些职责当前由 `apps/web-demo` 承担。
+This private npm workspace exports TypeScript source. Use a TypeScript-aware bundler and a [supported Node.js version](../../package.json) such as 20.19.x. From the repository root, install dependencies and generate types and validators from the checked-in schemas.
 
-## 当前集成方式
-
-SDK 目前是私有源码包，没有独立的 `dist` 发布产物。根目录 npm workspaces 负责安装和链接，Web Demo 通过包的 `exports` 引用：
-
-```text
-@moqcast/web-sdk -> packages/web-sdk/src/index.ts
+```sh
+npm ci
+npm run generate:protocol --workspace @moqcast/web-sdk
 ```
 
-公开入口重新导出：
+Run the [local services](../../docs/deployment/server.md#local-demo). Serve your page in a secure context with WebTransport, Web Streams and BigInt. Proxy `/v1/` and WebSocket upgrades at `/v1/ws` to Signaling on the page's origin, as in the [Web Demo](../../apps/web-demo/vite.config.ts). The media endpoint comes from Signaling. Camera access and WebCodecs are needed only if your application uses them.
 
-- `session/`、`signaling/`、`transport/`、`publisher/` 和 `subscriber/` 中的客户端 API；
-- `media-protocol.ts`；
-- `media-utils.ts`；
-- `moqt.ts`；
-- `quic-media-rate-controller.ts`；
-- `relay-stats.ts`；
-- 生成的协议 validators 和 `Protocol*` 类型。
+## Create a client
 
-## 浏览器要求
-
-使用媒体 API 的浏览器必须提供：
-
-- WebTransport；
-- Web Streams；
-- BigInt；
-- 受信任上下文所需的 HTTPS 配置。
-
-WebCodecs、Canvas、WebAudio 和设备权限不由 SDK 直接要求，而由上层媒体实现决定。
-
-## 创建客户端
-
-```ts
-import { MoqCastBrowserClient } from "@moqcast/web-sdk";
-
-const client = new MoqCastBrowserClient({
-  signalingBaseUrl: "https://signal.example.com",
-  signalingWsUrl: "wss://signal.example.com/v1/ws",
-});
-```
-
-构造函数会校验 URL scheme。HTTP 地址必须使用 `http:`/`https:`，WebSocket 地址必须使用 `ws:`/`wss:`。
-媒体连接固定使用 MOQT draft-23，不提供 `transportProfile` 配置。
-
-## Session capabilities
-
-发布和观看都必须在创建 session 时声明能力：
+Put the following three TypeScript blocks in one browser module. The publisher and viewer use separate sessions in the same room. Set the advertised codecs to match your application.
 
 ```ts
 import {
-  OPAQUE_OBJECT_FORMAT,
-  MOQ_DRAFT_VERSION,
-  type CreateSessionRequest,
+  MoqCastBrowserClient, MOQ_DRAFT_VERSION, OPAQUE_OBJECT_FORMAT,
+  signalingWebSocketUrl, wallClockTimestampUs,
+  type ClientSignalingEvent, type CreateSessionRequest, type DecodedMoqtObject,
 } from "@moqcast/web-sdk";
 
+const client = new MoqCastBrowserClient({
+  signalingBaseUrl: location.origin,
+  signalingWsUrl: signalingWebSocketUrl(location.origin),
+});
+const room = { tenant_id: "demo", room_id: "live_123" };
+const track = "camera/main/video";
 const capabilities: CreateSessionRequest["capabilities"] = {
   transports: ["webtransport"],
   moq_draft: MOQ_DRAFT_VERSION,
   object_formats: [OPAQUE_OBJECT_FORMAT],
   media_protocols: ["moqt"],
   video_codecs: [
-    {
-      codec: "h264",
-      width: 1280,
-      height: 720,
-      fps: 30,
-      bitrate_bps: 2_000_000,
-    },
+    { codec: "h264", width: 1280, height: 720, fps: 30, bitrate_bps: 1_000_000 },
   ],
-  audio_codecs: [
-    {
-      codec: "opus",
-      sample_rate: 48_000,
-      channels: 2,
-    },
-  ],
+  audio_codecs: [{ codec: "opus", sample_rate: 48_000, channels: 2 }],
   tracks: [],
 };
 ```
 
-Publisher 通常把准备发布的 track 放入 `tracks`。Subscriber 可以传空数组，通过 signaling room snapshot 发现 track。
+## Publish a video track
 
-## 最小发布端
-
-```ts
-import {
-  MoqCastBrowserClient,
-  type EncodedObjectHeader,
-} from "@moqcast/web-sdk";
-
-const client = new MoqCastBrowserClient({
-  signalingBaseUrl: "https://signal.example.com",
-  signalingWsUrl: "wss://signal.example.com/v1/ws",
-});
-
-const session = await client.openSession({
-  role: "publisher",
-  tenant_id: "demo",
-  room_id: "room-1",
-  user_id: "publisher-1",
-  capabilities: {
-    ...capabilities,
-    tracks: ["camera/main/video"],
-  },
-});
-
-const signaling = await session.connectSignaling();
-const publisher = await session.openPublisher({
-  videoDeltaTransportMode: "stream_first",
-  writeTimeoutMs: 250,
-  onSend: (result) => {
-    console.debug(result.transport, result.wireBytes);
-  },
-});
-
-await publisher.publishTrack("camera/main/video");
-signaling.send({
-  type: "track.published",
-  track: {
-    namespace: session.session.namespace,
-    track: "camera/main/video",
-    kind: "video",
-    codec: "h264",
-  },
-});
-
-const header: EncodedObjectHeader = {
-  track: "camera/main/video",
-  priority: "video_keyframe",
-  payloadKind: "encoded_video_chunk",
-  groupId: 0n,
-  objectId: 0n,
-  captureTimestampUs: BigInt(Date.now()) * 1000n,
-  encodeTimestampUs: BigInt(Date.now()) * 1000n,
-  sendTimestampUs: 0n,
-};
-
-declare const payload: Uint8Array;
-await publisher.send({ header, payload });
-
-await publisher.close();
-await session.close();
-```
-
-`publisher.send()` 会在需要时自动调用 `publishTrack()`。显式提前 publish 可以让调用方在编码前确认 Relay 已接受该 track。
-
-## 对象发送规则
-
-`BrowserPublisher.send()` 根据 payload 和配置选择传输：
-
-| 对象 | 默认路径 |
-| --- | --- |
-| 视频关键帧 | subgroup stream |
-| `stream_first` 视频 delta | subgroup stream |
-| `datagram_first` 视频 delta | datagram |
-| 音频批次 | datagram |
-| 超过最大 datagram 的对象 | subgroup stream fallback |
-
-返回值为：
+`publishTrack` waits for the relay to accept the track. The separate `tracks.published` event makes it discoverable in the room catalog. Sending an object can also publish its track implicitly, but the catalog announcement is still the application's responsibility.
 
 ```ts
-type BrowserSendResult = {
-  transport: "datagram" | "stream";
-  fallbackToStream: boolean;
-  wireBytes: number;
-};
-```
+export async function startPublisher() {
+  const session = await client.openSession({
+    ...room, role: "publisher", user_id: "web_publisher",
+    capabilities: { ...capabilities, tracks: [track] },
+  });
+  try {
+    const signaling = await session.connectSignaling();
+    const publisher = await session.openPublisher({
+      videoDeltaTransportMode: "stream_first", writeTimeoutMs: 250,
+    });
+    await publisher.publishTrack(track);
+    signaling.send({
+      type: "tracks.published",
+      tracks: [{ namespace: session.session.namespace, track, kind: "video", codec: "h264" }],
+    } satisfies ClientSignalingEvent);
 
-每个可靠对象独占一个 uni stream，发送完成后关闭 writer 并释放锁，不按 track 或 GOP 复用 stream。
-`resetReliableTrackWriter()` 取消该 track 的在途对象（包括仍等待发布确认或开流的发送）。
-对象写入完成后自动发送 FIN，无需调用方管理 GOP writer。
-`close()` 阻止新发送并清理在途操作；`PUBLISH_DONE.stream_count` 使用实际打开的媒体流数。
-
-SDK 只实现单次发送和 writer 生命周期。pending queue、对象过期、latest-delta-wins、profile 降级和严重拥塞清理属于上层 sender controller。
-
-## 最小观看端
-
-```ts
-const session = await client.openSession({
-  role: "subscriber",
-  tenant_id: "demo",
-  room_id: "room-1",
-  user_id: "viewer-1",
-  target_publisher_id: "publisher-1",
-  capabilities,
-});
-
-const signaling = await session.connectSignaling();
-const stopEvents = signaling.onEvent((event, raw) => {
-  console.debug(event.type, raw);
-});
-
-const subscriber = await session.openSubscriber({
-  onObject: (object) => decodeAndRender(object),
-  onError: (error) => report(error),
-});
-
-await subscriber.subscribeTrack("camera/main/video");
-
-// 停止时释放事件处理器、media connection 和 signaling session。
-stopEvents();
-subscriber.close();
-await session.close();
-```
-
-`subscribeTrack()` 返回 Relay 分配的 track alias，并通过 SUBSCRIBE 的 `FILL_PARAMETERS` 请求初始历史；实时部分从 Next Object 开始。不再提供 draft-18 的 `fetchJoining()`。
-
-`BrowserSubscriber` 把 datagram、subgroup stream 和 fill/FETCH object 统一交给 `onObject`。`state` 可用于区分 `idle`、`subscribed` 和 `closed`。
-
-## 独立音频订阅
-
-当前 Relay session 绑定单个 track 时，配对音频需要独立媒体连接：
-
-```ts
-const audioSubscriber = await session.openIndependentSubscriber({
-  onObject: (object) => decodeAudio(object),
-  onError: (error) => report(error),
-});
-
-await audioSubscriber.subscribeTrack("microphone/main/audio");
-```
-
-`MoqCastBrowserSession.close()` 会同时关闭默认媒体连接和所有 independent media connections。
-
-## Signaling API
-
-Wire 上的 signaling message 使用稳定 envelope：
-
-```json
-{
-  "schema_version": 1,
-  "type": "video.keyframe.request",
-  "payload": {
-    "track": "camera/main/video",
-    "reason": "subscriber_join"
+    return {
+      sendKeyframe(payload: Uint8Array, groupId: bigint, captureTimestampUs: bigint) {
+        return publisher.send({
+          header: {
+            track, groupId, objectId: 0n, priority: "video_keyframe",
+            payloadKind: "encoded_video_chunk", captureTimestampUs,
+            encodeTimestampUs: BigInt(wallClockTimestampUs()), sendTimestampUs: 0n,
+          },
+          payload,
+        });
+      },
+      async close() {
+        try { await publisher.close(); } finally { await session.close(); }
+      },
+    };
+  } catch (error) {
+    await session.close();
+    throw error;
   }
 }
 ```
 
-SDK 对调用者暴露扁平事件：
+Call `const source = await startPublisher()` and keep it open. For each keyframe, call `await source.sendKeyframe(bytes, groupId, captureTimestampUs)` with an H.264 Annex B access unit including SPS/PPS, a new increasing group ID and the capture time in Unix microseconds. Start each group at object `0n`. For delta frames, keep the group ID, increment the object ID and use `video_delta`. Call `await source.close()` when done.
+
+## Subscribe to the publisher
 
 ```ts
-signaling.send({
-  type: "video.keyframe.request",
-  track: "camera/main/video",
-  reason: "subscriber_join",
-});
+export async function startViewer(onObject: (object: DecodedMoqtObject) => void) {
+  const session = await client.openSession({
+    ...room, role: "subscriber", user_id: "web_viewer",
+    target_publisher_id: "web_publisher", capabilities,
+  });
+  try {
+    const signaling = await session.connectSignaling();
+    await signaling.snapshotReady;
+    const subscriber = await session.openSubscriber({ onObject, onError: console.error });
+    await subscriber.subscribeTrack(track);
+    signaling.send({
+      type: "video.keyframe.request", track, reason: "subscriber_join",
+    } satisfies ClientSignalingEvent);
+    return async () => {
+      subscriber.close();
+      await session.close();
+    };
+  } catch (error) {
+    await session.close();
+    throw error;
+  }
+}
 ```
 
-SDK 会自动加入 `schema_version` 并把其余字段放进 `payload`。收到服务端消息时，SDK 使用生成 validator 校验 envelope，再向 `onEvent()` 发送 `{ type, ...payload }`。
+After the publisher starts, call `const stop = await startViewer(console.log)`. Send a keyframe while the viewer is active. Replace `console.log` with a decoder and renderer for playback. The keyframe request is advisory. A continuous publisher should handle it via `signaling.onEvent` and ask its encoder for a fresh keyframe. Call `await stop()` when leaving.
 
-`onEvent()`、`onClose()` 和 `onError()` 都返回取消监听函数。`ready` 在 WebSocket open 后完成；连接建立前关闭或失败时会 reject。
+`subscribeTrack` returns the track alias. It requests initial history with `FILL_PARAMETERS` and live delivery from Next Object. `onObject` receives media from streams, datagrams, fill and FETCH. Use `requestFetch` for explicit history requests and `onOpaqueObject` for raw objects. Use `openIndependentPublisher` and `openIndependentSubscriber` for paired audio on its own media connection, typically `microphone/main/audio`.
 
-## 协议校验与生成类型
+## Choose a delivery mode
 
-以下 validator 从 Rust 协议 Schema 生成并由 SDK 导出：
-
-- `validateCreateSessionRequest`；
-- `validateCreateSessionResponse`；
-- `validateClientSignalingMessage`；
-- `validateServerSignalingMessage`；
-- `validateRelayStatsResponse`。
-
-SDK 创建 session 时会自动添加当前 `schema_version`，并校验 response。调用方不需要在 `CreateSessionRequest` 中手工填写版本。
-
-生成的原始 wire 类型使用 `Protocol*` 名称导出：
-
-```ts
-import type {
-  ProtocolCreateSessionRequest,
-  ProtocolCreateSessionResponse,
-  ProtocolClientSignalingMessage,
-  ProtocolServerSignalingMessage,
-  ProtocolRelayStatsResponse,
-} from "@moqcast/web-sdk";
-```
-
-`CreateSessionRequest`、`SessionResponse`、`SignalingEvent` 等无前缀类型是面向 SDK 调用者的领域 API；`Protocol*` 表示原始 wire contract。
-
-## Congestion policy
-
-当前协议要求 session response 始终返回完整 `congestion_policy`。上层发送策略应使用：
-
-```ts
-const policy = session.session.congestion_policy;
-```
-
-`DEFAULT_CONGESTION_POLICY` 由 Rust 默认值生成，保留为具名导出，适合测试、离线策略计算或构造初始状态；它不用于兼容缺少该字段的旧服务端。
-
-## 协议类型与边界转换
-
-协议字段以 `generated/` 中的 Rust Schema 生成类型为准；`protocol/types.ts` 派生 SDK 视图，
-`types.ts` 和包根入口保留原有类型名称。浏览器配置、回调与媒体运行时对象仍由 SDK 定义。
-生成 validator 是类型谓词，验证成功后可直接使用对应 wire 类型。
-
-`parseSessionResponse`、`parseRelayStatsResponse`、`parseServerSignalingMessage` 接受未知 JSON，
-先验证版本和字段，再返回 SDK 视图；不合法的输入抛出 `code: "protocol"` 的错误。
-会话和信令解析将可空字段转成缺省值；会话缺失的 `allowed_video_profiles` 补为空数组。
-信令 envelope 转成 `{ type, ...payload }`，其中 `type` 始终来自 envelope。
-协议版本和能力值跟随生成类型，track 的 `kind` 与 wire 一致为字符串。
-
-部分 Relay 统计字段在 SDK 视图中保持可选，供本地观测使用；网络响应仍需满足生成
-validator。`SignalingEvent` 只包含服务端入站事件；QoE 上报等出站事件使用
-`ClientSignalingEvent`，不会作为服务端事件分发给发布端。
-
-## Relay stats
-
-Relay `/stats` 是版本化 JSON 契约。读取外部 JSON 时先校验：
-
-```ts
-import {
-  relayPressureForTrack,
-  parseRelayStatsResponse,
-} from "@moqcast/web-sdk";
-
-const raw: unknown = await response.json();
-const stats = parseRelayStatsResponse(raw);
-const pressure = relayPressureForTrack(
-  stats,
-  "camera/main/video",
-  session.session.namespace,
-);
-```
-
-`relayPressureForTrack()` 从匹配的 track 和最慢 subscriber 中提取 dropped delta、queued objects/bytes 和 slow strikes。
-
-## Media helpers
-
-工具统一由包根入口导出。
-音频封装实现归属 `media/audio-payload.ts`，浏览器网络与 WebTransport 统计归属
-`transport/stats.ts`；时间戳、namespace 和调试辅助保留在 `media-utils.ts`。包括：
-
-- `encodeAudioPayload()` / `decodeAudioPayload()`；
-- `wallClockTimestampUs()` / `latencySinceCaptureMs()`；
-- `namespacePath()`；
-- `mediaObjectDebugSummary()`；
-- `browserConnectionInfo()`；
-- `readWebTransportStats()` / `extractWebTransportStatsReport()`。
-
-包根入口的 `MoqtStandard` 命名空间公开底层 setup、varint、request、subgroup、datagram 和 FETCH 编解码函数。一般嵌入方优先使用 `BrowserPublisher`/`BrowserSubscriber`，只有协议测试或实现特殊媒体管道时才直接调用这些函数。
-
-## 错误处理
-
-SDK 对外抛出 `MoqCastClientError`，稳定错误分类为：
-
-| code | 含义 |
+| Media object | Transport |
 | --- | --- |
-| `configuration` | URL 或浏览器能力不满足要求 |
-| `network` | fetch、WebSocket、WebTransport 或写入超时 |
-| `http` | signaling HTTP 返回非成功状态 |
-| `protocol` | 响应校验失败或 MOQT 响应非法 |
-| `closed` | 对已关闭对象执行操作 |
+| Video keyframe | Reliable subgroup stream |
+| Video delta | Stream by default, datagram with `videoDeltaTransportMode: "datagram_first"` |
+| Audio batch | Datagram |
+| Media object too large for a datagram | Stream fallback |
 
-调用方应根据 `code` 决定重试、回退或终止，不应解析错误字符串。
+`send` returns `transport`, `fallbackToStream` and `wireBytes` and passes the same result to `onSend`. Each reliable object gets its own unidirectional stream and FIN. `resetReliableTrackWriter` cancels in-flight sends for a track. The application decides when to expire queued objects or lower the encoding profile. Take limits from `session.session.selected.allowed_video_profiles` and policy from `session.session.congestion_policy`. Use `DEFAULT_CONGESTION_POLICY` for offline calculations or tests.
 
-## 生命周期约定
+## Signaling and lifecycle
 
-- `MoqCastBrowserSession.connectSignaling()` 和 `connectMedia()` 会复用当前活动连接。
-- 同一默认 media slot 在 publisher/subscriber role 变化或连接关闭后重建。
-- `BrowserPublisher.close()`、`BrowserSubscriber.close()` 和 `MoqCastBrowserSession.close()` 可以重复调用。
-- `session.close()` 会关闭媒体连接、WebSocket，并调用 signaling DELETE session；服务端返回 404 视为已经关闭。
-- 页面组件卸载时应取消 signaling handlers，并关闭 subscriber/publisher 和 session。
+- `connectSignaling()` waits for the socket to open. `snapshotReady` waits for the first room snapshot. Register `onEvent`, `onClose` and `onError` handlers and call their returned unsubscribe functions during teardown.
+- Pass flat `ClientSignalingEvent` objects to `send`. The SDK wraps them as `{ schema_version, type, payload }`. Incoming messages are validated and exposed as flat `SignalingEvent` objects.
+- The session reuses its signaling socket and default media connection. Changing media roles replaces the default connection. Closing the session also closes independent connections and sends the session DELETE request. A 404 means the session is already gone.
+- Handle `MoqCastClientError.code`. Check URLs and browser support for `configuration`, connectivity and timeouts for `network`, HTTP status for `http`, and schema or MOQT compatibility for `protocol`. Stop using a handle after `closed`.
 
-## 协议代码生成
+## Protocol and diagnostics
 
-Rust 是 wire contract 的唯一源定义。修改 `moqcast-core` 协议 DTO 后，在仓库根目录执行：
+- The [public entry point](src/index.ts) exports `Protocol*` wire types and generated validators for session requests and responses, client and server signaling messages, and relay stats. `parseSessionResponse`, `parseServerSignalingMessage` and `parseRelayStatsResponse` validate unknown JSON and return SDK views.
+- Use `encodeAudioPayload` and `decodeAudioPayload` for audio batches, `latencySinceCaptureMs` for timing and `readWebTransportStats` for transport diagnostics. `MoqtStandard` exposes the lower-level draft-23 codecs for protocol work.
+- For trusted telemetry, parse a relay snapshot and use `relayPressureForTrack` to inspect queue depth, dropped deltas and slow subscribers. Keep the relay token on the server. See [monitoring](../../docs/deployment/server.md#monitoring).
 
-```bash
-npm ci
-./scripts/generate-web-protocol.sh
-```
+## Verify changes
 
-生成链路为：
+After modifying Rust protocol types, run `npm run generate:protocol` from the repository root with Rust installed. Commit the updated [schemas](../../schemas/protocol/v1). The workspace regenerates `src/generated/` locally. With generated files present, check the SDK and run its [tests](test).
 
-```text
-moqcast-core
-  -> tools/protocol-schema
-  -> schemas/protocol/v1
-  -> packages/web-sdk/src/generated
-```
-
-`schemas/protocol/v1` 和根目录 `package-lock.json` 纳入版本管理；`packages/web-sdk/src/generated` 由构建生成，不提交。
-
-## 开发验证
-
-在仓库根目录运行 `npm ci` 后，`npm run build` 生成协议并检查 SDK、构建两个 Web 应用；
-`npm test` 生成协议并执行 SDK 与 Demo 测试。已有生成产物时可单独运行：
-
-```bash
+```sh
 npm run build --workspace @moqcast/web-sdk
 npm test --workspace @moqcast/web-sdk
 ```
-
-SDK 测试位于 `test/`，按 `protocol`、`moqt-standard`、`standard-endpoints`、`publisher`、
-`rate-control`、`transport-stats` 和 `relay-stats` 拆分；其中 `standard-endpoints` 覆盖标准协议的发布、订阅与 FETCH 行为。
-测试通过公开包入口导入；跨端速率控制向量位于仓库根目录
-`tests/fixtures/`。SDK 测试不依赖 Demo 的源码或设备 UI。
-
-`test/protocol-types.ts` 随 `npm run build` 执行编译期协议兼容检查。

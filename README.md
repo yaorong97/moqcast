@@ -48,14 +48,14 @@ flowchart LR
 | Client | Supported platforms | Features |
 | --- | --- | --- |
 | **Web** | Browsers with WebTransport and WebCodecs | Use the [Web Demo](apps/web-demo) to stream camera video, share a screen or watch a stream. Integrate publishing and subscriptions into your own app with the [Web SDK](packages/web-sdk/README.md). |
-| **[Native CLI](apps/cli/README.md)** | [Linux](docs/zh-CN/platforms/linux.md) and [macOS](docs/zh-CN/platforms/macos.md) (Apple Silicon) | Publish and watch streams with GStreamer using `moqcast-publish` and `moqcast-watch`. |
+| **[Native CLI](apps/cli/README.md)** | [Linux](docs/platforms/linux.md) and [macOS](docs/platforms/macos.md) (Apple Silicon) | Publish and watch streams with GStreamer using `moqcast-publish` and `moqcast-watch`. |
 
-[CLI packages](https://github.com/yaorong97/moqcast/releases) target Ubuntu 24.04 amd64. The client and platform guides are in Simplified Chinese.
+[CLI packages](https://github.com/yaorong97/moqcast/releases) target Ubuntu 24.04 amd64. See the [installation guide](docs/deployment/linux-cli.md) for checksum verification and setup.
 
 ## Documentation
 
 - [Documentation Index](docs/README.md)
-- [Deployment Guide](docs/zh-CN/deployment/server.md) (Chinese)
+- [Deployment Guide](docs/deployment/server.md)
 - [Roadmap](docs/zh-CN/planning/roadmap.md) (Chinese)
 
 ## License

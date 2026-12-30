@@ -1,10 +1,10 @@
 # Linux CLI
 
-最后更新：2026-10-18。
+[English](../../platforms/linux.md) · **简体中文** · [文档导航](../README.md)
 
-本文说明 CLI 在 Linux 上的依赖、编译和采集设备适配。通用的发布、观看、配置、日志和 Web 互操作用法见 [MoqCast CLI](../../../apps/cli/README.md)。
+本文说明 CLI 在 Linux 上的依赖、编译和采集设备适配。通用的发布、观看、配置、日志和 Web 互操作用法见 [MoqCast CLI](../../../apps/cli/README.zh-CN.md)。
 
-Cargo 包名为 `moqcast-cli`，命令名为 `moqcast-publish` 和 `moqcast-watch`。macOS ARM64 首版接入见 [macOS 平台文档](macos.md)。
+Cargo 包名为 `moqcast-cli`，命令名为 `moqcast-publish` 和 `moqcast-watch`。macOS ARM64 构建方法见 [macOS 平台文档](macos.md)。
 
 开发机默认构建 Ubuntu `amd64`，也支持使用 `/opt/sdk` 中的 Buildroot 工具链交叉构建 Linux `arm64` 客户端。
 
@@ -18,7 +18,7 @@ sudo apt install -y build-essential pkg-config libssl-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-tools gstreamer1.0-plugins-base \
   gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-plugins-ugly
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pulseaudio
 rustup toolchain install stable
 rustup target add x86_64-unknown-linux-gnu
 ```
@@ -96,7 +96,7 @@ x64 和 ARM64 的 Rust target 分别是 `x86_64-unknown-linux-gnu`、`aarch64-un
 
 默认视频链路为 `v4l2src -> decodebin -> videoconvert -> videorate -> encoder -> h264parse -> appsink`，其中 `h264parse` 只用于 H.264；音频链路为 `pulsesrc -> audioconvert -> audioresample -> opusenc -> appsink`。
 
-硬件编码器和属性依赖目标设备及 BSP，使用 `gst-inspect-1.0 <encoder>` 确认节点、属性类型和单位，再设置 `video.encoding.encoder_factory` / `encoder_properties`。通用编码和拥塞控制能力见 [CLI 当前范围](../../../apps/cli/README.md#当前范围)。
+硬件编码器和属性依赖目标设备及 BSP，使用 `gst-inspect-1.0 <encoder>` 确认节点、属性类型和单位，再设置 `video.encoding.encoder_factory` / `encoder_properties`。通用编码和拥塞控制能力见 [CLI 传输与自适应](../../../apps/cli/README.zh-CN.md#传输与自适应)。
 
 RV1126B 相机测试使用独立的 [publish_rv1126b.toml](../../../apps/cli/config/publish_rv1126b.toml)，其中指定 `/dev/video12`、`mpph264enc` 及其编码属性，并关闭音频。相机上的采集设备、信令地址和证书校验设置按测试环境调整；运行时将编译产物和配置文件复制到相机，再执行：
 
@@ -108,8 +108,17 @@ RV1126B 相机测试使用独立的 [publish_rv1126b.toml](../../../apps/cli/con
 
 音频输入节点、设备选择、回声消除和 PipeWire portal 接入仍需继续完善。
 
+## 验证构建
+
+在仓库根目录运行常规测试。第二条命令还会使用 GStreamer 测试源检查 Annex B 关键帧和分辨率切换。
+
+```sh
+cargo test --locked -p moqcast-cli
+cargo test --locked -p moqcast-cli --bin moqcast-publish -- --ignored
+```
+
 ## 弱网验证
 
-CLI 与 Web 的基本互操作使用 [cli-web-smoke.sh](../../../tests/smoke/cli-web-smoke.sh)，运行方法见 [CLI Web 双向互测](../../../apps/cli/README.md#web-双向互测)。
+CLI 与 Web 的基本互操作使用 [cli-web-smoke.sh](../../../tests/smoke/cli-web-smoke.sh)，运行方法见 [CLI Web 双向互测](../../../apps/cli/README.zh-CN.md#web-双向互测)。
 
 Linux 上可用 [netem.sh](../../../tests/weak-network/netem.sh) 建立受控网络条件，并记录 QoE / telemetry、关键帧请求和重连次数。[linux-weak-network-e2e.sh](../../../tests/weak-network/linux-weak-network-e2e.sh) 依赖 Linux network namespace、`tc` 和 iptables，默认编排 Web 弱网测试；设置 `MOQCAST_WEAK_CLIENT=native` 可改用 CLI Publisher/Watcher。Native 默认使用 `fakesink`，验证接收连续性与新鲜度，实际解码和播放仍需单独验收。具体方法见 [延迟自动化](../testing/latency-automation.md)。

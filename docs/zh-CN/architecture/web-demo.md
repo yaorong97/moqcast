@@ -3,7 +3,7 @@
 最后更新：2026-10-03。
 
 本文说明 `packages/web-sdk` 与 `apps/web-demo` 的职责和数据流。公开 API 与完整示例见
-[Web SDK](../../../packages/web-sdk/README.md)，协议行为以[信令协议](../protocol/signaling.md)和
+[Web SDK](../../../packages/web-sdk/README.zh-CN.md)，协议行为以[信令协议](../protocol/signaling.md)和
 [MOQT draft-23 协议](../protocol/moqt-profile.md)为准。
 
 ## 分层与依赖
@@ -43,7 +43,7 @@ Web SDK；SDK 不依赖 Demo 的 DOM、设备 UI、视频档位或测试桥。
 `MoqCastBrowserSession` 持有逻辑 session 并懒加载信令和媒体连接；
 `BrowserPublisher` 管理 PUBLISH、alias 与对象发送，`BrowserSubscriber` 管理 SUBSCRIBE、
 订阅 fill 和对象接收。SDK 在 JSON 边界使用生成 validator，并向应用返回统一的
-错误分类。具体调用方式见 [Web SDK](../../../packages/web-sdk/README.md)。
+错误分类。具体调用方式见 [Web SDK](../../../packages/web-sdk/README.zh-CN.md)。
 
 SDK 的协议字段来源是 `generated/`。`protocol/types.ts` 仅定义 SDK 视图和明确的兼容差异：
 可空值转换为缺省值、缺失的 `allowed_video_profiles` 转为空数组、部分统计观测和 adaptation

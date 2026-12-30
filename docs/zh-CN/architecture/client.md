@@ -73,14 +73,14 @@ Web SDK 的公开入口是 `packages/web-sdk/src/index.ts`，当前由 Web Demo 
 尚未发布独立 `dist` 包。Web Demo 负责 MediaDevices、WebCodecs、AudioWorklet、Canvas、
 页面状态和自动化测试桥。
 
-公开 API、最小发布/观看示例见 [Web SDK](../../../packages/web-sdk/README.md)，内部模块边界见
+公开 API、最小发布/观看示例见 [Web SDK](../../../packages/web-sdk/README.zh-CN.md)，内部模块边界见
 [Web 架构](web-demo.md)。
 
 ## CLI
 
 `apps/cli` 中的 publisher/watch 使用 GStreamer，并通过 TOML 替换 source、encoder、decoder 和
 sink。协议与发送策略由 `moqcast-client` 提供。通用用法见
-[MoqCast CLI](../../../apps/cli/README.md)。Linux 与 macOS ARM64 共用 GStreamer 媒体管线；Mac 通过
+[MoqCast CLI](../../../apps/cli/README.zh-CN.md)。Linux 与 macOS ARM64 共用 GStreamer 媒体管线；Mac 通过
 GStreamer 的 Cocoa 主线程入口启动 Tokio 应用，使用独立默认配置。构建与设备适配见
 [Linux 平台文档](../platforms/linux.md)与 [macOS 平台文档](../platforms/macos.md)，打包安装见 [Linux CLI 部署](../deployment/linux-cli.md)。
 

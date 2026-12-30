@@ -47,10 +47,10 @@ flowchart LR
 
 | 客户端 | 支持平台 | 功能 |
 | --- | --- | --- |
-| **Web** | 支持 WebTransport 和 WebCodecs 的浏览器 | 使用 [Web Demo](apps/web-demo) 发布摄像头画面、共享屏幕或观看直播，也可以通过 [Web SDK](packages/web-sdk/README.md) 在自己的应用中接入发布和订阅功能。 |
-| **[Native CLI](apps/cli/README.md)** | [Linux](docs/zh-CN/platforms/linux.md) 和 [macOS](docs/zh-CN/platforms/macos.md)（Apple Silicon） | 基于 GStreamer，使用 `moqcast-publish` 发布，使用 `moqcast-watch` 观看。 |
+| **Web** | 支持 WebTransport 和 WebCodecs 的浏览器 | 使用 [Web Demo](apps/web-demo) 发布摄像头画面、共享屏幕或观看直播，也可以通过 [Web SDK](packages/web-sdk/README.zh-CN.md) 在自己的应用中接入发布和订阅功能。 |
+| **[Native CLI](apps/cli/README.zh-CN.md)** | [Linux](docs/zh-CN/platforms/linux.md) 和 [macOS](docs/zh-CN/platforms/macos.md)（Apple Silicon） | 基于 GStreamer，使用 `moqcast-publish` 发布，使用 `moqcast-watch` 观看。 |
 
-[CLI 发行包](https://github.com/yaorong97/moqcast/releases)面向 Ubuntu 24.04 amd64。
+[CLI 发行包](https://github.com/yaorong97/moqcast/releases)面向 Ubuntu 24.04 amd64。校验和配置步骤见[安装指南](docs/zh-CN/deployment/linux-cli.md)。
 
 ## 文档
 

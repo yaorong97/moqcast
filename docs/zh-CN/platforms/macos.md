@@ -1,6 +1,6 @@
 # macOS ARM64 CLI
 
-最后更新：2026-11-06。
+[English](../../platforms/macos.md) · **简体中文** · [文档导航](../README.md)
 
 首版仅面向 Apple Silicon，复用现有 Rust SDK 和 GStreamer 媒体管线。代码、配置和本地构建入口已接入，暂不接入 macOS CI。不包含 Intel Mac、Windows、屏幕采集、系统音频采集、媒体运行库打包及签名公证。
 
@@ -17,7 +17,7 @@ sh scripts/release/build-macos-cli.sh debug
 
 脚本参数为 `[release|debug] [bin ...]`，默认构建两个命令的 Release 版本；也可以仅构建 `moqcast-publish` 或 `moqcast-watch`。产物位于 `target/aarch64-apple-darwin/<profile>/`。此版本动态依赖外部安装的 GStreamer，不能只复制两个二进制到干净机器使用。
 
-macOS 14 已不在当前 Homebrew 的预编译包支持范围内，建议从 [GStreamer 官网](https://gstreamer.freedesktop.org/download/)安装同版本的 macOS Universal 运行库和开发库。使用官方 SDK 时，直接使用 Cargo 编译、运行或测试前，从仓库根目录加载环境脚本（每个新终端执行一次）：
+也可以从 [GStreamer 官网](https://gstreamer.freedesktop.org/download/)安装同版本的 macOS Universal 运行库和开发库。使用官方 SDK 时，直接使用 Cargo 编译、运行或测试前，从仓库根目录加载环境脚本（每个新终端执行一次）：
 
 ```bash
 source ./macos-env.sh
@@ -39,11 +39,11 @@ done
 
 ## 发布与观看
 
-从仓库根目录运行；Mac 会自动选择 `_macos.toml` 配置，也可以用 `--config` 指向自己的文件：
+从仓库根目录运行时，Mac 会自动选择 `_macos.toml` 配置。先按 [CLI 指南](../../../apps/cli/README.zh-CN.md#准备本地配置)准备本地副本并检查证书设置，再按需运行以下命令。
 
 ```bash
-cargo run --locked -p moqcast-cli --bin moqcast-publish -- --config apps/cli/config/publish_macos.toml
-cargo run --locked -p moqcast-cli --bin moqcast-watch -- --config apps/cli/config/watch_macos.toml
+cargo run --locked -p moqcast-cli --bin moqcast-publish -- --config .local/cli/publish.toml
+cargo run --locked -p moqcast-cli --bin moqcast-watch -- --config .local/cli/watch.toml
 ```
 
 先按运行环境修改信令 URL、房间和租户；观看配置还需填写实际 `session.publisher_id`。相机使用 `avfvideosrc`，麦克风使用 `osxaudiosrc`，音频输出使用 `osxaudiosink`。默认打开系统默认输入设备；外接设备的选择属性以本机 `gst-inspect-1.0` 为准。
@@ -56,7 +56,7 @@ GStreamer >= 1.22 的 `macos_main` 保持 Cocoa 事件循环在进程主线程�
 
 默认显式使用 `x264enc` 和 `avdec_h264`，优先验证与 Linux/Web 的互通，并沿用软件编码器动态码率和 FPS 控制。
 
-将发布配置的 `video.encoding.encoder_factory` 改为 `vtenc_h264` 可试用 VideoToolbox。该节点可能使用硬件或软件实现；需要强制硬件时，先确认本机有 `vtenc_h264_hw` 再显式选择。CLI 为这两个节点设置初始码率、关键帧间隔、实时模式并关闭帧重排；用户的 `encoder_properties` 最后应用，可覆盖这些默认值。此路径尚未启用动态码率/FPS 调整，也未完成实机验收，不能视作已具备软件路径的全部拥塞适配能力。
+将发布配置的 `video.encoding.encoder_factory` 改为 `vtenc_h264` 可试用 VideoToolbox。该节点可能使用硬件或软件实现；需要强制硬件时，先确认本机有 `vtenc_h264_hw` 再显式选择。CLI 为这两个节点设置初始码率、关键帧间隔、实时模式并关闭帧重排；用户的 `encoder_properties` 最后应用，可覆盖这些默认值。编码前可通过 `videorate` 限制帧率。只有插件的整数 `bitrate` 属性允许在播放时写入，才能动态调整 VideoToolbox 码率。动态分辨率调整适用于 `x264enc`。
 
 H.264 发布管线在 `h264parse` 后强制输出 Annex-B、AU 对齐，并在关键帧附带 SPS/PPS，避免 VideoToolbox 的 AVC 输出直接进入现有媒体对象协议。
 
@@ -76,8 +76,8 @@ cargo test --locked -p moqcast-cli --bin moqcast-publish videotoolbox_encoder_in
 手动互通复用以下脚本，Mac 会自动选择 Mac 配置：
 
 ```bash
-sh tests/smoke/cli-web-smoke.sh publish-web
-sh tests/smoke/cli-web-smoke.sh watch-web
+PUBLISH_CONFIG=.local/cli/publish.toml sh tests/smoke/cli-web-smoke.sh publish-web
+WATCH_CONFIG=.local/cli/watch.toml sh tests/smoke/cli-web-smoke.sh watch-web
 ```
 
 实机验收至少包括：Mac 发布 → Web/Linux 观看、Web/Linux 发布 → Mac 观看、音视频同时播放、晚加入与关键帧请求、断线重连、Ctrl+C 退出，以及首次授权/拒绝授权的反馈。VideoToolbox 需另做同样验证，并观察实际延迟和码率。

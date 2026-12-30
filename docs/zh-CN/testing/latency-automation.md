@@ -303,7 +303,7 @@ python3 tests/weak-network/weak-network-matrix.py --client web --backend netem \
 
 矩阵支持 `--chromium /absolute/path/to/chromium`，将指定可执行文件传给每个 Web 用例。
 UDP 与 netem 的同名场景不保证相同网络分布，尤其 `burst` 分别使用周期断流与
-Gilbert-Elliott 模型；选择入口和比较口径见[测试入口说明](../../../tests/README.md)。
+Gilbert-Elliott 模型；选择入口和比较口径见[测试入口说明](../../../tests/README.zh-CN.md)。
 Native/Web 矩阵、Relay 探针和压测目前均通过文档中的命令手动运行，未纳入 GitHub Actions。
 报告和失败产物保存在执行测试的机器上，需要长期留存的结果整理到 `docs/zh-CN/testing/results/`。
 

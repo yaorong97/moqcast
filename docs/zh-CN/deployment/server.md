@@ -1,51 +1,76 @@
 # 服务端部署
 
-最后更新：2026-12-30。
+[English](../../deployment/server.md) · **简体中文** · [文档导航](../README.md)
 
 本文按本地部署测试和公网部署组织服务端的 Docker Compose、镜像发布、运维与观测说明。
 本地测试与发布脚本在仓库根目录执行。公网 Compose 命令在部署副本的根目录执行。
 
-阅读入口：[本地部署测试](#本地部署测试) · [公网部署](#公网部署)。
+[本地部署测试](#本地部署测试) · [使用 Cargo 运行](#使用-cargo-运行) · [公网部署](#公网部署) · [运维手册](#运维手册) · [观测接口](#观测接口)
 
 ## 本地部署测试
 
 ### 本地 Docker Compose
 
-本地 compose 用于快速验证容器构建和进程启动。
+在仓库根目录执行。[本地 Compose](../../../docker-compose.yml) 会把端口发布到宿主机网络接口，且使用公开的开发密钥。请限制外部访问，仅在可信开发环境中使用。
 
-本地与公网容器使用相同的目录布局：配置分别以只读方式挂载到 `/etc/moqcast/relay.yaml`、`/etc/moqcast/signaling.yaml`，证书位于 `/certs/`，日志位于 `/var/log/moqcast/`，Signaling 持久化数据位于 `/var/lib/moqcast/`。本地证书、日志和数据仍分别保存在宿主机的 `.local/certs/`、`.local/logs/`、`.local/data/`，重建容器不会删除它们。
-
-启动：
-
-```bash
+```sh
 docker compose up --build
 ```
 
-访问：
+在另一个终端等待 Signaling 返回 `ok`。首次获取 Relay 证书指纹前，检查可能返回 503。
 
-```text
-http://127.0.0.1:5173
+```sh
+curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/readyz
 ```
 
-注意：本地 compose 默认前端是 `http`，`getUserMedia` 在 `127.0.0.1` 属于浏览器允许的安全上下文，可以采集摄像头和麦克风。
+| 地址 | 用途 |
+| --- | --- |
+| [Web Demo](http://127.0.0.1:5173) | 按[快速开始](../../../README.zh-CN.md#快速开始)在两个窗口中发布和观看。浏览器允许在本机回环地址采集音视频。 |
+| [管理后台](http://127.0.0.1:5174) | 输入 `local-dev-admin-secret` 查看房间和流。 |
+| `127.0.0.1:8080/tcp` | Signaling REST 和 WebSocket |
+| `127.0.0.1:4443/udp` | Relay WebTransport 媒体入口 |
+| `127.0.0.1:4444/tcp` | Relay 健康检查、统计和管理接口 |
 
-本地 Compose 为容器间 Relay stats 配置了仅供开发使用的 token，并开启 Admin API；在管理后台输入 `local-dev-admin-secret` 可查看聚合统计。Web Demo 默认不再从浏览器直连 `/stats`，因为该接口要求 `x-moqcast-stats-token` 请求头。宿主机排查时可用 `curl -H 'x-moqcast-stats-token: local-dev-stats-token' http://127.0.0.1:4444/stats`。
+在宿主机使用开发令牌查看 Relay 统计。
+
+```sh
+curl -fsS -H 'x-moqcast-stats-token: local-dev-stats-token' http://127.0.0.1:4444/stats
+```
+
+在仓库根目录执行 `docker compose down` 停止服务。重建容器后，宿主机的 `.local/certs/`、`.local/logs/` 和 `.local/data/` 仍会保留。
 
 ### WebTransport 证书
 
-Relay 首次启动时会在 `.local/certs/` 生成自签证书，并在日志里打印 SHA-256：
+Relay 在证书或私钥缺失时生成自签证书。设置 `relay.certificate_hash_enabled: true` 且未显式指定指纹时，Signaling 每 2 秒携带统计令牌，从 Relay 管理地址请求 `/v1/media/certificate-hash`。Web Demo 使用会话返回的 `media_certificate_hash` 设置 WebTransport 的 `serverCertificateHashes`。[原生 CLI](../../../apps/cli/README.zh-CN.md#准备本地配置) 需要单独配置证书信任。
 
-```text
-MoqCast relay certificate SHA-256 bytes: [...]
+首次获取成功前或连续 6 秒未刷新时，`/readyz` 和创建会话均返回 503。检查 Relay 日志、统计地址和令牌。已有证书过期时需要自行更换，替换证书和私钥后重启 Relay，再次等待服务就绪。
+
+## 使用 Cargo 运行
+
+在仓库根目录复制配置，保留 Compose 模板中的容器路径不变。所有文件内的相对路径均以 YAML 所在目录为基准，命令行传入的配置路径以启动目录为基准。
+
+```sh
+mkdir -p .local/config .local/certs .local/data .local/logs
+cp -n deploy/config/*.local.yaml .local/config/
 ```
 
-Relay 用实际加载的 WebTransport 证书计算指纹。Signaling 通过 `relay.stats_url` 的同一管理地址访问
-`GET /v1/media/certificate-hash`，携带 `x-moqcast-stats-token`，并把结果作为 `media_certificate_hash`
-下发给客户端。Web Demo 使用 `serverCertificateHashes` 校验证书。旧配置里的 Signaling `relay.cert_pem`
-字段会被忽略，可以删除。
+只修改 `.local/config/` 下的副本，现有副本不会被覆盖。
 
-使用自动发现时，替换证书后重启 Relay 即可。Signaling 每 2 秒获取一次指纹，首次获取前或缓存超过 6 秒时，
-`/readyz` 和创建会话返回 `503`。Relay 只在证书或私钥缺失时生成新 identity，已有证书过期需由部署流程更换。
+- Relay 的 `tls.cert_pem` 和 `tls.key_pem` 分别改为 `../certs/moqcast-relay.cert.pem` 和 `../certs/moqcast-relay.key.pem`。
+- Signaling 的 `registry_path` 改为 `../data/registry.json`，`relay.stats_url` 改为 `http://127.0.0.1:4444/stats`。
+- 两个服务的 `logging.directory` 均改为 `../logs`。设为 `null` 时只输出到控制台。
+
+先停止占用相同端口的容器，再分别在两个终端启动 Relay 和 Signaling。
+
+```sh
+cargo run --locked -p moqcast-relay -- -c .local/config/moqcast-relay.local.yaml
+```
+
+```sh
+cargo run --locked -p moqcast-signaling -- -c .local/config/moqcast-signaling.local.yaml
+```
+
+检查 `http://127.0.0.1:8080/readyz`。证书发现过程见[本地部署](#webtransport-证书)。如果客户端已信任证书且证书与媒体地址匹配，将 `relay.certificate_hash_enabled` 设为 `false`。YAML 不展开环境变量，修改后重启服务。
 
 ## 公网部署
 
@@ -60,7 +85,7 @@ Relay 用实际加载的 WebTransport 证书计算指纹。Signaling 通过 `rel
 | `moqcast-signaling` | [services/Dockerfile](../../../services/Dockerfile)（`signaling`） | Axum 信令 REST + WebSocket | `8080/tcp` |
 | `moqcast-relay` | [services/Dockerfile](../../../services/Dockerfile)（`relay`） | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
 
-公网部署使用 [docker-compose.public.yml](../../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../../deploy/nginx.public.conf) 做 HTTPS 入口。项目名固定为 `moqcast`，证书放在 `deploy/certs/`，日志写入仓库根目录的 `.local/logs/`。
+公网部署使用 [docker-compose.public.yml](../../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../../deploy/nginx.public.conf) 做 HTTPS 入口。项目名固定为 `moqcast`，证书放在 `deploy/certs/`，日志写入部署副本根目录的 `.local/logs/`。
 
 - `443/tcp`：前端页面、管理后台、信令 REST、WebSocket。
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
@@ -80,18 +105,9 @@ YAML 按用途分组；下文的点号表示分组下的字段，例如 `relay.s
 
 Relay 使用专用线程接收 UDP 包并按 QUIC 连接分发，连接处理和媒体转发由业务线程池执行。
 
-直接运行或使用 Cargo 时，也使用相同的配置入口。Git 管理的 local YAML 默认采用容器内的绝对路径；在宿主机直接运行前，编辑这两份文件：
+宿主机直接运行时，按[使用 Cargo 运行](#使用-cargo-运行)准备独立的配置副本。已编译的二进制或 systemd 服务也可传入绝对路径。
 
-- Relay：`tls.cert_pem`、`tls.key_pem` 改为 `../../.local/certs/moqcast-relay.cert.pem`、`../../.local/certs/moqcast-relay.key.pem`。
-- Signaling：`registry_path` 改为 `../../.local/data/registry.json`，`relay.stats_url` 改为 `http://127.0.0.1:4444/stats`。
-- 两个服务的 `logging.directory` 均改为 `../../.local/logs`。
-
-这些相对路径以 `deploy/config/` 为基准。切回 Compose 时恢复容器路径和 `http://relay:4444/stats`。先启动 Relay 生成开发证书，再启动 Signaling：
-
-```bash
-cargo run -p moqcast-relay -- -c deploy/config/moqcast-relay.local.yaml
-cargo run -p moqcast-signaling -- -c deploy/config/moqcast-signaling.local.yaml
-# 已编译的二进制或 systemd ExecStart：
+```sh
 ./target/debug/moqcast-relay-node -c /absolute/path/moqcast-relay.local.yaml
 ./target/debug/moqcast-signaling-server -c /absolute/path/moqcast-signaling.local.yaml
 ```
@@ -154,14 +170,20 @@ Web Demo 默认不从浏览器直连 Relay stats；管理后台通过同源 `/v1
 
 ### 公网 Docker Compose
 
-将仓库中的 `deploy/` 目录复制到 Git 工作区以外的部署目录，保留目录结构。以下配置文件仅在部署副本中填写真实密钥，切勿提交到仓库。
+在仓库根目录执行以下命令，只把 [Compose 文件](../../../deploy/docker-compose.public.yml)、Nginx 配置和[公网模板](../../../deploy/config)复制到 Git 工作区以外的部署目录。命令会保留已有副本。
 
-- `deploy/config/moqcast-relay.public.yaml`
-- `deploy/config/moqcast-signaling.public.yaml`
+```sh
+umask 077
+dest="$HOME/moqcast-deploy"
+mkdir -p "$dest/deploy/config" "$dest/deploy/certs"
+cp -n deploy/docker-compose.public.yml deploy/nginx.public.conf "$dest/deploy/"
+cp -n deploy/config/*.public.yaml "$dest/deploy/config/"
+cd "$dest"
+```
 
-在两个 YAML 文件中设置相同的 `auth.media_token_secret`，并将 Relay 的 `auth.stats_token` 与 Signaling 的 `relay.stats_token` 设置为相同的独立密钥。替换文件中的占位密钥和域名，再启动 Compose。密钥全部从配置文件读取，不读取环境变量或 `.env`。
+在部署副本的 `deploy/config/moqcast-relay.public.yaml` 和 `deploy/config/moqcast-signaling.public.yaml` 中设置相同的 `auth.media_token_secret`，并将 Relay 的 `auth.stats_token` 与 Signaling 的 `relay.stats_token` 设置为相同的独立密钥。替换文件中的占位密钥和域名，再启动 Compose。密钥全部从配置文件读取，不读取环境变量或 `.env`。
 
-生产环境建议额外设置 `auth.session_creation_secret`，由 API gateway 代替浏览器调用 `/v1/session`，并注入已认证的 tenant/room/user headers。
+开放服务前请限制访问者范围，或设置独立的会话创建密钥并配置[认证网关](#会话创建)。
 
 公网部署建议使用一台 VPS 或云主机，因为 Relay 需要公网 UDP。确认安全组/防火墙放行：
 
@@ -175,6 +197,46 @@ Web Demo 默认不从浏览器直连 Relay stats；管理后台通过同源 `/v1
 
 Signaling 默认持续每 2s 从 `relay.stats_url` 读取 per-track / per-subscriber 队列压力，并把压力聚合成 `publisher.adaptation.request` 发给目标发布端，不依赖 `auth.admin_secret`，不需要启用管理后台。是否执行码率、帧率和分辨率调整由推流客户端决定：CLI 的 `rate_control.mode`、Web 的 `rateControlMode` 设为 `enforced` 才执行自动调整；`shadow` 只观测，`off` 关闭速率估算，二者都继续接收压力信号。管理后台同时启用时不会重复请求 Relay，而是读取同一份缓存和差值窗口；连续 6s 没有成功快照后，管理 API 会把 Relay 标记为不可用。
 
+#### 会话创建
+
+`auth.session_creation_secret: null` 时，Signaling 接受请求中指定的身份。需要鉴权时，应设置独立密钥，将 `POST /v1/session` 交给可信网关，并阻止客户端绕过网关。网关先验证用户身份、房间和角色权限，再覆盖客户端提供的身份头并写入以下请求头。
+
+```http
+Authorization: Bearer <session_creation_secret>
+x-moqcast-tenant-id: demo
+x-moqcast-room-id: live_123
+x-moqcast-user-id: web_viewer
+x-moqcast-publisher-id: web_publisher
+```
+
+[身份处理逻辑](../../../services/signaling/src/session/auth.rs)要求两种角色都提供四个身份字段，并以请求头覆盖正文。订阅端使用最后一个字段选择目标发布者。发布端以认证用户作为发布者，目标字段会被清空。随附的 Nginx 配置不会注入这些请求头，单独开启密钥会导致普通客户端请求返回 401。
+
+两端的 `auth.media_token_secret` 应一致。媒体令牌有效期由 Signaling 的 `auth.media_token_ttl_seconds` 指定，模板为 3600 秒。`auth.admin_secret: null` 会关闭管理 API。`video` 下的 `max_width`、`max_height`、`max_fps` 和 `max_bitrate_bps` 可限制发布参数，`null` 表示不额外限制对应字段。
+
+#### 启动与验证
+
+在部署副本的 [docker-compose.public.yml](../../../deploy/docker-compose.public.yml) 中确认镜像仓库和版本。在 Signaling 的 `relay.media_endpoint` 中填写实际公网媒体地址。不要与媒体 token secret 共用 stats token。Compose 通过只读挂载配置文件及 `command: ["-c", "/etc/moqcast/<service>.yaml"]` 启动服务。
+
+准备证书：
+
+```text
+deploy/certs/fullchain.pem
+deploy/certs/privkey.pem
+```
+
+准备好配置文件及证书后，在部署副本的根目录（包含 `deploy/` 的目录）启动服务。
+
+```bash
+docker compose -f deploy/docker-compose.public.yml config -q
+docker compose -f deploy/docker-compose.public.yml pull
+docker compose -f deploy/docker-compose.public.yml up -d
+docker compose -f deploy/docker-compose.public.yml ps
+```
+
+通过 HTTPS 打开站点，按[快速开始](../../../README.zh-CN.md#快速开始)在两个窗口中发布和观看。确认观看端能收到音视频，以验证 UDP 媒体链路。
+
+公网模式不建议继续用 localhost 自签证书。WebTransport 在浏览器里对证书校验非常敏感，公网测试优先使用真实域名证书。
+
 #### 公网日志回收
 
 服务端容器会保留 stdout/stderr，因此 Docker 里仍可直接用：
@@ -183,17 +245,17 @@ Signaling 默认持续每 2s 从 `relay.stats_url` 读取 per-track / per-subscr
 docker compose -f deploy/docker-compose.public.yml logs -f signaling relay
 ```
 
-同时，`signaling` 和 `relay` 在 YAML 中设置了 `logging.directory: /var/log/moqcast`，并把容器目录映射到仓库根目录的 `.local/logs/`。Rust 服务会按 UTC 日期把 `tracing` 日志按天轮转写入：
+同时，`signaling` 和 `relay` 在 YAML 中设置了 `logging.directory: /var/log/moqcast`，并把容器目录映射到部署副本根目录的 `.local/logs/`。Rust 服务会按 UTC 日期把 `tracing` 日志按天轮转写入：
 
 ```text
 .local/logs/signaling.log.YYYY-MM-DD
 .local/logs/relay.log.YYYY-MM-DD
 ```
 
-公网压测后可以直接分析对应日期的文件：
+公网压测后，将日志复制到开发机，在源码仓库根目录分析对应日期的文件。
 
 ```bash
-python3 scripts/analyze_cc_logs.py ".local/logs/signaling.log.$(date -u +%F)"
+python3 scripts/analyze_cc_logs.py /path/to/signaling.log.YYYY-MM-DD
 ```
 
 脚本会从结构化日志里汇总：
@@ -210,29 +272,6 @@ python3 scripts/analyze_cc_logs.py ".local/logs/signaling.log.$(date -u +%F)"
 管理后台独立于 Web Demo，避免观众/发布者页面携带管理权限。Docker 本地模式访问 `http://127.0.0.1:5174`；公网模式访问 `https://<domain>/admin/`。
 
 设置 `auth.admin_secret` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。Signaling 后台任务在容器网络内每 2 秒查询并缓存 Relay stats；管理请求只读取缓存并输出 room、流、观看人数、队列和慢观看者汇总，不会同步等待 Relay。缓存超过 6 秒未更新时响应中的 `relay_available` 为 `false`；Relay `4444` 不需要对公网暴露。
-
-在部署副本的 [docker-compose.public.yml](../../../deploy/docker-compose.public.yml) 中确认镜像仓库和版本。在 Signaling 的 `relay.media_endpoint` 中填写实际公网媒体地址。不要与媒体 token secret 共用 stats token。Compose 通过只读挂载配置文件及 `command: ["-c", "/etc/moqcast/<service>.yaml"]` 启动服务。
-
-准备证书：
-
-```text
-deploy/certs/fullchain.pem
-deploy/certs/privkey.pem
-```
-
-准备好配置文件及证书后，在部署副本的根目录（包含 `deploy/` 的目录）启动服务。
-
-```bash
-docker compose -f deploy/docker-compose.public.yml up -d
-```
-
-访问：
-
-```text
-https://<your-domain>
-```
-
-公网模式不建议继续用 localhost 自签证书。WebTransport 在浏览器里对证书校验非常敏感，公网测试优先使用真实域名证书。
 
 #### 当前限制
 

@@ -8,11 +8,11 @@
 
 在一个终端中构建并启动本地 Relay：
 
-宿主机直接运行前，先按[服务端部署说明](../deployment/server.md#运行时配置)将 local YAML 中的容器路径改为宿主机路径。
+先按[宿主机配置说明](../deployment/server.md#使用-cargo-运行)准备 `.local/config/` 下的 Relay 配置副本。
 
 ```sh
 cargo build -p moqcast-relay -p moqcast-relay-bench --bin moqcast-relay-node --bin moqt-interop
-./target/debug/moqcast-relay-node -c deploy/config/moqcast-relay.local.yaml
+./target/debug/moqcast-relay-node -c .local/config/moqcast-relay.local.yaml
 ```
 
 在另一个终端中运行探针：

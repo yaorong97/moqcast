@@ -8,10 +8,10 @@
 
 | 目标 | 阅读入口 |
 | --- | --- |
-| 在网页中接入音视频 | [Web SDK](../../packages/web-sdk/README.md) 介绍浏览器会话、发布、订阅和对象收发。[Web Demo](architecture/web-demo.md) 介绍采集、编解码和播放。 |
-| 从终端发布或观看 | [CLI 使用指南](../../apps/cli/README.md) 介绍两个命令、TOML 配置和与浏览器的双向互测。 |
+| 在网页中接入音视频 | [Web SDK](../../packages/web-sdk/README.zh-CN.md) 介绍浏览器会话、发布、订阅和对象收发。[Web Demo](architecture/web-demo.md) 介绍采集、编解码和播放。 |
+| 从终端发布或观看 | [CLI 使用指南](../../apps/cli/README.zh-CN.md) 介绍两个命令、TOML 配置和与浏览器的双向互测。 |
 | 安装或构建原生客户端 | [Ubuntu 安装包](deployment/linux-cli.md) · [Linux 依赖与设备适配](platforms/linux.md) · [Apple Silicon 构建与权限](platforms/macos.md) |
-| 运行服务端 | [本地部署与证书](deployment/server.md#本地部署测试) · [公网部署](deployment/server.md#公网部署) · [运维手册](deployment/server.md#运维手册) · [观测接口](deployment/server.md#观测接口) |
+| 运行服务端 | [本地部署与证书](deployment/server.md#本地部署测试) · [使用 Cargo 运行](deployment/server.md#使用-cargo-运行) · [公网部署](deployment/server.md#公网部署) · [运维手册](deployment/server.md#运维手册) · [观测接口](deployment/server.md#观测接口) |
 
 ## 理解音视频传输流程
 
@@ -27,8 +27,8 @@
 
 | 目标 | 阅读入口 |
 | --- | --- |
-| 构建和检查代码 | [仓库结构与开发命令](architecture/repository.md) · [测试分层与运行条件](../../tests/README.md) |
-| 修改协议类型 | [协议制品与生成流程](../../schemas/README.md)说明如何生成代码以及哪些产物需要提交。 |
+| 构建和检查代码 | [仓库结构与开发命令](architecture/repository.md) · [测试分层与运行条件](../../tests/README.zh-CN.md) |
+| 修改协议类型 | [协议制品与生成流程](../../schemas/README.zh-CN.md)说明如何生成代码以及哪些产物需要提交。 |
 | 验证 MOQT 行为 | [互操作验证](testing/moqt-interoperability.md)说明本地探针的覆盖范围和独立实现的验收条件。 |
 | 测量延迟和弱网恢复 | [浏览器与原生客户端延迟自动化](testing/latency-automation.md) |
 | 测量 Relay 负载 | [进程内队列压测](testing/relay-queue-bench.md) · [WebTransport 端到端压测](testing/relay-e2e-bench.md) |
