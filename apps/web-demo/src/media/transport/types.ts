@@ -3,12 +3,23 @@ import type {
   MoqCastBrowserSession,
   DecodedMoqtObject,
 } from "@moqcast/web-sdk";
-import type { ClientAppState } from "../../app/client-state";
+import type { ClientMediaCountersState } from "../../observability/metrics";
+import type { ClientSessionState } from "../../session/state";
+import type { ClientTrackCatalogState } from "../../session/track-catalog";
+import type { ClientCodecState } from "../codecs/state";
+import type { ClientVideoPlaybackState } from "../playback-state";
+import type { ClientAdaptationState } from "../publisher/state";
+import type { ClientTransportState } from "./state";
 
-type MediaTransportState = Pick<
-  ClientAppState,
-  "session" | "video" | "transport" | "catalog" | "counters" | "codec" | "adaptation"
->;
+type MediaTransportState = {
+  session: ClientSessionState;
+  video: ClientVideoPlaybackState;
+  transport: ClientTransportState;
+  catalog: ClientTrackCatalogState;
+  counters: ClientMediaCountersState;
+  codec: ClientCodecState;
+  adaptation: ClientAdaptationState;
+};
 
 export type MediaTransportControllerOptions = {
   state: () => MediaTransportState;

@@ -1,5 +1,12 @@
 import { latencySinceCaptureMs } from "@moqcast/web-sdk";
-import type { ClientAppState } from "../app/client-state";
+import type { ClientCodecState } from "./codecs/state";
+import {
+  createAudioPlaybackState,
+  type AudioJitterStats,
+  type ClientAudioPlaybackState,
+} from "./playback-state";
+
+export { createAudioPlaybackState, type AudioJitterStats, type ClientAudioPlaybackState };
 
 /** Stats sent by public/audio-jitter-worklet.js. */
 type JitterStatsPacket = {
@@ -14,39 +21,10 @@ type JitterStatsPacket = {
   context_time: number;
 };
 
-export type AudioJitterStats = {
-  queuedFrames: number;
-  renderedFrames: number;
-  underflowFrames: number;
-  droppedFrames: number;
-  rebufferCount?: number;
-  targetMs?: number;
+export type AudioPlaybackState = {
+  audio: ClientAudioPlaybackState;
+  codec: ClientCodecState;
 };
-
-export type ClientAudioPlaybackState = {
-  jitterState: "initializing" | "active" | "fallback" | "unsupported";
-  jitterStats: AudioJitterStats;
-  contextState: AudioContextState | "none";
-  sampleRate?: number;
-  playedFrames: number;
-  lastPlayoutLatencyMs?: number;
-  lastCaptureTimestampUs?: number;
-  avSyncSkewMs?: number;
-  avSyncCorrections: number;
-  lastAvSyncCorrectionAt?: number;
-};
-
-export type AudioPlaybackState = Pick<ClientAppState, "audio" | "codec">;
-
-export function createAudioPlaybackState(): ClientAudioPlaybackState {
-  return {
-    contextState: "none",
-    jitterState: "unsupported",
-    jitterStats: { queuedFrames: 0, renderedFrames: 0, underflowFrames: 0, droppedFrames: 0 },
-    playedFrames: 0,
-    avSyncCorrections: 0,
-  };
-}
 
 export type AudioPlaybackOptions = {
   state: () => AudioPlaybackState;

@@ -1,8 +1,11 @@
 import type { EncodedObjectHeader, ObjectPriority } from "@moqcast/web-sdk";
-import type { ClientAppState } from "../../app/client-state";
+import type { ClientMediaCountersState } from "../../observability/metrics";
+import type { ClientSessionState } from "../../session/state";
 import type { DropReason } from "../publisher-congestion-policy";
+import type { ClientAdaptationState } from "../publisher/state";
 import type { RemoteFrameTiming } from "../video-renderer";
 import type { VideoDeltaTransportMode, VideoProfile } from "../video-profiles";
+import type { ClientCodecState } from "./state";
 
 export type AudioCodecConfig = {
   codec: string;
@@ -23,7 +26,12 @@ export type VideoPresentationTiming = {
   decoderQueueSizeAtInput: number;
 };
 
-type MediaCodecsState = Pick<ClientAppState, "session" | "codec" | "counters" | "adaptation">;
+type MediaCodecsState = {
+  session: ClientSessionState;
+  codec: ClientCodecState;
+  counters: ClientMediaCountersState;
+  adaptation: ClientAdaptationState;
+};
 
 export type MediaCodecsOptions = {
   state: () => MediaCodecsState;

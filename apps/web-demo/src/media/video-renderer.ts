@@ -1,15 +1,14 @@
 import { latencySinceCaptureMs } from "@moqcast/web-sdk";
 import { VIDEO_HEIGHT, VIDEO_WIDTH } from "./video-profiles";
 import type { PaintLatencySample } from "../app/test-bridge";
-import type { ClientAppState } from "../app/client-state";
+import type { ClientMediaCountersState } from "../observability/metrics";
+import type { ClientTelemetryState } from "../observability/telemetry-state";
+import type { ClientCodecState } from "./codecs/state";
+import { createVideoPlaybackState, type ClientVideoPlaybackState } from "./playback-state";
+import type { ClientAdaptationState, ClientPublisherSendState } from "./publisher/state";
+import type { ClientTransportState } from "./transport/state";
 
-export type ClientVideoPlaybackState = {
-  lastPaintedFrameAt?: number;
-};
-
-export function createVideoPlaybackState(): ClientVideoPlaybackState {
-  return {};
-}
+export { createVideoPlaybackState, type ClientVideoPlaybackState };
 
 export type RemoteFrameTiming = {
   captureTimestampUs: number;
@@ -25,10 +24,15 @@ export type RemoteFrameTiming = {
   decoderQueueSizeAtInput: number;
 };
 
-export type VideoRendererState = Pick<
-  ClientAppState,
-  "video" | "counters" | "publisherSend" | "codec" | "adaptation" | "telemetry" | "transport"
->;
+export type VideoRendererState = {
+  video: ClientVideoPlaybackState;
+  counters: ClientMediaCountersState;
+  publisherSend: ClientPublisherSendState;
+  codec: ClientCodecState;
+  adaptation: ClientAdaptationState;
+  telemetry: ClientTelemetryState;
+  transport: ClientTransportState;
+};
 
 export type VideoRendererOptions = {
   maxPaintSamples: number;

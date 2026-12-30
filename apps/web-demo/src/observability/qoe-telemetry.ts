@@ -5,8 +5,12 @@ import {
 } from "@moqcast/web-sdk";
 import type { ClientLogLevel, ClientLogSource } from "../ui/client-logs";
 import { formatBytes } from "../ui/display-format";
-import type { ClientAppState } from "../app/client-state";
-import type { CongestionState } from "../media/publisher-send-controller";
+import type { ClientViewState } from "../ui/view-state";
+import type { ClientCodecState } from "../media/codecs/state";
+import type { ClientAudioPlaybackState } from "../media/playback-state";
+import type { CongestionState } from "../media/publisher-congestion-policy";
+import type { ClientAdaptationState, ClientPublisherSendState } from "../media/publisher/state";
+import type { ClientTransportState } from "../media/transport/state";
 import {
   videoProfileIndex,
   videoProfileIsAllowed,
@@ -14,68 +18,25 @@ import {
   type VideoProfile,
   type VideoProfileId,
 } from "../media/video-profiles";
+import type { ClientSessionState } from "../session/state";
+import type { ClientTrackCatalogState } from "../session/track-catalog";
+import type { ClientRelayStatsState } from "./relay-stats";
+import { createQoeTelemetryState, type ClientTelemetryState } from "./telemetry-state";
 
-export type ClientTelemetryState = {
-  keyframe: {
-    sent: number;
-    received: number;
-    lastRequestAt?: number;
-  };
-  qoe: {
-    reportsSent: number;
-    adaptationRequestsReceived: number;
-    lastReportAt?: number;
-  };
-  publisher: {
-    reportsSent: number;
-    lastReportAt?: number;
-  };
-  audioJitter: {
-    lastReportedUnderflowFrames: number;
-    lastReportedDroppedFrames: number;
-  };
-  remote: {
-    lastAdaptationAt?: number;
-    congestionState?: CongestionState;
-    congestionReason?: string;
-    congestionSource?: string;
-  };
+export { createQoeTelemetryState, type ClientTelemetryState };
+
+type QoeTelemetryState = {
+  session: ClientSessionState;
+  codec: ClientCodecState;
+  audio: ClientAudioPlaybackState;
+  transport: ClientTransportState;
+  catalog: ClientTrackCatalogState;
+  relayStats: ClientRelayStatsState;
+  view: ClientViewState;
+  telemetry: ClientTelemetryState;
+  adaptation: ClientAdaptationState;
+  publisherSend: ClientPublisherSendState;
 };
-
-type QoeTelemetryState = Pick<
-  ClientAppState,
-  | "session"
-  | "codec"
-  | "audio"
-  | "transport"
-  | "catalog"
-  | "relayStats"
-  | "view"
-  | "telemetry"
-  | "adaptation"
-  | "publisherSend"
->;
-
-export function createQoeTelemetryState(): ClientTelemetryState {
-  return {
-    keyframe: {
-      sent: 0,
-      received: 0,
-    },
-    qoe: {
-      reportsSent: 0,
-      adaptationRequestsReceived: 0,
-    },
-    publisher: {
-      reportsSent: 0,
-    },
-    audioJitter: {
-      lastReportedUnderflowFrames: 0,
-      lastReportedDroppedFrames: 0,
-    },
-    remote: {},
-  };
-}
 
 type QoeTelemetryOptions = {
   state: () => QoeTelemetryState;

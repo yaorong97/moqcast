@@ -1,18 +1,15 @@
 import type { ConnectionConfig } from "../app/client-config";
 import type { VideoProfile } from "./video-profiles";
-import type { ClientAppState } from "../app/client-state";
 import { setClientState } from "../app/client-lifecycle";
+import type { ClientSessionState } from "../session/state";
+import { createMediaCaptureState, type ClientCaptureState } from "./capture-state";
 
-export type ClientCaptureState = {
-  hasLocalStream: boolean;
-  localStreamSource?: ConnectionConfig["publishSource"];
+export { createMediaCaptureState, type ClientCaptureState };
+
+type MediaCaptureState = {
+  session: ClientSessionState;
+  capture: ClientCaptureState;
 };
-
-type MediaCaptureState = Pick<ClientAppState, "session" | "capture">;
-
-export function createMediaCaptureState(): ClientCaptureState {
-  return { hasLocalStream: false };
-}
 
 type MediaCaptureControllerOptions = {
   state: () => MediaCaptureState;

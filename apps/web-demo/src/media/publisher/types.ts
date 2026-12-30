@@ -1,11 +1,17 @@
 import type { BrowserPublisher, CongestionPolicy } from "@moqcast/web-sdk";
-import type { ClientAppState } from "../../app/client-state";
+import type { ClientTelemetryState } from "../../observability/telemetry-state";
+import type { ClientSessionState } from "../../session/state";
+import type { ClientTransportState } from "../transport/state";
 import type { VideoProfile } from "../video-profiles";
+import type { ClientAdaptationState, ClientPublisherSendState } from "./state";
 
-export type PublisherSendControllerState = Pick<
-  ClientAppState,
-  "session" | "transport" | "publisherSend" | "adaptation" | "telemetry"
->;
+export type PublisherSendControllerState = {
+  session: ClientSessionState;
+  transport: ClientTransportState;
+  publisherSend: ClientPublisherSendState;
+  adaptation: ClientAdaptationState;
+  telemetry: ClientTelemetryState;
+};
 
 export type PublisherSendControllerOptions = {
   state: () => PublisherSendControllerState;

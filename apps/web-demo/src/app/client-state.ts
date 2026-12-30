@@ -1,9 +1,14 @@
 import { createRelayStatsState, type ClientRelayStatsState } from "../observability/relay-stats";
-import { createAudioPlaybackState, type ClientAudioPlaybackState } from "../media/audio-playback";
+import {
+  createAudioPlaybackState,
+  createVideoPlaybackState,
+  type ClientAudioPlaybackState,
+  type ClientVideoPlaybackState,
+} from "../media/playback-state";
 import type { ConnectionConfig } from "./client-config";
 import { createMediaCodecState, type ClientCodecState } from "../media/codecs/state";
 import { createMediaCountersState, type ClientMediaCountersState } from "../observability/metrics";
-import { createMediaCaptureState, type ClientCaptureState } from "../media/media-capture";
+import { createMediaCaptureState, type ClientCaptureState } from "../media/capture-state";
 import { createMediaTransportState, type ClientTransportState } from "../media/transport/state";
 import {
   createPublisherAdaptationState,
@@ -11,15 +16,13 @@ import {
   type ClientAdaptationState,
   type ClientPublisherSendState,
 } from "../media/publisher/state";
-import { createQoeTelemetryState, type ClientTelemetryState } from "../observability/qoe-telemetry";
 import {
-  createSessionState,
-  createTrackCatalogState,
-  type ClientSessionState,
-  type ClientTrackCatalogState,
-} from "../session/session-signaling-controller";
+  createQoeTelemetryState,
+  type ClientTelemetryState,
+} from "../observability/telemetry-state";
+import { createSessionState, type ClientSessionState } from "../session/state";
+import { createTrackCatalogState, type ClientTrackCatalogState } from "../session/track-catalog";
 import { createViewState, type ClientViewState } from "../ui/view-state";
-import { createVideoPlaybackState, type ClientVideoPlaybackState } from "../media/video-renderer";
 
 export type { ClientState } from "./client-lifecycle";
 
