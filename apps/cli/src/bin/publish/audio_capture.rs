@@ -10,8 +10,10 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 
-use crate::app::{build_audio_encoder, spawn_bus_logger, AUDIO_CAPTURE_QUEUE_CAPACITY};
-use crate::capture::{capture_timestamp_us, CapturedFrame};
+use crate::capture::{
+    capture_timestamp_us, spawn_bus_logger, CapturedFrame, AUDIO_CAPTURE_QUEUE_CAPACITY,
+};
+use crate::encoder::build_audio_encoder;
 use moqcast_cli::config::{enabled_audio, PublishConfig};
 use moqcast_cli::gst_elements::{build_node_element, element};
 

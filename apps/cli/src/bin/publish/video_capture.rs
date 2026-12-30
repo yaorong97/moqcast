@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::app::{build_video_encoder, spawn_bus_logger, VIDEO_CAPTURE_QUEUE_CAPACITY};
-use crate::capture::{capture_timestamp_us, CapturedFrame};
+use crate::capture::{
+    capture_timestamp_us, spawn_bus_logger, CapturedFrame, VIDEO_CAPTURE_QUEUE_CAPACITY,
+};
+use crate::encoder::build_video_encoder;
 use moqcast_cli::config::VideoEncodingConfig;
 use moqcast_cli::gst_elements::element;
 

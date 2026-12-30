@@ -1,8 +1,17 @@
-//! Frame data and timestamp conversion shared by publisher capture pipelines.
+//! Frame data, queue bounds, bus logging, and timestamp conversion shared by publisher capture pipelines.
 
+use anyhow::{anyhow, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use std::thread;
+use tracing::debug;
+
+pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
+// Keep the capture backlog bounded near the audio freshness budget. A
+// multi-second queue turns a brief video stall into seconds of late audio
+// even though the transport itself is using the datagram fast path.
+pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 16;
 
 pub(crate) enum CapturedFrame {
     Video {
@@ -42,4 +51,52 @@ pub(crate) fn capture_timestamp_us(sink: &gst_app::AppSink, sample: &gst::Sample
         .map(|age| age.useconds())
         .unwrap_or(0);
     now.saturating_sub(elapsed)
+}
+
+pub(crate) fn spawn_bus_logger(
+    pipeline: &gst::Pipeline,
+    label: &'static str,
+) -> Result<thread::JoinHandle<()>> {
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| anyhow!("GStreamer pipeline has no bus"))?;
+    Ok(thread::spawn(move || {
+        for message in bus.iter_timed(gst::ClockTime::NONE) {
+            use gst::MessageView;
+            match message.view() {
+                MessageView::Error(error) => {
+                    eprintln!(
+                        "GStreamer {label} ERROR from {:?}: {} ({:?})",
+                        error.src().map(|source| source.path_string()),
+                        error.error(),
+                        error.debug()
+                    );
+                }
+                MessageView::Warning(warning) => {
+                    eprintln!(
+                        "GStreamer {label} WARNING from {:?}: {} ({:?})",
+                        warning.src().map(|source| source.path_string()),
+                        warning.error(),
+                        warning.debug()
+                    );
+                }
+                MessageView::Eos(_) => {
+                    eprintln!("GStreamer {label} EOS");
+                    break;
+                }
+                MessageView::StateChanged(state)
+                    if state
+                        .src()
+                        .is_some_and(|source| source.type_().name() == "GstPipeline") =>
+                {
+                    debug!(
+                        "GStreamer {label} state {:?} -> {:?}",
+                        state.old(),
+                        state.current()
+                    );
+                }
+                _ => {}
+            }
+        }
+    }))
 }

@@ -30,52 +30,46 @@ mod camera;
 mod capture;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "publish/encoder.rs"]
+mod encoder;
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "publish/sender.rs"]
+mod sender;
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "publish/video_capture.rs"]
 mod video_capture;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-pub(crate) mod app {
-
-    use anyhow::{anyhow, bail, Context, Result};
+mod app {
+    use anyhow::{anyhow, Context, Result};
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use moqcast_base::shutdown::CtrlCSignal;
+    use moqcast_cli::config::{
+        enabled_audio, load_publish_config, AudioEncodingConfig, PublishConfig,
+    };
     use moqcast_client::{
-        encode_mca1_audio_payload, media_object, normalize_codec_name, AudioPayloadConfig,
-        NativeAudioProfile, NativePendingMedia, NativePublishOutcome, NativePublisherControlEvent,
-        NativePublisherMetrics, NativePublisherSession, NativePublisherSessionConfig,
+        NativeAudioProfile, NativePublisherSession, NativePublisherSessionConfig,
         NativeReconnectPolicy, NativeSenderControllerConfig, NativeVideoProfile,
     };
-    use moqcast_core::{
-        MediaCongestionDecision, MediaCongestionState, MediaRateControlMode, MediaRatePolicy,
-        ObjectPriority, PayloadKind,
-    };
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-    use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use moqcast_core::MediaRatePolicy;
+    use std::sync::{atomic::AtomicUsize, Arc};
+    use std::time::Duration;
     use tokio::sync::mpsc;
     use tracing::debug;
 
     use super::audio_capture::AudioCapture;
     use super::camera;
-    use super::capture::CapturedFrame;
+    use super::capture::{
+        CapturedFrame, AUDIO_CAPTURE_QUEUE_CAPACITY, VIDEO_CAPTURE_QUEUE_CAPACITY,
+    };
+    use super::encoder::{normalized_audio_codec, normalized_video_codec};
+    use super::sender::PublishSender;
     use super::video_capture::VideoCapture;
     use super::Args;
-    use moqcast_cli::config::{
-        enabled_audio, load_publish_config, AudioEncodingConfig, PublishConfig,
-        VideoDeltaTransportModeConfig, VideoEncodingConfig,
-    };
-    use moqcast_cli::diagnostics::hex_prefix;
-    use moqcast_cli::gst_elements::{apply_element_properties, element};
 
-    pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
-    // Keep the capture backlog bounded near the audio freshness budget. A
-    // multi-second queue turns a brief video stall into seconds of late audio
-    // even though the transport itself is using the datagram fast path.
-    pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 16;
     const TELEMETRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
     pub fn run(args: Args) -> Result<()> {
@@ -218,16 +212,7 @@ pub(crate) mod app {
         queued_capture_bytes: Arc<AtomicUsize>,
         ctrl_c: &CtrlCSignal,
     ) -> Result<bool> {
-        let mut group_id = 0_u64;
-        let mut video_object_id = 0_u64;
-        let mut video_sequence = 0_u64;
-        let mut audio_object_id = 0_u64;
-        let mut audio_sequence = 0_u64;
-        let video_track = config.video.track.as_str();
-        let default_video_duration_us = 1_000_000 / config.video.encoding.fps as u64;
-        let audio = enabled_audio(config)?;
-        let started_at = Instant::now();
-        let mut metrics = NativePublisherMetrics::default();
+        let mut sender = PublishSender::new(config, queued_capture_bytes)?;
         let mut telemetry_tick = tokio::time::interval(TELEMETRY_REPORT_INTERVAL);
         telemetry_tick.tick().await;
 
@@ -238,330 +223,45 @@ pub(crate) mod app {
                     return Ok(true);
                 }
                 event = publisher_session.next_control_event() => {
-                    let Some(event) = event? else {
-                        return Err(anyhow!("signaling websocket closed"));
-                    };
-                    if matches!(event, NativePublisherControlEvent::AdaptationRequest(_)) {
-                        metrics.record_adaptation_request();
-                    }
-                    handle_publisher_control_event(
-                        event,
-                        publisher_session,
-                        video_capture,
-                        &config.video.track,
-                        config.video.encoding.bitrate_bps,
-                        config.rate_control.mode,
-                    );
+                    sender.handle_control_event(event?, publisher_session, video_capture)?;
                 }
                 frame = video_samples.recv() => {
-                    publisher_session.set_pending_media(NativePendingMedia {
-                        objects: video_samples.len().saturating_add(audio_samples.len()),
-                        bytes: queued_capture_bytes.load(Ordering::Relaxed),
-                        oldest_age_ms: 0,
-                    });
-                    match frame.ok_or_else(|| anyhow!("GStreamer video capture pipeline stopped"))? {
-                        CapturedFrame::Video { payload, is_keyframe, duration_us, capture_timestamp_us, dependency_lost } => {
-                            if dependency_lost && !is_keyframe {
-                                publisher_session.request_local_keyframe(video_track);
-                                video_capture.request_keyframe();
-                            }
-                            let _ = queued_capture_bytes.fetch_update(
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                                |current| Some(current.saturating_sub(payload.len())),
-                            );
-                            if is_keyframe {
-                                group_id = group_id.saturating_add(1);
-                                video_object_id = 0;
-                            }
-                            let object = media_object(
-                                video_track,
-                                group_id,
-                                video_object_id,
-                                capture_timestamp_us,
-                                duration_us.or(Some(default_video_duration_us)),
-                                if is_keyframe {
-                                    ObjectPriority::VideoKeyframe
-                                } else {
-                                    ObjectPriority::VideoDelta
-                                },
-                                PayloadKind::EncodedVideoChunk,
-                                payload,
-                            );
-                            debug!(
-                                sequence = video_sequence,
-                                group = object.header.group_id,
-                                object = object.header.object_id,
-                                key = is_keyframe,
-                                bytes = object.payload.len(),
-                                duration_us = ?object.header.duration_us,
-                                prefix = %hex_prefix(&object.payload),
-                                "video object"
-                            );
-                            let write_started_at = Instant::now();
-                            let outcome = tokio::select! {
-                                signal = ctrl_c.wait() => {
-                                    signal?;
-                                    return Ok(true);
-                                },
-                                outcome = publisher_session.send_with_outcome(&object) => outcome?,
-                            };
-                            report_publish_outcome(video_sequence, outcome);
-                            metrics.record(
-                                outcome,
-                                object_age_ms(object.header.timing.capture_timestamp_us),
-                                write_started_at.elapsed().as_millis() as u64,
-                            );
-                            if outcome.requires_keyframe() {
-                                video_capture.request_keyframe();
-                            }
-                            let applied_bitrate_bps = video_capture.apply_rate_control(
-                                outcome_congestion_decision(outcome),
-                                publisher_session.media_rate_estimate(),
-                                config.rate_control.mode,
-                                config.video.encoding.bitrate_bps,
-                            );
-                            publisher_session.set_current_video_bitrate_bps(applied_bitrate_bps);
-                            video_object_id = video_object_id.saturating_add(1);
-                            video_sequence = video_sequence.saturating_add(1);
-                        }
-                        CapturedFrame::Audio { .. } => {}
+                    let queued_objects = video_samples.len().saturating_add(audio_samples.len());
+                    if sender
+                        .handle_video_frame(
+                            frame,
+                            queued_objects,
+                            publisher_session,
+                            video_capture,
+                            ctrl_c,
+                        )
+                        .await?
+                    {
+                        return Ok(true);
                     }
                 }
                 frame = audio_samples.recv() => {
-                    publisher_session.set_pending_media(NativePendingMedia {
-                        objects: video_samples.len().saturating_add(audio_samples.len()),
-                        bytes: queued_capture_bytes.load(Ordering::Relaxed),
-                        oldest_age_ms: 0,
-                    });
-                    match frame.ok_or_else(|| anyhow!("GStreamer audio capture pipeline stopped"))? {
-                        CapturedFrame::Audio { packet, duration_us, capture_timestamp_us } => {
-                            let _ = queued_capture_bytes.fetch_update(
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                                |current| Some(current.saturating_sub(packet.len())),
-                            );
-                            let audio = audio
-                                .ok_or_else(|| anyhow!("audio frame received while audio is disabled"))?;
-                            let encoding = audio.required_encoding()?;
-                            let payload = encode_mca1_audio_payload(
-                                packet.as_slice(),
-                                audio_payload_config(encoding),
-                            )?;
-                            let object = media_object(
-                                &audio.track,
-                                0,
-                                audio_object_id,
-                                capture_timestamp_us,
-                                duration_us.or_else(|| Some(audio_default_duration_us(encoding))),
-                                ObjectPriority::Audio,
-                                PayloadKind::EncodedAudioBatch,
-                                payload,
-                            );
-                            debug!(
-                                sequence = audio_sequence,
-                                object = object.header.object_id,
-                                packet_bytes = packet.len(),
-                                payload_bytes = object.payload.len(),
-                                duration_us = ?object.header.duration_us,
-                                packet_prefix = %hex_prefix(&packet),
-                                payload_prefix = %hex_prefix(&object.payload),
-                                "audio object"
-                            );
-                            let write_started_at = Instant::now();
-                            let outcome = tokio::select! {
-                                signal = ctrl_c.wait() => {
-                                    signal?;
-                                    return Ok(true);
-                                },
-                                outcome = publisher_session.send_with_outcome(&object) => outcome?,
-                            };
-                            report_publish_outcome(audio_sequence, outcome);
-                            metrics.record(
-                                outcome,
-                                object_age_ms(object.header.timing.capture_timestamp_us),
-                                write_started_at.elapsed().as_millis() as u64,
-                            );
-                            // Audio is the latency-sensitive lane. Let its
-                            // send outcome update the video encoder budget too,
-                            // so a stalled video write is acted on promptly.
-                            let applied_bitrate_bps = video_capture.apply_rate_control(
-                                outcome_congestion_decision(outcome),
-                                publisher_session.media_rate_estimate(),
-                                config.rate_control.mode,
-                                config.video.encoding.bitrate_bps,
-                            );
-                            publisher_session.set_current_video_bitrate_bps(applied_bitrate_bps);
-                            audio_object_id = audio_object_id.saturating_add(1);
-                            audio_sequence = audio_sequence.saturating_add(1);
-                        }
-                        CapturedFrame::Video { .. } => {}
+                    let queued_objects = video_samples.len().saturating_add(audio_samples.len());
+                    if sender
+                        .handle_audio_frame(
+                            frame,
+                            queued_objects,
+                            publisher_session,
+                            video_capture,
+                            ctrl_c,
+                        )
+                        .await?
+                    {
+                        return Ok(true);
                     }
                 }
                 _ = telemetry_tick.tick() => {
-                    let pending = publisher_session.pending_media();
-                    metrics.observe_pending(pending.objects);
-                    if let Some(rate) = publisher_session.media_rate_estimate() {
-                        debug!(
-                            "native rate_control mode={} state={} target={}bps capacity={} confidence={} source={} reasons={}",
-                            config.rate_control.mode.as_str(),
-                            rate.state.as_str(),
-                            rate.target_bitrate_bps,
-                            rate.capacity_bps.map_or_else(|| "unavailable".to_string(), |value| value.to_string()),
-                            rate.confidence.as_str(),
-                            rate.source.as_str(),
-                            rate.reasons.join(","),
-                        );
-                    }
-                    let report = metrics.telemetry_report(
-                        config.video.track.clone(),
-                        match config.transport.video_delta_mode {
-                            VideoDeltaTransportModeConfig::StreamFirst => "stream_first",
-                            VideoDeltaTransportModeConfig::DatagramFirst => "datagram_first",
-                        }
-                        .to_string(),
-                        publisher_session
-                            .congestion_decision()
-                            .state
-                            .as_str()
-                            .to_string(),
-                        format!(
-                            "{} {}x{}@{} {}bps",
-                            normalized_video_codec(&config.video.encoding),
-                            config.video.encoding.width,
-                            config.video.encoding.height,
-                            config.video.encoding.fps,
-                            config.video.encoding.bitrate_bps,
-                        ),
-                        started_at,
-                        pending,
-                    );
-                    tokio::select! {
-                        signal = ctrl_c.wait() => {
-                            signal?;
-                            return Ok(true);
-                        },
-                        result = publisher_session.send_telemetry(&report) => result?,
+                    if sender.report_telemetry(publisher_session, ctrl_c).await? {
+                        return Ok(true);
                     }
                 }
             }
         }
-    }
-
-    fn handle_publisher_control_event(
-        event: NativePublisherControlEvent,
-        publisher_session: &NativePublisherSession,
-        video_capture: &mut VideoCapture,
-        video_track: &str,
-        nominal_bitrate_bps: u32,
-        rate_control_mode: MediaRateControlMode,
-    ) {
-        match event {
-            NativePublisherControlEvent::KeyframeRequest(request) => {
-                debug!(
-                    "publisher control keyframe_request publisher_id={} track={} reason={} requested_by={}",
-                    request.publisher_id.as_deref().unwrap_or(""),
-                    request.track,
-                    request.reason.as_deref().unwrap_or(""),
-                    request.requested_by.as_deref().unwrap_or("")
-                );
-                if request.track == video_track {
-                    video_capture.request_keyframe();
-                } else {
-                    debug!(
-                        "ignoring keyframe request for non-video track {}; configured video track is {video_track}",
-                        request.track,
-                    );
-                }
-            }
-            NativePublisherControlEvent::AdaptationRequest(request) => {
-                debug!(
-                    "publisher control adaptation_request publisher_id={} track={} target_state={} source={} reason={} samples={}/{} severe={} score={}/{}",
-                    request.publisher_id,
-                    request.track,
-                    request.target_state.as_str(),
-                    request.source.as_deref().unwrap_or(""),
-                    request.reason,
-                    request.bad_sample_count,
-                    request.sample_count,
-                    request.severe_sample_count,
-                    request.max_score.unwrap_or_default(),
-                    request.avg_score.unwrap_or_default()
-                );
-                if rate_control_mode == MediaRateControlMode::Enforced {
-                    apply_remote_congestion_suggestion(
-                        request.target_state,
-                        publisher_session,
-                        video_capture,
-                        nominal_bitrate_bps,
-                    );
-                }
-            }
-        }
-    }
-
-    fn outcome_congestion_decision(outcome: NativePublishOutcome) -> MediaCongestionDecision {
-        match outcome {
-            NativePublishOutcome::Sent { congestion, .. }
-            | NativePublishOutcome::DroppedVideoDelta { congestion, .. }
-            | NativePublishOutcome::DroppedMedia { congestion, .. } => congestion,
-        }
-    }
-
-    fn report_publish_outcome(sequence: u64, outcome: NativePublishOutcome) {
-        match outcome {
-            NativePublishOutcome::Sent {
-                transport,
-                wire_bytes,
-                congestion,
-            } => debug!(
-                sequence,
-                ?transport,
-                wire_bytes,
-                congestion = congestion.state.as_str(),
-                "media object sent"
-            ),
-            NativePublishOutcome::DroppedMedia {
-                age_ms,
-                reason,
-                congestion,
-                ..
-            }
-            | NativePublishOutcome::DroppedVideoDelta {
-                age_ms,
-                reason,
-                congestion,
-            } => debug!(
-                sequence,
-                reason = reason.as_str(),
-                age_ms,
-                congestion = congestion.state.as_str(),
-                "media object dropped by shared policy"
-            ),
-        }
-    }
-
-    fn apply_remote_congestion_suggestion(
-        target_state: MediaCongestionState,
-        publisher_session: &NativePublisherSession,
-        video_capture: &mut VideoCapture,
-        nominal_bitrate_bps: u32,
-    ) {
-        if target_state.rank() == 0 {
-            return;
-        }
-        let policy = publisher_session.congestion_policy();
-        let decision = publisher_session.congestion_decision_for_state(target_state);
-        // A low-bitrate receiver report can describe an intentional downshift.
-        // Do not renew a congestion hold if this suggestion is already met.
-        if video_capture.congestion_suggestion_satisfied(decision, nominal_bitrate_bps) {
-            return;
-        }
-        video_capture.set_remote_congestion_decision(decision, policy.timing.recovery_hold_ms);
-        video_capture.apply_congestion_decision(
-            publisher_session.congestion_decision(),
-            nominal_bitrate_bps,
-        );
     }
 
     fn publisher_session_config(config: &PublishConfig) -> Result<NativePublisherSessionConfig> {
@@ -612,244 +312,11 @@ pub(crate) mod app {
             .ok_or_else(|| anyhow!("audio encoding is not configured"))
     }
 
-    pub(crate) fn normalized_video_codec(encoding: &VideoEncodingConfig) -> String {
-        normalize_codec_name(&encoding.codec)
-    }
-
-    fn normalized_audio_codec(encoding: &AudioEncodingConfig) -> String {
-        normalize_codec_name(&encoding.codec)
-    }
-
-    fn select_default_video_encoder_factory() -> Result<String> {
-        // Prefer installed hardware encoders. The config can override this order.
-        let candidates = [
-            "v4l2h264enc",
-            "vaapih264enc",
-            "nvh264enc",
-            "vtenc_h264",
-            "x264enc",
-        ];
-        candidates
-            .iter()
-            .find(|factory| gst::ElementFactory::find(factory).is_some())
-            .map(|factory| factory.to_string())
-            .ok_or_else(|| {
-                anyhow!(
-                    "no installed encoder for h264; checked {}",
-                    candidates.join(", ")
-                )
-            })
-    }
-
-    fn default_audio_encoder_factory(codec: &str) -> Result<&'static str> {
-        match codec {
-            "opus" => Ok("opusenc"),
-            other => bail!("no default audio encoder factory for codec '{other}'"),
-        }
-    }
-
-    pub(crate) fn build_video_encoder(encoding: &VideoEncodingConfig) -> Result<gst::Element> {
-        let factory = match &encoding.encoder_factory {
-            Some(factory) => factory.clone(),
-            None => select_default_video_encoder_factory()?,
-        };
-        let encoder = element(&factory, "moqcast_video_encoder")?;
-        let selection = if encoding.encoder_factory.is_some() {
-            "configured"
-        } else if factory == "x264enc" {
-            "software fallback"
-        } else {
-            "hardware preferred"
-        };
-        debug!("video encoder selected: {factory} ({selection})");
-
-        match factory.as_str() {
-            "x264enc" => {
-                encoder.set_property("bitrate", encoding.bitrate_bps / 1_000);
-                encoder.set_property("key-int-max", encoding.fps);
-                encoder.set_property_from_str("tune", "zerolatency");
-                encoder.set_property_from_str("speed-preset", "ultrafast");
-            }
-            "vtenc_h264" | "vtenc_h264_hw" => {
-                encoder.set_property("bitrate", (encoding.bitrate_bps / 1_000).max(1));
-                encoder.set_property("max-keyframe-interval", encoding.fps as i32);
-                encoder.set_property("realtime", true);
-            }
-            _ => {}
-        }
-
-        let no_b_frames = match factory.as_str() {
-            "x264enc" | "nvh264enc" => Some(("bframes", "0")),
-            "vaapih264enc" => Some(("max-bframes", "0")),
-            "vah264enc" => Some(("b-frames", "0")),
-            "vtenc_h264" | "vtenc_h264_hw" => Some(("allow-frame-reordering", "false")),
-            // Rockchip MPP exposes a profile selector instead of a B-frame count.
-            "mpph264enc" => Some(("profile", "baseline")),
-            _ => None,
-        };
-        if let Some((property, value)) = no_b_frames {
-            if encoder.find_property(property).is_some() {
-                encoder.set_property_from_str(property, value);
-            } else {
-                debug!("video encoder {factory} does not expose {property}");
-            }
-        }
-
-        apply_element_properties(&encoder, &encoding.encoder_properties)
-            .with_context(|| format!("apply properties to video encoder {}", factory))?;
-
-        if factory == "v4l2h264enc" && encoder.find_property("extra-controls").is_some() {
-            // Keep the caller's controls and default the B-frame count when omitted.
-            let mut controls = encoder
-                .property::<Option<gst::Structure>>("extra-controls")
-                .unwrap_or_else(|| gst::Structure::new_empty("controls"));
-            if !controls.has_field("video_b_frames") {
-                controls.set("video_b_frames", 0_i32);
-                encoder.set_property("extra-controls", controls);
-            }
-        }
-        Ok(encoder)
-    }
-
-    pub(crate) fn build_audio_encoder(encoding: &AudioEncodingConfig) -> Result<gst::Element> {
-        let codec = normalized_audio_codec(encoding);
-        let factory = encoding
-            .encoder_factory
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or(default_audio_encoder_factory(&codec)?.to_string());
-        let encoder = element(&factory, "moqcast_audio_encoder")?;
-
-        match codec.as_str() {
-            "opus" if factory == "opusenc" => {
-                encoder.set_property("bitrate", encoding.bitrate_bps as i32);
-                encoder.set_property("perfect-timestamp", true);
-                encoder.set_property_from_str("audio-type", "voice");
-                encoder
-                    .set_property_from_str("frame-size", &encoding.frame_duration_ms.to_string());
-            }
-            _ => {}
-        }
-
-        apply_element_properties(&encoder, &encoding.encoder_properties)
-            .with_context(|| format!("apply properties to audio encoder {}", factory))?;
-        Ok(encoder)
-    }
-
-    fn audio_default_duration_us(encoding: &AudioEncodingConfig) -> u64 {
-        u64::from(encoding.frame_duration_ms) * 1_000
-    }
-
-    fn audio_payload_config(encoding: &AudioEncodingConfig) -> AudioPayloadConfig {
-        AudioPayloadConfig {
-            sample_rate: encoding.sample_rate,
-            channels: encoding.channels,
-        }
-    }
-
-    pub(crate) fn spawn_bus_logger(
-        pipeline: &gst::Pipeline,
-        label: &'static str,
-    ) -> Result<thread::JoinHandle<()>> {
-        let bus = pipeline
-            .bus()
-            .ok_or_else(|| anyhow!("GStreamer pipeline has no bus"))?;
-        Ok(thread::spawn(move || {
-            for message in bus.iter_timed(gst::ClockTime::NONE) {
-                use gst::MessageView;
-                match message.view() {
-                    MessageView::Error(error) => {
-                        eprintln!(
-                            "GStreamer {label} ERROR from {:?}: {} ({:?})",
-                            error.src().map(|source| source.path_string()),
-                            error.error(),
-                            error.debug()
-                        );
-                    }
-                    MessageView::Warning(warning) => {
-                        eprintln!(
-                            "GStreamer {label} WARNING from {:?}: {} ({:?})",
-                            warning.src().map(|source| source.path_string()),
-                            warning.error(),
-                            warning.debug()
-                        );
-                    }
-                    MessageView::Eos(_) => {
-                        eprintln!("GStreamer {label} EOS");
-                        break;
-                    }
-                    MessageView::StateChanged(state)
-                        if state
-                            .src()
-                            .is_some_and(|source| source.type_().name() == "GstPipeline") =>
-                    {
-                        debug!(
-                            "GStreamer {label} state {:?} -> {:?}",
-                            state.old(),
-                            state.current()
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }))
-    }
-
-    fn wall_clock_timestamp_us() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64
-    }
-
-    fn object_age_ms(capture_timestamp_us: u64) -> u64 {
-        wall_clock_timestamp_us().saturating_sub(capture_timestamp_us) / 1_000
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::collections::BTreeMap;
-
-        #[test]
-        fn x264_encoder_initializes_with_configured_keyframe_interval() {
-            gst::init().expect("initialize GStreamer");
-            if gst::ElementFactory::find("x264enc").is_none() {
-                eprintln!("skipping x264 encoder test: x264enc plugin is not installed");
-                return;
-            }
-            let encoding = VideoEncodingConfig {
-                codec: "h264".to_string(),
-                width: 1280,
-                height: 720,
-                fps: 30,
-                bitrate_bps: 1_000_000,
-                encoder_factory: Some("x264enc".to_string()),
-                encoder_properties: BTreeMap::new(),
-            };
-
-            let encoder = build_video_encoder(&encoding).expect("initialize x264 encoder");
-            assert_eq!(encoder.property::<u32>("key-int-max"), 30);
-            assert_eq!(encoder.property::<u32>("bitrate"), 1_000);
-            assert_eq!(encoder.property::<u32>("bframes"), 0);
-        }
-
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        #[test]
-        #[ignore = "requires the GStreamer applemedia plugin"]
-        fn videotoolbox_encoder_initializes_for_realtime_h264() {
-            gst::init().expect("initialize GStreamer");
-            let path =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/publish_macos.toml");
-            let mut config = load_publish_config(&path).unwrap();
-            config.video.encoding.encoder_factory = Some("vtenc_h264".into());
-            let encoder = build_video_encoder(&config.video.encoding)
-                .expect("initialize VideoToolbox encoder properties");
-            assert_eq!(encoder.property::<u32>("bitrate"), 1_000);
-            assert_eq!(encoder.property::<i32>("max-keyframe-interval"), 30);
-            assert!(encoder.property::<bool>("realtime"));
-            assert!(!encoder.property::<bool>("allow-frame-reordering"));
-        }
+        use std::thread;
+        use std::time::Instant;
 
         #[test]
         #[ignore = "requires GStreamer runtime plugins: videotestsrc, x264enc, h264parse"]
