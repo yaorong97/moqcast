@@ -1,27 +1,16 @@
-//! MOQT subscription and stream/datagram reception, including subscription fill streams.
+//! MOQT subscriptions, FETCH requests and ordered delivery of transport events.
 
 use anyhow::Result;
 use moqcast_core::Namespace;
-use moqcast_transport::moqt;
-use moqt as standard;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
-use tokio::{
-    sync::mpsc,
-    task::{JoinHandle, JoinSet},
-};
+use moqcast_transport::moqt::{self as standard, protocol};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{sync::mpsc, task::JoinSet, time::Instant};
 use wtransport::{endpoint::endpoint_side::Client as EndpointClient, Connection, Endpoint};
 
-use super::{MoqtControlStreams, NativeConnection};
+use super::{read_control_message, MoqtControlStreams, NativeConnection};
 
-type FetchContexts = Arc<Mutex<HashMap<u64, (standard::GroupOrder, u64)>>>;
-
-fn lock_routing<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
-    state
-        .lock()
-        .map_err(|_| anyhow::anyhow!("subscriber {name} lock is poisoned"))
-}
+mod receive;
+use receive::{Received, Routes};
 
 const RECEIVE_CHANNEL_CAPACITY: usize = 128;
 const MAX_RECEIVE_STREAMS: usize = 32;
@@ -61,66 +50,47 @@ struct Subscription {
     _request: wtransport::stream::SendStream,
     properties: Vec<standard::Property>,
     finished_streams: u64,
-    done: Option<(standard::protocol::PublishDone, tokio::time::Instant)>,
-    ended: bool,
+    state: SubscriptionState,
 }
 
-// Keep control framing in a persistent task: cancelling next_event must not
-// discard a partly-read control message.
-enum Received {
-    Event(SubscriberEvent),
-    StreamFinished {
-        alias: u64,
-        event: Option<SubscriberEvent>,
+enum SubscriptionState {
+    Live,
+    Draining {
+        done: protocol::PublishDone,
+        deadline: Instant,
     },
-    Done {
-        alias: u64,
-        done: standard::protocol::PublishDone,
-    },
-    FetchFinished(u64),
-    Error(anyhow::Error),
+    Ended,
 }
 
-fn receive_subscription(
-    mut response: wtransport::stream::RecvStream,
-    alias: u64,
-    sender: mpsc::Sender<Received>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let result = async {
-            loop {
-                let message = super::read_control_message(&mut response).await?;
-                if standard::protocol::decode_control_type(&message)?
-                    == standard::protocol::PUBLISH_STATE_NOTIFY
-                {
-                    standard::protocol::decode_publish_state_notify(&message)?;
-                    continue;
-                }
-                let done = standard::protocol::decode_publish_done(&message)?;
-                break Ok::<_, anyhow::Error>(Received::Done { alias, done });
-            }
-        }
-        .await;
-        let complete = result.is_ok();
-        if sender
-            .send(result.unwrap_or_else(Received::Error))
-            .await
-            .is_ok()
-            && complete
-        {
-            // Retain the receive half through FIN so dropping it does not send
-            // STOP_SENDING while the peer is finishing its response.
-            let mut byte = [0];
-            let result = match response.read(&mut byte).await {
-                Ok(None) => Ok(()),
-                Ok(Some(_)) => Err(anyhow::anyhow!("bytes after PUBLISH_DONE")),
-                Err(error) => Err(error.into()),
-            };
-            if let Err(error) = result {
-                let _ = sender.send(Received::Error(error)).await;
-            }
-        }
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchTarget {
+    Standalone,
+    Fill(u64),
+}
+
+fn initial_fill_parameters() -> Vec<protocol::Parameter> {
+    use protocol::{LocationFilter, Parameter, ParameterValue};
+    use standard::parameter;
+
+    vec![
+        Parameter {
+            kind: parameter::LOCATION_FILTER,
+            value: ParameterValue::LocationFilter(LocationFilter::NextObject),
+        },
+        Parameter {
+            kind: parameter::FILL_PARAMETERS,
+            value: ParameterValue::Parameters(vec![
+                Parameter {
+                    kind: parameter::LOCATION_FILTER,
+                    value: ParameterValue::LocationFilter(LocationFilter::None),
+                },
+                Parameter {
+                    kind: parameter::GROUP_ORDER,
+                    value: ParameterValue::Uint8(standard::group_order::ASCENDING),
+                },
+            ]),
+        },
+    ]
 }
 
 impl NativeConnection {
@@ -130,135 +100,50 @@ impl NativeConnection {
         track: &str,
         initial_fill: bool,
     ) -> Result<Subscriber> {
-        use standard::protocol;
-        let mut ids = moqt::RequestIdAllocator::client();
-        let subscribe_id = ids.next()?;
-        let fetch_id = subscribe_id;
-        let (mut request, mut response) = self.connection.open_bi().await?.await?;
-        request
-            .write_all(&protocol::encode_subscribe(&protocol::Request {
-                request_id: subscribe_id,
-                namespace: protocol::business_namespace(&namespace),
-                track: track.as_bytes().to_vec(),
-                track_alias: None,
-                parameters: if initial_fill {
-                    vec![
-                        protocol::Parameter {
-                            kind: standard::parameter::LOCATION_FILTER,
-                            value: protocol::ParameterValue::LocationFilter(
-                                protocol::LocationFilter::NextObject,
-                            ),
-                        },
-                        protocol::Parameter {
-                            kind: standard::parameter::FILL_PARAMETERS,
-                            value: protocol::ParameterValue::Parameters(vec![
-                                protocol::Parameter {
-                                    kind: standard::parameter::LOCATION_FILTER,
-                                    value: protocol::ParameterValue::LocationFilter(
-                                        protocol::LocationFilter::None,
-                                    ),
-                                },
-                                protocol::Parameter {
-                                    kind: standard::parameter::GROUP_ORDER,
-                                    value: protocol::ParameterValue::Uint8(
-                                        standard::group_order::ASCENDING,
-                                    ),
-                                },
-                            ]),
-                        },
-                    ]
-                } else {
-                    Vec::new()
-                },
-                track_properties: Vec::new(),
-            })?)
-            .await?;
-        let (alias, parameters, properties) =
-            protocol::decode_subscribe_ok(&super::read_control_message(&mut response).await?)?;
-        let initial_fill = initial_fill
-            && parameters
-                .iter()
-                .any(|p| p.kind == standard::parameter::LARGEST_OBJECT);
-        let (sender, opaque_receiver) = mpsc::channel::<Received>(RECEIVE_CHANNEL_CAPACITY);
-        let aliases = Arc::new(Mutex::new(HashSet::from([alias])));
-        let connection = self.connection.clone();
-        let stream_sender = sender.clone();
-        let stream_aliases = aliases.clone();
-        let mut contexts = HashMap::new();
-        if initial_fill {
-            contexts.insert(fetch_id, (standard::GroupOrder::Ascending, alias));
-        }
-        let fetch_contexts = Arc::new(Mutex::new(contexts));
-        let stream_contexts = fetch_contexts.clone();
-        let media_task = tokio::spawn(async move {
-            receive_standard_media(connection, stream_aliases, stream_contexts, stream_sender)
-                .await;
-        });
-        let connection = self.connection.clone();
-        let datagram_aliases = aliases.clone();
-        let datagram_sender = sender.clone();
-        let response_task = receive_subscription(response, alias, sender.clone());
-        let datagram_task = tokio::spawn(async move {
-            if let Err(error) =
-                receive_standard_datagrams(connection, datagram_aliases, datagram_sender.clone())
-                    .await
-            {
-                let _ = datagram_sender.send(Received::Error(error)).await;
-            }
-        });
-        let tasks = vec![media_task, datagram_task, response_task];
-        let mut pending_fetches = HashMap::new();
-        if initial_fill {
-            pending_fetches.insert(fetch_id, alias);
-        }
-        Ok(Subscriber {
-            opaque_receiver,
-            sender,
-            pending_fetches,
-            fill_requests: if initial_fill {
-                HashSet::from([fetch_id])
-            } else {
-                HashSet::new()
-            },
-            failed: false,
-            request_ids: ids,
-            fetch_contexts,
-            aliases,
-            namespace,
-            subscriptions: std::collections::HashMap::from([(
-                track.to_owned(),
-                Subscription {
-                    alias,
-                    _request: request,
-                    properties,
-                    finished_streams: 0,
-                    done: None,
-                    ended: false,
-                },
-            )]),
+        let (sender, inbox) = mpsc::channel(RECEIVE_CHANNEL_CAPACITY);
+        let mut subscriber = Subscriber {
             connection: self.connection,
             endpoint: self.endpoint,
             _control_streams: self.control_streams,
-            tasks,
-        })
+            namespace,
+            subscriptions: HashMap::new(),
+            request_ids: standard::RequestIdAllocator::client(),
+            pending_fetches: HashMap::new(),
+            routes: Arc::new(Routes::default()),
+            sender,
+            inbox,
+            tasks: JoinSet::new(),
+            failed: false,
+        };
+        subscriber.open_subscription(track, initial_fill).await?;
+        // Install the first alias and any FILL route before accepting media.
+        subscriber.tasks.spawn(receive::streams(
+            subscriber.connection.clone(),
+            Arc::clone(&subscriber.routes),
+            subscriber.sender.clone(),
+        ));
+        subscriber.tasks.spawn(receive::datagrams(
+            subscriber.connection.clone(),
+            Arc::clone(&subscriber.routes),
+            subscriber.sender.clone(),
+        ));
+        Ok(subscriber)
     }
 }
 
 pub struct Subscriber {
-    subscriptions: HashMap<String, Subscription>,
-    sender: mpsc::Sender<Received>,
-    pending_fetches: HashMap<u64, u64>,
-    fill_requests: HashSet<u64>,
-    failed: bool,
-    request_ids: moqt::RequestIdAllocator,
-    fetch_contexts: FetchContexts,
-    aliases: Arc<Mutex<HashSet<u64>>>,
-    namespace: Namespace,
-    opaque_receiver: mpsc::Receiver<Received>,
     connection: Connection,
     endpoint: Endpoint<EndpointClient>,
     _control_streams: MoqtControlStreams,
-    tasks: Vec<JoinHandle<()>>,
+    namespace: Namespace,
+    subscriptions: HashMap<String, Subscription>,
+    request_ids: standard::RequestIdAllocator,
+    pending_fetches: HashMap<u64, FetchTarget>,
+    routes: Arc<Routes>,
+    sender: mpsc::Sender<Received>,
+    inbox: mpsc::Receiver<Received>,
+    tasks: JoinSet<()>,
+    failed: bool,
 }
 
 impl Drop for Subscriber {
@@ -267,9 +152,7 @@ impl Drop for Subscriber {
             wtransport::VarInt::from_u32(standard::session_error::NO_ERROR),
             b"subscriber dropped",
         );
-        for task in &self.tasks {
-            task.abort();
-        }
+        self.tasks.abort_all();
     }
 }
 
@@ -320,85 +203,114 @@ impl Subscriber {
 
     async fn receive_event(&mut self) -> Result<Option<SubscriberEvent>> {
         loop {
+            let mut deadline = None;
+            let mut all_ended = true;
             for subscription in self.subscriptions.values_mut() {
-                if subscription.ended {
-                    continue;
-                }
-                if let Some((done, _)) = &subscription.done {
-                    anyhow::ensure!(
-                        subscription.finished_streams <= done.stream_count,
-                        "PUBLISH_DONE stream count mismatch"
-                    );
-                    if subscription.finished_streams == done.stream_count
-                        && !self
-                            .pending_fetches
-                            .values()
-                            .any(|alias| *alias == subscription.alias)
-                    {
-                        subscription.ended = true;
-                        return Ok(Some(SubscriberEvent::PublishDone {
-                            track_alias: subscription.alias,
-                            done: done.clone(),
-                        }));
+                match &subscription.state {
+                    SubscriptionState::Ended => continue,
+                    SubscriptionState::Live => {}
+                    SubscriptionState::Draining {
+                        done,
+                        deadline: expires,
+                    } => {
+                        anyhow::ensure!(
+                            subscription.finished_streams <= done.stream_count,
+                            "PUBLISH_DONE stream count mismatch"
+                        );
+                        if subscription.finished_streams == done.stream_count
+                            && !self
+                                .pending_fetches
+                                .values()
+                                .any(|target| *target == FetchTarget::Fill(subscription.alias))
+                        {
+                            let event = SubscriberEvent::PublishDone {
+                                track_alias: subscription.alias,
+                                done: done.clone(),
+                            };
+                            subscription.state = SubscriptionState::Ended;
+                            return Ok(Some(event));
+                        }
+                        deadline = Some(deadline.map_or(*expires, |at: Instant| at.min(*expires)));
                     }
                 }
+                all_ended = false;
             }
-            if self.subscriptions.values().all(|s| s.ended) && self.pending_fetches.is_empty() {
+            if all_ended && self.pending_fetches.is_empty() {
                 return Ok(None);
             }
-            let deadline = self
-                .subscriptions
-                .values()
-                .filter(|s| !s.ended)
-                .filter_map(|s| s.done.as_ref().map(|(_, deadline)| *deadline))
-                .min();
-            let received = async {
-                tokio::select! {
-                    biased;
-                    message = self.opaque_receiver.recv() => {
-                        message.ok_or_else(|| anyhow::anyhow!("subscriber receiver closed"))
-                    }
-                    _ = self.connection.closed() => anyhow::bail!("subscriber disconnected"),
-                }
-            };
-            let message = if let Some(deadline) = deadline {
-                tokio::time::timeout_at(deadline, received)
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("PUBLISH_DONE streams did not drain within deadline")
-                    })??
-            } else {
-                received.await?
-            };
-            match message {
-                Received::Event(event) => return Ok(Some(event)),
-                Received::StreamFinished { alias, event } => {
-                    if let Some(s) = self.subscriptions.values_mut().find(|s| s.alias == alias) {
-                        s.finished_streams += 1;
-                    }
-                    if let Some(event) = event {
-                        return Ok(Some(event));
-                    }
-                }
-                Received::Done { alias, done } => {
-                    if let Some(s) = self.subscriptions.values_mut().find(|s| s.alias == alias) {
-                        s.done = Some((done, tokio::time::Instant::now() + DRAIN_TIMEOUT));
-                    }
-                }
-                Received::FetchFinished(id) => {
-                    if let Some(alias) = self.pending_fetches.remove(&id) {
-                        // Fill streams belong to the subscription and count in PUBLISH_DONE.
-                        if self.fill_requests.remove(&id) {
-                            if let Some(s) =
-                                self.subscriptions.values_mut().find(|s| s.alias == alias)
-                            {
-                                s.finished_streams += 1;
-                            }
-                        }
-                    }
-                }
-                Received::Error(error) => return Err(error),
+            let message = self.read_message(deadline).await?;
+            if let Some(event) = self.apply_message(message)? {
+                return Ok(Some(event));
             }
+        }
+    }
+
+    async fn read_message(&mut self, deadline: Option<Instant>) -> Result<Received> {
+        let received = async {
+            tokio::select! {
+                biased;
+                message = self.inbox.recv() => {
+                    message.ok_or_else(|| anyhow::anyhow!("subscriber receiver closed"))
+                }
+                _ = self.connection.closed() => anyhow::bail!("subscriber disconnected"),
+            }
+        };
+        match deadline {
+            Some(at) => tokio::time::timeout_at(at, received).await.map_err(|_| {
+                anyhow::anyhow!("PUBLISH_DONE streams did not drain within deadline")
+            })?,
+            None => received.await,
+        }
+    }
+
+    fn subscription_mut(&mut self, alias: u64) -> Result<&mut Subscription> {
+        self.subscriptions
+            .values_mut()
+            .find(|s| s.alias == alias)
+            .ok_or_else(|| anyhow::anyhow!("unknown track alias"))
+    }
+
+    fn apply_message(&mut self, message: Received) -> Result<Option<SubscriberEvent>> {
+        match message {
+            Received::Event(event) => Ok(Some(event)),
+            // An early data stream can queue objects before its request succeeds.
+            // Deliver them only if the request was accepted and is still pending.
+            Received::FetchObject { request_id, object } => Ok(self
+                .pending_fetches
+                .get(&request_id)
+                .map(|target| SubscriberEvent::Object {
+                    track_alias: match *target {
+                        FetchTarget::Fill(alias) => alias,
+                        FetchTarget::Standalone => 0,
+                    },
+                    object,
+                })),
+            Received::StreamFinished { alias, event } => {
+                self.subscription_mut(alias)?.finished_streams += 1;
+                Ok(event)
+            }
+            Received::Done { alias, done } => {
+                self.subscription_mut(alias)?.state = SubscriptionState::Draining {
+                    done,
+                    deadline: Instant::now() + DRAIN_TIMEOUT,
+                };
+                Ok(None)
+            }
+            Received::FetchFinished { request_id, reset } => {
+                // Only subscription FILL streams count towards PUBLISH_DONE.
+                match self.pending_fetches.remove(&request_id) {
+                    Some(FetchTarget::Fill(alias)) => {
+                        self.subscription_mut(alias)?.finished_streams += 1
+                    }
+                    Some(FetchTarget::Standalone) => {}
+                    None => return Ok(None),
+                }
+                Ok(reset.map(|error_code| SubscriberEvent::FetchReset {
+                    request_id,
+                    error_code,
+                }))
+            }
+            Received::Error(error) => Err(error),
         }
     }
 
@@ -406,6 +318,10 @@ impl Subscriber {
         if let Some(subscription) = self.subscriptions.get(track) {
             return Ok(subscription.alias);
         }
+        self.open_subscription(track, false).await
+    }
+
+    async fn open_subscription(&mut self, track: &str, initial_fill: bool) -> Result<u64> {
         anyhow::ensure!(
             self.subscriptions.len() < MAX_RECEIVE_STREAMS,
             "too many subscriptions"
@@ -413,23 +329,33 @@ impl Subscriber {
         let request_id = self.request_ids.next()?;
         let (mut request, mut response) = self.connection.open_bi().await?.await?;
         request
-            .write_all(&standard::protocol::encode_subscribe(
-                &standard::protocol::Request {
-                    request_id,
-                    namespace: standard::protocol::business_namespace(&self.namespace),
-                    track: track.as_bytes().to_vec(),
-                    track_alias: None,
-                    parameters: Vec::new(),
-                    track_properties: Vec::new(),
+            .write_all(&protocol::encode_subscribe(&protocol::Request {
+                request_id,
+                namespace: protocol::business_namespace(&self.namespace),
+                track: track.as_bytes().to_vec(),
+                track_alias: None,
+                parameters: if initial_fill {
+                    initial_fill_parameters()
+                } else {
+                    Vec::new()
                 },
-            )?)
+                track_properties: Vec::new(),
+            })?)
             .await?;
-        let (alias, _, properties) = standard::protocol::decode_subscribe_ok(
-            &super::read_control_message(&mut response).await?,
-        )?;
-        lock_routing(&self.aliases, "track alias")?.insert(alias);
-        self.tasks
-            .push(receive_subscription(response, alias, self.sender.clone()));
+        let (alias, parameters, properties) =
+            protocol::decode_subscribe_ok(&read_control_message(&mut response).await?)?;
+        self.routes.add_alias(alias)?;
+        if initial_fill
+            && parameters
+                .iter()
+                .any(|p| p.kind == standard::parameter::LARGEST_OBJECT)
+        {
+            self.routes
+                .register_fetch(request_id, standard::GroupOrder::Ascending)?
+                .commit();
+            self.pending_fetches
+                .insert(request_id, FetchTarget::Fill(alias));
+        }
         self.subscriptions.insert(
             track.to_owned(),
             Subscription {
@@ -437,25 +363,24 @@ impl Subscriber {
                 _request: request,
                 properties,
                 finished_streams: 0,
-                done: None,
-                ended: false,
+                state: SubscriptionState::Live,
             },
         );
+        self.tasks
+            .spawn(receive::subscription(response, alias, self.sender.clone()));
         Ok(alias)
     }
 
-    /// Receives standard opaque objects without applying a MoqCast media mapping.
-    /// Receives opaque objects from the standard MOQT draft-23 transport.
     /// Issues any standard FETCH form. The adapter assigns its own collision-free
     /// client request ID and installs stream routing before writing the request.
     pub async fn request_fetch(
         &mut self,
-        mut fetch: standard::protocol::Fetch,
+        mut fetch: protocol::Fetch,
         order: standard::GroupOrder,
     ) -> Result<u64> {
-        use standard::protocol::{Parameter, ParameterValue};
+        use protocol::{Parameter, ParameterValue};
         anyhow::ensure!(
-            lock_routing(&self.fetch_contexts, "FETCH routing")?.len() < MAX_RECEIVE_STREAMS,
+            self.pending_fetches.len() < MAX_RECEIVE_STREAMS,
             "too many outstanding FETCH requests"
         );
         let id = self.request_ids.next()?;
@@ -470,28 +395,21 @@ impl Subscriber {
             }),
         });
         parameters.sort_by_key(|p| p.kind);
-        let bytes = standard::protocol::encode_fetch(&fetch)?;
-        let alias = 0;
-        lock_routing(&self.fetch_contexts, "FETCH routing")?.insert(id, (order, alias));
-        self.pending_fetches.insert(id, alias);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let bytes = protocol::encode_fetch(&fetch)?;
+        let registration = self.routes.register_fetch(id, order)?;
+        tokio::time::timeout(Duration::from_secs(10), async {
             let (mut request, mut response) = self.connection.open_bi().await?.await?;
             request.write_all(&bytes).await?;
             request.finish().await?;
-            standard::protocol::decode_fetch_ok(
-                &super::read_control_message(&mut response).await?,
-            )?;
+            protocol::decode_fetch_ok(&read_control_message(&mut response).await?)?;
             read_all_stream(&mut response).await?;
             Ok::<_, anyhow::Error>(())
         })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result);
-        if let Err(error) = result {
-            self.pending_fetches.remove(&id);
-            lock_routing(&self.fetch_contexts, "FETCH routing")?.remove(&id);
-            return Err(error);
-        }
+        .await??;
+        // next_event cannot run until this exclusive borrow returns. The
+        // reader may already have queued FETCH completion by then.
+        registration.commit();
+        self.pending_fetches.insert(id, FetchTarget::Standalone);
         Ok(id)
     }
 
@@ -501,252 +419,6 @@ impl Subscriber {
 
     pub fn endpoint(&self) -> &Endpoint<EndpointClient> {
         &self.endpoint
-    }
-}
-async fn receive_standard_media(
-    connection: Connection,
-    aliases: Arc<Mutex<HashSet<u64>>>,
-    fetch_contexts: FetchContexts,
-    sender: mpsc::Sender<Received>,
-) {
-    let mut readers = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            _ = connection.closed() => break,
-            _ = sender.closed() => break,
-            _ = readers.join_next(), if !readers.is_empty() => {},
-            accepted = connection.accept_uni(), if readers.len() < MAX_RECEIVE_STREAMS => {
-                let Ok(stream) = accepted else { break };
-                let sender = sender.clone();
-                let aliases = aliases.clone();
-                let contexts = fetch_contexts.clone();
-                readers.spawn(async move {
-                    if let Err(error) =
-                        receive_standard_stream(stream, aliases, contexts, sender.clone()).await
-                    {
-                        let _ = sender.send(Received::Error(error)).await;
-                    }
-                });
-            }
-        }
-    }
-    readers.abort_all();
-    while readers.join_next().await.is_some() {}
-}
-
-async fn receive_standard_stream(
-    mut stream: wtransport::stream::RecvStream,
-    aliases: Arc<Mutex<HashSet<u64>>>,
-    fetch_contexts: FetchContexts,
-    sender: mpsc::Sender<Received>,
-) -> Result<()> {
-    let limits = standard::Limits::default();
-    let mut subgroup = standard::SubgroupReader::new(limits);
-    let mut fetch: Option<standard::FetchReader> = None;
-    let mut fetch_cleanup = FetchContextCleanup {
-        contexts: fetch_contexts.clone(),
-        request_id: None,
-    };
-    let mut prefix = Vec::new();
-    let mut buffer = [0; 16 * 1024];
-    let mut is_fetch = None;
-    let mut type_prefix = Vec::new();
-    let mut fetch_alias = 0;
-    let mut identity = None;
-    loop {
-        let read = tokio::select! {
-            _ = sender.closed() => return Ok(()),
-            read = stream.read(&mut buffer) => read,
-        };
-        let count = match read {
-            Ok(Some(0)) => continue,
-            Ok(Some(count)) => count,
-            ending => {
-                if is_fetch == Some(true) {
-                    // FETCH FIN ends the snapshot, not any live subgroup.
-                    match ending {
-                        Ok(None) => {
-                            fetch
-                                .as_mut()
-                                .ok_or_else(|| anyhow::anyhow!("missing FETCH header"))?
-                                .finish()?;
-                        }
-                        Err(wtransport::error::StreamReadError::Reset(code)) => {
-                            if let Some(id) = fetch_cleanup.request_id {
-                                let _ = sender
-                                    .send(Received::Event(SubscriberEvent::FetchReset {
-                                        request_id: id,
-                                        error_code: code.into_inner(),
-                                    }))
-                                    .await;
-                            }
-                        }
-                        Err(error) => return Err(error.into()),
-                        _ => unreachable!(),
-                    }
-                    if let Some(id) = fetch_cleanup.request_id {
-                        let _ = sender.send(Received::FetchFinished(id)).await;
-                    }
-                } else {
-                    let header = subgroup
-                        .header()
-                        .ok_or_else(|| anyhow::anyhow!("subgroup ended before header"))?;
-                    let alias = header.track_alias;
-                    let event = match ending {
-                        Ok(None) => {
-                            subgroup.finish()?;
-                            identity.map(|(group_id, subgroup_id)| SubscriberEvent::SubgroupFin {
-                                track_alias: alias,
-                                group_id,
-                                subgroup_id,
-                            })
-                        }
-                        Err(wtransport::error::StreamReadError::Reset(code)) => {
-                            identity.map(|(group_id, subgroup_id)| SubscriberEvent::SubgroupReset {
-                                track_alias: alias,
-                                group_id,
-                                subgroup_id,
-                                error_code: code.into_inner(),
-                            })
-                        }
-                        Err(error) => return Err(error.into()),
-                        _ => unreachable!(),
-                    };
-                    let _ = sender.send(Received::StreamFinished { alias, event }).await;
-                }
-                return Ok(());
-            }
-        };
-        let input = if is_fetch.is_none() {
-            type_prefix.extend_from_slice(&buffer[..count]);
-            match standard::decode_varint(&type_prefix) {
-                Ok((kind, _)) => is_fetch = Some(kind == standard::FETCH_STREAM_TYPE),
-                Err(standard::Error::Incomplete) => continue,
-                Err(error) => return Err(error.into()),
-            }
-            std::borrow::Cow::Owned(std::mem::take(&mut type_prefix))
-        } else {
-            std::borrow::Cow::Borrowed(&buffer[..count])
-        };
-        let objects = if is_fetch == Some(true) {
-            let records = if let Some(fetch) = &mut fetch {
-                fetch.push(&input)?
-            } else {
-                prefix.extend_from_slice(&input);
-                let (_, type_length) = standard::decode_varint(&prefix)?;
-                let (id, _) = match standard::decode_varint(&prefix[type_length..]) {
-                    Ok(value) => value,
-                    Err(standard::Error::Incomplete) if prefix.len() <= 18 => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                let (order, alias) = lock_routing(&fetch_contexts, "FETCH routing")?
-                    .remove(&id)
-                    .ok_or_else(|| anyhow::anyhow!("unknown FETCH request"))?;
-                fetch_cleanup.request_id = Some(id);
-                fetch_alias = alias;
-                let mut reader = standard::FetchReader::new(order, limits);
-                let records = reader.push(&prefix)?;
-                fetch = Some(reader);
-                prefix.clear();
-                records
-            };
-            records
-                .into_iter()
-                .filter_map(|record| match record {
-                    standard::FetchRecord::Object(object) => Some(object),
-                    standard::FetchRecord::EndOfRange { .. }
-                    | standard::FetchRecord::EndOfGroup
-                    | standard::FetchRecord::EndOfTrack => None,
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let objects = subgroup.push(&input)?;
-            if let Some(header) = subgroup.header() {
-                anyhow::ensure!(
-                    lock_routing(&aliases, "track alias")?.contains(&header.track_alias),
-                    "unknown track alias"
-                );
-                if let Some(object) = objects.first() {
-                    identity = object.subgroup_id.map(|id| (object.group_id, id));
-                } else if identity.is_none() {
-                    identity = match header.subgroup_id {
-                        standard::SubgroupIdMode::Zero => Some((header.group_id, 0)),
-                        standard::SubgroupIdMode::Explicit(id) => Some((header.group_id, id)),
-                        standard::SubgroupIdMode::FirstObject => None,
-                    };
-                }
-            }
-            objects
-        };
-        for object in objects {
-            let track_alias = subgroup
-                .header()
-                .map(|h| h.track_alias)
-                .unwrap_or(fetch_alias);
-            if sender
-                .send(Received::Event(SubscriberEvent::Object {
-                    track_alias,
-                    object,
-                }))
-                .await
-                .is_err()
-            {
-                return Ok(());
-            }
-        }
-    }
-}
-
-struct FetchContextCleanup {
-    contexts: FetchContexts,
-    request_id: Option<u64>,
-}
-impl Drop for FetchContextCleanup {
-    fn drop(&mut self) {
-        if let Some(id) = self.request_id {
-            // Cleanup can run during unwinding. Leave poisoned routing
-            // state alone; the next lookup will report the failure.
-            if let Ok(mut contexts) = self.contexts.lock() {
-                contexts.remove(&id);
-            }
-        }
-    }
-}
-
-async fn receive_standard_datagrams(
-    connection: Connection,
-    aliases: Arc<Mutex<HashSet<u64>>>,
-    sender: mpsc::Sender<Received>,
-) -> Result<()> {
-    loop {
-        let received = tokio::select! {
-            _ = connection.closed() => return Ok(()),
-            _ = sender.closed() => return Ok(()),
-            received = connection.receive_datagram() => received,
-        };
-        let Ok(received) = received else {
-            return Ok(());
-        };
-        let Ok(datagram) =
-            standard::Datagram::decode(&received.payload(), standard::Limits::default())
-        else {
-            continue;
-        };
-        if !lock_routing(&aliases, "track alias")?.contains(&datagram.track_alias) {
-            continue;
-        }
-        tokio::select! {
-            _ = connection.closed() => return Ok(()),
-            sent = sender.send(Received::Event(SubscriberEvent::Object {
-                track_alias: datagram.track_alias,
-                object: datagram.object,
-            })) => {
-                if sent.is_err() {
-                    return Ok(());
-                }
-            }
-        }
     }
 }
 
@@ -764,7 +436,6 @@ async fn read_all_stream(stream: &mut wtransport::stream::RecvStream) -> Result<
 mod tests {
     use super::super::test_support;
     use super::*;
-    use standard::protocol;
 
     struct Peer {
         subscriber: Subscriber,
@@ -860,8 +531,11 @@ mod tests {
                 let mut bytes = writer.header_bytes().to_vec();
                 writer.write_record(&standard::FetchRecord::Object(object.clone()), &mut bytes).unwrap();
                 let mut stream = peer.transport.connection.open_uni().await.unwrap().await.unwrap();
-                stream.write_all(&bytes).await.unwrap();
-                assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::Object { object: received, .. }) if received == object));
+                // The request ID may arrive separately from the FETCH type.
+                stream.write_all(&bytes[..1]).await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_millis(20), peer.subscriber.next_event()).await.is_err());
+                stream.write_all(&bytes[1..]).await.unwrap();
+                assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::Object { track_alias: 7, object: received }) if received == object));
                 if reset {
                     stream.reset(wtransport::VarInt::from_u32(standard::stream_error::DELIVERY_TIMEOUT)).unwrap();
                     assert!(matches!(peer.subscriber.next_event().await.unwrap(), Some(SubscriberEvent::FetchReset { request_id: 0, error_code: 2 })));
@@ -878,9 +552,9 @@ mod tests {
     async fn poisoned_alias_routing_reaches_subscriber() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut peer = peer().await;
-            let aliases = peer.subscriber.aliases.clone();
+            let routes = Arc::clone(&peer.subscriber.routes);
             assert!(std::thread::spawn(move || {
-                let _guard = aliases.lock().unwrap();
+                let _guard = routes.aliases.lock().unwrap();
                 panic!("inject poisoned alias lock");
             })
             .join()
@@ -928,9 +602,28 @@ mod tests {
     async fn publish_done_waits_for_late_stream_and_cancelled_reads_keep_partial_bytes() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut peer = peer().await;
+            // A cancelled FETCH must not keep the subscriber waiting after PUBLISH_DONE.
+            let fetch = protocol::Fetch {
+                request_id: 0,
+                namespace: protocol::business_namespace(&peer.subscriber.namespace),
+                track: b"video".to_vec(),
+                parameters: vec![],
+            };
+            {
+                let request = peer.subscriber.request_fetch(fetch, standard::GroupOrder::Ascending);
+                tokio::pin!(request);
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+            }
+            assert!(peer.subscriber.pending_fetches.is_empty());
+            let mut late = peer.transport.connection.open_uni().await.unwrap().await.unwrap();
+            let mut writer = standard::FetchWriter::new(2, standard::GroupOrder::Ascending, standard::Limits::default());
+            let mut snapshot = writer.header_bytes().to_vec();
+            writer.write_record(&standard::FetchRecord::Object(bytes().0), &mut snapshot).unwrap();
+            late.write_all(&snapshot).await.unwrap();
+            let _ = late.finish().await;
             done(&mut peer).await;
             assert!(tokio::time::timeout(Duration::from_millis(20), peer.subscriber.next_event()).await.is_err());
-            assert!(peer.subscriber.subscriptions["video"].done.is_some());
+            assert!(matches!(peer.subscriber.subscriptions["video"].state, SubscriptionState::Draining { .. }));
             let (object, bytes) = bytes();
             let mut stream = peer.transport.connection.open_uni().await.unwrap().await.unwrap();
             stream.write_all(&bytes[..bytes.len() / 2]).await.unwrap();
