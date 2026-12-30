@@ -77,8 +77,8 @@ CLI 观看端验证媒体持续进入 GStreamer 播放管线，使用 `fakesink`
 | 测试基础设施回归 | `tests/infra/` | `sh tests/runners/test-infra.sh`，Python 3.10+；部分用例仅 Linux | 是 |
 | 浏览器延迟 E2E | `apps/web-demo/test/e2e/` | `sh tests/runners/latency-e2e.sh`，需要 Playwright/Chromium 和运行中的服务 | 否，手动运行 |
 | Native 延迟与弱网 | 本目录 `runners/`、`weak-network/` | 见下文；真实 Native 媒体需要 Linux、CLI 和 GStreamer 插件 | 否，手动运行 |
-| Relay 队列/QUIC 压测 | `tools/relay-bench/` | 见[队列压测](../docs/testing/relay-queue-bench.md)和[QUIC 压测](../docs/testing/relay-e2e-bench.md) | 否，手动运行 |
-| 内部 MOQT 探针 | `tools/relay-bench/src/bin/moqt-interop.rs` | 见[传输验证](../docs/testing/moqt-interoperability.md)，需要本地 Relay | 否，手动运行 |
+| Relay 队列/QUIC 压测 | `tools/relay-bench/` | 见[队列压测](../docs/zh-CN/testing/relay-queue-bench.md)和[QUIC 压测](../docs/zh-CN/testing/relay-e2e-bench.md) | 否，手动运行 |
+| 内部 MOQT 探针 | `tools/relay-bench/src/bin/moqt-interop.rs` | 见[传输验证](../docs/zh-CN/testing/moqt-interoperability.md)，需要本地 Relay | 否，手动运行 |
 | CLI/Web 自动冒烟 | `runners/cli-web-smoke.py`、`apps/web-demo/test/e2e/cli-web-peer.mjs` | `python3 tests/runtest.py interop`，自动启动本地服务 | 否，手动运行 |
 | CLI/Web 人工冒烟 | 本目录 `smoke/cli-web-smoke.sh` | `sh tests/smoke/cli-web-smoke.sh watch-web` 或 `publish-web`，需要人工操作与服务 | 否，人工操作 |
 
@@ -118,7 +118,7 @@ npm test
 MOQCAST_WEB_URL=http://127.0.0.1:5173 sh tests/runners/latency-e2e.sh
 ```
 
-浏览器依赖和服务准备见[延迟自动化](../docs/testing/latency-automation.md#运行准备)。
+浏览器依赖和服务准备见[延迟自动化](../docs/zh-CN/testing/latency-automation.md#运行准备)。
 Python 测试入口与当前工作目录无关，也可通过
 `python3 -m unittest discover -s tests -p 'test_*.py' -v` 发现。
 macOS 会跳过 Linux 调度、网络命名空间及 Native 驱动用例；Linux CI 运行完整集合。
@@ -152,7 +152,7 @@ python3 tests/weak-network/weak-network-matrix.py \
   --modes enforced --repeats 3 --output .local/test-output/native-matrix
 ```
 
-完整场景、Web 慢观看者隔离及判定门槛见[延迟自动化](../docs/testing/latency-automation.md)。
+完整场景、Web 慢观看者隔离及判定门槛见[延迟自动化](../docs/zh-CN/testing/latency-automation.md)。
 Web 指标包含 Canvas 绘制和音频播放时钟；Native 默认使用 `fakesink`，主要验证接收连续性
 与新鲜度，两者不能按同一端到端显示延迟比较。内部 MOQT 探针也不证明与独立实现互操作。
 
@@ -163,6 +163,6 @@ E2E 和弱网测试的默认产物归档到根目录 `.local/test-output/`，已
 - Web 健康网络默认 `.local/test-output/latency-e2e/`，Native 默认 `.local/test-output/native-latency/`；
 - 弱网编排生成独立目录，矩阵和单次本机入口要求 `--output` 指定的新目录；
 - 使用 `MOQCAST_LATENCY_OUTPUT_DIR` 可以显式覆盖 E2E 输出位置；
-- 需要留存的结果连同版本、命令和失败信息整理到 `docs/testing/results/`。
+- 需要留存的结果连同版本、命令和失败信息整理到 `docs/zh-CN/testing/results/`。
 
 旧 Web 输出目录 `apps/web-demo/artifacts/` 仍被忽略；新默认目录不依赖调用时的工作目录。

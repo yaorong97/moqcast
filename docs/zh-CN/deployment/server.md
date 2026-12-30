@@ -55,23 +55,23 @@ Relay 用实际加载的 WebTransport 证书计算指纹。Signaling 通过 `rel
 
 | 镜像 | Dockerfile | 运行内容 | 暴露端口 |
 |---|---|---|---|
-| `moqcast-web` | [apps/web-demo/Dockerfile](../../apps/web-demo/Dockerfile) | Nginx 托管 Web Demo 静态文件 | `80/tcp` |
-| `moqcast-admin` | [apps/admin-console/Dockerfile](../../apps/admin-console/Dockerfile) | 只读服务端流量管理后台 | `80/tcp` |
-| `moqcast-signaling` | [services/Dockerfile](../../services/Dockerfile)（`signaling`） | Axum 信令 REST + WebSocket | `8080/tcp` |
-| `moqcast-relay` | [services/Dockerfile](../../services/Dockerfile)（`relay`） | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
+| `moqcast-web` | [apps/web-demo/Dockerfile](../../../apps/web-demo/Dockerfile) | Nginx 托管 Web Demo 静态文件 | `80/tcp` |
+| `moqcast-admin` | [apps/admin-console/Dockerfile](../../../apps/admin-console/Dockerfile) | 只读服务端流量管理后台 | `80/tcp` |
+| `moqcast-signaling` | [services/Dockerfile](../../../services/Dockerfile)（`signaling`） | Axum 信令 REST + WebSocket | `8080/tcp` |
+| `moqcast-relay` | [services/Dockerfile](../../../services/Dockerfile)（`relay`） | WebTransport / HTTP3 / QUIC Relay + stats | `4443/udp`、`4444/tcp` |
 
-公网部署使用 [docker-compose.public.yml](../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../deploy/nginx.public.conf) 做 HTTPS 入口。项目名固定为 `moqcast`，证书放在 `deploy/certs/`，日志写入仓库根目录的 `.local/logs/`。
+公网部署使用 [docker-compose.public.yml](../../../deploy/docker-compose.public.yml)，并额外使用 [nginx.public.conf](../../../deploy/nginx.public.conf) 做 HTTPS 入口。项目名固定为 `moqcast`，证书放在 `deploy/certs/`，日志写入仓库根目录的 `.local/logs/`。
 
 - `443/tcp`：前端页面、管理后台、信令 REST、WebSocket。
 - `443/udp`：Relay WebTransport / QUIC 媒体入口。
 
 ### 运行时配置
 
-Signaling 与 Relay 只支持 YAML 文件配置，启动时必须传入 `-c / --config`。原业务命令行参数、`MOQCAST_*` 环境变量及 `RUST_LOG` 不再参与服务端配置。配置示例见 [deploy/config](../../deploy/config)，字段及默认值以
-[Signaling 配置](../../services/signaling/src/config.rs)和
-[Relay 配置](../../services/relay/src/config.rs)为准；本地与公网示例分别见
-[根目录 Compose](../../docker-compose.yml)和
-[公网 Compose](../../deploy/docker-compose.public.yml)。测试参数见
+Signaling 与 Relay 只支持 YAML 文件配置，启动时必须传入 `-c / --config`。原业务命令行参数、`MOQCAST_*` 环境变量及 `RUST_LOG` 不再参与服务端配置。配置示例见 [deploy/config](../../../deploy/config)，字段及默认值以
+[Signaling 配置](../../../services/signaling/src/config.rs)和
+[Relay 配置](../../../services/relay/src/config.rs)为准；本地与公网示例分别见
+[根目录 Compose](../../../docker-compose.yml)和
+[公网 Compose](../../../deploy/docker-compose.public.yml)。测试参数见
 [延迟自动化](../testing/latency-automation.md)。
 
 监听配置只填写端口（1–65535），服务固定绑定所有 IPv4 网卡 `0.0.0.0`：Relay 使用 `listen.media_port: 4443`（QUIC/UDP）和 `listen.stats_port: 4444`（HTTP 统计及转发管理），Signaling 使用 `listen.port: 8080`（HTTP/WebSocket）。Relay 的 `auth.stats_token` 必填，旧字段 `addr`、`stats_addr` 不再接受。对外映射端口仍由 Compose 的 `ports` 控制。
@@ -211,7 +211,7 @@ python3 scripts/analyze_cc_logs.py ".local/logs/signaling.log.$(date -u +%F)"
 
 设置 `auth.admin_secret` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。Signaling 后台任务在容器网络内每 2 秒查询并缓存 Relay stats；管理请求只读取缓存并输出 room、流、观看人数、队列和慢观看者汇总，不会同步等待 Relay。缓存超过 6 秒未更新时响应中的 `relay_available` 为 `false`；Relay `4444` 不需要对公网暴露。
 
-在部署副本的 [docker-compose.public.yml](../../deploy/docker-compose.public.yml) 中确认镜像仓库和版本。在 Signaling 的 `relay.media_endpoint` 中填写实际公网媒体地址。不要与媒体 token secret 共用 stats token。Compose 通过只读挂载配置文件及 `command: ["-c", "/etc/moqcast/<service>.yaml"]` 启动服务。
+在部署副本的 [docker-compose.public.yml](../../../deploy/docker-compose.public.yml) 中确认镜像仓库和版本。在 Signaling 的 `relay.media_endpoint` 中填写实际公网媒体地址。不要与媒体 token secret 共用 stats token。Compose 通过只读挂载配置文件及 `command: ["-c", "/etc/moqcast/<service>.yaml"]` 启动服务。
 
 准备证书：
 
@@ -245,10 +245,10 @@ https://<your-domain>
 
 ### 统一版本和发布标签
 
-根目录 [Cargo.toml](../../Cargo.toml) 的 `workspace.package.version` 是所有制品的版本来源。
+根目录 [Cargo.toml](../../../Cargo.toml) 的 `workspace.package.version` 是所有制品的版本来源。
 匹配的 `v<version>` tag 会触发服务端镜像与 Ubuntu 客户端 `.deb` 发布；发布前先让 CI 通过。
 
-推荐从 [Create release tag](../../.github/workflows/create-release-tag.yml) 手动选择
+推荐从 [Create release tag](../../../.github/workflows/create-release-tag.yml) 手动选择
 patch/minor/major。本地也可在干净且与 `origin/main` 一致的工作区运行：
 
 ```bash
@@ -287,9 +287,9 @@ docker push $MOQCAST_IMAGE_REGISTRY/moqcast-relay:$MOQCAST_IMAGE_TAG
 
 仓库已提供 GitHub Actions 工作流：
 
-- [CI](../../.github/workflows/ci.yml)：Pull Request 和常用分支执行 Rust 检查与测试、Python 测试工具回归、Web SDK 类型检查、SDK/Demo 测试。并行构建并启动 Relay、Signaling、Web Demo 和 Admin Console 四个镜像，验证健康、就绪、前端页面及 API 代理，不推送镜像。
-- [Create release tag](../../.github/workflows/create-release-tag.yml)：手动触发后按 `patch`、`minor` 或 `major` 递增 `workspace.package.version`，由 Cargo 自动同步所有 workspace 成员的锁文件条目，校验锁文件后提交版本变更并推送 `v<version>` tag。
-- [Publish server images](../../.github/workflows/publish-images.yml)：推送与根 `Cargo.toml` 版本匹配的 `v*` tag 时，构建并推送 `web`、`admin`、`signaling`、`relay` 四个镜像到 GHCR；镜像会带版本号和提交 SHA 标签，正式版 tag 还会更新 `latest`。
+- [CI](../../../.github/workflows/ci.yml)：Pull Request 和常用分支执行 Rust 检查与测试、Python 测试工具回归、Web SDK 类型检查、SDK/Demo 测试。并行构建并启动 Relay、Signaling、Web Demo 和 Admin Console 四个镜像，验证健康、就绪、前端页面及 API 代理，不推送镜像。
+- [Create release tag](../../../.github/workflows/create-release-tag.yml)：手动触发后按 `patch`、`minor` 或 `major` 递增 `workspace.package.version`，由 Cargo 自动同步所有 workspace 成员的锁文件条目，校验锁文件后提交版本变更并推送 `v<version>` tag。
+- [Publish server images](../../../.github/workflows/publish-images.yml)：推送与根 `Cargo.toml` 版本匹配的 `v*` tag 时，构建并推送 `web`、`admin`、`signaling`、`relay` 四个镜像到 GHCR；镜像会带版本号和提交 SHA 标签，正式版 tag 还会更新 `latest`。
 - 普通 `main` push 只做 CI 校验，不发布镜像、不生成 `.deb` 包，也不自动部署。
 
 服务端镜像、Linux 客户端及 `.deb` 发布构建均使用 `cargo build --locked`；

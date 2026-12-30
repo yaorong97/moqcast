@@ -5,7 +5,7 @@
 Ubuntu 原生客户端以 `.deb` 形式发布，仅覆盖 Ubuntu 24.04 `amd64` 制品。包中包含
 `moqcast-watch`、`moqcast-publish` 和两个示例配置：
 `/etc/moqcast/linux/watch.toml.example`、`/etc/moqcast/linux/publish.toml.example`。
-运行、配置和互操作见 [MoqCast CLI](../../apps/cli/README.md)，Linux 构建依赖和设备适配见 [Linux 平台文档](../platforms/linux.md)。
+运行、配置和互操作见 [MoqCast CLI](../../../apps/cli/README.md)，Linux 构建依赖和设备适配见 [Linux 平台文档](../platforms/linux.md)。
 
 CLI 已改用平台中立命令名；旧命令 `moqcast-linux-watch`、`moqcast-linux-publish` 不再生成，已有启动脚本需要同步更新。Linux 发行包名 `moqcast-linux-client` 和 `/etc/moqcast/linux` 配置安装目录保持不变，以延续现有包升级路径。
 
@@ -32,8 +32,8 @@ sudo apt install ./moqcast-linux-client_<version>_amd64.deb
 
 ## GitHub Release 与版本映射
 
-与根目录 [Cargo.toml](../../Cargo.toml) 版本匹配的 `v*` tag 会触发
-[Publish Ubuntu CLI](../../.github/workflows/publish-ubuntu-cli.yml)，在 Ubuntu 24.04
+与根目录 [Cargo.toml](../../../Cargo.toml) 版本匹配的 `v*` tag 会触发
+[Publish Ubuntu CLI](../../../.github/workflows/publish-ubuntu-cli.yml)，在 Ubuntu 24.04
 构建 amd64 包并附加到 GitHub Release。标签创建方式见[统一版本与发布标签](server.md#统一版本和发布标签)。
 Debian 版本使用 `~` 表示预发布版本，使它排在正式版之前。
 

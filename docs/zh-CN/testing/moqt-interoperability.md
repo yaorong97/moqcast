@@ -63,13 +63,13 @@ Relay 只接受标准协议声明。不支持或缺少声明的连接会在建�
 
 相关源码和测试制品：
 
-- [`crates/moqcast-transport/src/moqt.rs`](../../crates/moqcast-transport/src/moqt.rs)：文件末尾包含标准线协议向量和有内存边界的增量解析测试。
-- [`crates/moqcast-transport/src/moqt/protocol.rs`](../../crates/moqcast-transport/src/moqt/protocol.rs)：带类型的控制消息和业务授权命名空间适配。
-- [`services/relay/src/moqt/tests/mod.rs`](../../services/relay/src/moqt/tests/mod.rs)：缓存、生命周期和真实回环连接测试，由 `moqt.rs` 作为私有测试子模块加载。
-- [`packages/web-sdk/test/moqt-standard.test.mjs`](../../packages/web-sdk/test/moqt-standard.test.mjs)：Web 编解码器的线协议向量测试。
-- [`tools/relay-bench/src/bin/moqt-interop.rs`](../../tools/relay-bench/src/bin/moqt-interop.rs)：实际本地 Relay 探针。
+- [`crates/moqcast-transport/src/moqt.rs`](../../../crates/moqcast-transport/src/moqt.rs)：文件末尾包含标准线协议向量和有内存边界的增量解析测试。
+- [`crates/moqcast-transport/src/moqt/protocol.rs`](../../../crates/moqcast-transport/src/moqt/protocol.rs)：带类型的控制消息和业务授权命名空间适配。
+- [`services/relay/src/moqt/tests/mod.rs`](../../../services/relay/src/moqt/tests/mod.rs)：缓存、生命周期和真实回环连接测试，由 `moqt.rs` 作为私有测试子模块加载。
+- [`packages/web-sdk/test/moqt-standard.test.mjs`](../../../packages/web-sdk/test/moqt-standard.test.mjs)：Web 编解码器的线协议向量测试。
+- [`tools/relay-bench/src/bin/moqt-interop.rs`](../../../tools/relay-bench/src/bin/moqt-interop.rs)：实际本地 Relay 探针。
 
-本文记录验证步骤和覆盖范围，不表示已经执行了某次测试。实际运行后，应将带日期的输出另行记录到 `docs/testing/results/`，包括失败结果。
+本文记录验证步骤和覆盖范围，不表示已经执行了某次测试。实际运行后，应将带日期的输出另行记录到 `docs/zh-CN/testing/results/`，包括失败结果。
 
 ## 尚未验证的范围
 

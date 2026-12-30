@@ -17,7 +17,8 @@
 | `scripts/release/` | 版本、打包与发布脚本 |
 | `deploy/` | 公网部署配置；根目录 Compose 保留最短本地启动入口 |
 | `tests/fixtures/` | Rust 与 Web 共用的测试向量 |
-| `docs/` | 架构、协议解释、部署、平台、测试方法与规划 |
+| `docs/` | 英文文档入口和协议规范原文 |
+| `docs/zh-CN/` | 中文文档，包括架构、协议解释、部署、平台、测试方法与规划 |
 
 `target/`、`node_modules/`、`dist/` 和 SDK 的 `src/generated/` 属于构建产物。
 仓库根目录 `.local/` 用于运行产物，整个目录不入库，也不进入 Docker 构建上下文：
@@ -106,7 +107,7 @@ npm run dev --workspace @moqcast/admin-console
 CI 的 `verify` 保留源码检查、SDK 类型检查和测试，`images` 在构建四个镜像时完成服务端 release 编译和前端打包，并启动容器做冒烟测试。
 GStreamer CLI 单测需按平台文档手动运行，不纳入当前 CI。
 平台构建方法见 [Linux](../platforms/linux.md)和 [macOS](../platforms/macos.md)，
-通用用法见 [MoqCast CLI](../../apps/cli/README.md)。
+通用用法见 [MoqCast CLI](../../../apps/cli/README.md)。
 
 Docker 的 Web 构建从已提交的 Schema 生成 SDK，不要求在 Node 构建镜像中安装 Rust。
 
@@ -133,7 +134,7 @@ E2E 位于 `apps/web-demo/test/e2e/`，延迟统计和样本分析等测试支�
 `support/` 保存分析工具，`infra/` 保存这些工具与运行器自身的回归测试。
 `python3 tests/runtest.py` 是统一的本地测试入口，默认运行工具回归、核心 Rust 与 Web 测试；
 `all` 覆盖全部已自动化的测试入口，需要完整 Linux 工具链。`check` 委托原有 CI 检查脚本。
-详细分层、平台条件及命令见 [测试入口说明](../../tests/README.md)。
+详细分层、平台条件及命令见 [测试入口说明](../../../tests/README.md)。
 
 Rust 传输层的媒体边界测试位于 `crates/moqcast-transport/tests/media_wire.rs`，覆盖
 标准 object 的 stream/datagram/FETCH 转换、优先级映射，以及 MOQT 原样传递 opaque

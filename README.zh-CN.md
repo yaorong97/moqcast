@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![CI](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml/badge.svg)](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yaorong97/moqcast)](https://github.com/yaorong97/moqcast/releases) [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE) [![MOQT](https://img.shields.io/badge/MOQT-draft--23-267774)](docs/protocol/moqt-profile.md)
+[![CI](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml/badge.svg)](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yaorong97/moqcast)](https://github.com/yaorong97/moqcast/releases) [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE) [![MOQT](https://img.shields.io/badge/MOQT-draft--23-267774)](docs/zh-CN/protocol/moqt-profile.md)
 
 MoqCast 是基于 Media over QUIC（MoQ）的低延迟音视频直播系统。你可以在浏览器中发布摄像头画面或共享屏幕，再用另一个浏览器窗口或原生 CLI 观看。
 
@@ -48,15 +48,15 @@ flowchart LR
 | 客户端 | 支持平台 | 功能 |
 | --- | --- | --- |
 | **Web** | 支持 WebTransport 和 WebCodecs 的浏览器 | 使用 [Web Demo](apps/web-demo) 发布摄像头画面、共享屏幕或观看直播，也可以通过 [Web SDK](packages/web-sdk/README.md) 在自己的应用中接入发布和订阅功能。 |
-| **[Native CLI](apps/cli/README.md)** | [Linux](docs/platforms/linux.md) 和 [macOS](docs/platforms/macos.md)（Apple Silicon） | 基于 GStreamer，使用 `moqcast-publish` 发布，使用 `moqcast-watch` 观看。 |
+| **[Native CLI](apps/cli/README.md)** | [Linux](docs/zh-CN/platforms/linux.md) 和 [macOS](docs/zh-CN/platforms/macos.md)（Apple Silicon） | 基于 GStreamer，使用 `moqcast-publish` 发布，使用 `moqcast-watch` 观看。 |
 
 [CLI 发行包](https://github.com/yaorong97/moqcast/releases)面向 Ubuntu 24.04 amd64。
 
 ## 文档
 
 - [文档导航](docs/zh-CN/README.md)
-- [部署指南](docs/deployment/server.md)
-- [路线图](docs/planning/roadmap.md)
+- [部署指南](docs/zh-CN/deployment/server.md)
+- [路线图](docs/zh-CN/planning/roadmap.md)
 
 ## 许可证
 

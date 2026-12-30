@@ -1,6 +1,6 @@
 # MoqCast 线协议：MOQT draft-23 + LOC 时间戳
 
-当前传输目标固定为正式发布的 [draft-ietf-moq-transport-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.txt)，不是编辑分支，也不是已发布的 RFC。规范原文见 [Transport draft-23](spec/moqt-draft-23/draft-ietf-moq-transport-23.txt) 和 [LOC-05](spec/moqt-draft-23/draft-ietf-moq-loc-05.txt)。本实现覆盖项目已有的单轨道发布、订阅和缓存读取流程，不声明完整实现草案所有功能。
+当前传输目标固定为正式发布的 [draft-ietf-moq-transport-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.txt)，不是编辑分支，也不是已发布的 RFC。规范原文见 [Transport draft-23](../../protocol/spec/moqt-draft-23/draft-ietf-moq-transport-23.txt) 和 [LOC-05](../../protocol/spec/moqt-draft-23/draft-ietf-moq-loc-05.txt)。本实现覆盖项目已有的单轨道发布、订阅和缓存读取流程，不声明完整实现草案所有功能。
 
 ## 版本与消息
 
@@ -43,4 +43,4 @@ Object ID 仅在 Group 内有序，接收端按 `(Group ID, Object ID)` 排序�
 
 ## 代码与验证
 
-Rust codec 位于 [`crates/moqcast-transport/src/moqt`](../../crates/moqcast-transport/src/moqt)，Web codec 位于 [`packages/web-sdk/src/moqt-standard.ts`](../../packages/web-sdk/src/moqt-standard.ts)。Relay 位于 [`services/relay/src/moqt`](../../services/relay/src/moqt)。测试使用 [draft-23 固定向量](../../tests/fixtures/moqt-standard-draft23.json)、逐字节分片、真实回环连接和本地 Relay 探针；详见 [互操作验证](../testing/moqt-interoperability.md)。
+Rust codec 位于 [`crates/moqcast-transport/src/moqt`](../../../crates/moqcast-transport/src/moqt)，Web codec 位于 [`packages/web-sdk/src/moqt-standard.ts`](../../../packages/web-sdk/src/moqt-standard.ts)。Relay 位于 [`services/relay/src/moqt`](../../../services/relay/src/moqt)。测试使用 [draft-23 固定向量](../../../tests/fixtures/moqt-standard-draft23.json)、逐字节分片、真实回环连接和本地 Relay 探针；详见 [互操作验证](../testing/moqt-interoperability.md)。

@@ -2,7 +2,7 @@
 
 **English** · [Simplified Chinese](README.zh-CN.md)
 
-[![CI](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml/badge.svg)](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yaorong97/moqcast)](https://github.com/yaorong97/moqcast/releases) [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE) [![MOQT](https://img.shields.io/badge/MOQT-draft--23-267774)](docs/protocol/moqt-profile.md)
+[![CI](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml/badge.svg)](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yaorong97/moqcast)](https://github.com/yaorong97/moqcast/releases) [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE) [![MOQT](https://img.shields.io/badge/MOQT-draft--23-267774)](docs/zh-CN/protocol/moqt-profile.md)
 
 MoqCast is a low-latency live streaming system built on Media over QUIC (MoQ). Publish a camera or share a screen from a browser, then watch the stream in another browser or with the native CLI.
 
@@ -48,15 +48,15 @@ flowchart LR
 | Client | Supported platforms | Features |
 | --- | --- | --- |
 | **Web** | Browsers with WebTransport and WebCodecs | Use the [Web Demo](apps/web-demo) to stream camera video, share a screen or watch a stream. Integrate publishing and subscriptions into your own app with the [Web SDK](packages/web-sdk/README.md). |
-| **[Native CLI](apps/cli/README.md)** | [Linux](docs/platforms/linux.md) and [macOS](docs/platforms/macos.md) (Apple Silicon) | Publish and watch streams with GStreamer using `moqcast-publish` and `moqcast-watch`. |
+| **[Native CLI](apps/cli/README.md)** | [Linux](docs/zh-CN/platforms/linux.md) and [macOS](docs/zh-CN/platforms/macos.md) (Apple Silicon) | Publish and watch streams with GStreamer using `moqcast-publish` and `moqcast-watch`. |
 
-[CLI packages](https://github.com/yaorong97/moqcast/releases) target Ubuntu 24.04 amd64.
+[CLI packages](https://github.com/yaorong97/moqcast/releases) target Ubuntu 24.04 amd64. The client and platform guides are in Simplified Chinese.
 
 ## Documentation
 
 - [Documentation Index](docs/README.md)
-- [Deployment Guide](docs/deployment/server.md)
-- [Roadmap](docs/planning/roadmap.md)
+- [Deployment Guide](docs/zh-CN/deployment/server.md) (Chinese)
+- [Roadmap](docs/zh-CN/planning/roadmap.md) (Chinese)
 
 ## License
 

@@ -3,7 +3,7 @@
 最后更新：2026-11-03。
 
 本文说明单节点媒体链路如何在弱网下保护延迟。项目进度见 [Roadmap](../planning/roadmap.md)，
-默认阈值以 [版本化拥塞策略](../../schemas/protocol/v1/congestion-policy.default.json) 为准；
+默认阈值以 [版本化拥塞策略](../../../schemas/protocol/v1/congestion-policy.default.json) 为准；
 测试步骤与历史结果分别见 [延迟自动化](../testing/latency-automation.md)和
 [公网测试记录](../testing/results/2026-08-16-public.md)。
 
@@ -67,7 +67,7 @@ Web 与 Native 还使用相同行为语义的实验性媒体速率估算：从�
 未提供 `WebTransport.getStats()` 时保持字段缺失，不能把实际发送速率伪装成链路容量；
 Web 可在有条件时用 Relay ingress 差值作中等置信度反馈，Native 优先使用 Quinn 可见
 统计。估算样本按约一秒 cadence 更新；跨语言行为由
-[`media-rate-controller.json`](../../tests/fixtures/media-rate-controller.json) 固定。
+[`media-rate-controller.json`](../../../tests/fixtures/media-rate-controller.json) 固定。
 
 Web Demo 与 CLI 将视频最低预算设置为 100kbps，并预留 96kbps 给现有 64kbps Opus 和
 媒体封装开销；公共 Web/Native 估算器的默认常量不变。这个预算只是应用目标，实际
@@ -127,14 +127,14 @@ Subscriber 在加入、等待关键帧或解码失败时，经 Signaling 向目�
 
 | 组件 | 入口 |
 |---|---|
-| 公共策略与 Native 速率控制 | [`moqcast-core`](../../crates/moqcast-core/src/lib.rs) |
-| Web 速率统计适配 | [`quic-media-rate-controller.ts`](../../packages/web-sdk/src/quic-media-rate-controller.ts) |
-| Web 发送与档位执行 | [`publisher-send-controller.ts`](../../apps/web-demo/src/media/publisher-send-controller.ts) |
-| Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../apps/web-demo/src/observability/qoe-telemetry.ts) |
-| Relay 队列 | [`moqt/storage.rs`](../../services/relay/src/moqt/storage.rs) |
-| Relay 统计投影 | [`stats.rs`](../../services/relay/src/stats.rs) |
-| Signaling QoE 聚合 | [`qoe_controller.rs`](../../services/signaling/src/adaptation/qoe_controller.rs) |
-| Relay 统计轮询 | [`relay/stats.rs`](../../services/signaling/src/relay/stats.rs) |
+| 公共策略与 Native 速率控制 | [`moqcast-core`](../../../crates/moqcast-core/src/lib.rs) |
+| Web 速率统计适配 | [`quic-media-rate-controller.ts`](../../../packages/web-sdk/src/quic-media-rate-controller.ts) |
+| Web 发送与档位执行 | [`publisher-send-controller.ts`](../../../apps/web-demo/src/media/publisher-send-controller.ts) |
+| Web QoE 与远端建议 | [`qoe-telemetry.ts`](../../../apps/web-demo/src/observability/qoe-telemetry.ts) |
+| Relay 队列 | [`moqt/storage.rs`](../../../services/relay/src/moqt/storage.rs) |
+| Relay 统计投影 | [`stats.rs`](../../../services/relay/src/stats.rs) |
+| Signaling QoE 聚合 | [`qoe_controller.rs`](../../../services/signaling/src/adaptation/qoe_controller.rs) |
+| Relay 统计轮询 | [`relay/stats.rs`](../../../services/signaling/src/relay/stats.rs) |
 
 ## Native 发送 SDK 表面与 Web 对位
 
@@ -144,17 +144,17 @@ Web 端对位函数。`Publisher` / `NativePublisherSession` 的内部状态字�
 
 | Native 入口 | 位置 | Web 对位 | 备注 |
 |---|---|---|---|
-| `NativeSenderController::video_delta_drop_reason` | [`sender.rs`](../../crates/moqcast-client/src/sender.rs) | `senderControllerDecision` (`apps/web-demo/src/media/publisher-congestion-policy.ts`) | 共享 `object_age` / `pending_limit` 判定；`MAX_PENDING_MEDIA_BYTES = 2 MiB` 与 Web `pending.bytes` 上限一致 |
-| `NativePublishOutcome::DroppedVideoDelta { reason, congestion, age_ms }` | [`sender.rs`](../../crates/moqcast-client/src/sender.rs) | `PublisherSendController.recordDrop(priority, reason)` | 三个 reason（`ObjectAge` / `PendingLimit` / `Dependency`）覆盖 Web 的 `drop_reason_*` 全部路径 |
+| `NativeSenderController::video_delta_drop_reason` | [`sender.rs`](../../../crates/moqcast-client/src/sender.rs) | `senderControllerDecision` (`apps/web-demo/src/media/publisher-congestion-policy.ts`) | 共享 `object_age` / `pending_limit` 判定；`MAX_PENDING_MEDIA_BYTES = 2 MiB` 与 Web `pending.bytes` 上限一致 |
+| `NativePublishOutcome::DroppedVideoDelta { reason, congestion, age_ms }` | [`sender.rs`](../../../crates/moqcast-client/src/sender.rs) | `PublisherSendController.recordDrop(priority, reason)` | 三个 reason（`ObjectAge` / `PendingLimit` / `Dependency`）覆盖 Web 的 `drop_reason_*` 全部路径 |
 | `NativePublishOutcome::requires_keyframe()` | 同上 | 隐式：Web 走 `requireFreshVideoKeyframe` | 给 shell 一个单一入口判断"是否要 force-key-unit" |
-| `Publisher::shed_pending_video_after_drop` | [`transport/publisher.rs`](../../crates/moqcast-client/src/transport/publisher.rs) | `resetReliableTrackWriter` (`publisher-send-controller.ts`) | 取消该 track 的 in-flight subgroup，并 arm dependency gate |
+| `Publisher::shed_pending_video_after_drop` | [`transport/publisher.rs`](../../../crates/moqcast-client/src/transport/publisher.rs) | `resetReliableTrackWriter` (`publisher-send-controller.ts`) | 取消该 track 的 in-flight subgroup，并 arm dependency gate |
 | `Publisher::request_local_keyframe` | 同上 | `requireFreshVideoKeyframe` | shell 显式调；不影响状态机 |
 | `Publisher::promote_severe_after_writer_stall` | 同上 | `promoteCongestionImmediately` (`adaptation.ts`) | SDK 内部用：写 p95 跨过 `severe_write_p95_ms` 时调用；不动 telemetry counter 的 `drop_reason_severe_congestion` |
-| `NativePublisherSession::request_local_keyframe` | [`session/publisher.rs`](../../crates/moqcast-client/src/session/publisher.rs) | `PublisherSendController.requireFreshVideoKeyframe` | shell 暴露给调用方，per-track |
+| `NativePublisherSession::request_local_keyframe` | [`session/publisher.rs`](../../../crates/moqcast-client/src/session/publisher.rs) | `PublisherSendController.requireFreshVideoKeyframe` | shell 暴露给调用方，per-track |
 | `NativePublisherSession::promote_severe_after_writer_stall` | 同上 | — | 保留给 SDK 内部使用，shell 不应主动调 |
 | `AwaitingKeyframe` | 同上 | `state.adaptation.video.dropDeltasUntilKeyframe` | per-track `HashSet<TrackName>`，shed 时 arm、keyframe 写入时 clear |
-| `MediaCongestionTracker::promote_immediately` | [`congestion.rs`](../../crates/moqcast-core/src/congestion.rs) | `PublisherAdaptationController.promoteCongestionImmediately` | 单次样本突破 severe p95 时使用；仍受 `recovery_hold_ms` 约束以避免反复降级 |
-| `drop_reason_dependency` / `drop_reason_severe_congestion` | [`signaling/messages.rs`](../../crates/moqcast-client/src/signaling/messages.rs) | Web telemetry 同名字段 | Linux shell 在 metrics 层按 `congestion.state == Severe` 拆分两种 reason |
+| `MediaCongestionTracker::promote_immediately` | [`congestion.rs`](../../../crates/moqcast-core/src/congestion.rs) | `PublisherAdaptationController.promoteCongestionImmediately` | 单次样本突破 severe p95 时使用；仍受 `recovery_hold_ms` 约束以避免反复降级 |
+| `drop_reason_dependency` / `drop_reason_severe_congestion` | [`signaling/messages.rs`](../../../crates/moqcast-client/src/signaling/messages.rs) | Web telemetry 同名字段 | Linux shell 在 metrics 层按 `congestion.state == Severe` 拆分两种 reason |
 
 ### 同一对象被多次丢弃时的事务语义
 

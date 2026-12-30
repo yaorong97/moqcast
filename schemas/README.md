@@ -16,4 +16,4 @@ crates/moqcast-core + crates/moqcast-transport
 
 `packages/web-sdk/src/generated/` 是被 Git 忽略的构建产物，不直接编辑或提交。
 MOQT 的变长整数编号在 JSON 中保存为十进制字符串，生成 TypeScript 时转换为 `bigint` 常量。
-协议说明见 [信令协议](../docs/protocol/signaling.md)和 [MOQT profile](../docs/protocol/moqt-profile.md)。
+协议说明见 [信令协议](../docs/zh-CN/protocol/signaling.md)和 [MOQT profile](../docs/zh-CN/protocol/moqt-profile.md)。

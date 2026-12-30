@@ -2,7 +2,7 @@
 
 最后更新：2026-10-18。
 
-本文说明 CLI 在 Linux 上的依赖、编译和采集设备适配。通用的发布、观看、配置、日志和 Web 互操作用法见 [MoqCast CLI](../../apps/cli/README.md)。
+本文说明 CLI 在 Linux 上的依赖、编译和采集设备适配。通用的发布、观看、配置、日志和 Web 互操作用法见 [MoqCast CLI](../../../apps/cli/README.md)。
 
 Cargo 包名为 `moqcast-cli`，命令名为 `moqcast-publish` 和 `moqcast-watch`。macOS ARM64 首版接入见 [macOS 平台文档](macos.md)。
 
@@ -34,9 +34,9 @@ rustup target add x86_64-unknown-linux-gnu
 - Docker `--platform`
 - 产物目录 `target/<triple>/<profile>`
 
-公共映射入口在 [scripts/release/linux-target.sh](../../scripts/release/linux-target.sh)。`LINUX_TARGET` 仍可作为本地构建参数，但 CI 与 Release 不处理非 amd64 目标。
+公共映射入口在 [scripts/release/linux-target.sh](../../../scripts/release/linux-target.sh)。`LINUX_TARGET` 仍可作为本地构建参数，但 CI 与 Release 不处理非 amd64 目标。
 
-Linux 客户端统一构建入口在 [scripts/release/build-linux-cli.sh](../../scripts/release/build-linux-cli.sh)，参数顺序为 `[x64|arm64] [release|debug] [bin ...]`。架构和构建模式都可省略；未设置相关环境变量时，默认构建 x64 Release，不自动检测宿主机架构：
+Linux 客户端统一构建入口在 [scripts/release/build-linux-cli.sh](../../../scripts/release/build-linux-cli.sh)，参数顺序为 `[x64|arm64] [release|debug] [bin ...]`。架构和构建模式都可省略；未设置相关环境变量时，默认构建 x64 Release，不自动检测宿主机架构：
 
 ```bash
 sh scripts/release/build-linux-cli.sh
@@ -92,13 +92,13 @@ x64 和 ARM64 的 Rust target 分别是 `x86_64-unknown-linux-gnu`、`aarch64-un
 
 ## 采集设备与嵌入式配置
 
-默认 [publish.toml](../../apps/cli/config/publish.toml) 使用 `v4l2src` 读取 `/dev/video0`，音频使用 `pulsesrc`。可通过 `video.source.factory` / `properties`、`audio.source.factory` / `properties` 指定板卡源节点、PulseAudio 设备或 `alsasrc`。
+默认 [publish.toml](../../../apps/cli/config/publish.toml) 使用 `v4l2src` 读取 `/dev/video0`，音频使用 `pulsesrc`。可通过 `video.source.factory` / `properties`、`audio.source.factory` / `properties` 指定板卡源节点、PulseAudio 设备或 `alsasrc`。
 
 默认视频链路为 `v4l2src -> decodebin -> videoconvert -> videorate -> encoder -> h264parse -> appsink`，其中 `h264parse` 只用于 H.264；音频链路为 `pulsesrc -> audioconvert -> audioresample -> opusenc -> appsink`。
 
-硬件编码器和属性依赖目标设备及 BSP，使用 `gst-inspect-1.0 <encoder>` 确认节点、属性类型和单位，再设置 `video.encoding.encoder_factory` / `encoder_properties`。通用编码和拥塞控制能力见 [CLI 当前范围](../../apps/cli/README.md#当前范围)。
+硬件编码器和属性依赖目标设备及 BSP，使用 `gst-inspect-1.0 <encoder>` 确认节点、属性类型和单位，再设置 `video.encoding.encoder_factory` / `encoder_properties`。通用编码和拥塞控制能力见 [CLI 当前范围](../../../apps/cli/README.md#当前范围)。
 
-RV1126B 相机测试使用独立的 [publish_rv1126b.toml](../../apps/cli/config/publish_rv1126b.toml)，其中指定 `/dev/video12`、`mpph264enc` 及其编码属性，并关闭音频。相机上的采集设备、信令地址和证书校验设置按测试环境调整；运行时将编译产物和配置文件复制到相机，再执行：
+RV1126B 相机测试使用独立的 [publish_rv1126b.toml](../../../apps/cli/config/publish_rv1126b.toml)，其中指定 `/dev/video12`、`mpph264enc` 及其编码属性，并关闭音频。相机上的采集设备、信令地址和证书校验设置按测试环境调整；运行时将编译产物和配置文件复制到相机，再执行：
 
 ```bash
 ./moqcast-publish --config ./publish_rv1126b.toml
@@ -110,6 +110,6 @@ RV1126B 相机测试使用独立的 [publish_rv1126b.toml](../../apps/cli/config
 
 ## 弱网验证
 
-CLI 与 Web 的基本互操作使用 [cli-web-smoke.sh](../../tests/smoke/cli-web-smoke.sh)，运行方法见 [CLI Web 双向互测](../../apps/cli/README.md#web-双向互测)。
+CLI 与 Web 的基本互操作使用 [cli-web-smoke.sh](../../../tests/smoke/cli-web-smoke.sh)，运行方法见 [CLI Web 双向互测](../../../apps/cli/README.md#web-双向互测)。
 
-Linux 上可用 [netem.sh](../../tests/weak-network/netem.sh) 建立受控网络条件，并记录 QoE / telemetry、关键帧请求和重连次数。[linux-weak-network-e2e.sh](../../tests/weak-network/linux-weak-network-e2e.sh) 依赖 Linux network namespace、`tc` 和 iptables，默认编排 Web 弱网测试；设置 `MOQCAST_WEAK_CLIENT=native` 可改用 CLI Publisher/Watcher。Native 默认使用 `fakesink`，验证接收连续性与新鲜度，实际解码和播放仍需单独验收。具体方法见 [延迟自动化](../testing/latency-automation.md)。
+Linux 上可用 [netem.sh](../../../tests/weak-network/netem.sh) 建立受控网络条件，并记录 QoE / telemetry、关键帧请求和重连次数。[linux-weak-network-e2e.sh](../../../tests/weak-network/linux-weak-network-e2e.sh) 依赖 Linux network namespace、`tc` 和 iptables，默认编排 Web 弱网测试；设置 `MOQCAST_WEAK_CLIENT=native` 可改用 CLI Publisher/Watcher。Native 默认使用 `fakesink`，验证接收连续性与新鲜度，实际解码和播放仍需单独验收。具体方法见 [延迟自动化](../testing/latency-automation.md)。

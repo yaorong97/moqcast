@@ -94,5 +94,5 @@
 - 主要瓶颈判断：
 - 下一次要调整的阈值或配置：
 
-填写完成后把记录保存到 `docs/testing/results/`，文件名使用
+填写完成后把记录保存到 `docs/zh-CN/testing/results/`，文件名使用
 `YYYY-MM-DD-<environment>.md`。模板不保存测试结论，避免后续复制时混入旧样本。

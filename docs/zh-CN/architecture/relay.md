@@ -9,7 +9,7 @@ Subscriber，并提供有限的回放缓存与 HTTP 统计接口。Session 创�
 
 ## 边界与入口
 
-二进制入口是 [`main.rs`](../../services/relay/src/main.rs)。启动时它会：
+二进制入口是 [`main.rs`](../../../services/relay/src/main.rs)。启动时它会：
 
 1. 初始化共享结构化日志；
 2. 解析配置并加载或生成 TLS identity；
@@ -50,19 +50,19 @@ flowchart LR
 
 | 文件 | 责任 | 关键内容 |
 |---|---|---|
-| [`main.rs`](../../services/relay/src/main.rs) | 进程组装与连接分派 | 创建 QUIC endpoint、启动 stats 任务、接受连接、根据 token role 调用标准连接处理器。 |
-| [`config.rs`](../../services/relay/src/config.rs) | 启动配置与 TLS identity | 定义 YAML 配置；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
-| [`connection.rs`](../../services/relay/src/connection.rs) | 连接认证 | 解析 URL token 和可选 `role`，验证 `mct1` token。 |
-| [`lib.rs`](../../services/relay/src/lib.rs) | 共享 Relay 库入口 | 导出标准 draft-23 连接处理器、运行状态和准入限制；bench feature 下导出队列压测适配器。 |
-| [`moqt.rs`](../../services/relay/src/moqt.rs) | MOQT 会话与请求分派 | 管理共享状态和连接生命周期，将请求及对象流分派给子模块。 |
-| [`moqt/control.rs`](../../services/relay/src/moqt/control.rs) | 控制流 I/O | 建立 SETUP，读取控制帧并发送错误响应。 |
-| [`moqt/publish.rs`](../../services/relay/src/moqt/publish.rs)、[`moqt/subscribe.rs`](../../services/relay/src/moqt/subscribe.rs) | 发布与订阅 | 接收对象并校验发布代次；等待发布者，管理订阅过滤和更新。 |
-| [`moqt/live_output.rs`](../../services/relay/src/moqt/live_output.rs)、[`moqt/fetch.rs`](../../services/relay/src/moqt/fetch.rs) | 实时发送与回放 | 管理实时出流和关闭；处理 FETCH 的准入、发送和取消。 |
-| [`moqt/storage.rs`](../../services/relay/src/moqt/storage.rs) | track 存储与实时队列 | 维护 track 注册表、对象缓存和有界事件队列。 |
-| [`moqt/storage/replay.rs`](../../services/relay/src/moqt/storage/replay.rs)、[`moqt/storage/stats.rs`](../../services/relay/src/moqt/storage/stats.rs) | 回放规划与统计 | 生成 FETCH 快照和回放记录，汇总 track、队列和缓存统计。 |
-| [`moqt/storage/bench.rs`](../../services/relay/src/moqt/storage/bench.rs) | 生产队列压测适配器 | 复用 `Registry`、`ingest` 和订阅队列，为 `relay-queue-bench` 提供合成发布与消费入口。 |
-| [`stats.rs`](../../services/relay/src/stats.rs) | 指标权威写入与快照组装 | 更新全局和逐 track 指标，读取 Subscriber/replay 快照并组装 `RelayStatsResponse`；不依赖 HTTP 层。 |
-| [`stats/http.rs`](../../services/relay/src/stats/http.rs) | 统计 HTTP 接口 | 负责 listener、路由、访问 token 校验和 JSON 响应。 |
+| [`main.rs`](../../../services/relay/src/main.rs) | 进程组装与连接分派 | 创建 QUIC endpoint、启动 stats 任务、接受连接、根据 token role 调用标准连接处理器。 |
+| [`config.rs`](../../../services/relay/src/config.rs) | 启动配置与 TLS identity | 定义 YAML 配置；加载证书/私钥；本机开发缺少文件时生成仅包含 localhost SAN 的自签名 identity。 |
+| [`connection.rs`](../../../services/relay/src/connection.rs) | 连接认证 | 解析 URL token 和可选 `role`，验证 `mct1` token。 |
+| [`lib.rs`](../../../services/relay/src/lib.rs) | 共享 Relay 库入口 | 导出标准 draft-23 连接处理器、运行状态和准入限制；bench feature 下导出队列压测适配器。 |
+| [`moqt.rs`](../../../services/relay/src/moqt.rs) | MOQT 会话与请求分派 | 管理共享状态和连接生命周期，将请求及对象流分派给子模块。 |
+| [`moqt/control.rs`](../../../services/relay/src/moqt/control.rs) | 控制流 I/O | 建立 SETUP，读取控制帧并发送错误响应。 |
+| [`moqt/publish.rs`](../../../services/relay/src/moqt/publish.rs)、[`moqt/subscribe.rs`](../../../services/relay/src/moqt/subscribe.rs) | 发布与订阅 | 接收对象并校验发布代次；等待发布者，管理订阅过滤和更新。 |
+| [`moqt/live_output.rs`](../../../services/relay/src/moqt/live_output.rs)、[`moqt/fetch.rs`](../../../services/relay/src/moqt/fetch.rs) | 实时发送与回放 | 管理实时出流和关闭；处理 FETCH 的准入、发送和取消。 |
+| [`moqt/storage.rs`](../../../services/relay/src/moqt/storage.rs) | track 存储与实时队列 | 维护 track 注册表、对象缓存和有界事件队列。 |
+| [`moqt/storage/replay.rs`](../../../services/relay/src/moqt/storage/replay.rs)、[`moqt/storage/stats.rs`](../../../services/relay/src/moqt/storage/stats.rs) | 回放规划与统计 | 生成 FETCH 快照和回放记录，汇总 track、队列和缓存统计。 |
+| [`moqt/storage/bench.rs`](../../../services/relay/src/moqt/storage/bench.rs) | 生产队列压测适配器 | 复用 `Registry`、`ingest` 和订阅队列，为 `relay-queue-bench` 提供合成发布与消费入口。 |
+| [`stats.rs`](../../../services/relay/src/stats.rs) | 指标权威写入与快照组装 | 更新全局和逐 track 指标，读取 Subscriber/replay 快照并组装 `RelayStatsResponse`；不依赖 HTTP 层。 |
+| [`stats/http.rs`](../../../services/relay/src/stats/http.rs) | 统计 HTTP 接口 | 负责 listener、路由、访问 token 校验和 JSON 响应。 |
 
 ## 连接认证与角色分派
 

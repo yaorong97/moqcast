@@ -303,9 +303,9 @@ python3 tests/weak-network/weak-network-matrix.py --client web --backend netem \
 
 矩阵支持 `--chromium /absolute/path/to/chromium`，将指定可执行文件传给每个 Web 用例。
 UDP 与 netem 的同名场景不保证相同网络分布，尤其 `burst` 分别使用周期断流与
-Gilbert-Elliott 模型；选择入口和比较口径见[测试入口说明](../../tests/README.md)。
+Gilbert-Elliott 模型；选择入口和比较口径见[测试入口说明](../../../tests/README.md)。
 Native/Web 矩阵、Relay 探针和压测目前均通过文档中的命令手动运行，未纳入 GitHub Actions。
-报告和失败产物保存在执行测试的机器上，需要长期留存的结果整理到 `docs/testing/results/`。
+报告和失败产物保存在执行测试的机器上，需要长期留存的结果整理到 `docs/zh-CN/testing/results/`。
 
 本机使用受信任 CA 签发的 Relay 证书时，可在 Signaling 的启动环境中设置
 `MOQCAST_MEDIA_CERTIFICATE_HASH_ENABLED=false`，选择客户端信任库校验。
@@ -329,7 +329,7 @@ Toxiproxy 等主要面向 TCP 的工具不能完整模拟 WebTransport/QUIC 的 
 
 `stream-first` 继续作为默认模式。订阅端会记录每个视频 object 的 Location（`groupId`/`objectId`）、priority、capture/encode/send/receive/decode/paint 时间和送入 decoder 时的 `decodeQueueSize`，因此可以把 `paint_latency_ms` 的长尾拆分为编码、Publisher 发送队列、传输接收、解码排队和绘制调度几类。
 
-`send_to_receive_ms` 使用发送端和接收端的 wall-clock 时间戳。当前端到端脚本在同一台测试机上启动 Publisher 和 Subscriber，结果可直接比较；若两端分布在不同机器，必须启用 NTP/PTP 等时钟同步，否则该字段只能作为近似值。payload 本身不携带私有时间戳头；capture 时间使用 LOC-04 TIMESTAMP（0x10），encode/send 时间使用 MoqCast 私有 Object Property（0x3802/0x3804），relay ingest/fanout 时间不上线，详见 `docs/protocol/moqt-profile.md`。
+`send_to_receive_ms` 使用发送端和接收端的 wall-clock 时间戳。当前端到端脚本在同一台测试机上启动 Publisher 和 Subscriber，结果可直接比较；若两端分布在不同机器，必须启用 NTP/PTP 等时钟同步，否则该字段只能作为近似值。payload 本身不携带私有时间戳头；capture 时间使用 LOC-04 TIMESTAMP（0x10），encode/send 时间使用 MoqCast 私有 Object Property（0x3802/0x3804），relay ingest/fanout 时间不上线，详见 `docs/zh-CN/protocol/moqt-profile.md`。
 
 为避免浏览器短暂忙碌时被过早打断，delta object 只有在 `decodeQueueSize >= 5` 时才触发丢弃当前 delta、重置 decoder 并请求关键帧；3–4 个排队帧会继续正常解码。该阈值是客户端常量，后续可通过公网样本对比 3/5/7 做 A/B 调优。真正发生恢复时，仍会保留 `decoder_queue` 丢弃计数和 `waiting_for_keyframe` 样本，避免把恢复成本隐藏掉。
 

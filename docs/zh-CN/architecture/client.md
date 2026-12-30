@@ -52,18 +52,18 @@ Rust 的 `moqcast_transport::moqt` 只处理控制消息与 opaque object framin
 
 | 模块 | 职责 |
 |---|---|
-| [`media.rs`](../../crates/moqcast-client/src/media.rs) | 音视频 profile、能力协商、track catalog 与媒体对象构造 |
-| [`sender.rs`](../../crates/moqcast-client/src/sender.rs) | stream/datagram 决策、拥塞策略适配、发送结果与传输反馈 |
-| [`publisher_metrics.rs`](../../crates/moqcast-client/src/publisher_metrics.rs) | 发布端 telemetry 计数、丢弃原因与发送耗时聚合；保留调用方与传输内部不同的计时边界 |
-| [`jitter.rs`](../../crates/moqcast-client/src/jitter.rs) | 有界序号重排与缺失对象跳过 |
-| [`reconnect.rs`](../../crates/moqcast-client/src/reconnect.rs) | 重试间隔与退避上限 |
-| [`audio_payload.rs`](../../crates/moqcast-client/src/audio_payload.rs) | MCA1 音频载荷配置与封装、解析 |
-| [`session.rs`](../../crates/moqcast-client/src/session.rs) | 客户端配置、HTTP 会话创建/关闭与连接协调 |
-| [`session/publisher.rs`](../../crates/moqcast-client/src/session/publisher.rs) / [`session/subscriber.rs`](../../crates/moqcast-client/src/session/subscriber.rs) | 发布/订阅会话建立、媒体收发入口、信令交互与会话结束 |
-| [`signaling.rs`](../../crates/moqcast-client/src/signaling.rs) | WebSocket 连接、消息发送和接收 |
-| [`signaling/messages.rs`](../../crates/moqcast-client/src/signaling/messages.rs) | 原生信令事件模型、解析与 wire 类型转换，不依赖 WebSocket I/O |
-| [`transport.rs`](../../crates/moqcast-client/src/transport.rs) | WebTransport 连接配置与 MOQT 握手、控制流管理 |
-| [`transport/publisher.rs`](../../crates/moqcast-client/src/transport/publisher.rs) / [`transport/subscriber.rs`](../../crates/moqcast-client/src/transport/subscriber.rs) | MOQT 发布/订阅、发送指标与策略应用、stream/datagram 接收和初始 fill |
+| [`media.rs`](../../../crates/moqcast-client/src/media.rs) | 音视频 profile、能力协商、track catalog 与媒体对象构造 |
+| [`sender.rs`](../../../crates/moqcast-client/src/sender.rs) | stream/datagram 决策、拥塞策略适配、发送结果与传输反馈 |
+| [`publisher_metrics.rs`](../../../crates/moqcast-client/src/publisher_metrics.rs) | 发布端 telemetry 计数、丢弃原因与发送耗时聚合；保留调用方与传输内部不同的计时边界 |
+| [`jitter.rs`](../../../crates/moqcast-client/src/jitter.rs) | 有界序号重排与缺失对象跳过 |
+| [`reconnect.rs`](../../../crates/moqcast-client/src/reconnect.rs) | 重试间隔与退避上限 |
+| [`audio_payload.rs`](../../../crates/moqcast-client/src/audio_payload.rs) | MCA1 音频载荷配置与封装、解析 |
+| [`session.rs`](../../../crates/moqcast-client/src/session.rs) | 客户端配置、HTTP 会话创建/关闭与连接协调 |
+| [`session/publisher.rs`](../../../crates/moqcast-client/src/session/publisher.rs) / [`session/subscriber.rs`](../../../crates/moqcast-client/src/session/subscriber.rs) | 发布/订阅会话建立、媒体收发入口、信令交互与会话结束 |
+| [`signaling.rs`](../../../crates/moqcast-client/src/signaling.rs) | WebSocket 连接、消息发送和接收 |
+| [`signaling/messages.rs`](../../../crates/moqcast-client/src/signaling/messages.rs) | 原生信令事件模型、解析与 wire 类型转换，不依赖 WebSocket I/O |
+| [`transport.rs`](../../../crates/moqcast-client/src/transport.rs) | WebTransport 连接配置与 MOQT 握手、控制流管理 |
+| [`transport/publisher.rs`](../../../crates/moqcast-client/src/transport/publisher.rs) / [`transport/subscriber.rs`](../../../crates/moqcast-client/src/transport/subscriber.rs) | MOQT 发布/订阅、发送指标与策略应用、stream/datagram 接收和初始 fill |
 
 单元测试放在对应实现模块内；跨端共用测试向量继续位于仓库根目录 `tests/fixtures/`。
 
@@ -73,14 +73,14 @@ Web SDK 的公开入口是 `packages/web-sdk/src/index.ts`，当前由 Web Demo 
 尚未发布独立 `dist` 包。Web Demo 负责 MediaDevices、WebCodecs、AudioWorklet、Canvas、
 页面状态和自动化测试桥。
 
-公开 API、最小发布/观看示例见 [Web SDK](../../packages/web-sdk/README.md)，内部模块边界见
+公开 API、最小发布/观看示例见 [Web SDK](../../../packages/web-sdk/README.md)，内部模块边界见
 [Web 架构](web-demo.md)。
 
 ## CLI
 
 `apps/cli` 中的 publisher/watch 使用 GStreamer，并通过 TOML 替换 source、encoder、decoder 和
 sink。协议与发送策略由 `moqcast-client` 提供。通用用法见
-[MoqCast CLI](../../apps/cli/README.md)。Linux 与 macOS ARM64 共用 GStreamer 媒体管线；Mac 通过
+[MoqCast CLI](../../../apps/cli/README.md)。Linux 与 macOS ARM64 共用 GStreamer 媒体管线；Mac 通过
 GStreamer 的 Cocoa 主线程入口启动 Tokio 应用，使用独立默认配置。构建与设备适配见
 [Linux 平台文档](../platforms/linux.md)与 [macOS 平台文档](../platforms/macos.md)，打包安装见 [Linux CLI 部署](../deployment/linux-cli.md)。
 
@@ -153,4 +153,4 @@ RTT、丢包和 PTO 阈值的处理保持一致；每帧编码对象映射为
 6. 保存 commit、设备、系统、codec、网络模型和原始结果。
 
 测试方法见 [延迟自动化](../testing/latency-automation.md)，结果保存在
-`docs/testing/results/`。
+`docs/zh-CN/testing/results/`。

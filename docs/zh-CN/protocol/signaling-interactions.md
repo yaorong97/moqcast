@@ -216,14 +216,14 @@ Native publisher 会先结束媒体发布，再撤销目录并关闭 WebSocket�
 
 ## 源码入口
 
-- Web Demo：[会话信令](../../apps/web-demo/src/session/session-signaling-controller.ts)、
-  [媒体启动](../../apps/web-demo/src/media/media-pipeline-controller.ts)、
-  [媒体连接](../../apps/web-demo/src/media/media-transport-controller.ts)。
-- Web SDK：[信令连接](../../packages/web-sdk/src/signaling/connection.ts)、
-  [会话生命周期](../../packages/web-sdk/src/session/session.ts)。
-- Native：[发布会话](../../crates/moqcast-client/src/session/publisher.rs)、
-  [订阅会话](../../crates/moqcast-client/src/session/subscriber.rs)。
-- 服务端：[目录接口](../../services/signaling/src/catalog/api.rs)、
-  [目录提交](../../services/signaling/src/catalog/service.rs)、
-  [WebSocket](../../services/signaling/src/signaling/ws_connection.rs)、
-  [session 清理](../../services/signaling/src/session/cleanup.rs)。
+- Web Demo：[会话信令](../../../apps/web-demo/src/session/session-signaling-controller.ts)、
+  [媒体启动](../../../apps/web-demo/src/media/media-pipeline-controller.ts)、
+  [媒体连接](../../../apps/web-demo/src/media/media-transport-controller.ts)。
+- Web SDK：[信令连接](../../../packages/web-sdk/src/signaling/connection.ts)、
+  [会话生命周期](../../../packages/web-sdk/src/session/session.ts)。
+- Native：[发布会话](../../../crates/moqcast-client/src/session/publisher.rs)、
+  [订阅会话](../../../crates/moqcast-client/src/session/subscriber.rs)。
+- 服务端：[目录接口](../../../services/signaling/src/catalog/api.rs)、
+  [目录提交](../../../services/signaling/src/catalog/service.rs)、
+  [WebSocket](../../../services/signaling/src/signaling/ws_connection.rs)、
+  [session 清理](../../../services/signaling/src/session/cleanup.rs)。

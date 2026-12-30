@@ -4,7 +4,7 @@
 
 `moqcast-cli` 提供 `moqcast-publish` 和 `moqcast-watch` 两个原生命令行客户端，使用 Rust 客户端 SDK 和 GStreamer 完成发布与观看。
 
-当前接入 Linux 和 macOS ARM64（Apple Silicon），两端均使用 GStreamer。macOS 首版默认使用软件 H.264 编解码，VideoToolbox 编码可选；暂不支持 Intel Mac 和 Windows。平台依赖、编译和设备适配见 [Linux 平台文档](../../docs/platforms/linux.md)与 [macOS 平台文档](../../docs/platforms/macos.md)，`.deb` 打包和安装见 [Linux CLI 部署](../../docs/deployment/linux-cli.md)。
+当前接入 Linux 和 macOS ARM64（Apple Silicon），两端均使用 GStreamer。macOS 首版默认使用软件 H.264 编解码，VideoToolbox 编码可选；暂不支持 Intel Mac 和 Windows。平台依赖、编译和设备适配见 [Linux 平台文档](../../docs/zh-CN/platforms/linux.md)与 [macOS 平台文档](../../docs/zh-CN/platforms/macos.md)，`.deb` 打包和安装见 [Linux CLI 部署](../../docs/zh-CN/deployment/linux-cli.md)。
 
 未传 `--config` 时，Linux 使用 `config/publish.toml` / `config/watch.toml`，macOS 使用 `config/publish_macos.toml` / `config/watch_macos.toml`，路径均相对仓库根目录。macOS 发布配置使用 AVFoundation 摄像头和 CoreAudio 麦克风；下文显式引用 Linux 配置的发布命令，在 Mac 上请替换为 `publish_macos.toml`。
 
@@ -48,7 +48,7 @@ cargo run -p moqcast-cli --bin moqcast-watch -- \
 - `video.encoding.encoder_properties` / `audio.encoding.encoder_properties`：传给所选 GStreamer 编码器的属性，适用于所有架构；具体属性名、类型和单位以目标设备上的 `gst-inspect-1.0 <encoder>` 为准。
 - `transport.video_delta_mode`：视频 delta object 的传输实验开关。默认 `stream_first`，与 Web Demo 默认策略对齐；设为 `datagram_first` 可做公网对照实验。音频 packet 仍由 SDK 优先走 datagram，视频关键帧仍走可靠 stream。
 
-发布端会在媒体连接前校验信令响应中的 `allowed_video_profiles`；若配置的编码参数超过服务端策略上限，会直接拒绝发布，而不会在 Relay 侧静默降级。服务端上限见 [信令协议的 Profile 协商](../../docs/protocol/signaling.md#视频-profile-协商)。
+发布端会在媒体连接前校验信令响应中的 `allowed_video_profiles`；若配置的编码参数超过服务端策略上限，会直接拒绝发布，而不会在 Relay 侧静默降级。服务端上限见 [信令协议的 Profile 协商](../../docs/zh-CN/protocol/signaling.md#视频-profile-协商)。
 
 启动时直接传配置文件：
 
@@ -57,7 +57,7 @@ cargo run -p moqcast-cli --bin moqcast-publish -- \
   --config apps/cli/config/publish.toml
 ```
 
-仅发布视频时，把配置文件里的 `audio.enabled` 改为 `false`。Linux 采集设备和 RV1126B 配置见 [Linux 平台文档](../../docs/platforms/linux.md#采集设备与嵌入式配置)。
+仅发布视频时，把配置文件里的 `audio.enabled` 改为 `false`。Linux 采集设备和 RV1126B 配置见 [Linux 平台文档](../../docs/zh-CN/platforms/linux.md#采集设备与嵌入式配置)。
 
 ## 日志与退出
 
@@ -85,7 +85,7 @@ sh tests/smoke/cli-web-smoke.sh watch-web
 RUST_LOG=moqcast_cli=debug,moqcast_publish=debug sh tests/smoke/cli-web-smoke.sh publish-web
 ```
 
-可用 `WATCH_CONFIG=/path/watch.toml` 或 `PUBLISH_CONFIG=/path/publish.toml` 替换配置。Linux 弱网验证见 [Linux 平台文档](../../docs/platforms/linux.md#弱网验证)。
+可用 `WATCH_CONFIG=/path/watch.toml` 或 `PUBLISH_CONFIG=/path/publish.toml` 替换配置。Linux 弱网验证见 [Linux 平台文档](../../docs/zh-CN/platforms/linux.md#弱网验证)。
 
 发布端连接成功后会以 `debug` 级别输出 `publisher_id`，并通过房间 WebSocket 自动广播 track catalog，因此 Web Demo 的观看 track 列表会出现它。按 `Ctrl+C` 会停止客户端并释放媒体连接。发布端会通过 SDK 解析 `video.keyframe.request` 与 `publisher.adaptation.request`，并向 GStreamer encoder 发送 force-key-unit 事件。本地 QUIC RTT、窗口丢包、cwnd、congestion event、写入 p95 和 object age 会进入公共策略；Quinn 未公开 ACK goodput、pacing/PTO 时 SDK 保持字段 unavailable。`rate_control.mode = "shadow"` 只计算 SDK 速率建议，并以 `debug` 级别记录；`"off"` 关闭速率估算，但仍接收服务端压力信息。这两种模式均不自动调整编码器参数；只有 `"enforced"` 会根据公共策略、服务端 adaptation request 和建议码率上限调整码率、帧率及分辨率。当前软件 `x264enc` 会动态调整码率，硬件 encoder 因属性不统一暂不写入未知属性；跨 encoder 的帧率/profile 重配仍待补齐。
 
@@ -133,4 +133,4 @@ flowchart LR
 - 两个 CLI 在信令或 WebTransport 断开后会重建 session：首次 1 秒、指数退避且最多 10 秒。重新连接时保持 GStreamer 采集 / 播放管线，不伪造平台设备重启。
 - CLI 和 Web 使用 H.264 + Opus。H.264 每个 object 携带一个 Annex-B access unit，关键帧携带 SPS/PPS，供观看端从中途开始解码。
 
-跨端分层见 [客户端架构与跨端验收](../../docs/architecture/client.md)，后续工作见 [Roadmap](../../docs/planning/roadmap.md)。
+跨端分层见 [客户端架构与跨端验收](../../docs/zh-CN/architecture/client.md)，后续工作见 [Roadmap](../../docs/zh-CN/planning/roadmap.md)。
