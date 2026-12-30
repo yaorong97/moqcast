@@ -37,4 +37,4 @@ npm run build --workspace @moqcast/web-sdk
 
 Review any changes to the generated JSON and lockfile before committing. The [CI checks](../scripts/ci/check.sh) regenerate the protocol and check for differences under `schemas/` and in `Cargo.lock`.
 
-For protocol details, see the [signaling reference](../docs/zh-CN/protocol/signaling.md) and [MOQT profile](../docs/zh-CN/protocol/moqt-profile.md) in Simplified Chinese.
+For protocol details, see the [signaling reference](../docs/protocol/signaling.md) and [MOQT profile](../docs/protocol/moqt-profile.md).

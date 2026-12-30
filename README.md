@@ -2,7 +2,7 @@
 
 **English** · [Simplified Chinese](README.zh-CN.md)
 
-[![CI](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml/badge.svg)](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yaorong97/moqcast)](https://github.com/yaorong97/moqcast/releases) [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE) [![MOQT](https://img.shields.io/badge/MOQT-draft--23-267774)](docs/zh-CN/protocol/moqt-profile.md)
+[![CI](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml/badge.svg)](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yaorong97/moqcast)](https://github.com/yaorong97/moqcast/releases) [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE) [![MOQT](https://img.shields.io/badge/MOQT-draft--23-267774)](docs/protocol/moqt-profile.md)
 
 MoqCast is a low-latency live streaming system built on Media over QUIC (MoQ). Publish a camera or share a screen from a browser, then watch the stream in another browser or with the native CLI.
 
@@ -55,8 +55,8 @@ flowchart LR
 ## Documentation
 
 - [Documentation Index](docs/README.md)
+- [Architecture Overview](docs/architecture/overview.md)
 - [Deployment Guide](docs/deployment/server.md)
-- [Roadmap](docs/zh-CN/planning/roadmap.md) (Chinese)
 
 ## License
 

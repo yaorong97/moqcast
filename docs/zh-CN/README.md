@@ -15,6 +15,8 @@
 
 ## 理解音视频传输流程
 
+[架构概览（英文）](../architecture/overview.md)介绍当前单节点部署中的组件关系和音视频传输流程。
+
 1. 从[信令连接与交互时序](protocol/signaling-interactions.md)了解创建会话到传输媒体的过程。REST 端点、WebSocket 事件和凭据见[信令协议](protocol/signaling.md)。
 2. 阅读 [Signaling 架构](architecture/signaling.md)了解房间和轨道管理，再看 [Relay 架构](architecture/relay.md)中的对象缓存与订阅转发。
 3. 结合[客户端分层与跨端验收](architecture/client.md)和[拥塞控制](architecture/congestion-control.md)，了解发布端如何根据反馈调整视频质量。
@@ -36,7 +38,7 @@
 
 ## 文档维护
 
-- 英文指南放在 `docs/` 下，中文指南放在 `docs/zh-CN/` 下，两种语言使用相同的相对路径。暂时只有中文版时，在英文索引中标明语言并链接到中文版。
+- 英文指南放在 `docs/` 下，中文指南放在 `docs/zh-CN/` 下，两种语言使用相同的相对路径。英文索引只收录英文指南，英文页面通过页首的语言切换入口链接到中文文档。
 - 协议字段以 [Rust 类型](../../crates/moqcast-core/src/protocol)和[生成的 Schema](../../schemas/protocol/v1) 为准。拥塞控制阈值见[默认策略](../../schemas/protocol/v1/congestion-policy.default.json)。
 - 服务配置以 [Signaling 配置](../../services/signaling/src/config.rs)、[Relay 配置](../../services/relay/src/config.rs)和 [YAML 示例](../../deploy/config)为准。端口映射和挂载路径见[本地 Compose](../../docker-compose.yml)与[公网 Compose](../../deploy/docker-compose.public.yml)。
 - 测试参数以[运行脚本](../../tests/runners)为准。测试方法放在 `docs/zh-CN/testing/`，按日期归档的结果放在 `docs/zh-CN/testing/results/`。历史结果仅适用于当时的测试条件。

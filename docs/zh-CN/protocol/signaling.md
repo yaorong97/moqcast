@@ -1,5 +1,7 @@
 # 信令协议
 
+[English](../../protocol/signaling.md) · **简体中文** · [文档导航](../README.md)
+
 最后更新：2026-10-12。
 
 MoqCast 主链路不使用 SDP。信令使用 JSON，负责会话、鉴权、端点发现、能力协商、房间事件和 track catalog。

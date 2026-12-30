@@ -39,7 +39,6 @@ python3 tests/runtest.py rust cli
 python3 tests/runtest.py interop
 python3 tests/runtest.py e2e --client web
 python3 tests/runtest.py weak --client native --backend netem --repeats 3
-python3 tests/runtest.py relay --duration 30
 python3 tests/runtest.py check
 python3 tests/runtest.py all
 ```
@@ -76,7 +75,15 @@ python3 tests/weak-network/weak-network-matrix.py \
   --modes enforced --repeats 3 --output .local/test-output/native-matrix
 ```
 
-See the [latency and recovery guide](../docs/zh-CN/testing/latency-automation.md) (Chinese) for scenario definitions, slow-viewer isolation and pass criteria.
+## Relay probe and benchmarks
+
+Run the relay suite on loopback with a release build. The following command sets each benchmark to 30 seconds.
+
+```sh
+python3 tests/runtest.py relay --duration 30
+```
+
+The [MOQT probe](../tools/relay-bench/src/bin/moqt-interop.rs) exercises MoqCast's own implementations. The [queue](../tools/relay-bench/src/bin/relay-queue-bench.rs) and [WebTransport](../tools/relay-bench/src/bin/relay-e2e-bench.rs) benchmarks provide short smoke tests. Use independent implementations for interoperability claims and representative workloads for capacity estimates.
 
 ## Reports and failures
 
@@ -85,12 +92,10 @@ By default, each test run creates `.local/test-output/suite-<UTC timestamp>-<suf
 - Missing tools or unsupported platforms fail before the suites run. If one suite fails, the runner continues with the others.
 - Ctrl+C stops the active process group and preserves partial results. A failure or interruption returns a nonzero exit code.
 - Standalone latency runs use `.local/test-output/latency-e2e/` for Web and `.local/test-output/native-latency/` for native. Set `MOQCAST_LATENCY_OUTPUT_DIR` to override the location.
-- Git ignores local output. Include the revision, commands, environment and failures in any [published test report](../docs/zh-CN/testing/public-test-record.md) (Chinese).
+- Git ignores local output. Include the revision, commands, environment and failures in any published test report.
 
 ## Test ownership and CI
 
 Keep unit and integration tests with the component they exercise. Put shared Rust and Web vectors in [fixtures](fixtures/), orchestration in [runners](runners/), native analysis tools in [support](support/) and regression tests for these tools in [infra](infra/).
 
 [GitHub Actions](../.github/workflows/ci.yml) checks Rust, Python tooling, generated schemas, SDK types and web tests. A separate image job starts the four containers and checks health, readiness, frontend pages and API proxies. Run CLI tests, browser end-to-end tests, network impairment tests and relay benchmarks separately. Optional Rust tests marked `#[ignore]` require explicit selection.
-
-The [MOQT probe](../docs/zh-CN/testing/moqt-interoperability.md) exercises MoqCast's own implementations. The short [queue](../docs/zh-CN/testing/relay-queue-bench.md) and [WebTransport](../docs/zh-CN/testing/relay-e2e-bench.md) benchmarks are smoke tests. Use independent implementations for interoperability claims and representative workloads for capacity estimates. These three guides are in Simplified Chinese.

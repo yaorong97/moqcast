@@ -1,5 +1,7 @@
 # MoqCast 线协议：MOQT draft-23 + LOC 时间戳
 
+[English](../../protocol/moqt-profile.md) · **简体中文** · [文档导航](../README.md)
+
 当前传输目标固定为正式发布的 [draft-ietf-moq-transport-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.txt)，不是编辑分支，也不是已发布的 RFC。规范原文见 [Transport draft-23](../../protocol/spec/moqt-draft-23/draft-ietf-moq-transport-23.txt) 和 [LOC-05](../../protocol/spec/moqt-draft-23/draft-ietf-moq-loc-05.txt)。本实现覆盖项目已有的单轨道发布、订阅和缓存读取流程，不声明完整实现草案所有功能。
 
 ## 版本与消息

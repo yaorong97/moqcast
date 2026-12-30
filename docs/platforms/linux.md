@@ -61,4 +61,4 @@ cargo test --locked -p moqcast-cli
 cargo test --locked -p moqcast-cli --bin moqcast-publish -- --ignored
 ```
 
-The second command exercises synthetic capture, Annex B keyframes and resolution changes using GStreamer plugins. For a live check, [publish to a browser](../../apps/cli/README.md#publish-to-a-browser). For automated Linux tests, see the [test runner](../../tests/README.md) and the [latency guide (Chinese)](../zh-CN/testing/latency-automation.md). Native network tests using `fakesink` measure object delivery and recovery. Check actual video rendering and speaker output separately.
+The second command exercises synthetic capture, Annex B keyframes and resolution changes using GStreamer plugins. For a live check, [publish to a browser](../../apps/cli/README.md#publish-to-a-browser). For automated Linux tests, see the [test runner](../../tests/README.md) and [network impairment scenarios](../../tests/README.md#network-impairment). Native network tests using `fakesink` measure object delivery and recovery. Check actual video rendering and speaker output separately.

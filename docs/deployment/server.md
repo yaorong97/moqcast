@@ -138,4 +138,4 @@ curl -fsS https://moq.example.com/healthz
 | Signaling returns 503 | Check `/readyz` directly on the internal Signaling listener. If certificate discovery is enabled, verify the relay address and stats token. |
 | The Admin Console reports an unavailable relay | Signaling polls `relay.stats_url` every two seconds. After six seconds without a successful response, relay counters can appear as zero. Check the internal URL and both stats tokens. |
 
-For read-only statistics, open `/admin/` and enter the configured admin token. Keep the relay token on the server. Collect Prometheus metrics from the internal Signaling endpoint at `/metrics`. See the [detailed operations guide](../zh-CN/deployment/server.md) (Chinese) for log retention, registry backups, key rotation and rollback.
+For read-only statistics, open `/admin/` and enter the configured admin token. Keep the relay token on the server. Collect Prometheus metrics from the internal Signaling endpoint at `/metrics`.
