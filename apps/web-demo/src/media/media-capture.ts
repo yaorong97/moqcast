@@ -64,7 +64,9 @@ export class MediaCaptureController {
 
     setClientState(state, "idle");
     this.options.log(
-      config.publishSource === "screen" ? "已获取屏幕画面和麦克风。" : "已获取本地摄像头和麦克风。",
+      config.publishSource === "screen"
+        ? "Screen capture started."
+        : "Camera and microphone capture started.",
     );
   }
 
@@ -94,7 +96,7 @@ export class MediaCaptureController {
 
   private async captureScreenStream() {
     if (!navigator.mediaDevices.getDisplayMedia) {
-      throw new Error("当前浏览器不支持屏幕共享");
+      throw new Error("This browser does not support screen sharing");
     }
     const videoProfile = this.options.currentVideoProfile();
     const displayStream = await navigator.mediaDevices.getDisplayMedia({
@@ -109,11 +111,11 @@ export class MediaCaptureController {
     const screenTrack = stream.getVideoTracks()[0];
     screenTrack?.addEventListener("ended", () => {
       const state = this.options.state();
-      this.options.log("屏幕共享已停止。");
+      this.options.log("Screen sharing stopped.");
       if (state.session.clientState === "publishing") {
         void this.options
           .stopMediaPipeline(true)
-          .catch((error) => this.options.log(`停止失败：${String(error)}`));
+          .catch((error) => this.options.log(`Could not stop the stream: ${String(error)}`));
       } else {
         this.releaseLocalStream();
         this.options.render();
@@ -126,7 +128,9 @@ export class MediaCaptureController {
       });
       micStream.getAudioTracks().forEach((track) => stream.addTrack(track));
     } catch (error) {
-      this.options.log(`麦克风获取失败，继续仅发布屏幕画面：${String(error)}`);
+      this.options.log(
+        `Microphone unavailable. Sharing the screen without audio: ${String(error)}`,
+      );
     }
     return stream;
   }

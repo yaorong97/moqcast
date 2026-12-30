@@ -81,7 +81,7 @@ export class PublisherAdaptationController {
         state.adaptation.congestion.lastTransitionDwellMs = dwellMs;
         state.adaptation.congestion.candidateState = undefined;
         this.options.log(
-          `拥塞状态切换：${congestionLabel(previous)} -> ${congestionLabel(next)} ` +
+          `Congestion state changed: ${congestionLabel(previous)} -> ${congestionLabel(next)} ` +
             `(dwell=${Math.round(dwellMs)}ms, transitions=${state.adaptation.congestion.transitionCount})`,
         );
         if (next === "severe") {
@@ -109,7 +109,7 @@ export class PublisherAdaptationController {
     state.adaptation.congestion.lastTransitionDwellMs = dwellMs;
     state.adaptation.congestion.candidateState = undefined;
     this.options.log(
-      `拥塞快速止损：${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`,
+      `Immediate congestion response: ${congestionLabel(previous)} -> ${congestionLabel(target)} (${reason})`,
     );
     if (target === "severe") {
       this.options.shedSevereCongestion(reason);
@@ -171,12 +171,10 @@ export class PublisherAdaptationController {
         state.adaptation.profile.lastTransitionReason = reason;
         state.adaptation.profile.lastTransitionAt = now;
         state.adaptation.profile.lastTransitionDwellMs = now - state.adaptation.congestion.since;
-        this.options.log(
-          `视频 profile ${reason === "downgrade" ? "降级" : "升级"}：${previousProfile.label} -> ${profile.label}`,
-        );
+        this.options.log(`Video profile ${reason}: ${previousProfile.label} -> ${profile.label}`);
       }
     } catch (error) {
-      this.options.log(`视频 profile 切换失败：${String(error)}`);
+      this.options.log(`Could not change video profile: ${String(error)}`);
     }
   }
 

@@ -45,11 +45,11 @@ export class AudioEncodingController {
     const state = this.options.state();
     const audioTrack = this.options.audioTrack();
     if (!audioTrack) {
-      this.options.log("没有可用麦克风 track，跳过音频发布。");
+      this.options.log("No microphone track available. Publishing video only.");
       return;
     }
     if (!("AudioEncoder" in window)) {
-      this.options.log("当前浏览器缺少 AudioEncoder，跳过音频发布。");
+      this.options.log("This browser lacks AudioEncoder. Publishing video only.");
       return;
     }
 
@@ -67,7 +67,7 @@ export class AudioEncodingController {
     }
     this.audioTrackProcessor = capture.processor;
     this.audioDataReader = reader;
-    if (capture.fallback) this.options.log("已使用 AudioWorklet 采集音频。");
+    if (capture.fallback) this.options.log("Capturing audio with AudioWorklet.");
     const audioConfig = {
       codec: AUDIO_CODEC,
       sampleRate: firstAudioData.sampleRate,
@@ -120,7 +120,7 @@ export class AudioEncodingController {
         if (this.audioEncoder === encoder) {
           this.audioEncoder = undefined;
         }
-        this.options.log(`AudioEncoder 错误：${error.message}`);
+        this.options.log(`AudioEncoder error: ${error.message}`);
       },
     });
 
@@ -147,7 +147,7 @@ export class AudioEncodingController {
           encoder.encode(value);
         } catch (error) {
           encoderClosed = true;
-          this.options.log(`音频编码停止：${String(error)}`);
+          this.options.log(`Audio encoding stopped: ${String(error)}`);
         } finally {
           value.close();
         }
@@ -157,9 +157,9 @@ export class AudioEncodingController {
       }
       reader.releaseLock();
     };
-    void pump().catch((error) => this.options.log(`音频编码循环退出：${String(error)}`));
+    void pump().catch((error) => this.options.log(`Audio encoding loop stopped: ${String(error)}`));
     this.options.log(
-      `WebCodecs Opus 音频编码已启动：${audioConfig.sampleRate} Hz / ${audioConfig.numberOfChannels} ch。`,
+      `WebCodecs Opus encoder started: ${audioConfig.sampleRate} Hz / ${audioConfig.numberOfChannels} ch.`,
     );
   }
 

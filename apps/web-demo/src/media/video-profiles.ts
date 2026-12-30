@@ -39,7 +39,7 @@ export function selectInitialVideoProfile(
 ): VideoProfile {
   if (videoProfileIsAllowed(configured, limits)) return configured;
   const fallback = VIDEO_PROFILES.find((profile) => videoProfileIsAllowed(profile, limits));
-  if (!fallback) throw new Error("服务端未允许当前 Web Demo 可用的 H.264 视频 profile");
+  if (!fallback) throw new Error("The server allows no compatible H.264 video profiles");
   return fallback;
 }
 

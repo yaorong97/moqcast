@@ -29,7 +29,7 @@ export class MoqCastBrowserSession {
 
   connectSignaling() {
     if (this.closed) {
-      return Promise.reject(new MoqCastClientError("closed", "session 已关闭"));
+      return Promise.reject(new MoqCastClientError("closed", "Session is closed"));
     }
     if (!this.signaling) {
       this.signaling = new BrowserSignalingConnection(
@@ -46,7 +46,7 @@ export class MoqCastBrowserSession {
 
   connectMedia(role: BrowserMediaRole = this.role) {
     if (this.closed) {
-      return Promise.reject(new MoqCastClientError("closed", "session 已关闭"));
+      return Promise.reject(new MoqCastClientError("closed", "Session is closed"));
     }
     if (!this.media || this.media.role !== role || this.media.isClosed) {
       this.media?.close();
@@ -83,7 +83,7 @@ export class MoqCastBrowserSession {
   }
 
   private async connectIndependentMedia(role: BrowserMediaRole) {
-    if (this.closed) throw new MoqCastClientError("closed", "session 已关闭");
+    if (this.closed) throw new MoqCastClientError("closed", "Session is closed");
     const connection = new BrowserMediaConnection(this.session, role);
     this.independentMedia.add(connection);
     void connection.transport.closed.then(
@@ -92,7 +92,7 @@ export class MoqCastBrowserSession {
     );
     try {
       await mediaDeadline(connection.ready, () => connection.close());
-      if (this.closed) throw new MoqCastClientError("closed", "session 已关闭");
+      if (this.closed) throw new MoqCastClientError("closed", "Session is closed");
       return connection;
     } catch (error) {
       connection.close();

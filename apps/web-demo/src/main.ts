@@ -55,7 +55,7 @@ function congestionPolicy(): CongestionPolicy {
   return (
     state.session.response?.congestion_policy ??
     (() => {
-      throw new Error("session 缺少拥塞策略");
+      throw new Error("Missing congestion policy in the session");
     })()
   );
 }
@@ -281,7 +281,7 @@ function debugMedia(message: string) {
 
 function exportLogs() {
   if (!state.view.logs.length) {
-    log("当前没有可导出的日志。", "warn");
+    log("No logs to download.", "warn");
     return;
   }
   downloadLogs(state.view.logs);
@@ -390,12 +390,12 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
       state.adaptation.rateControl.mode = config.rateControlMode;
     }
     if (!options.silent) {
-      log("推流 / 拉流配置已保存。");
+      log("Stream settings saved.");
     }
     void relayStats.fetch();
     render();
   } catch (error) {
-    log(`配置保存失败：${String(error)}`);
+    log(`Could not save settings: ${String(error)}`);
     if (options.silent) {
       throw error;
     }

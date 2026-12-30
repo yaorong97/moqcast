@@ -192,7 +192,7 @@ export class AudioPlayback {
       this.updateAvSyncSkew();
       if (this.options.shouldDebugMedia(state.audio.playedFrames, this.options.debugInterval)) {
         this.options.debugMedia(
-          `音频播放：played=${state.audio.playedFrames} frames=${audioData.numberOfFrames} rate=${audioData.sampleRate} channels=${audioData.numberOfChannels} duration_ms=${Math.round(buffer.duration * 1000)} start_delay_ms=${Math.round((startAt - audioContext.currentTime) * 1000)} active=${this.activeSources.size}`,
+          `Audio playback: played=${state.audio.playedFrames} frames=${audioData.numberOfFrames} rate=${audioData.sampleRate} channels=${audioData.numberOfChannels} duration_ms=${Math.round(buffer.duration * 1000)} start_delay_ms=${Math.round((startAt - audioContext.currentTime) * 1000)} active=${this.activeSources.size}`,
         );
       }
     } finally {
@@ -318,10 +318,10 @@ export class AudioPlayback {
       node.connect(this.gain ?? audioContext.destination);
       this.jitterNode = node;
       state.audio.jitterState = "active";
-      this.options.log("AudioWorklet jitter buffer 已启用（40–100ms 自适应 / 160ms 上限）。");
+      this.options.log("AudioWorklet jitter buffer enabled (adaptive 40–100 ms, maximum 160 ms).");
     } catch (error) {
       state.audio.jitterState = "fallback";
-      this.options.log(`AudioWorklet 不可用，回退 AudioBufferSourceNode：${String(error)}`);
+      this.options.log(`AudioWorklet unavailable. Using AudioBufferSourceNode: ${String(error)}`);
     }
   }
 }

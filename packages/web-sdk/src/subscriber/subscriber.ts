@@ -80,14 +80,14 @@ export class BrowserSubscriber {
   }
 
   private async subscribeTrackRequest(track: string, opaqueTrack?: FullTrackName) {
-    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
+    if (this.stopped) throw new MoqCastClientError("closed", "Subscriber is closed");
     const subscribeRequestId = nextRequestId(this.requestId);
     this.requestId += 2;
     const request = await this.connection.transport.createBidirectionalStream();
     this.requestStreams.add(request);
     const writer = request.writable.getWriter();
     try {
-      if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
+      if (this.stopped) throw new MoqCastClientError("closed", "Subscriber is closed");
       await writer.write(
         encodeStandardControl({
           kind: "subscribe",
@@ -125,7 +125,7 @@ export class BrowserSubscriber {
       this.wireAliases.add(response.trackAlias);
       alias = Number(response.trackAlias);
     }
-    if (this.stopped) throw new MoqCastClientError("closed", "subscriber 已关闭");
+    if (this.stopped) throw new MoqCastClientError("closed", "Subscriber is closed");
     this.alias = alias;
     this.subscriptionId = subscribeRequestId;
     if (hasFill)

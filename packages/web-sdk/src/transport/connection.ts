@@ -19,7 +19,7 @@ export class BrowserMediaConnection {
     readonly role: BrowserMediaRole,
   ) {
     if (!("WebTransport" in window)) {
-      throw new MoqCastClientError("configuration", "当前浏览器缺少 WebTransport");
+      throw new MoqCastClientError("configuration", "This browser does not support WebTransport");
     }
     const endpoint = new URL(session.endpoint);
     endpoint.searchParams.set("token", session.token);
@@ -60,10 +60,10 @@ export class BrowserMediaConnection {
     } catch (error) {
       this.transport.close();
       if (error instanceof MoqCastClientError) throw error;
-      const detail = error instanceof Error && error.message ? `：${error.message}` : "";
+      const detail = error instanceof Error && error.message ? `: ${error.message}` : "";
       throw new MoqCastClientError(
         "network",
-        `建立媒体 WebTransport/MOQT 连接失败（${this.endpoint}）${detail}`,
+        `Could not establish a WebTransport/MOQT connection to ${this.endpoint}${detail}`,
         {
           cause: error,
         },

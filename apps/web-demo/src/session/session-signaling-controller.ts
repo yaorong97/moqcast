@@ -132,7 +132,7 @@ export class SessionSignalingController {
       this.applyRoomSnapshot(snapshot);
       selectedTrack = this.selectedTrackEntry();
       if (!selectedTrack) {
-        throw new Error("房间中没有可观看的 H.264 视频 track");
+        throw new Error("No H.264 video tracks are available in this room");
       }
     }
 
@@ -173,7 +173,9 @@ export class SessionSignalingController {
     const { selected } = browserSession.session;
     try {
       if (selected.media_protocol !== "moqt") {
-        throw new Error(`服务端协商了 ${selected.media_protocol}，但当前 Web 播放器只实现 MOQT。`);
+        throw new Error(
+          `The server selected ${selected.media_protocol}. This player supports only MOQT.`,
+        );
       }
       if (role === "publisher") {
         const configured = configuredVideoProfile(config);
@@ -183,12 +185,12 @@ export class SessionSignalingController {
         state.adaptation.profile.negotiatedInitial =
           initial === configured ? configured : undefined;
         if (initial !== configured) {
-          this.options.log(`当前配置不符合服务端限制，改用 ${initial.label}。`);
+          this.options.log(`Settings exceed server limits. Switching to ${initial.label}.`);
         }
       }
     } catch (error) {
       await browserSession.close().catch((closeError) => {
-        this.options.log(`清理未启动的信令 session 失败：${String(closeError)}`);
+        this.options.log(`Could not close the unused signaling session: ${String(closeError)}`);
       });
       throw error;
     }
@@ -196,7 +198,7 @@ export class SessionSignalingController {
     state.session.response = browserSession.session;
     state.session.role = role;
     this.options.log(
-      `信令 session 创建成功：${state.session.response.session_id}，媒体端点 ${state.session.response.endpoint}`,
+      `Created signaling session ${state.session.response.session_id} with media endpoint ${state.session.response.endpoint}`,
     );
 
     this.connectSignalingSocket();
@@ -227,7 +229,7 @@ export class SessionSignalingController {
       {
         onOpen: () => {
           if (this.signaling !== signaling) return;
-          this.options.log("WebSocket 信令已连接。");
+          this.options.log("Signaling WebSocket connected.");
           if (state.session.role === "publisher") {
             this.announcePublishedTracks();
           } else if (state.session.role === "subscriber") {
@@ -238,14 +240,14 @@ export class SessionSignalingController {
           if (this.signaling !== signaling) return;
           // Keep diagnostics bounded; telemetry payloads can be large and are
           // already visible through the dedicated metrics panel.
-          this.options.log(`信令事件：${event.type}`);
+          this.options.log(`Signaling event: ${event.type}`);
           this.handleSignalingEvent(event);
         },
         onClose: () => {
-          if (this.signaling === signaling) this.options.log("WebSocket 信令已关闭。");
+          if (this.signaling === signaling) this.options.log("Signaling WebSocket closed.");
         },
         onError: () => {
-          if (this.signaling === signaling) this.options.log("WebSocket 信令出错。");
+          if (this.signaling === signaling) this.options.log("Signaling WebSocket error.");
         },
       },
     );
@@ -262,10 +264,10 @@ export class SessionSignalingController {
         ? await this.browserSession.close()
         : await this.options.browserClient().closeSession(session);
       if (response && !response.ok && response.status !== 404) {
-        this.options.log(`信令 session 关闭失败：${response.status}`);
+        this.options.log(`Could not close signaling session. HTTP ${response.status}`);
       }
     } catch (error) {
-      this.options.log(`信令 session 关闭请求失败：${String(error)}`);
+      this.options.log(`Request to close signaling session failed: ${String(error)}`);
     } finally {
       state.session.response = undefined;
       this.browserSession = undefined;
@@ -316,7 +318,9 @@ export class SessionSignalingController {
     ) {
       return;
     }
-    this.options.log(`已请求发布端发送关键帧：${state.catalog.selectedTrack} (${reason})`);
+    this.options.log(
+      `Requested a keyframe from the publisher: ${state.catalog.selectedTrack} (${reason})`,
+    );
     this.options.scheduleMetricsRender();
   }
 
@@ -368,7 +372,7 @@ export class SessionSignalingController {
     if (!this.sendSignalingEvent({ type: "tracks.published", tracks: announce })) return;
     if (announce.some((track) => track.kind === "audio")) this.audioTrackAnnounced = true;
     if (announce.some((track) => track.kind === "video")) this.publishedTracksAnnounced = true;
-    this.options.log("已广播发布 track catalog。");
+    this.options.log("Announced published tracks.");
   }
 
   private announceUnpublishedTracks() {
@@ -391,7 +395,7 @@ export class SessionSignalingController {
       },
     ];
     this.sendSignalingEvent({ type: "tracks.unpublished", tracks });
-    this.options.log("已广播取消发布 track catalog。");
+    this.options.log("Announced unpublished tracks.");
   }
 
   private handleSignalingEvent(event: SignalingEvent<CongestionState>) {
@@ -447,7 +451,7 @@ export class SessionSignalingController {
       return;
     }
     if (event.type === "session.closed") {
-      this.options.log(`信令 session 已关闭：${event.session_id} (${event.role})`);
+      this.options.log(`Signaling session closed: ${event.session_id} (${event.role})`);
       return;
     }
     if (event.type === "video.keyframe.request") {
@@ -461,7 +465,9 @@ export class SessionSignalingController {
           state.telemetry.keyframe.lastRequestAt = now;
         }
         state.telemetry.keyframe.received += 1;
-        this.options.log(`收到关键帧请求：${event.track} (${event.reason})，下一帧将强制关键帧。`);
+        this.options.log(
+          `Received keyframe request: ${event.track} (${event.reason}). Forcing a keyframe.`,
+        );
         this.options.scheduleMetricsRender();
       }
       return;
@@ -543,7 +549,7 @@ export class SessionSignalingController {
     const state = this.options.state();
     state.catalog.selectedTrack = track;
     state.catalog.selectedTrackPublisherId = publisherId;
-    this.options.log(`已选择观看 Track：${track} (${publisherId ?? "未知发布者"})`);
+    this.options.log(`Selected track: ${track} (${publisherId ?? "unknown publisher"})`);
   }
 
   private sortTracks(tracks: TrackCatalogEntry[]) {

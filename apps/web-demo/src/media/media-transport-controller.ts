@@ -93,7 +93,7 @@ export class MediaTransportController {
       reliableCompletion: "written" as const,
       onReliableError: (track: string, error: unknown) => {
         if (generation !== this.publisherGeneration || this.connection !== transport) return;
-        this.options.log(`媒体流关闭失败：${String(error)}`);
+        this.options.log(`Could not close the media stream: ${String(error)}`);
         if (track === "camera/main/video") {
           state.adaptation.video.dropDeltasUntilKeyframe = true;
           state.adaptation.video.forceNextKeyframe = true;
@@ -137,18 +137,20 @@ export class MediaTransportController {
     }
     this.options.markPublisherTracksReady();
     this.updateStats();
-    this.options.log("WebTransport 已连接，Relay 已确认每条 track 的 MOQT PUBLISH。");
+    this.options.log(
+      "WebTransport connected. The relay acknowledged MOQT PUBLISH for every track.",
+    );
 
     transport.closed
-      .then(() => this.handleTransportClosed(transport, "WebTransport 已关闭。"))
+      .then(() => this.handleTransportClosed(transport, "WebTransport closed."))
       .catch((error) =>
-        this.handleTransportClosed(transport, `WebTransport 异常关闭：${String(error)}`),
+        this.handleTransportClosed(transport, `WebTransport closed unexpectedly: ${String(error)}`),
       );
     const audioOwner = audio;
     const onAudioClosed = () => {
       if (this.audioPublisher === audioOwner && this.connection === transport) {
         transport.close();
-        this.handleTransportClosed(transport, "音频发布连接已关闭。");
+        this.handleTransportClosed(transport, "Audio publishing connection closed.");
       }
     };
     void audio.connection.transport.closed.then(onAudioClosed, onAudioClosed);
@@ -198,7 +200,7 @@ export class MediaTransportController {
         if (generation === this.subscriberGeneration) {
           const detail = error as { source?: string; streamErrorCode?: number } | null;
           this.options.log(
-            `观看接收循环退出：${String(error)} source=${detail?.source ?? "unknown"} code=${detail?.streamErrorCode ?? "unknown"}`,
+            `Viewer receive loop stopped: ${String(error)} source=${detail?.source ?? "unknown"} code=${detail?.streamErrorCode ?? "unknown"}`,
           );
           this.scheduleSubscriberReconnect();
         }
@@ -216,14 +218,17 @@ export class MediaTransportController {
       this.healthTimer = setInterval(() => this.checkSubscriberHealth(), 500);
     void this.updateAudioSubscription();
     this.options.log(
-      `WebTransport 观看连接已建立，MOQT SUBSCRIBE 已确认（alias=${subscribedAlias}）。`,
+      `Viewer connected over WebTransport. MOQT SUBSCRIBE acknowledged (alias=${subscribedAlias}).`,
     );
     this.updateStats();
 
     transport.closed
-      .then(() => this.handleTransportClosed(transport, "观看 WebTransport 已关闭。"))
+      .then(() => this.handleTransportClosed(transport, "Viewer WebTransport connection closed."))
       .catch((error) =>
-        this.handleTransportClosed(transport, `观看 WebTransport 异常关闭：${String(error)}`),
+        this.handleTransportClosed(
+          transport,
+          `Viewer WebTransport connection closed unexpectedly: ${String(error)}`,
+        ),
       );
   }
 
@@ -282,7 +287,7 @@ export class MediaTransportController {
     const action = this.videoWatchdog.check(now);
     if (action === "request_keyframe") this.options.requestKeyframe("no_video_progress");
     if (action === "reconnect") {
-      this.options.log("视频持续无画面，重新建立媒体订阅。");
+      this.options.log("Video stalled. Restarting the media subscription.");
       this.scheduleSubscriberReconnect();
     }
     this.audio.checkHealth(now);
@@ -319,7 +324,7 @@ export class MediaTransportController {
           }
         })
         .catch((error) => {
-          this.options.log(`观看重连失败：${String(error)}`);
+          this.options.log(`Viewer could not reconnect: ${String(error)}`);
           this.scheduleSubscriberReconnect();
         });
     }, this.options.subscriberReconnectDelayMs);

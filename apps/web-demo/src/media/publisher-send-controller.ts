@@ -142,7 +142,7 @@ export class PublisherSendController {
     state.adaptation.video.forceNextKeyframe = true;
     this.resetReliableTrackWriter("camera/main/video", reason);
     this.options.log(
-      `严重拥塞止损：丢弃待发送媒体 ${queued.length} 个 / ${formatBytes(droppedBytes)}，下一帧强制关键帧。`,
+      `Severe congestion. Dropped ${queued.length} queued objects (${formatBytes(droppedBytes)}). Forcing a keyframe.`,
     );
     this.options.scheduleMetricsRender();
   }
@@ -445,7 +445,7 @@ export class PublisherSendController {
             state.adaptation.video.dropDeltasUntilKeyframe = false;
           }
         } catch (error) {
-          this.options.log(`媒体 object 发送失败：${String(error)}`);
+          this.options.log(`Could not send media object: ${String(error)}`);
           this.recordDrop(priority, "writer_slow");
           if (
             generation === this.videoGeneration &&

@@ -76,7 +76,7 @@ export class UiRenderer {
     }
 
     updateText("#clientStatus", state.session.clientState);
-    updateText("#sessionId", state.session.response?.session_id ?? "未连接");
+    updateText("#sessionId", state.session.response?.session_id ?? "Not connected");
     updateText("#videoProfileSummary", profileSummary);
     updateText("#trackCatalog", this.trackCatalogText());
     updateText("#watchTrackLabel", state.catalog.selectedTrack);
@@ -116,23 +116,27 @@ export class UiRenderer {
     document.querySelector("#preview")?.addEventListener("click", () => {
       this.options
         .startPreview()
-        .catch((error) => this.options.log(`设备预览失败：${String(error)}`));
+        .catch((error) => this.options.log(`Preview failed: ${String(error)}`));
     });
     document.querySelector("#publish")?.addEventListener("click", () => {
-      this.options.publish().catch((error) => this.options.log(`发布失败：${String(error)}`));
+      this.options
+        .publish()
+        .catch((error) => this.options.log(`Publishing failed: ${String(error)}`));
     });
     document.querySelector("#subscribe")?.addEventListener("click", () => {
-      this.options.subscribe().catch((error) => this.options.log(`观看失败：${String(error)}`));
+      this.options
+        .subscribe()
+        .catch((error) => this.options.log(`Playback failed: ${String(error)}`));
     });
     document.querySelector("#stop")?.addEventListener("click", () => {
       this.options
         .stopMediaPipeline(false)
-        .catch((error) => this.options.log(`停止失败：${String(error)}`));
+        .catch((error) => this.options.log(`Could not stop the stream: ${String(error)}`));
     });
     document.querySelector("#release")?.addEventListener("click", () => {
       this.options
         .stopMediaPipeline(true)
-        .catch((error) => this.options.log(`释放设备失败：${String(error)}`));
+        .catch((error) => this.options.log(`Could not release devices: ${String(error)}`));
     });
     document.querySelector("#trackSelect")?.addEventListener("change", (event) => {
       const select = event.currentTarget as HTMLSelectElement;
@@ -150,12 +154,12 @@ export class UiRenderer {
       if (this.options.state().capture.hasLocalStream && this.options.isIdleForDeviceRelease()) {
         this.options.releaseLocalStream();
       }
-      this.options.log(`发布源已切换为：${value === "screen" ? "共享屏幕" : "摄像头"}。`);
+      this.options.log(`Source changed to ${value === "screen" ? "screen sharing" : "camera"}.`);
       this.render();
     });
     document.querySelector("#videoDeltaTransportMode")?.addEventListener("change", () => {
       if (this.options.state().session.clientState === "publishing") {
-        this.options.log("视频 Delta 传输配置已修改；当前发布会话不会热切换，停止后重新发布生效。");
+        this.options.log("Stop and restart publishing to apply the new delta frame delivery mode.");
       }
     });
     document
@@ -253,15 +257,15 @@ export class UiRenderer {
       const entries = state.view.logs.filter((entry) => entry.level !== "debug").slice(0, 5);
       recentEvents.innerHTML =
         entries.map((item) => `<p>${escapeHtml(formatLogEntry(item))}</p>`).join("") ||
-        "<p>等待事件...</p>";
+        "<p>No events yet.</p>";
     }
   }
 
   private trackCatalogText() {
     const state = this.options.state();
     if (!state.catalog.videoTracks.length) {
-      return "等待发布";
+      return "Waiting for a publisher";
     }
-    return `${state.catalog.videoTracks.length} 个可观看 track`;
+    return `Available video tracks: ${state.catalog.videoTracks.length}`;
   }
 }

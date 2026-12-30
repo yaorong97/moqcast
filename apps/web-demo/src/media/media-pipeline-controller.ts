@@ -68,15 +68,15 @@ export class MediaPipelineController {
         await this.options.mediaCodecs.startAudioEncoder();
       } catch (error) {
         await this.options.mediaCodecs.stopAudioEncoder();
-        this.options.log(`音频发布不可用，视频继续发布：${String(error)}`);
+        this.options.log(`Audio unavailable. Continuing with video only: ${String(error)}`);
       }
       this.options.log(
-        `开始编码音视频并通过 WebTransport 发送 MoqCast object，视频 delta=${transportModeLabel(state.adaptation.video.deltaTransportMode)}。`,
+        `Publishing media objects over WebTransport. Video delta mode: ${transportModeLabel(state.adaptation.video.deltaTransportMode)}.`,
       );
       this.options.render();
     } catch (error) {
       setClientState(state, "failed");
-      this.options.log(`发布启动失败：${String(error)}`);
+      this.options.log(`Could not start publishing: ${String(error)}`);
       this.options.render();
       throw error;
     }
@@ -102,11 +102,11 @@ export class MediaPipelineController {
       await this.options.mediaTransport.connectSubscriberTransport();
       setClientState(state, "subscribing");
       void this.options.mediaTransport.updateAudioSubscription();
-      this.options.log("开始通过 WebTransport 接收 Relay 下发的 MoqCast object。");
+      this.options.log("Receiving media objects from the relay over WebTransport.");
       this.options.render();
     } catch (error) {
       setClientState(state, "failed");
-      this.options.log(`观看启动失败：${String(error)}`);
+      this.options.log(`Could not start playback: ${String(error)}`);
       this.options.render();
       throw error;
     }
@@ -133,7 +133,7 @@ export class MediaPipelineController {
 
     this.options.videoRenderer.closeLatestFrame();
     this.resetStoppedState(stopTracks);
-    this.options.log(stopTracks ? "已停止发布/观看并释放设备。" : "已停止发布/观看。");
+    this.options.log(stopTracks ? "Stream stopped and devices released." : "Stream stopped.");
     setClientState(state, stopTracks ? "idle" : "closed");
     this.options.render();
   }

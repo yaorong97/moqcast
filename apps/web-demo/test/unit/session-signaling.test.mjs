@@ -80,7 +80,10 @@ test("publisher keeps a permitted custom profile even when no preset fits", asyn
 
 test("publisher rejects an empty video allowlist and closes the unused session", async () => {
   const { controller, value, closed, socketOpened } = publisher([]);
-  await assert.rejects(controller.createSession("publisher"), /服务端未允许/);
+  await assert.rejects(
+    controller.createSession("publisher"),
+    /no compatible H\.264 video profiles/,
+  );
   assert.equal(closed(), 1);
   assert.equal(socketOpened(), false);
   assert.equal(value.session.response, undefined);

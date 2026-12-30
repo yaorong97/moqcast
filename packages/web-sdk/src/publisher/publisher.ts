@@ -69,7 +69,7 @@ export class BrowserPublisher {
   }
 
   async publishTrack(track: string) {
-    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    if (this.closed) throw new MoqCastClientError("closed", "Publisher is closed");
     const existing = this.aliases.get(track);
     if (existing !== undefined) return existing;
     const pending = this.publishing.get(track);
@@ -130,7 +130,7 @@ export class BrowserPublisher {
   }
 
   private async publishTrackRequest(track: string, opaqueTrack?: FullTrackName) {
-    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    if (this.closed) throw new MoqCastClientError("closed", "Publisher is closed");
     const existing = this.aliases.get(track);
     if (existing !== undefined) return existing;
     const alias = this.nextAlias++;
@@ -139,7 +139,7 @@ export class BrowserPublisher {
     const request = await this.connection.transport.createBidirectionalStream();
     const writer = request.writable.getWriter();
     try {
-      if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+      if (this.closed) throw new MoqCastClientError("closed", "Publisher is closed");
       await writer.write(
         encodeStandardControl({
           kind: "publish",
@@ -154,7 +154,7 @@ export class BrowserPublisher {
       const response = await readStandardResponse(request.readable);
       if (response.kind !== "request-ok")
         throw new MoqCastClientError("protocol", "Relay did not return REQUEST_OK");
-      if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+      if (this.closed) throw new MoqCastClientError("closed", "Publisher is closed");
       this.aliases.set(track, alias);
       this.publishRequests.set(track, writer);
       return alias;
@@ -165,7 +165,7 @@ export class BrowserPublisher {
   }
 
   async send(object: BrowserMediaObject) {
-    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    if (this.closed) throw new MoqCastClientError("closed", "Publisher is closed");
     let cancelled = false;
     let rejectCancellation!: (error: Error) => void;
     const cancellation = new Promise<never>((_, reject) => {
@@ -211,7 +211,7 @@ export class BrowserPublisher {
     cancelled: () => boolean,
     published: () => void,
   ) {
-    if (this.closed) throw new MoqCastClientError("closed", "publisher 已关闭");
+    if (this.closed) throw new MoqCastClientError("closed", "Publisher is closed");
     const generation = this.trackGenerations.get(object.header.track) ?? 0;
     const startedAt = Date.now();
     const alias = await this.publishTrack(object.header.track);

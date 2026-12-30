@@ -21,7 +21,7 @@ function annexBAvcCodec(payload: Uint8Array): string {
       return `avc1.${Array.from(profile, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
     }
   }
-  throw new Error("H.264 Annex-B 关键帧缺少 SPS");
+  throw new Error("Missing SPS in the H.264 Annex B keyframe");
 }
 
 type VideoDecodingOptions = Pick<
@@ -90,7 +90,7 @@ export class VideoDecodingController {
   private configureVideoDecoder(codec: string) {
     if (this.videoDecoder && this.configuredCodec === codec) return;
     if (!("VideoDecoder" in window)) {
-      throw new Error("当前浏览器缺少 VideoDecoder");
+      throw new Error("This browser does not support VideoDecoder");
     }
     this.close();
     this.timingsByPresentationTimestamp.clear();
@@ -130,7 +130,7 @@ export class VideoDecodingController {
         currentState.codec.video.decodeErrors += 1;
         this.resetVideoDecoderForKeyframe("decoder_error");
         this.options.log(
-          `VideoDecoder 错误：${error.message}；last=${currentState.codec.video.lastDebug ?? "none"}`,
+          `VideoDecoder error: ${error.message}, last=${currentState.codec.video.lastDebug ?? "none"}`,
         );
       },
     });
@@ -156,7 +156,7 @@ export class VideoDecodingController {
     state.codec.video.lastDebug = mediaObjectDebugSummary(object);
     if (this.options.shouldDebugMedia(received, this.options.videoDebugLogInterval)) {
       this.options.debugMedia(
-        `视频 decode input：${state.codec.video.lastDebug} waiting=${state.codec.video.waitingForKeyframe}`,
+        `Video decoder input: ${state.codec.video.lastDebug} waiting=${state.codec.video.waitingForKeyframe}`,
       );
     }
     const receiveLatencyMs = latencySinceCaptureMs(object.captureTimestampUs, receivedAtMs);
@@ -173,7 +173,7 @@ export class VideoDecodingController {
     }
     if (object.priority === "video_keyframe") {
       state.codec.video.waitingForKeyframe = false;
-      this.options.debugMedia(`收到视频关键帧：${state.codec.video.lastDebug}`);
+      this.options.debugMedia(`Received video keyframe: ${state.codec.video.lastDebug}`);
     }
     if (state.codec.video.waitingForKeyframe) {
       this.options.requestKeyframe("waiting_for_keyframe");
@@ -233,7 +233,7 @@ export class VideoDecodingController {
       state.codec.video.decodeErrors += 1;
       this.resetVideoDecoderForKeyframe("decode_exception");
       this.options.log(
-        `视频 object 解码失败：${String(error)}；last=${state.codec.video.lastDebug ?? "none"}`,
+        `Could not decode video object: ${String(error)}, last=${state.codec.video.lastDebug ?? "none"}`,
       );
     }
   }

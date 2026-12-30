@@ -56,7 +56,7 @@ export class AudioDecodingController {
       return this.audioDecoder;
     }
     if (!("AudioDecoder" in window)) {
-      throw new Error("当前浏览器缺少 AudioDecoder");
+      throw new Error("This browser does not support AudioDecoder");
     }
     try {
       this.audioDecoder?.close();
@@ -86,7 +86,7 @@ export class AudioDecodingController {
         }
         this.audioDecoder = undefined;
         this.options.log(
-          `AudioDecoder 错误：${error.message}；last=${currentState.codec.audio.lastDebug ?? "none"}`,
+          `AudioDecoder error: ${error.message}, last=${currentState.codec.audio.lastDebug ?? "none"}`,
         );
       },
     });
@@ -113,7 +113,7 @@ export class AudioDecodingController {
       if (
         this.options.shouldDebugMedia(this.receivedObjects++, this.options.audioDebugLogInterval)
       ) {
-        this.options.debugMedia(`音频 decode input：${state.codec.audio.lastDebug}`);
+        this.options.debugMedia(`Audio decoder input: ${state.codec.audio.lastDebug}`);
       }
       const timestampUs = Number(object.captureTimestampUs);
       // Chromium's Opus decoder advances its output clock by decoded samples,
@@ -150,7 +150,7 @@ export class AudioDecodingController {
     } catch (error) {
       state.codec.audio.decodeErrors += 1;
       this.options.log(
-        `音频 object 解码失败：${String(error)}；last=${state.codec.audio.lastDebug ?? mediaObjectDebugSummary(object)}`,
+        `Could not decode audio object: ${String(error)}, last=${state.codec.audio.lastDebug ?? mediaObjectDebugSummary(object)}`,
       );
     }
   }

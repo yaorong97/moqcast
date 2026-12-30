@@ -18,7 +18,7 @@ export class MoqCastBrowserClient {
         throw new Error("signalingBaseUrl must use http(s)");
       if (!/^wss?:$/.test(websocket.protocol)) throw new Error("signalingWsUrl must use ws(s)");
     } catch (error) {
-      throw new MoqCastClientError("configuration", "无效的信令地址配置", {
+      throw new MoqCastClientError("configuration", "Invalid signaling URL configuration", {
         cause: error,
       });
     }
@@ -43,7 +43,7 @@ export class MoqCastBrowserClient {
           ...request,
         }),
       },
-      "创建信令 session",
+      "Signaling session creation",
     );
 
     if (!response.ok) {
@@ -58,7 +58,7 @@ export class MoqCastBrowserClient {
       const raw = (await response.json()) as unknown;
       return parseSessionResponse(raw);
     } catch (error) {
-      throw new MoqCastClientError("protocol", "信令 session 响应不是有效 JSON", {
+      throw new MoqCastClientError("protocol", "Invalid JSON in the signaling session response", {
         cause: error,
       });
     }
@@ -73,12 +73,16 @@ export class MoqCastBrowserClient {
           authorization: `Bearer ${session.token}`,
         },
       },
-      "关闭信令 session",
+      "Signaling session closure",
     );
     if (!response.ok && response.status !== 404) {
-      throw new MoqCastClientError("http", `关闭信令 session 失败：${response.status}`, {
-        status: response.status,
-      });
+      throw new MoqCastClientError(
+        "http",
+        `Could not close signaling session. HTTP ${response.status}`,
+        {
+          status: response.status,
+        },
+      );
     }
     return response;
   }
@@ -87,11 +91,19 @@ export class MoqCastBrowserClient {
     const url = new URL(`${this.config.signalingBaseUrl}/v1/catalog`);
     url.searchParams.set("tenant_id", tenantId);
     url.searchParams.set("room_id", roomId);
-    const response = await fetchSignaling(url.toString(), { method: "GET" }, "获取房间目录");
+    const response = await fetchSignaling(
+      url.toString(),
+      { method: "GET" },
+      "Room catalog request",
+    );
     if (!response.ok) {
-      throw new MoqCastClientError("http", `获取房间目录失败：${response.status}`, {
-        status: response.status,
-      });
+      throw new MoqCastClientError(
+        "http",
+        `Could not fetch room catalog. HTTP ${response.status}`,
+        {
+          status: response.status,
+        },
+      );
     }
     try {
       const raw = (await response.json()) as unknown;
@@ -103,7 +115,9 @@ export class MoqCastBrowserClient {
       if (message.type !== "room.snapshot") throw new Error("invalid room snapshot");
       return message;
     } catch (error) {
-      throw new MoqCastClientError("protocol", "房间目录响应不是有效 JSON", { cause: error });
+      throw new MoqCastClientError("protocol", "Invalid JSON in the room catalog response", {
+        cause: error,
+      });
     }
   }
 

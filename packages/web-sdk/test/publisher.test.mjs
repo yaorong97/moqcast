@@ -315,7 +315,7 @@ for (const stage of ["opening", "write", "close"]) {
     }
     assert.ok(stream.state.aborted >= 1);
     assert.ok(stream.state.released >= 1);
-    await assert.rejects(reliableSend(publisher), /关闭/);
+    await assert.rejects(reliableSend(publisher), { code: "closed" });
   });
 }
 

@@ -37,7 +37,7 @@ export class BrowserSignalingConnection {
         if (!this.settled) {
           this.settled = true;
           reject(
-            new MoqCastClientError("network", "信令 WebSocket 连接失败", {
+            new MoqCastClientError("network", "Could not connect to the signaling WebSocket", {
               cause: event,
             }),
           );
@@ -45,7 +45,7 @@ export class BrowserSignalingConnection {
         if (!this.snapshotSettled) {
           this.snapshotSettled = true;
           rejectSnapshot(
-            new MoqCastClientError("network", "信令目录快照接收失败", {
+            new MoqCastClientError("network", "Could not receive the catalog snapshot", {
               cause: event,
             }),
           );
@@ -66,7 +66,7 @@ export class BrowserSignalingConnection {
           for (const handler of this.errorHandlers) {
             handler(
               new ErrorEvent("error", {
-                error: new MoqCastClientError("protocol", "无效的信令事件", {
+                error: new MoqCastClientError("protocol", "Invalid signaling event", {
                   cause: error,
                 }),
               }),
@@ -80,7 +80,7 @@ export class BrowserSignalingConnection {
           reject(
             new MoqCastClientError(
               "closed",
-              `信令 WebSocket 在连接建立前关闭（code=${event.code}）`,
+              `Signaling WebSocket closed before connecting (code=${event.code})`,
             ),
           );
         }
@@ -89,7 +89,7 @@ export class BrowserSignalingConnection {
           rejectSnapshot(
             new MoqCastClientError(
               "closed",
-              `信令 WebSocket 在目录快照到达前关闭（code=${event.code}）`,
+              `Signaling WebSocket closed before receiving the catalog snapshot (code=${event.code})`,
             ),
           );
         }
@@ -115,7 +115,7 @@ export class BrowserSignalingConnection {
 
   send(event: unknown) {
     if (this.socket.readyState !== WebSocket.OPEN) {
-      throw new MoqCastClientError("closed", "信令 WebSocket 尚未连接");
+      throw new MoqCastClientError("closed", "Signaling WebSocket is not connected");
     }
     const record = event && typeof event === "object" ? (event as Record<string, unknown>) : {};
     const { type, ...payload } = record;

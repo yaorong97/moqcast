@@ -427,7 +427,7 @@ export class QoeTelemetryController {
     }
     this.options.applyVideoProfile(nextProfile, "downgrade");
     this.options.log(
-      `根据服务端建议降级：${this.options.congestionLabel(targetState)} source=${source} reason=${reason}。`,
+      `Reducing quality on server advice: ${this.options.congestionLabel(targetState)} source=${source} reason=${reason}.`,
     );
   }
 }

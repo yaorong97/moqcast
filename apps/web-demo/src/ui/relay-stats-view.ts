@@ -8,12 +8,12 @@ export function renderRelayStats(state: ClientRelayStatsState, relayStatsUrl: st
   if (!stats) {
     updateText(
       "#relayStatsStatus",
-      relayStatsUrl ? (state.error ? "统计不可用" : "等待统计") : "未配置",
+      relayStatsUrl ? (state.error ? "Stats unavailable" : "Waiting for stats") : "Not configured",
     );
     return;
   }
 
-  updateText("#relayStatsStatus", "已连接");
+  updateText("#relayStatsStatus", "Connected");
   updateText("#relayActivePublishers", String(stats.active_publishers));
   updateText("#relayActiveSubscribers", String(stats.active_subscribers));
   updateText("#relayIngestedObjects", String(stats.ingested_objects));
@@ -49,19 +49,19 @@ function replayGroupText(stats: RelayStatsResponse) {
 function relayTrackStatsHtml(stats: RelayStatsResponse) {
   const tracks = stats.track_stats ?? [];
   if (!tracks.length) {
-    return `<p>等待 track</p>`;
+    return `<p>Waiting for tracks</p>`;
   }
   return tracks
     .map(
       (track) => `
       <p>
         <strong>${escapeHtml(track.namespace)} / ${escapeHtml(track.track)}</strong>
-        ingest ${track.ingested_objects} / ${formatBytes(track.ingested_bytes)}，
-        fanout ${track.fanout_objects} / ${formatBytes(track.fanout_bytes)}，
-        datagram ${track.ingested_datagram_objects ?? 0} -> ${track.fanout_datagram_objects ?? 0}，
-        stream ${track.fanout_stream_objects ?? 0}，
-        drop delta ${track.subscriber_queue_dropped_delta}，
-        dgram fail ${track.fanout_datagram_send_failures ?? 0}，
+        ingest ${track.ingested_objects} / ${formatBytes(track.ingested_bytes)},
+        fanout ${track.fanout_objects} / ${formatBytes(track.fanout_bytes)},
+        datagram ${track.ingested_datagram_objects ?? 0} -> ${track.fanout_datagram_objects ?? 0},
+        stream ${track.fanout_stream_objects ?? 0},
+        drop delta ${track.subscriber_queue_dropped_delta},
+        dgram fail ${track.fanout_datagram_send_failures ?? 0},
         slow disconnects ${track.slow_subscribers}
       </p>
     `,
@@ -72,17 +72,17 @@ function relayTrackStatsHtml(stats: RelayStatsResponse) {
 function relaySubscriberStatsHtml(stats: RelayStatsResponse) {
   const subscribers = stats.subscriber_stats ?? [];
   if (!subscribers.length) {
-    return `<p>等待 subscriber</p>`;
+    return `<p>Waiting for subscribers</p>`;
   }
   return subscribers
     .map(
       (subscriber) => `
       <p>
         <strong>#${subscriber.subscriber_id}</strong>
-        ${escapeHtml(subscriber.namespace)} / ${escapeHtml(subscriber.track)}，
-        queue ${subscriber.pending_objects} / ${formatBytes(subscriber.pending_payload_bytes)}，
-        slow strikes ${subscriber.slow_strikes}，
-        drop delta ${subscriber.dropped_delta}，
+        ${escapeHtml(subscriber.namespace)} / ${escapeHtml(subscriber.track)},
+        queue ${subscriber.pending_objects} / ${formatBytes(subscriber.pending_payload_bytes)},
+        slow strikes ${subscriber.slow_strikes},
+        drop delta ${subscriber.dropped_delta},
         ${subscriber.connected_seconds}s
       </p>
     `,

@@ -74,35 +74,35 @@ function render() {
       <header>
         <div>
           <p class="eyebrow">MOQCAST · SERVER OBSERVABILITY</p>
-          <h1>流媒体管理后台</h1>
-          <p class="subtitle">实时查看房间、发布流与观看人数。每 5 秒自动刷新。</p>
+          <h1>Admin Console</h1>
+          <p class="subtitle">Rooms, tracks and subscriptions refresh every 5 seconds.</p>
         </div>
         <form id="tokenForm" class="token-form">
-          <label>管理 Token<input id="token" type="password" autocomplete="off" value="${state.token}" placeholder="Bearer token" /></label>
-          <button type="submit">连接</button>
+          <label>Admin token<input id="token" type="password" autocomplete="off" value="${escapeHtml(state.token)}" placeholder="Bearer token" /></label>
+          <button type="submit">Connect</button>
         </form>
       </header>
-      ${state.error ? `<p class="error">${state.error}</p>` : ""}
+      ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ""}
       ${
         !overview
-          ? `<section class="empty">请输入管理 Token 后连接 Signaling 服务。</section>`
+          ? `<section class="empty">Enter your admin token and select Connect to view live streams.</section>`
           : `
         <section class="cards">
-          ${card("活跃发布", overview.active_publishers)}
-          ${card("实时观看", overview.active_subscribers)}
-          ${card("已发布流", streams.length)}
-          ${card("当前慢订阅", overview.relay_available ? overview.slow_viewers : undefined)}
+          ${card("Active relay tracks", overview.active_publishers)}
+          ${card("Active subscriptions", overview.active_subscribers)}
+          ${card("Catalog tracks", streams.length)}
+          ${card("Slow subscriptions", overview.relay_available ? overview.slow_viewers : undefined)}
           ${card("Normal", overview.transport_normal)}
           ${card("Guarded", overview.transport_guarded)}
           ${card("Congested", overview.transport_congested)}
           ${card("Severe", overview.transport_severe)}
         </section>
         <section class="status ${overview.relay_available ? "ready" : "degraded"}">
-          Relay：${overview.relay_available ? "在线，统计实时可用" : "不可用，以下仅显示信令目录"}
-          <span>${state.updatedAt ? `更新于 ${state.updatedAt.toLocaleTimeString()}` : ""}</span>
+          Relay ${overview.relay_available ? "online · Live stats available" : "unavailable · Showing the signaling catalog only"}
+          <span>${state.updatedAt ? `Updated at ${state.updatedAt.toLocaleTimeString("en")}` : ""}</span>
         </section>
         <section class="rooms">
-          ${overview.rooms.length === 0 ? `<div class="empty">当前没有已发布的流。</div>` : overview.rooms.map(roomView).join("")}
+          ${overview.rooms.length === 0 ? `<div class="empty">No streams are currently published.</div>` : overview.rooms.map(roomView).join("")}
         </section>
       `
       }
@@ -123,7 +123,7 @@ function roomView(room: Overview["rooms"][number]) {
   return `<section class="room">
     <h2>${escapeHtml(room.tenant_id)} <span>/</span> ${escapeHtml(room.room_id)}</h2>
     <div class="table-wrap"><table>
-      <thead><tr><th>发布者 / 流</th><th>格式</th><th>观看</th><th>队列</th><th>流量</th><th>传输</th><th>风险</th></tr></thead>
+      <thead><tr><th>Publisher / track</th><th>Format</th><th>Subscriptions</th><th>Queue</th><th>Traffic</th><th>Transport</th><th>Health</th></tr></thead>
       <tbody>${room.streams.map(streamView).join("")}</tbody>
     </table></div>
   </section>`;
@@ -131,8 +131,8 @@ function roomView(room: Overview["rooms"][number]) {
 
 function streamView(stream: Stream) {
   const risk = stream.slow_viewers
-    ? `<span class="risk">${stream.slow_viewers} 慢订阅</span>`
-    : `<span class="healthy">正常</span>`;
+    ? `<span class="risk">Slow subscriptions: ${stream.slow_viewers}</span>`
+    : `<span class="healthy">Healthy</span>`;
   const transportClass = `transport ${stream.transport_state}`;
   return `<tr>
     <td><strong>${escapeHtml(stream.publisher_id)}</strong><small>${escapeHtml(stream.track)}</small></td>
@@ -140,8 +140,8 @@ function streamView(stream: Stream) {
     <td class="number">${stream.viewers}</td>
     <td>${stream.queued_objects} objects<br/><small>${formatBytes(stream.queued_bytes)}</small></td>
     <td>${formatBytes(stream.ingested_bytes)} ingest<br/><small>${formatBytes(stream.fanout_bytes)} fanout</small></td>
-    <td><span class="${transportClass}">${escapeHtml(stream.transport_state)}</span><br/><small>${stream.ingested_datagram_objects} datagram in · ${stream.fanout_datagram_objects} datagram out · ${stream.fanout_datagram_send_failures} fail · ${stream.fanout_stream_objects} stream</small></td>
-    <td>${state.overview?.relay_available ? `${risk}<br/><small>累计断开 ${stream.slow_subscribers}</small>` : "—"}</td>
+    <td><span class="${transportClass}">${escapeHtml(stream.transport_state)}</span><small>Datagrams in/out: ${stream.ingested_datagram_objects} / ${stream.fanout_datagram_objects} · Send failures: ${stream.fanout_datagram_send_failures} · Stream objects: ${stream.fanout_stream_objects}</small></td>
+    <td>${state.overview?.relay_available ? `${risk}<small>Slow disconnects: ${stream.slow_subscribers}</small>` : "—"}</td>
   </tr>`;
 }
 
@@ -161,12 +161,10 @@ async function refresh() {
       headers: { authorization: `Bearer ${state.token}` },
       cache: "no-store",
     });
-    if (!response.ok)
-      throw new Error(
-        response.status === 401
-          ? "管理 Token 无效或后台接口未启用。"
-          : `请求失败：${response.status}`,
-      );
+    if (response.status === 401)
+      throw new Error("Invalid admin token. Check the token and try again.");
+    if (response.status === 404) throw new Error("The admin API is disabled or unavailable.");
+    if (!response.ok) throw new Error(`Request failed with HTTP ${response.status}`);
     state.overview = (await response.json()) as Overview;
     state.error = undefined;
     state.updatedAt = new Date();

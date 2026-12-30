@@ -18,7 +18,7 @@ export function createClientLogEntry(
   const now = new Date();
   return {
     ts: now.getTime(),
-    time: now.toLocaleTimeString(),
+    time: now.toLocaleTimeString("en"),
     level,
     source,
     message,

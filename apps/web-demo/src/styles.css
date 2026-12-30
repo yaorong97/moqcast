@@ -39,8 +39,9 @@ video { display: block; width: 100%; aspect-ratio: 16 / 9; border-radius: 4px; b
 
 .control-panel { display: grid; align-content: start; gap: 14px; padding: 14px; border: 1px solid #d4dee2; border-radius: 8px; background: #fff; }
 .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.controls #release { grid-column: 1 / -1; }
 .controls button:nth-child(2), .controls button:nth-child(3) { color: #fff; border-color: #246b69; background: #2b7a78; }
-.field { display: grid; gap: 6px; color: #53676f; font-size: 12px; }
+.field { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 6px; color: #53676f; font-size: 12px; }
 dl { margin: 0; display: grid; gap: 10px; }
 dt { color: #53676f; font-size: 12px; }
 dd { margin: 2px 0 0; font-size: 14px; overflow-wrap: anywhere; }
@@ -89,6 +90,8 @@ dd { margin: 2px 0 0; font-size: 14px; overflow-wrap: anywhere; }
 @media (max-width: 620px) {
   .shell { width: min(100% - 20px, 1320px); margin: 18px auto; }
   header, .panel-heading { align-items: start; flex-direction: column; }
+  .logs-heading, .relay-heading, .pane-heading { flex-wrap: wrap; }
+  .pane-heading { overflow-wrap: anywhere; gap: 4px 12px; }
   h1 { font-size: 25px; }
   .config-grid, .metrics, .relay-grid, .relay-details, .control-panel { grid-template-columns: 1fr; }
   .local-preview { top: 38px; right: 8px; width: 38%; min-width: 120px; }

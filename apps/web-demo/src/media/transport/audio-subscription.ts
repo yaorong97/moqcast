@@ -65,7 +65,7 @@ export class AudioSubscriptionController {
     this.audioSubscriptionKey = key;
     const failed = (error: unknown) => {
       if (generation !== this.audioGeneration) return;
-      this.options.log(`音频观看暂不可用，将独立重试：${String(error)}`);
+      this.options.log(`Audio unavailable. Retrying the audio subscription: ${String(error)}`);
       this.audioRetryAt = performance.now() + 2000;
       this.stopAudioSubscription();
     };
@@ -97,7 +97,7 @@ export class AudioSubscriptionController {
       state.catalog.pairedAudio = track.track;
       this.audioSubscriptionKey = key;
       this.audioReceivedAt = performance.now();
-      this.options.log(`已配对播放音频：${track.track}`);
+      this.options.log(`Playing paired audio track: ${track.track}`);
     } catch (error) {
       failed(error);
     } finally {
@@ -107,7 +107,7 @@ export class AudioSubscriptionController {
 
   checkHealth(now: number) {
     if (this.options.state().catalog.pairedAudio && now - this.audioReceivedAt >= 4000) {
-      this.options.log("音频持续无数据，独立恢复音频订阅。");
+      this.options.log("Audio stalled. Restarting the audio subscription.");
       this.stopAudioSubscription();
       this.audioRetryAt = now + 1000;
     }

@@ -19,7 +19,18 @@ button { border: 0; border-radius: 8px; padding: 11px 18px; color: #06111f; font
 .ready { border-color: #275a50; }.degraded, .error { border: 1px solid #73464a; color: #ffb1b7; background: #27171d; }
 .rooms { display: grid; gap: 16px; }.room { overflow: hidden; }.room h2 { margin: 0; padding: 16px 20px; font-size: 1rem; border-bottom: 1px solid #1d314b; }.room h2 span { color: #58708f; }
 table { border-collapse: collapse; width: 100%; } th, td { padding: 14px 20px; text-align: left; border-bottom: 1px solid #182a42; } tr:last-child td { border: 0; } th { color: #87a0bd; font-size: .72rem; text-transform: uppercase; letter-spacing: .07em; } td { color: #dbe6f5; font-size: .9rem; } td strong, td small { display: block; } td small { margin-top: 4px; color: #8498b1; }.number { font-size: 1.15rem; font-weight: 700; }.risk { color: #ffc776; }.healthy { color: #82dab1; }.empty { padding: 42px; color: #8fa2bb; text-align: center; }
-@media (max-width: 800px) { header { align-items: stretch; flex-direction: column; }.cards { grid-template-columns: repeat(2, 1fr); }.table-wrap { overflow-x: auto; } table { min-width: 760px; }.token-form { flex-wrap: wrap; } }
+.rooms, .room { min-width: 0; }
+.room h2, .card, .error { overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; }
+table { min-width: 920px; }
+.status { flex-wrap: wrap; gap: 8px; }
+@media (max-width: 800px) {
+  header { align-items: stretch; flex-direction: column; }
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .token-form { flex-wrap: wrap; }
+  .token-form label { flex: 1 1 220px; min-width: 0; }
+  .token-form input { min-width: 0; width: 100%; }
+}
 .transport { display: inline-flex; padding: 4px 8px; border-radius: 999px; font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
 .transport.normal { color: #82dab1; background: rgba(130, 218, 177, .12); }
 .transport.guarded { color: #f5d277; background: rgba(245, 210, 119, .12); }

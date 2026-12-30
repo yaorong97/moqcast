@@ -35,7 +35,10 @@ function flatten<Message extends { type: string; payload: object }>(
 
 export function parseSessionResponse(value: unknown): SessionResponse {
   if (!validateCreateSessionResponse(value)) {
-    throw new MoqCastClientError("protocol", "不支持的 session 协议版本或响应结构");
+    throw new MoqCastClientError(
+      "protocol",
+      "Unsupported session protocol version or response format",
+    );
   }
   const session = withoutNull(value);
   return {
@@ -59,7 +62,7 @@ export function parseRelayStatsResponse(value: unknown): RelayStatsResponse {
 
 export function parseServerSignalingMessage(value: unknown): SignalingEvent {
   if (!validateServerSignalingMessage(value)) {
-    throw new MoqCastClientError("protocol", "无效的信令事件");
+    throw new MoqCastClientError("protocol", "Invalid signaling event");
   }
   return flatten(value);
 }

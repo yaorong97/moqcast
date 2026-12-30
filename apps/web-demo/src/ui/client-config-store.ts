@@ -18,14 +18,14 @@ import {
 
 function requiredValue(selector: string, label: string) {
   const value = document.querySelector<HTMLInputElement>(selector)?.value.trim();
-  if (!value) throw new Error(`${label}不能为空`);
+  if (!value) throw new Error(`${label} is required`);
   return value;
 }
 
 function requiredPositiveInteger(selector: string, label: string, min: number, max: number) {
   const value = Number(requiredValue(selector, label));
   if (!Number.isInteger(value) || value < min || value > max) {
-    throw new Error(`${label}需为 ${min} 至 ${max} 的整数`);
+    throw new Error(`${label} must be an integer between ${min} and ${max}`);
   }
   return value;
 }
@@ -53,9 +53,9 @@ export class ClientConfigStore {
 
   readForm() {
     const signalingBaseUrl = trimTrailingSlash(
-      requiredValue("#signalingBaseUrl", "信令 HTTP 地址"),
+      requiredValue("#signalingBaseUrl", "Signaling HTTP URL"),
     );
-    const signalingWsUrl = requiredValue("#signalingWsUrl", "信令 WebSocket 地址");
+    const signalingWsUrl = requiredValue("#signalingWsUrl", "Signaling WebSocket URL");
     const relayStatsUrl =
       document.querySelector<HTMLInputElement>("#relayStatsUrl")?.value.trim() ?? "";
     new URL(signalingBaseUrl);
@@ -74,19 +74,19 @@ export class ClientConfigStore {
       signalingBaseUrl,
       signalingWsUrl,
       relayStatsUrl,
-      tenantId: requiredValue("#tenantId", "租户 ID"),
-      roomId: requiredValue("#roomId", "房间 ID"),
-      userId: requiredValue("#userId", "发布者 ID"),
-      targetPublisherId: requiredValue("#targetPublisherId", "拉流目标发布者 ID"),
+      tenantId: requiredValue("#tenantId", "Tenant ID"),
+      roomId: requiredValue("#roomId", "Room ID"),
+      userId: requiredValue("#userId", "Publisher ID"),
+      targetPublisherId: requiredValue("#targetPublisherId", "Target publisher ID"),
       publishSource: isPublishSource(publishSource) ? publishSource : this.value.publishSource,
       videoDeltaTransportMode: isVideoDeltaTransportMode(videoDeltaTransportMode)
         ? videoDeltaTransportMode
         : this.value.videoDeltaTransportMode,
       videoProfile,
-      videoWidth: requiredPositiveInteger("#videoWidth", "视频分辨率宽度", 160, 3840),
-      videoHeight: requiredPositiveInteger("#videoHeight", "视频分辨率高度", 120, 2160),
-      videoFps: requiredPositiveInteger("#videoFps", "视频帧率", 1, 60),
-      videoBitrateKbps: requiredPositiveInteger("#videoBitrateKbps", "视频码率", 100, 20_000),
+      videoWidth: requiredPositiveInteger("#videoWidth", "Video width (px)", 160, 3840),
+      videoHeight: requiredPositiveInteger("#videoHeight", "Video height (px)", 120, 2160),
+      videoFps: requiredPositiveInteger("#videoFps", "Frame rate (fps)", 1, 60),
+      videoBitrateKbps: requiredPositiveInteger("#videoBitrateKbps", "Video bitrate", 100, 20_000),
       rateControlMode: isWebMediaRateControlMode(rateControlMode)
         ? rateControlMode
         : this.value.rateControlMode,

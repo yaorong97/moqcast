@@ -46,13 +46,13 @@ export class VideoEncodingController {
       throw new Error("missing local video track");
     }
     if (!("VideoEncoder" in window) || !("MediaStreamTrackProcessor" in window)) {
-      throw new Error("当前浏览器缺少 WebCodecs 或 MediaStreamTrackProcessor");
+      throw new Error("This browser lacks WebCodecs or MediaStreamTrackProcessor");
     }
 
     const profile = this.options.currentVideoProfile();
     const selected = state.session.response?.selected;
     if (selected && !videoProfileIsAllowed(profile, selected.allowed_video_profiles)) {
-      throw new Error("当前视频 profile 不在服务端允许的范围内");
+      throw new Error("The video profile exceeds the server limits");
     }
     this.videoEncoder?.close();
     const processor = new MediaStreamTrackProcessor<VideoFrame>({ track: videoTrack });
@@ -103,7 +103,7 @@ export class VideoEncodingController {
         this.options.scheduleMetricsRender();
       },
       error: (error) => {
-        this.options.log(`VideoEncoder 错误：${error.message}`);
+        this.options.log(`VideoEncoder error: ${error.message}`);
       },
     });
 
@@ -167,8 +167,8 @@ export class VideoEncodingController {
       }
       reader.releaseLock();
     };
-    void pump().catch((error) => this.options.log(`视频编码循环退出：${String(error)}`));
-    this.options.log("WebCodecs 视频编码已启动，当前先编码并打包为 MoqCast object。");
+    void pump().catch((error) => this.options.log(`Video encoding stopped: ${String(error)}`));
+    this.options.log("WebCodecs is encoding video frames as MoqCast objects.");
   }
 
   async cancelInput() {

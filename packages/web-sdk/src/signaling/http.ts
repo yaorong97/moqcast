@@ -23,12 +23,12 @@ export function signalingWebSocketSessionUrl(
 
 export function signalingFetchFailureHint(url: string, pageLocation: Location = window.location) {
   const target = new URL(url, pageLocation.href);
-  const hints = [`当前页面 Origin=${pageLocation.origin}`];
+  const hints = [`Page origin=${pageLocation.origin}`];
   if (pageLocation.protocol === "https:" && target.protocol === "http:") {
-    hints.push("HTTPS 页面不能请求 HTTP 信令地址，请改用 HTTPS/WSS 信令入口");
+    hints.push("Use HTTPS and WSS signaling endpoints on an HTTPS page");
   }
-  hints.push("请确认信令服务已启动，且当前站点的 /v1/ 代理能访问该服务");
-  return hints.join("；");
+  hints.push("Check that the signaling service is running and reachable through the /v1/ proxy");
+  return hints.join(". ");
 }
 
 export async function fetchSignaling(url: string, init: RequestInit, label: string) {
@@ -37,7 +37,7 @@ export async function fetchSignaling(url: string, init: RequestInit, label: stri
   } catch (error) {
     throw new MoqCastClientError(
       "network",
-      `${label} 连接失败：${String(error)}；URL=${url}；${signalingFetchFailureHint(url)}`,
+      `${label} failed: ${String(error)}. URL=${url}. ${signalingFetchFailureHint(url)}`,
       { cause: error },
     );
   }
