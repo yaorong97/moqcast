@@ -1,9 +1,9 @@
 # 服务端部署
 
-最后更新：2026-12-07。
+最后更新：2026-12-30。
 
 本文按本地部署测试和公网部署组织服务端的 Docker Compose、镜像发布、运维与观测说明。
-命令均在仓库根目录执行。
+本地测试与发布脚本在仓库根目录执行。公网 Compose 命令在部署副本的根目录执行。
 
 阅读入口：[本地部署测试](#本地部署测试) · [公网部署](#公网部署)。
 
@@ -111,7 +111,7 @@ cargo run -p moqcast-signaling -- -c deploy/config/moqcast-signaling.local.yaml
 | `limits.handshake_timeout_seconds` | 15 | QUIC/WebTransport 建立的总期限；随后 MOQT SETUP 另有 15 秒总期限 |
 | `listen.max_connections` | 8192 | Signaling HTTP/WebSocket 连接总数 |
 
-Relay 转发规则通过 `PUT/GET/DELETE /v1/forwarding/{rule_id}` 动态管理，接口当前不做鉴权；每条规则只指定一个 track。
+Relay 转发规则通过 `PUT/GET/DELETE /v1/forwarding/{rule_id}` 动态管理，每条规则只指定一个 track。所有转发管理请求都必须携带与 Relay 的 `auth.stats_token` 匹配的 `x-moqcast-stats-token` 请求头。
 
 其余边界由服务端固定执行：
 
@@ -154,7 +154,7 @@ Web Demo 默认不从浏览器直连 Relay stats；管理后台通过同源 `/v1
 
 ### 公网 Docker Compose
 
-公网部署直接编辑 Git 管理的配置文件：
+将仓库中的 `deploy/` 目录复制到 Git 工作区以外的部署目录，保留目录结构。以下配置文件仅在部署副本中填写真实密钥，切勿提交到仓库。
 
 - `deploy/config/moqcast-relay.public.yaml`
 - `deploy/config/moqcast-signaling.public.yaml`
@@ -211,7 +211,7 @@ python3 scripts/analyze_cc_logs.py ".local/logs/signaling.log.$(date -u +%F)"
 
 设置 `auth.admin_secret` 后，管理员在页面中输入该值，后台会以 Bearer token 调用 Signaling 的只读 `/v1/admin/overview`。Signaling 后台任务在容器网络内每 2 秒查询并缓存 Relay stats；管理请求只读取缓存并输出 room、流、观看人数、队列和慢观看者汇总，不会同步等待 Relay。缓存超过 6 秒未更新时响应中的 `relay_available` 为 `false`；Relay `4444` 不需要对公网暴露。
 
-编辑 [docker-compose.public.yml](../../deploy/docker-compose.public.yml) 中的域名、镜像仓库和镜像 tag；在 `deploy/config/moqcast-*.public.yaml` 中配置实际域名和密钥。不要与媒体 token secret 共用 stats token。Compose 通过只读挂载配置文件及 `command: ["-c", "/etc/moqcast/<service>.yaml"]` 启动服务。
+在部署副本的 [docker-compose.public.yml](../../deploy/docker-compose.public.yml) 中确认镜像仓库和版本。在 Signaling 的 `relay.media_endpoint` 中填写实际公网媒体地址。不要与媒体 token secret 共用 stats token。Compose 通过只读挂载配置文件及 `command: ["-c", "/etc/moqcast/<service>.yaml"]` 启动服务。
 
 准备证书：
 
@@ -220,7 +220,7 @@ deploy/certs/fullchain.pem
 deploy/certs/privkey.pem
 ```
 
-准备好配置文件及证书后，在仓库根目录启动：
+准备好配置文件及证书后，在部署副本的根目录（包含 `deploy/` 的目录）启动服务。
 
 ```bash
 docker compose -f deploy/docker-compose.public.yml up -d
@@ -312,7 +312,7 @@ plugin，并由运维人员准备 Compose 文件、证书和运行时 secret 后
 本文面向当前 Docker Compose 单节点部署。多节点故障转移尚未实现，任何 Relay 或
 Signaling 重启都会中断对应实时连接，客户端需要重新创建 session。
 
-以下 Compose 命令均在仓库根目录执行，要求已准备好 `deploy/config/moqcast-relay.public.yaml` 和 `deploy/config/moqcast-signaling.public.yaml`。服务端不再依赖 shell 环境变量。
+以下 Compose 命令均在部署副本的根目录执行，要求已准备好 `deploy/config/moqcast-relay.public.yaml` 和 `deploy/config/moqcast-signaling.public.yaml`。服务端不再依赖 shell 环境变量。
 
 #### 发布前检查
 
@@ -439,7 +439,7 @@ docker compose -f deploy/docker-compose.public.yml up -d
 ```
 
 协议或 payload version 发生变化时，不支持只回滚某一个服务。版本边界见
-[MOQT profile 与媒体对象格式](../protocol/moqt-profile.md#版本演进与兼容边界)。回滚后检查 registry schema、session 创建和真实媒体
+[MOQT profile 与媒体对象格式](../protocol/moqt-profile.md#版本与消息)。回滚后检查 registry schema、session 创建和真实媒体
 互通，不要只看容器状态。
 
 ### 观测接口

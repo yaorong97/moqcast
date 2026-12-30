@@ -1,6 +1,6 @@
 # Relay 架构
 
-最后更新：2026-10-15。
+最后更新：2026-12-30。
 
 本文描述当前单节点 `moqcast-relay-node` 的实现。Relay 是媒体数据平面：它通过
 WebTransport/QUIC 接收 Publisher 的 MOQT 对象，按 namespace 和 track 转发给
@@ -207,7 +207,7 @@ payload。缓存和队列的容量、淘汰策略仍独立；只有具体发送�
 Web 生成物。
 
 Relay stats 和转发管理 HTTP 接口供服务端及运维工具访问，不提供浏览器跨域访问的 CORS 响应头。
-Signaling 在受信任的容器网络内轮询 stats，并可从同一管理地址获取指纹。`auth.stats_token` 为必填项，`/stats` 和指纹接口要求请求携带
+Signaling 在受信任的容器网络内轮询 stats，并可从同一管理地址获取指纹。`auth.stats_token` 为必填项，`/stats`、指纹接口和转发管理接口均要求请求携带
 `x-moqcast-stats-token`；Signaling 使用相同配置自动添加该 header。`/healthz` 保持为
 无鉴权的进程存活探针。
 
@@ -222,10 +222,11 @@ FETCH request ID 数（默认 64）。Publisher 的 request ID 和 alias 集合�
 
 ## Relay 间动态桥接（实验能力）
 
-Relay 通过 stats HTTP 端口提供运行时转发规则接口，供 Signaling 决定具体流和方向。每条规则只作用于一个 `(tenant, room, publisher, track)`，不会把节点上的所有流发送到对端。
+Relay 通过 stats HTTP 端口提供运行时转发规则接口，由调用方指定具体流和方向。每条规则只作用于一个 `(tenant, room, publisher, track)`，不会把节点上的所有流发送到对端。
 
 ```http
 PUT /v1/forwarding/{rule_id}
+x-moqcast-stats-token: <stats_token>
 Content-Type: application/json
 
 {
@@ -238,14 +239,15 @@ Content-Type: application/json
 
 `direction=pull` 表示本 Relay 从 `endpoint` 订阅并写入本地；`direction=push` 表示本 Relay 订阅本地 track 并发布到 `endpoint`。`GET /v1/forwarding` 列出规则，`GET /v1/forwarding/{rule_id}` 查询状态，`DELETE /v1/forwarding/{rule_id}` 停止并清理规则。重复提交相同规则幂等，规则 ID 配置冲突返回 `409`。任务断开后自动退避重连，状态会显示 `connecting`、`forwarding` 或 `retrying`。
 
-接口复用 `listen.stats_port`（默认 4444，监听 `0.0.0.0`）。例如在 B 上创建一条从 A 拉取视频的规则：
+接口复用 `listen.stats_port`（默认 4444，监听 `0.0.0.0`）。以下示例使用本地开发配置，在 B 上创建一条从 A 拉取视频的规则。其他环境请使用 B 的 `auth.stats_token`。
 
 ```bash
-curl -X PUT http://127.0.0.1:4444/v1/forwarding/video-from-a \
+stats_header='x-moqcast-stats-token: local-dev-stats-token'
+curl -H "$stats_header" -X PUT http://127.0.0.1:4444/v1/forwarding/video-from-a \
   -H 'Content-Type: application/json' \
   -d '{"direction":"pull","endpoint":"https://relay-a:4443/moq","namespace":{"tenant_id":"demo","room_id":"live_1","publisher_id":"publisher_1"},"track":"camera/main/video"}'
-curl http://127.0.0.1:4444/v1/forwarding/video-from-a
-curl -X DELETE http://127.0.0.1:4444/v1/forwarding/video-from-a
+curl -H "$stats_header" http://127.0.0.1:4444/v1/forwarding/video-from-a
+curl -H "$stats_header" -X DELETE http://127.0.0.1:4444/v1/forwarding/video-from-a
 ```
 
 - 新建返回 `201`，相同 ID/内容再次 PUT 返回 `200`；不同内容返回 `409`，修改须先 DELETE 再 PUT。
@@ -253,7 +255,7 @@ curl -X DELETE http://127.0.0.1:4444/v1/forwarding/video-from-a
 - GET 不存在的规则返回 `404`；DELETE 总是返回 `204`，包括重复删除。响应前等待本地桥接任务退出并发起连接关闭，对端回收状态异步完成。
 - 状态响应包含 `id`、规则内容、`state`、`attempts`、`forwarded_objects`、`last_error`。`forwarding` 表示上游订阅和下游 track 发布均已建立，不代表持续有媒体流量；规则连接超时或发送失败后进入 `retrying`，250 ms 至 10 s 退避重试。
 - 单进程最多 256 条规则，达到上限返回 `503`；请求 JSON 最大 16 KiB。规则 ID 允许 1–128 个 ASCII 字母、数字、下划线和连字符。endpoint 必须是无 query/fragment/用户密码的 HTTPS URL，track 长度为 1–256 字节。
-- 规则只存在内存中，重启后由 Signaling 重新下发；Relay 启动时没有转发任务。静态 CLI 参数和环境变量已移除。
+- 规则只存在内存中，重启后需要调用方重新下发；Relay 启动时没有转发任务。静态 CLI 参数和环境变量已移除。
 
 桥接使用实时订阅，只转发每次建链后到达的对象，不自动 FETCH 历史缓存；普通客户端订阅通过 fill 获取起播缓存。缓存快照不携带原 subgroup 的 FIN/RESET，不能直接当作实时流重新发布。重连会恢复后续实时数据，不保证补齐中断期间的对象。
 
@@ -261,7 +263,7 @@ curl -X DELETE http://127.0.0.1:4444/v1/forwarding/video-from-a
 
 测试覆盖 pull/push 各 80 个 group、160 个正常结束的 subgroup、多对象、RESET、属性透传、发布结束时的大对象尾部，以及下游重启和上游重新发布后的恢复；SDK 另有控制消息先到、分片读取取消和截断 FIN 的测试。这些是功能回归验证，不等同于长时间压力测试。
 
-当前控制接口暂不做鉴权，`x-moqcast-stats-token` 仅保护 `/stats`，不保护 `/v1/forwarding`。peer 连接继续使用现有开发 token 或相同媒体 secret，暂跳过证书校验。此阶段未增加信令集成、拓扑发现和环路检测。桥接仍复用 Native Subscriber/Publisher，通过本机 WebTransport 连接进入本地 Relay。
+转发管理请求缺少 `x-moqcast-stats-token` 或令牌不匹配时返回 `401`。Relay 间的媒体连接使用开发 token 或相同的媒体 secret，目前跳过对端证书校验，仅适用于受控测试环境。此阶段未增加信令集成、拓扑发现和环路检测。桥接仍复用 Native Subscriber/Publisher，通过本机 WebTransport 连接进入本地 Relay。
 
 ## 当前限制
 

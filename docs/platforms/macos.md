@@ -2,7 +2,7 @@
 
 最后更新：2026-11-06。
 
-首版仅面向 Apple Silicon，复用现有 Rust SDK 和 GStreamer 媒体管线。代码、配置和本地构建入口已接入，暂不接入 macOS CI；真实摄像头、麦克风、播放窗口与 Web 双向互通仍需实机验收。不包含 Intel Mac、Windows、屏幕采集、系统音频采集、媒体运行库打包及签名公证。
+首版仅面向 Apple Silicon，复用现有 Rust SDK 和 GStreamer 媒体管线。代码、配置和本地构建入口已接入，暂不接入 macOS CI。不包含 Intel Mac、Windows、屏幕采集、系统音频采集、媒体运行库打包及签名公证。
 
 ## 依赖与构建
 

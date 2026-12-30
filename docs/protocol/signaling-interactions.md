@@ -1,6 +1,6 @@
 # 信令连接与交互时序
 
-最后更新：2026-10-12。
+最后更新：2026-12-30。
 
 本文描述当前 Web Demo、Web SDK 和 native client 的连接流程。接口字段见
 [信令协议](signaling.md)，服务端内部结构见 [Signaling 架构](../architecture/signaling.md)。
@@ -223,7 +223,7 @@ Native publisher 会先结束媒体发布，再撤销目录并关闭 WebSocket�
   [会话生命周期](../../packages/web-sdk/src/session/session.ts)。
 - Native：[发布会话](../../crates/moqcast-client/src/session/publisher.rs)、
   [订阅会话](../../crates/moqcast-client/src/session/subscriber.rs)。
-- 服务端：[目录接口](../../services/signaling/src/catalog/catalog_api.rs)、
-  [目录提交](../../services/signaling/src/catalog/catalog_service.rs)、
+- 服务端：[目录接口](../../services/signaling/src/catalog/api.rs)、
+  [目录提交](../../services/signaling/src/catalog/service.rs)、
   [WebSocket](../../services/signaling/src/signaling/ws_connection.rs)、
-  [session 清理](../../services/signaling/src/session/session_cleanup.rs)。
+  [session 清理](../../services/signaling/src/session/cleanup.rs)。

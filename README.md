@@ -1,70 +1,63 @@
 # MoqCast
 
-MoqCast 是一个基于 Media over QUIC 的跨平台低延迟媒体方案，把信令和媒体传输分开：信令负责会话、鉴权、房间、权限和能力协商，媒体通过 MOQT 发布和订阅音视频对象。
+**English** · [Simplified Chinese](README.zh-CN.md)
 
-## 功能
+[![CI](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml/badge.svg)](https://github.com/yaorong97/moqcast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yaorong97/moqcast)](https://github.com/yaorong97/moqcast/releases) [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE) [![MOQT](https://img.shields.io/badge/MOQT-draft--23-267774)](docs/protocol/moqt-profile.md)
 
-- Web 发布和观看。
-- 基于 WebTransport / QUIC 的媒体传输。
-- 统一信令、房间目录和权限控制。
-- Relay 转发、最近关键帧缓存和 QoE 可观测性。
-- 管理后台用于查看房间、流、观看人数和队列状态。
+MoqCast is a low-latency live streaming system built on Media over QUIC (MoQ). Publish a camera or share a screen from a browser, then watch the stream in another browser or with the native CLI.
 
-## 快速开始
+The Rust backend separates room and session management from media delivery. The included Web Demo, TypeScript SDK and GStreamer clients use the same MOQT draft-23 transport.
 
-```bash
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Clients](#clients) · [Documentation](docs/README.md)
+
+## Quick start
+
+Use Docker with Compose and a browser that supports WebTransport and WebCodecs with H.264 and Opus. Run the browser on the same machine as Docker. The local setup uses development credentials and publishes ports on the host. Only run it on a trusted network.
+
+```sh
+git clone https://github.com/yaorong97/moqcast.git
+cd moqcast
 docker compose up --build
 ```
 
-Web Demo 默认访问 `http://127.0.0.1:5173`，Admin Console 默认访问
-`http://127.0.0.1:5174`。
-本地管理后台可输入开发密钥 `local-dev-admin-secret` 查看 Relay 统计。
+Open the [Web Demo](http://127.0.0.1:5173) in a regular window and a private window.
 
-## 文档
+1. **Publish.** In the regular window, set **Publisher ID** under **Stream settings** to `web_publisher` and click **Save**. Click **Publish**, allow camera and microphone access, and wait for `publishing`.
+2. **Watch.** In the private window, keep the defaults and click **Watch**. Check that the status changes to `subscribing` and video plays in the main panel.
+3. **Stop.** Click **Stop** in the viewer and **Release devices** in the publisher. Press Ctrl+C in the terminal to stop Compose.
 
-- [文档总入口](docs/README.md)
-- [仓库结构与开发命令](docs/architecture/repository.md)
-- [目标架构](docs/architecture/architecture-plan.md)
-- [Signaling 架构](docs/architecture/signaling.md)
-- [Relay 架构](docs/architecture/relay.md)
-- [服务端部署](docs/deployment/server.md)
-- [CLI 发布与观看](apps/cli/README.md)
-- [Linux CLI 部署](docs/deployment/linux-cli.md)
+To share a screen, set **Source** to **Screen share** before publishing. To inspect rooms, streams and relay queues, open the [Admin Console](http://127.0.0.1:5174), enter `local-dev-admin-secret` in **Admin token** and click **Connect**.
+
+## How it works
+
+```mermaid
+flowchart LR
+    P[Publisher] -->|Publish| R[Relay]
+    R -->|Deliver tracks| V[Viewer]
+    P <-->|HTTP / WebSocket| S[Signaling]
+    S <-->|HTTP / WebSocket| V
+    S -.->|Read stats| R
+```
+
+- **Signaling** creates sessions, checks permissions, maintains the room catalog and sends quality feedback to publishers.
+- **Relay** forwards MOQT objects over WebTransport without decoding the media. It caches recent objects so a viewer joining midstream can request earlier frames.
+- **Clients** capture, encode and play media. Publishers can adapt video quality using receiver feedback and relay queue pressure.
+
+## Clients
+
+| Client | Supported platforms | Features |
+| --- | --- | --- |
+| **Web** | Browsers with WebTransport and WebCodecs | Use the [Web Demo](apps/web-demo) to stream camera video, share a screen or watch a stream. Integrate publishing and subscriptions into your own app with the [Web SDK](packages/web-sdk/README.md). |
+| **[Native CLI](apps/cli/README.md)** | [Linux](docs/platforms/linux.md) and [macOS](docs/platforms/macos.md) (Apple Silicon) | Publish and watch streams with GStreamer using `moqcast-publish` and `moqcast-watch`. |
+
+[CLI packages](https://github.com/yaorong97/moqcast/releases) target Ubuntu 24.04 amd64.
+
+## Documentation
+
+- [Documentation Index](docs/README.md)
+- [Deployment Guide](docs/deployment/server.md)
 - [Roadmap](docs/planning/roadmap.md)
 
-## 协议代码生成
-
-Rust 是 Web 协议的唯一代码源。本地开发建议使用与 CI 一致的 Node.js 22，最低版本见[构建与检查](docs/architecture/repository.md#构建与检查)。首次生成前执行：
-
-```bash
-npm ci
-```
-
-修改 `moqcast-core` 中的协议类型后，在仓库根目录执行：
-
-```bash
-./scripts/generate-web-protocol.sh
-```
-
-该命令先更新 `schemas/protocol/v1`，再生成 `packages/web-sdk/src/generated`。JSON Schema
-作为协议制品纳入版本管理；`src/generated` 是构建产物，已被 Git 忽略，不需要提交。
-
-## 发布
-
-### 公网 Docker Compose
-
-确认 [docker-compose.public.yml](deploy/docker-compose.public.yml) 中的域名和镜像，编辑 Git 管理的服务端 local/public YAML 配置、准备 TLS 证书后在仓库根目录启动：
-
-```bash
-docker compose -f deploy/docker-compose.public.yml up -d
-```
-
-公网部署细节及镜像版本流程见[服务端部署](docs/deployment/server.md)。
-
-### Ubuntu 客户端
-
-Ubuntu 原生客户端的 `.deb` 发版与安装见 [Linux CLI 部署](docs/deployment/linux-cli.md)。
-
-## 许可证
+## License
 
 [Apache License 2.0](LICENSE)

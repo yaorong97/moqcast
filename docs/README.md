@@ -1,55 +1,42 @@
-# MoqCast 文档
+# MoqCast documentation
 
-最后更新：2026-12-03。
+**English** · [简体中文](zh-CN/README.md) · [Project home](../README.md)
 
-本文是仓库文档入口。代码和生成 Schema 是可执行事实来源；文档用于解释边界、用法
-和验证状态。发现冲突时，先核对代码与 Schema，再修正文档。
+Start with the [local Web Demo](../README.md#quick-start) to publish and watch your first stream. The detailed guides linked below are in Simplified Chinese. The protocol specifications and source code are linked separately.
 
-## 新成员阅读顺序
+## Use and deploy MoqCast
 
-1. [项目 README](../README.md)：功能、最短启动路径和发布入口；
-2. [目标架构](architecture/architecture-plan.md)：长期组件边界；
-3. [Signaling 架构](architecture/signaling.md)、[Relay 架构](architecture/relay.md)或
-   [Web 架构](architecture/web-demo.md)：当前代码职责；
-4. [信令协议](protocol/signaling.md)和 [MOQT draft-23 协议](protocol/moqt-profile.md)：wire contract；
-5. [服务端部署](deployment/server.md)和 [Linux CLI 部署](deployment/linux-cli.md)：运行与发布方式；
-6. [Roadmap](planning/roadmap.md)：当前状态和下一步。
+| I want to… | Start here |
+| --- | --- |
+| Add streaming to a web app | [Web SDK](../packages/web-sdk/README.md) covers browser sessions, publishing, subscriptions and object delivery. The [Web Demo](architecture/web-demo.md) adds capture, codecs and playback. |
+| Publish or watch from a terminal | [CLI usage](../apps/cli/README.md) covers both commands, TOML settings and browser interoperability. |
+| Install or build a native client | [Ubuntu packages](deployment/linux-cli.md) · [Linux dependencies and devices](platforms/linux.md) · [Apple Silicon builds and permissions](platforms/macos.md) |
+| Run the services | [Local Compose and certificates](deployment/server.md#本地部署测试) · [Public deployment](deployment/server.md#公网部署) · [Operations](deployment/server.md#运维手册) · [Monitoring](deployment/server.md#观测接口) |
 
-## 文档地图
+## Understand a stream
 
-| 类别 | 文档 | 维护内容 |
-|---|---|---|
-| 架构 | [仓库结构与开发命令](architecture/repository.md) | 目录职责、依赖方向、构建和测试入口 |
-| 架构 | [目标架构](architecture/architecture-plan.md) | 长期方向，不记录完成状态 |
-| 架构 | [Signaling 架构](architecture/signaling.md) | 控制面模块、目录事务与状态所有权 |
-| 架构 | [Relay 架构](architecture/relay.md) | 媒体面模块、订阅队列与对象缓存 |
-| 架构 | [Web 架构](architecture/web-demo.md) | 当前 web-sdk/Web Demo 边界 |
-| 架构 | [客户端架构与跨端验收](architecture/client.md) | 跨端分层和最低验收矩阵 |
-| 架构 | [拥塞控制](architecture/congestion-control.md) | 发送、队列保护与自适应机制 |
-| 协议 | [信令协议](protocol/signaling.md) | REST/WebSocket contract 与鉴权边界 |
-| 协议 | [MOQT draft-23 协议](protocol/moqt-profile.md) | 标准 control、object、namespace 和 `opaque` payload 约定 |
-| 协议 | [MOQT 生态评估与标准化路线](protocol/moqt-ecosystem-assessment.md) | Cloudflare `moq-rs` 对照、互操作差距和标准化分阶段路线 |
-| 应用 | [MoqCast CLI](../apps/cli/README.md) | 发布、观看、配置、日志与 Web 互操作 |
-| 平台 | [Linux](platforms/linux.md) | Linux 依赖、构建、采集设备与嵌入式适配 |
-| 平台 | [macOS ARM64](platforms/macos.md) | Apple Silicon CLI 依赖、构建、权限和实机验收 |
-| 部署 | [服务端部署](deployment/server.md) | Docker Compose、镜像发布、运维和观测 |
-| 部署 | [Linux CLI 部署](deployment/linux-cli.md) | Ubuntu `.deb` 构建、发布和安装 |
-| 测试 | [测试分层与运行入口](../tests/README.md) | 单元、集成、E2E、弱网、压测及 CI 边界 |
-| 测试 | [MOQT 标准互操作验证](testing/moqt-interoperability.md) | 本地闭环、opaque 探针和独立实现验收边界 |
-| 测试 | [Relay 队列压测](testing/relay-queue-bench.md) | 当前 registry、缓存与订阅事件队列的进程内压测 |
-| 测试 | [Relay QUIC 压测](testing/relay-e2e-bench.md) | 当前 Relay 的真实 WebTransport/MOQT 负载与资源观测 |
-| 测试 | [延迟自动化](testing/latency-automation.md) | 自动采样与弱网测试方法 |
-| 测试 | [公网压测模板](testing/public-test-record.md) | 人工测试记录格式 |
-| 测试 | [历史公网样本](testing/results/2026-08-16-public.md) | 留存证据，不作为当前性能基线 |
-| 计划 | [Roadmap](planning/roadmap.md) | 唯一项目级进度和优先级来源 |
+1. Follow the [connection sequence diagrams](protocol/signaling-interactions.md) from session creation to media delivery. The [signaling reference](protocol/signaling.md) describes the REST endpoints, WebSocket events and credentials.
+2. See how [Signaling](architecture/signaling.md) manages rooms and tracks, and how the [Relay](architecture/relay.md) caches and forwards objects to subscribers.
+3. Read about [client responsibilities](architecture/client.md) and [congestion control](architecture/congestion-control.md) to see how feedback influences the publisher.
 
-## 来源规则
+For the wire format, see the [MOQT profile](protocol/moqt-profile.md) and [media payload conventions](protocol/moqt-ecosystem-assessment.md). The repository includes the English texts of [MOQT draft-23](protocol/spec/moqt-draft-23/draft-ietf-moq-transport-23.txt) and [LOC draft-05](protocol/spec/moqt-draft-23/draft-ietf-moq-loc-05.txt).
 
-- 协议字段以 `moqcast-core::protocol` 和 `schemas/protocol/v1` 为准；
-- 默认拥塞策略以 `schemas/protocol/v1/congestion-policy.default.json` 为准；
-- 服务配置以 Signaling/Relay 的 Clap `Args` 和 Compose 文件为准；测试参数以测试脚本为准；
-- 项目状态只在 `docs/planning/roadmap.md` 更新；
-- 测试方法放在 `docs/testing/`，具体结果放在 `docs/testing/results/`；
-- 历史验收记录可以保留，但不得写成当前能力声明。
+The [target architecture](architecture/architecture-plan.md) describes the longer-term design. The [roadmap](planning/roadmap.md) tracks progress and priorities.
 
-修改协议、配置、端点或平台支持范围时，应在同一提交中更新对应文档和测试。
+## Develop and test
+
+| Task | Guide |
+| --- | --- |
+| Build and check a change | [Repository layout and development commands](architecture/repository.md) · [Test suites and prerequisites](../tests/README.md) |
+| Change a protocol type | [Schema generation](../schemas/README.md) explains which generated files to commit. |
+| Verify MOQT behavior | [Interoperability tests](testing/moqt-interoperability.md) explain the scope of the local probe and what independent verification requires. |
+| Measure latency and recovery | [Browser and native tests under network impairment](testing/latency-automation.md) |
+| Measure relay load | [In-process queue benchmark](testing/relay-queue-bench.md) · [End-to-end WebTransport benchmark](testing/relay-e2e-bench.md) |
+| Document a field test | [Test report template](testing/public-test-record.md) · [August 2026 historical sample](testing/results/2026-08-16-public.md) |
+
+## Keep the docs in sync
+
+- Check protocol fields against the [Rust types](../crates/moqcast-core/src/protocol) and [generated schemas](../schemas/protocol/v1). See the [default congestion policy](../schemas/protocol/v1/congestion-policy.default.json) for thresholds.
+- Check service settings against the [Signaling configuration](../services/signaling/src/config.rs), [Relay configuration](../services/relay/src/config.rs) and [YAML examples](../deploy/config). Compare the [local](../docker-compose.yml) and [public](../deploy/docker-compose.public.yml) Compose files for port mappings and mounts.
+- Check test options against the [test runners](../tests/runners). Keep procedures in `docs/testing/` and dated results in `docs/testing/results/`. Historical results apply only to the recorded conditions.
+- Update the relevant guides and tests alongside changes to protocols, configuration, endpoints or platform support.
