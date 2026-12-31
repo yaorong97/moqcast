@@ -32,6 +32,7 @@ export type ClientPublisherSendState = {
   };
   write: {
     videoStartedAt?: number;
+    lastSlowVideoWriteAt?: number;
     lastMs?: number;
     p50Ms: number;
     p95Ms: number;
@@ -59,6 +60,7 @@ export type ClientAdaptationState = {
     initial: VideoProfileId;
     remote?: { state: CongestionState; expires: number };
     probe?: { previousTier: number; expires: number };
+    retryLimit?: { tier: number; expires: number };
     useConfiguredSettings: boolean;
     negotiatedInitial?: VideoProfile;
     since: number;
@@ -73,6 +75,8 @@ export type ClientAdaptationState = {
     lastChangeRemoteAdaptations: number;
   };
   recovery: {
+    recoveringFromStall: boolean;
+    consecutiveUpgrades: number;
     healthySince?: number;
     healthyScore: number;
   };
@@ -147,6 +151,8 @@ export function createPublisherAdaptationState(
     },
     recovery: {
       healthyScore: 0,
+      consecutiveUpgrades: 0,
+      recoveringFromStall: false,
     },
     rateControl: {
       mode: config.rateControlMode ?? "shadow",

@@ -105,3 +105,24 @@ test("catalog keeps audio separately and reacts to late audio publication/remova
   assert.equal(value.catalog.audioTracks.length, 0);
   assert.equal(changes, 2);
 });
+
+test("only the active publisher's camera keyframe requests reach video adaptation", () => {
+  const value = state();
+  const reasons = [];
+  const controller = new SessionSignalingController({
+    state: () => value,
+    onKeyframeRequest: (reason) => reasons.push(reason),
+    scheduleMetricsRender: noop,
+    log: noop,
+  });
+  const request = {
+    type: "video.keyframe.request",
+    track: "camera/main/video",
+    reason: "sequence_gap",
+  };
+  controller.handleSignalingEvent(request);
+  value.session.clientState = "publishing";
+  controller.handleSignalingEvent({ ...request, track: "screen/main/video" });
+  controller.handleSignalingEvent(request);
+  assert.deepEqual(reasons, ["sequence_gap"]);
+});

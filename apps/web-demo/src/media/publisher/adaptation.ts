@@ -41,24 +41,32 @@ export class PublisherAdaptationController {
 
   constructor(private readonly options: PublisherAdaptationOptions) {}
 
-  updateCongestionState() {
+  updateCongestionState(videoWriteMs?: number) {
     const state = this.options.state();
+    const policy = this.options.congestionPolicy();
+    const now = performance.now();
+    const { write, pending } = state.publisherSend;
+    const age = write.videoStartedAt === undefined ? 0 : now - write.videoStartedAt;
+    let stalled =
+      age >= policy.severe_write_p95_ms ||
+      (age >= policy.congested_write_p95_ms && pending.objects >= policy.guarded_pending_objects);
+    if (videoWriteMs !== undefined && videoWriteMs >= policy.guarded_write_p95_ms) {
+      stalled ||=
+        videoWriteMs >= policy.severe_write_p95_ms ||
+        (write.lastSlowVideoWriteAt !== undefined &&
+          now - write.lastSlowVideoWriteAt <= policy.promote_hold_ms);
+      write.lastSlowVideoWriteAt = now;
+    }
     const previous = state.adaptation.congestion.current;
     const next = calculateCongestionState(
       {
         transport: state.transport.media.stats,
-        writeP95Ms: Math.max(
-          state.publisherSend.write.p95Ms,
-          state.publisherSend.write.videoStartedAt === undefined
-            ? 0
-            : performance.now() - state.publisherSend.write.videoStartedAt,
-        ),
+        writeP95Ms: Math.max(write.p95Ms, age),
         pendingObjects: state.publisherSend.pending.objects,
         lastObjectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
       },
-      this.options.congestionPolicy(),
+      policy,
     );
-    const now = performance.now();
     if (next !== previous) {
       if (state.adaptation.congestion.candidateState !== next) {
         state.adaptation.congestion.candidateState = next;
@@ -68,7 +76,6 @@ export class PublisherAdaptationController {
       const previousRank = congestionRank(previous);
       const nextRank = congestionRank(next);
       const dwellMs = now - state.adaptation.congestion.since;
-      const policy = this.options.congestionPolicy();
       const requiredHoldMs =
         nextRank < previousRank
           ? this.recoveryHoldMs(policy.recovery_hold_ms)
@@ -93,7 +100,7 @@ export class PublisherAdaptationController {
     } else {
       state.adaptation.congestion.candidateState = undefined;
     }
-    this.maybeAdaptVideoProfile();
+    this.maybeAdaptVideoProfile(stalled);
   }
 
   promoteCongestionImmediately(target: CongestionState, reason: string) {
@@ -160,6 +167,31 @@ export class PublisherAdaptationController {
     );
   }
 
+  onKeyframeRequest(reason?: string) {
+    const { profile, recovery, rateControl } = this.options.state().adaptation;
+    const now = performance.now();
+    // A join or an isolated decoder error must not change the publisher rate.
+    if (
+      rateControl.mode !== "enforced" ||
+      !recovery.recoveringFromStall ||
+      !profile.probe ||
+      now >= profile.probe.expires ||
+      ![
+        "sequence_gap",
+        "video_dependency_gap",
+        "waiting_for_keyframe",
+        "no_video_progress",
+        "stale_media",
+      ].includes(reason ?? "")
+    )
+      return;
+    profile.retryLimit = {
+      tier: profile.probe.previousTier,
+      expires: now + this.options.congestionPolicy().recovery_hold_ms,
+    };
+    this.maybeAdaptVideoProfile();
+  }
+
   suggest(target: CongestionState): boolean {
     const { adaptation, session } = this.options.state();
     if (
@@ -221,7 +253,7 @@ export class PublisherAdaptationController {
     }
   }
 
-  private updateHealthyRecoveryScore(now = performance.now()) {
+  private updateHealthyRecoveryScore(now: number, stalled: boolean) {
     const state = this.options.state();
     const policy = this.options.congestionPolicy();
     const counters = [state.publisherSend.drops.objects, state.adaptation.video.decodeGapCount];
@@ -230,6 +262,7 @@ export class PublisherAdaptationController {
       counters.every((value, index) => value === this.lastHealthCounters![index]);
     this.lastHealthCounters = counters;
     const healthy =
+      !stalled &&
       noNewFailures &&
       (state.adaptation.congestion.candidateState ?? state.adaptation.congestion.current) ===
         "normal" &&
@@ -283,7 +316,7 @@ export class PublisherAdaptationController {
       : configured;
   }
 
-  private maybeAdaptVideoProfile() {
+  private maybeAdaptVideoProfile(stalled = false) {
     const state = this.options.state();
     if (
       state.adaptation.rateControl.mode !== "enforced" ||
@@ -295,15 +328,20 @@ export class PublisherAdaptationController {
     const now = performance.now();
     const { profile, congestion, recovery } = state.adaptation;
     const policy = this.options.congestionPolicy();
-    const hold = this.recoveryHoldMs(policy.profile_upgrade_hold_ms);
-    const healthy = this.updateHealthyRecoveryScore(now);
+    const probeWindow = this.recoveryHoldMs(policy.profile_upgrade_hold_ms);
+    if (stalled) recovery.recoveringFromStall = true;
+    const healthy = this.updateHealthyRecoveryScore(now, stalled);
+    if (!healthy) recovery.consecutiveUpgrades = 0;
+    const hold = recovery.consecutiveUpgrades >= 2 ? Math.min(probeWindow, 2_000) : probeWindow;
     if (profile.remote && now >= profile.remote.expires) profile.remote = undefined;
     const remote = profile.remote?.state ?? "normal";
     const effective =
       congestionRank(remote) > congestionRank(congestion.current) ? remote : congestion.current;
     const ladder = this.ladder();
     const current = this.currentTier(ladder);
-    let target = ladder.indexOf(this.target(effective, ladder));
+    let target = stalled ? ladder.length - 1 : ladder.indexOf(this.target(effective, ladder));
+    if (profile.retryLimit && now >= profile.retryLimit.expires) profile.retryLimit = undefined;
+    if (profile.retryLimit) target = Math.max(target, profile.retryLimit.tier);
     if (profile.probe) {
       if (!healthy && now < profile.probe.expires)
         target = Math.max(target, profile.probe.previousTier);
@@ -323,7 +361,9 @@ export class PublisherAdaptationController {
     }
     const next = ladder[target];
     if (this.applyVideoProfile(next, upgrading ? "upgrade" : "downgrade")) {
-      profile.probe = upgrading ? { previousTier: current, expires: now + hold } : undefined;
+      if (target === 0) recovery.recoveringFromStall = false;
+      recovery.consecutiveUpgrades = upgrading ? recovery.consecutiveUpgrades + 1 : 0;
+      profile.probe = upgrading ? { previousTier: current, expires: now + probeWindow } : undefined;
       recovery.healthySince = healthy ? now : undefined;
     }
   }

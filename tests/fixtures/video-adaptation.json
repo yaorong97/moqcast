@@ -53,5 +53,94 @@
       { "ms": 11000, "rate": "guarded", "expected": 300000 },
       { "ms": 12000, "budget": 90000, "expected": 100000 }
     ]
+  },
+  {
+    "name": "only repeated slow video writes or a severe stall force the lowest tier",
+    "nominal": 1000000,
+    "events": [
+      { "ms": 0, "video_write_ms": 60, "expected": 1000000 },
+      { "ms": 501, "video_write_ms": 120, "expected": 1000000 },
+      { "ms": 1001, "video_write_ms": 60, "expected": 100000 },
+      { "ms": 1100, "expected": 100000 },
+      { "ms": 6099, "expected": 100000 },
+      { "ms": 6100, "expected": 180000 },
+      { "ms": 6300, "video_write_ms": 250, "expected": 100000 }
+    ]
+  },
+  {
+    "name": "two clean upgrades accelerate recovery without skipping tiers or exceeding budget",
+    "nominal": 1000000,
+    "events": [
+      { "ms": 0, "budget": 100000, "expected": 100000 },
+      { "ms": 4999, "expected": 100000 },
+      { "ms": 5000, "expected": 180000 },
+      { "ms": 9999, "expected": 180000 },
+      { "ms": 10000, "expected": 300000 },
+      { "ms": 11999, "expected": 300000 },
+      { "ms": 12000, "budget": 340000, "expected": 300000 },
+      { "ms": 12001, "expected": 350000 },
+      { "ms": 14001, "expected": 400000 },
+      { "ms": 16001, "expected": 700000 },
+      { "ms": 18001, "expected": 1000000 }
+    ]
+  },
+  {
+    "name": "a failed accelerated probe rolls back and clears the upgrade streak",
+    "nominal": 800000,
+    "events": [
+      { "ms": 0, "budget": 100000, "expected": 100000 },
+      { "ms": 5000, "expected": 180000 },
+      { "ms": 10000, "expected": 300000 },
+      { "ms": 12000, "expected": 350000 },
+      { "ms": 14500, "drop": true, "expected": 300000 },
+      { "ms": 14600, "expected": 300000 },
+      { "ms": 19599, "expected": 300000 },
+      { "ms": 19600, "expected": 350000 },
+      { "ms": 21600, "expected": 350000 },
+      { "ms": 24600, "expected": 400000 }
+    ]
+  },
+  {
+    "name": "only playback gaps during post-stall probes impose a bounded retry limit",
+    "nominal": 1000000,
+    "events": [
+      { "ms": 0, "video_write_ms": 250, "expected": 100000 },
+      { "ms": 1, "expected": 100000 },
+      { "ms": 5001, "expected": 180000 },
+      { "ms": 5500, "keyframe_reason": "subscriber_join", "expected": 180000 },
+      { "ms": 10001, "expected": 300000 },
+      { "ms": 10200, "keyframe_reason": "subscriber_join", "expected": 300000 },
+      { "ms": 10300, "keyframe_reason": "decoder_error", "expected": 300000 },
+      { "ms": 10400, "keyframe_reason": "sequence_gap", "expected": 180000 },
+      { "ms": 16000, "keyframe_reason": "waiting_for_keyframe", "expected": 180000 },
+      { "ms": 25399, "expected": 180000 },
+      { "ms": 25400, "expected": 300000 },
+      { "ms": 27400, "expected": 300000 },
+      { "ms": 30400, "expected": 350000 },
+      { "ms": 35400, "keyframe_reason": "no_video_progress", "expected": 400000 }
+    ]
+  },
+  {
+    "name": "a keyframe request alone cannot interrupt normal recovery without a local stall",
+    "nominal": 800000,
+    "events": [
+      { "ms": 0, "budget": 100000, "expected": 100000 },
+      { "ms": 5000, "expected": 180000 },
+      { "ms": 10000, "expected": 300000 },
+      { "ms": 10500, "keyframe_reason": "video_dependency_gap", "expected": 300000 },
+      { "ms": 12000, "expected": 350000 }
+    ]
+  },
+  {
+    "name": "a gap after the first post-stall upgrade limits only the failed tier",
+    "nominal": 1000000,
+    "events": [
+      { "ms": 0, "video_write_ms": 250, "expected": 100000 },
+      { "ms": 50, "expected": 100000 },
+      { "ms": 5050, "expected": 180000 },
+      { "ms": 6050, "keyframe_reason": "no_video_progress", "expected": 100000 },
+      { "ms": 21049, "expected": 100000 },
+      { "ms": 21050, "expected": 180000 }
+    ]
   }
 ]

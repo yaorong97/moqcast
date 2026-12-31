@@ -150,6 +150,19 @@ impl VideoCapture {
         self.adaptation.suggest(decision, Instant::now())
     }
 
+    pub(crate) fn on_keyframe_request(&mut self, reason: Option<&str>) {
+        self.adaptation.on_keyframe_request(reason, Instant::now());
+    }
+
+    pub(crate) fn record_video_write(
+        &mut self,
+        elapsed_ms: u64,
+        policy: moqcast_core::MediaCongestionPolicy,
+    ) {
+        self.adaptation
+            .record_video_write(elapsed_ms, policy, Instant::now());
+    }
+
     pub(crate) fn apply_rate_control(
         &mut self,
         decision: MediaCongestionDecision,

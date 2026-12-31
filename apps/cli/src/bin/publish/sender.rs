@@ -149,6 +149,7 @@ impl<'a> PublishSender<'a> {
             return Ok(true);
         };
         let write_elapsed_ms = write_started_at.elapsed().as_millis() as u64;
+        video_capture.record_video_write(write_elapsed_ms, publisher_session.congestion_policy());
         self.observe_send_outcome(
             slot.sequence,
             outcome,
@@ -403,6 +404,7 @@ fn handle_publisher_control_event(
                 request.requested_by.as_deref().unwrap_or("")
             );
             if request.track == video_track {
+                video_capture.on_keyframe_request(request.reason.as_deref());
                 video_capture.request_keyframe();
             } else {
                 debug!(

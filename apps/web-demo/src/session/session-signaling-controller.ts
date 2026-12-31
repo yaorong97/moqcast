@@ -47,6 +47,7 @@ type SessionSignalingControllerOptions = {
   browserClient: () => MoqCastBrowserClient;
   config: () => ConnectionConfig;
   currentVideoProfile: () => VideoProfile;
+  onKeyframeRequest: (reason?: string) => void;
   onAdaptationRequest: (
     event: Extract<SignalingEvent<CongestionState>, { type: "publisher.adaptation.request" }>,
   ) => void;
@@ -361,6 +362,8 @@ export class SessionSignalingController {
           state.telemetry.keyframe.lastRequestAt = now;
         }
         state.telemetry.keyframe.received += 1;
+        if (event.track === "camera/main/video")
+          this.options.onKeyframeRequest(event.reason ?? undefined);
         this.options.log(
           `Received keyframe request: ${event.track} (${event.reason}). Forcing a keyframe.`,
         );

@@ -215,6 +215,7 @@ export class MediaPipelineController {
     state.adaptation.profile.initial = config.videoProfile;
     state.adaptation.profile.remote = undefined;
     state.adaptation.profile.probe = undefined;
+    state.adaptation.profile.retryLimit = undefined;
     state.adaptation.profile.useConfiguredSettings = true;
     state.adaptation.profile.negotiatedInitial = undefined;
     state.adaptation.video.deltaTransportMode = config.videoDeltaTransportMode;
@@ -223,6 +224,8 @@ export class MediaPipelineController {
     state.adaptation.profile.since = performance.now();
     state.adaptation.profile.transitionCount = 0;
     state.adaptation.recovery.healthySince = undefined;
+    state.adaptation.recovery.consecutiveUpgrades = 0;
+    state.adaptation.recovery.recoveringFromStall = false;
     state.adaptation.recovery.healthyScore = 0;
     state.adaptation.profile.lastChangeDrops = state.publisherSend.drops.objects;
     state.adaptation.profile.lastChangePlaybackGaps = state.adaptation.video.decodeGapCount;

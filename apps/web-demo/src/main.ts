@@ -158,6 +158,7 @@ const sessionSignaling = new SessionSignalingController({
   browserClient: () => configStore.browserClient,
   config: () => configStore.current,
   currentVideoProfile,
+  onKeyframeRequest: (reason) => publisherSendController.onKeyframeRequest(reason),
   onAdaptationRequest: (event) => qoeTelemetry.handleAdaptationRequest(event),
   render,
   scheduleMetricsRender,

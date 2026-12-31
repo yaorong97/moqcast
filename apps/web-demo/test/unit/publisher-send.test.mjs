@@ -676,7 +676,8 @@ for (const scenario of adaptationCases) {
       };
       if (event.drop) value.publisherSend.drops.objects++;
       if (event.remote) controller.suggest(event.remote);
-      controller.updateCongestionState();
+      if (event.keyframe_reason) controller.onKeyframeRequest(event.keyframe_reason);
+      controller.updateCongestionState(event.video_write_ms);
       assert.equal(current().bitrateBps, event.expected, `at ${now}ms`);
     }
   });
@@ -708,4 +709,68 @@ test("remote-only pressure recovers with the live estimator and no transport sta
       now < 15000 ? "p720_floor" : now < 20000 ? "p720_low" : "p720_mid",
     );
   }
+});
+
+test("an outstanding video write triggers emergency downshift before completion", (t) => {
+  setWindow(t);
+  let now = 0;
+  setGlobal(t, "performance", { now: () => now });
+  const value = state();
+  value.session.clientState = "publishing";
+  const changes = [];
+  const controller = new PublisherSendController({
+    state: () => value,
+    congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
+    currentVideoProfile: () => videoProfileById(value.adaptation.profile.current),
+    hasVideoEncoder: () => true,
+    configureVideoEncoder: (profile) => {
+      changes.push(profile.id);
+      return true;
+    },
+    resetReliableTrackWriter: noop,
+    scheduleMetricsRender: noop,
+    log: noop,
+  });
+  // A slow audio sample must not count as the first of two slow video writes.
+  controller.recordWriteSample(65, "audio");
+  controller.recordWriteSample(65, "video");
+  assert.deepEqual(changes, []);
+  value.publisherSend.write.videoStartedAt = 0;
+  value.publisherSend.pending.objects = 3;
+  now = 120;
+  controller.updateCongestionState();
+  assert.deepEqual(changes, []);
+  value.publisherSend.pending.objects = 4;
+  controller.updateCongestionState();
+  now = 250;
+  controller.updateCongestionState();
+  assert.deepEqual(changes, ["p180_emergency"]);
+  assert.equal(value.adaptation.video.forceNextKeyframe, true);
+});
+
+test("a video-only write rejected by the SDK at its timeout still triggers a downshift", async (t) => {
+  setWindow(t);
+  let now = 0;
+  setGlobal(t, "performance", { now: () => now });
+  const value = state();
+  value.session.clientState = "publishing";
+  const controller = new PublisherSendController({
+    state: () => value,
+    congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
+    currentVideoProfile: () => videoProfileById(value.adaptation.profile.current),
+    hasVideoEncoder: () => true,
+    configureVideoEncoder: () => true,
+    hasMediaConnection: () => true,
+    sendMediaObject: async () => {
+      now = DEFAULT_CONGESTION_POLICY.severe_write_p95_ms;
+      throw new Error("media writer stalled");
+    },
+    resetReliableTrackWriter: noop,
+    scheduleMetricsRender: noop,
+    log: noop,
+  });
+  await controller.sendObject(header("video_keyframe"), new Uint8Array([1]), "video_keyframe");
+  await controller.waitForIdle();
+  assert.equal(value.adaptation.profile.current, "p180_emergency");
+  assert.equal(value.publisherSend.write.videoStartedAt, undefined);
 });

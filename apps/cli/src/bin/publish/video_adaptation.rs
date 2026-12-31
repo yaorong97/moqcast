@@ -100,10 +100,15 @@ pub(crate) struct VideoAdaptation {
     applied_fps: u32,
     last_profile_change: Option<Instant>,
     healthy_since: Option<Instant>,
+    consecutive_upgrades: u8,
+    last_slow_video_write: Option<Instant>,
+    video_stalled: bool,
+    recovering_from_stall: bool,
     ladder: Vec<u32>,
     tier: usize,
     timing: moqcast_core::CongestionTiming,
     probe: Option<(usize, Instant)>,
+    retry_limit: Option<(usize, Instant)>,
     remote_decision: Option<(MediaCongestionDecision, Instant)>,
 }
 
@@ -124,6 +129,10 @@ impl VideoAdaptation {
             applied_fps: nominal_fps,
             last_profile_change: None,
             healthy_since: None,
+            consecutive_upgrades: 0,
+            last_slow_video_write: None,
+            video_stalled: false,
+            recovering_from_stall: false,
             ladder: std::iter::once(nominal_bitrate_bps)
                 .chain(
                     VIDEO_PROFILE_LADDER
@@ -135,6 +144,7 @@ impl VideoAdaptation {
             tier: 0,
             timing: MediaCongestionPolicy::default().timing,
             probe: None,
+            retry_limit: None,
             remote_decision: None,
         }
     }
@@ -155,8 +165,13 @@ impl VideoAdaptation {
 
     pub(crate) fn begin_session(&mut self, policy: MediaCongestionPolicy) -> u32 {
         self.timing = policy.timing;
+        self.consecutive_upgrades = 0;
+        self.last_slow_video_write = None;
+        self.video_stalled = false;
+        self.recovering_from_stall = false;
         self.healthy_since = None;
         self.probe = None;
+        self.retry_limit = None;
         self.remote_decision = None;
         self.applied_bitrate_bps
     }
@@ -174,6 +189,46 @@ impl VideoAdaptation {
         true
     }
 
+    pub(crate) fn on_keyframe_request(&mut self, reason: Option<&str>, now: Instant) {
+        let Some((previous, expires)) = self.probe else {
+            return;
+        };
+        if self.recovering_from_stall
+            && now < expires
+            && matches!(
+                reason,
+                Some(
+                    "sequence_gap"
+                        | "video_dependency_gap"
+                        | "waiting_for_keyframe"
+                        | "no_video_progress"
+                        | "stale_media"
+                )
+            )
+        {
+            self.retry_limit = Some((
+                previous,
+                now + Duration::from_millis(self.timing.recovery_hold_ms),
+            ));
+        }
+    }
+
+    pub(crate) fn record_video_write(
+        &mut self,
+        elapsed_ms: u64,
+        policy: MediaCongestionPolicy,
+        now: Instant,
+    ) {
+        if elapsed_ms >= policy.thresholds.guarded_write_p95_ms {
+            let repeated = self.last_slow_video_write.is_some_and(|at| {
+                now.saturating_duration_since(at)
+                    <= Duration::from_millis(policy.timing.promote_hold_ms)
+            });
+            self.video_stalled = repeated || elapsed_ms >= policy.thresholds.severe_write_p95_ms;
+            self.last_slow_video_write = Some(now);
+        }
+    }
+
     pub(crate) fn apply_rate_control(
         &mut self,
         local: MediaCongestionDecision,
@@ -182,6 +237,7 @@ impl VideoAdaptation {
         path_healthy: bool,
         now: Instant,
     ) -> (u32, VideoAdaptationChanges) {
+        let stalled = std::mem::take(&mut self.video_stalled);
         if mode != MediaRateControlMode::Enforced {
             return (self.applied_bitrate_bps, VideoAdaptationChanges::default());
         }
@@ -193,13 +249,25 @@ impl VideoAdaptation {
             .position(|&bps| bps <= budget)
             .unwrap_or(self.ladder.len() - 1);
         let mut target = self.state_tier(decision).max(budget_tier);
-        let healthy = path_healthy && rate.is_some_and(|r| r.state.rank() == 0);
+        if let Some((tier, expires)) = self.retry_limit {
+            if now < expires {
+                target = target.max(tier);
+            } else {
+                self.retry_limit = None;
+            }
+        }
+        if stalled {
+            self.recovering_from_stall = true;
+            target = self.ladder.len() - 1;
+        }
+        let healthy = !stalled && path_healthy && rate.is_some_and(|r| r.state.rank() == 0);
         if healthy {
             self.healthy_since.get_or_insert(now);
         } else {
             self.healthy_since = None;
+            self.consecutive_upgrades = 0;
         }
-        let hold = self.recovery_hold();
+        let hold = self.probe_window();
         if let Some((previous, expires)) = self.probe {
             if !healthy && now < expires {
                 target = target.max(previous);
@@ -218,7 +286,15 @@ impl VideoAdaptation {
         }
         if target != self.tier {
             self.probe = (target < self.tier).then_some((self.tier, now + hold));
+            self.consecutive_upgrades = if target < self.tier {
+                self.consecutive_upgrades.saturating_add(1)
+            } else {
+                0
+            };
             self.tier = target;
+            if target == 0 {
+                self.recovering_from_stall = false;
+            }
             self.healthy_since = healthy.then_some(now);
             self.last_profile_change = Some(now);
         }
@@ -322,8 +398,18 @@ impl VideoAdaptation {
         changes.request_keyframe = true;
     }
 
-    fn recovery_hold(&self) -> Duration {
+    fn probe_window(&self) -> Duration {
         Duration::from_millis(self.timing.profile_upgrade_hold_ms.min(5_000))
+    }
+
+    fn recovery_hold(&self) -> Duration {
+        // Only accelerate uninterrupted climbs. Keep rollback armed for the
+        // full probe window, including when the next tier is over budget.
+        if self.consecutive_upgrades >= 2 {
+            self.probe_window().min(Duration::from_secs(2))
+        } else {
+            self.probe_window()
+        }
     }
 
     fn profile_upgrade_allowed(&self, now: Instant) -> bool {
@@ -380,6 +466,7 @@ mod tests {
             MediaCongestionPolicy::default().decision_for_state(MediaCongestionState::Severe);
         adaptation.suggest(decision, now);
         for mode in [MediaRateControlMode::Off, MediaRateControlMode::Shadow] {
+            adaptation.record_video_write(250, MediaCongestionPolicy::default(), now);
             let (bitrate, changes) =
                 adaptation.apply_rate_control(decision, None, mode, false, now);
             assert_eq!(bitrate, 1_000_000);
@@ -495,6 +582,8 @@ mod tests {
             budget: Option<u32>,
             recovering: Option<bool>,
             drop: Option<bool>,
+            video_write_ms: Option<u64>,
+            keyframe_reason: Option<String>,
             expected: u32,
         }
         let cases: Vec<Case> = serde_json::from_str(include_str!(
@@ -508,6 +597,12 @@ mod tests {
                 VideoAdaptation::new((1280, 720), 30, case.nominal, full_capabilities());
             for event in case.events {
                 let now = start + Duration::from_millis(event.ms);
+                if let Some(reason) = event.keyframe_reason.as_deref() {
+                    video.on_keyframe_request(Some(reason), now);
+                }
+                if let Some(elapsed) = event.video_write_ms {
+                    video.record_video_write(elapsed, policy, now);
+                }
                 if let Some(remote) = event.remote {
                     video.suggest(policy.decision_for_state(remote), now);
                 }

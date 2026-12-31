@@ -75,6 +75,7 @@ export class PublisherSendController {
     this.queue = [];
     this.writeSamples = [];
     const state = this.options.state();
+    state.publisherSend.write.lastSlowVideoWriteAt = undefined;
     state.publisherSend.pending.objects = 0;
     state.publisherSend.pending.bytes = 0;
     this.rateControl.reset();
@@ -86,14 +87,17 @@ export class PublisherSendController {
   observeRelayStats(stats: RelayStatsResponse, now = performance.now()) {
     this.rateControl.observeRelayStats(stats, now);
   }
-  updateCongestionState() {
-    this.adaptation.updateCongestionState();
+  updateCongestionState(videoWriteMs?: number) {
+    this.adaptation.updateCongestionState(videoWriteMs);
   }
   promoteCongestionImmediately(target: CongestionState, reason: string) {
     this.adaptation.promoteCongestionImmediately(target, reason);
   }
   congestionRank(value: CongestionState): CongestionRank {
     return this.adaptation.congestionRank(value);
+  }
+  onKeyframeRequest(reason?: string) {
+    this.adaptation.onKeyframeRequest(reason);
   }
   suggest(target: CongestionState) {
     return this.adaptation.suggest(target);
@@ -265,7 +269,7 @@ export class PublisherSendController {
       ...lanes.map((samples) => percentile(samples, 0.95)),
     );
     state.publisherSend.write.maxMs = Math.max(state.publisherSend.write.maxMs, writeMs);
-    this.updateCongestionState();
+    this.updateCongestionState(lane === "video" ? writeMs : undefined);
     if (writeMs >= this.options.congestionPolicy().severe_write_p95_ms) {
       this.promoteCongestionImmediately("severe", `write=${writeMs.toFixed(1)}ms`);
       this.pruneMediaSendQueue(performance.now());
@@ -425,11 +429,18 @@ export class PublisherSendController {
           continue;
         }
         const generation = this.videoGeneration;
+        let stallTimer: ReturnType<typeof setTimeout> | undefined;
         if (priority === "video_keyframe") this.activeVideoKeyframe = true;
+        const writeStartedAt = performance.now();
         try {
-          const writeStartedAt = performance.now();
           if (lane === "video") {
             this.videoWrites.set(slot, writeStartedAt);
+            // A video-only stream may have no other callbacks while the writer blocks.
+            if (state.adaptation.rateControl.mode === "enforced") {
+              stallTimer = setTimeout(() => {
+                if (generation === this.videoGeneration) this.updateCongestionState();
+              }, this.options.congestionPolicy().severe_write_p95_ms + 1);
+            }
             state.publisherSend.write.videoStartedAt = Math.min(...this.videoWrites.values());
           }
           const result = await this.options.sendMediaObject({ header, payload });
@@ -454,9 +465,13 @@ export class PublisherSendController {
             generation === this.videoGeneration &&
             (priority === "video_delta" || priority === "video_keyframe")
           ) {
+            // The SDK timeout may reject before the outstanding-write timer fires.
+            // Ignore sends that an earlier profile change deliberately cancelled.
+            this.updateCongestionState(performance.now() - writeStartedAt);
             this.requireFreshVideoKeyframe(header.track, "reliable media write failed");
           }
         } finally {
+          clearTimeout(stallTimer);
           if (lane === "video") {
             this.videoWrites.delete(slot);
             state.publisherSend.write.videoStartedAt =
