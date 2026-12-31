@@ -29,6 +29,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install native CLI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - name: Test Python infrastructure
         run: sh tests/runners/test-infra.sh
       - name: Check and test Rust

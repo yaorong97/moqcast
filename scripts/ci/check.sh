@@ -7,9 +7,9 @@ cd "$repo_root"
 
 check_rust() {
   cargo fmt --check
-  cargo clippy --locked --workspace --exclude moqcast-cli --all-targets --all-features -- -D warnings
-  cargo test --locked --workspace --exclude moqcast-cli --all-features
-  cargo check --locked --workspace --exclude moqcast-cli
+  cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+  cargo test --locked --workspace --all-features
+  cargo check --locked --workspace
 }
 
 check_web() {
