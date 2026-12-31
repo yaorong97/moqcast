@@ -41,21 +41,22 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn initialize() -> anyhow::Result<Relay> {
-    let args = Config::load(&ServerArgs::parse().config)?;
+    let config = Config::load(&ServerArgs::parse().config)?;
     init_logging_configured(
         "relay",
-        args.logging
+        config
+            .logging
             .filter
             .as_deref()
             .unwrap_or("moqcast_relay=info"),
-        args.logging.directory.as_deref(),
+        config.logging.directory.as_deref(),
     )?;
-    let stats_token = args
+    let stats_token = config
         .auth
         .stats_token
         .filter(|token| !token.trim().is_empty());
 
-    let identity = load_or_generate_identity(&args.tls.cert_pem, &args.tls.key_pem).await?;
+    let identity = load_or_generate_identity(&config.tls.cert_pem, &config.tls.key_pem).await?;
     let certificate = identity
         .certificate_chain()
         .as_slice()
@@ -69,25 +70,25 @@ async fn initialize() -> anyhow::Result<Relay> {
         "MoqCast relay certificate"
     );
 
-    let media_addr = SocketAddr::from(([0, 0, 0, 0], args.listen.media_port));
-    let stats_addr = SocketAddr::from(([0, 0, 0, 0], args.listen.stats_port));
+    let media_addr = SocketAddr::from(([0, 0, 0, 0], config.listen.media_port));
+    let stats_addr = SocketAddr::from(([0, 0, 0, 0], config.listen.stats_port));
     let mut transport_config = QuicTransportConfig::default();
     transport_config
         .datagram_send_buffer_size(moqcast_transport::media::LIVE_DATAGRAM_SEND_BUFFER_BYTES);
     transport_config.max_concurrent_uni_streams(1024u32.into());
     transport_config.max_concurrent_bidi_streams(256u32.into());
-    let config = ServerConfig::builder()
+    let server_config = ServerConfig::builder()
         .with_bind_address(media_addr)
         .with_custom_transport(identity, transport_config)
         .build();
-    let (endpoint, listener_thread) = QuicListenerThread::start(config).await?;
+    let (endpoint, listener_thread) = QuicListenerThread::start(server_config).await?;
     let state = Arc::new(MoqtRelayState::with_limits(RelayLimits {
-        max_subscribers: args.limits.max_subscribers,
-        max_tracks_per_namespace: args.limits.max_tracks_per_namespace,
-        max_fetch_requests_per_subscriber: args.limits.max_fetch_requests_per_subscriber,
-        max_tracks: args.limits.max_tracks,
+        max_subscribers: config.limits.max_subscribers,
+        max_tracks_per_namespace: config.limits.max_tracks_per_namespace,
+        max_fetch_requests_per_subscriber: config.limits.max_fetch_requests_per_subscriber,
+        max_tracks: config.limits.max_tracks,
     }));
-    let media_token_secret = args.auth.media_token_secret;
+    let media_token_secret = config.auth.media_token_secret;
     let peers = Arc::new(peer::PeerManager::new(
         endpoint.local_addr()?,
         media_token_secret.clone(),
@@ -116,9 +117,9 @@ async fn initialize() -> anyhow::Result<Relay> {
         _stats_task: stats_task,
         state,
         media_token_secret,
-        max_connections: args.limits.max_connections as usize,
-        max_handshakes: args.limits.max_handshakes as usize,
-        handshake_timeout: Duration::from_secs(args.limits.handshake_timeout_seconds.into()),
+        max_connections: config.limits.max_connections as usize,
+        max_handshakes: config.limits.max_handshakes as usize,
+        handshake_timeout: Duration::from_secs(config.limits.handshake_timeout_seconds.into()),
     })
 }
 

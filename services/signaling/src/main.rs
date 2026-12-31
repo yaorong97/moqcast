@@ -57,37 +57,38 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn initialize() -> anyhow::Result<SignalingServer> {
-    let args = Config::load(&ServerArgs::parse().config)?;
+    let config = Config::load(&ServerArgs::parse().config)?;
     init_logging_configured(
         "signaling",
-        args.logging
+        config
+            .logging
             .filter
             .as_deref()
             .unwrap_or("moqcast_signaling=info,moqcast_signaling_server=info,tower_http=info"),
-        args.logging.directory.as_deref(),
+        config.logging.directory.as_deref(),
     )?;
-    let admin = validate_optional_secret("auth.admin_secret", args.auth.admin_secret)?
+    let admin = validate_optional_secret("auth.admin_secret", config.auth.admin_secret)?
         .map(|secret| AdminConfig { secret });
     let session_creation_auth = validate_optional_secret(
         "auth.session_creation_secret",
-        args.auth.session_creation_secret,
+        config.auth.session_creation_secret,
     )?
     .map(|secret| SessionCreationAuthConfig { secret });
-    let stats_url = parse_http_url("relay.stats_url", &args.relay.stats_url)?;
-    let stats_token = args
+    let stats_url = parse_http_url("relay.stats_url", &config.relay.stats_url)?;
+    let stats_token = config
         .relay
         .stats_token
         .as_deref()
         .filter(|token| !token.trim().is_empty())
         .map(|token| parse_secret_header("relay.stats_token", token))
         .transpose()?;
-    let configured_hash = args
+    let configured_hash = config
         .relay
         .certificate_hash
         .as_deref()
         .filter(|hash| !hash.trim().is_empty());
     let (media_certificate_hash, certificate_hash_poller) =
-        match (args.relay.certificate_hash_enabled, configured_hash) {
+        match (config.relay.certificate_hash_enabled, configured_hash) {
             (false, _) => (RelayCertificateHash::Disabled, None),
             (true, Some(hash)) => (
                 RelayCertificateHash::Configured(parse_certificate_hash(hash)?),
@@ -112,17 +113,17 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
     let events = Arc::new(RoomEventHub::new(256));
     let catalog = Arc::new(CatalogService::new(
         Arc::clone(&events),
-        args.room_revision_path,
+        config.room_revision_path,
     ));
     let factory = SessionFactory {
-        media_endpoint: args.relay.media_endpoint,
-        token_secret: args.auth.media_token_secret,
-        token_ttl_seconds: args.auth.media_token_ttl_seconds,
+        media_endpoint: config.relay.media_endpoint,
+        token_secret: config.auth.media_token_secret,
+        token_ttl_seconds: config.auth.media_token_ttl_seconds,
         max_video_profile: VideoProfilePolicy {
-            max_width: args.video.max_width,
-            max_height: args.video.max_height,
-            max_fps: args.video.max_fps,
-            max_bitrate_bps: args.video.max_bitrate_bps,
+            max_width: config.video.max_width,
+            max_height: config.video.max_height,
+            max_fps: config.video.max_fps,
+            max_bitrate_bps: config.video.max_bitrate_bps,
         },
     };
     let cleanup = SessionCleanup::new(Arc::clone(&catalog), Arc::clone(&events));
@@ -138,14 +139,14 @@ async fn initialize() -> anyhow::Result<SignalingServer> {
         shutdown,
     };
     let app = build_router(&state);
-    let addr = SocketAddr::from(([0, 0, 0, 0], args.listen.port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.listen.port));
     let listener = TcpListener::bind(addr).await?;
     info!("MoqCast signaling server listening on http://{}", addr);
     Ok(SignalingServer {
         listener,
         app,
         state,
-        max_connections: args.listen.max_connections as usize,
+        max_connections: config.listen.max_connections as usize,
         certificate_hash_poller,
     })
 }
