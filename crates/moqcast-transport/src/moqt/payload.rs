@@ -113,3 +113,25 @@ impl PartialEq for StreamPayload {
 }
 
 impl Eq for StreamPayload {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_payload_counts_owned_vec_capacity_without_copying() {
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.extend_from_slice(b"payload");
+        let capacity = bytes.capacity();
+        let pointer = bytes.as_ptr();
+        let payload = StreamPayload::from(bytes);
+
+        assert_eq!(payload.len(), 7);
+        assert_eq!(payload.estimated_storage_bytes(), capacity);
+        assert_eq!(payload.chunks().next().unwrap().as_ptr(), pointer);
+        assert_eq!(
+            StreamPayload::from(Vec::with_capacity(4096)).estimated_storage_bytes(),
+            0
+        );
+    }
+}

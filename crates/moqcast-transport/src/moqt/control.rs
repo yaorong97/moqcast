@@ -9,6 +9,7 @@ pub struct ControlMessage {
     pub kind: u64,
     pub payload: Vec<u8>,
 }
+
 pub fn is_control_type(kind: u64) -> bool {
     matches!(
         kind,
@@ -32,6 +33,7 @@ pub fn is_control_type(kind: u64) -> bool {
             | REQUEST_ERROR
     )
 }
+
 impl ControlMessage {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if !is_control_type(self.kind) {
@@ -56,6 +58,7 @@ impl ControlMessage {
         Ok(message)
     }
 }
+
 fn parse(c: &mut Cursor<'_>, limits: Limits) -> Result<ControlMessage> {
     let kind = c.int()?;
     if !is_control_type(kind) {
@@ -73,12 +76,14 @@ fn parse(c: &mut Cursor<'_>, limits: Limits) -> Result<ControlMessage> {
         payload: c.take(n)?.to_vec(),
     })
 }
+
 pub struct ControlReader {
     limits: Limits,
     buffer: Vec<u8>,
     closed: bool,
     failed: bool,
 }
+
 impl ControlReader {
     pub fn new(limits: Limits) -> Self {
         Self {
@@ -142,6 +147,7 @@ impl ControlReader {
         Ok(())
     }
 }
+
 /// Validate request parity (§10.1); duplicate allocation is session policy.
 pub fn validate_request_id(request_id: u64, sender_is_server: bool) -> Result<()> {
     if request_id & 1 != u64::from(sender_is_server) {
@@ -155,6 +161,7 @@ pub fn validate_request_id(request_id: u64, sender_is_server: bool) -> Result<()
 pub struct RequestIdAllocator {
     next: u64,
 }
+
 impl RequestIdAllocator {
     pub fn client() -> Self {
         Self { next: 0 }
@@ -176,5 +183,56 @@ impl RequestIdAllocator {
 
     pub fn validate_peer(&self, id: u64) -> Result<()> {
         validate_request_id(id, self.next & 1 == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_hex;
+    use super::*;
+
+    #[test]
+    fn control_full_u64_framing_every_split_and_limits() {
+        let messages = vec![
+            ControlMessage {
+                kind: 0x2f00,
+                payload: test_hex("0501ff"),
+            },
+            ControlMessage {
+                kind: 3,
+                payload: vec![0, 0, 0, 0],
+            },
+        ];
+        let bytes = messages
+            .iter()
+            .flat_map(|m| m.encode().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(&bytes[..4], &[0xaf, 0, 3, 5]);
+        for split in 0..=bytes.len() {
+            let mut r = ControlReader::new(Limits::default());
+            let mut out = r.push(&bytes[..split]).unwrap();
+            out.extend(r.push(&bytes[split..]).unwrap());
+            r.finish().unwrap();
+            assert_eq!(out, messages)
+        }
+        assert!(ControlMessage {
+            kind: 1,
+            payload: vec![]
+        }
+        .encode()
+        .is_err());
+        assert!(ControlMessage {
+            kind: 3,
+            payload: vec![0; 65536]
+        }
+        .encode()
+        .is_err());
+        assert!(ControlMessage::decode(&[3, 0, 0, 0], Limits::default()).is_err());
+        let mut r = ControlReader::new(Limits::default());
+        r.push(&[3, 0x80]).unwrap();
+        assert!(r.finish().is_err());
+        assert!(validate_request_id(u64::MAX, true).is_ok());
+        assert!(validate_request_id(0, false).is_ok());
+        assert!(validate_request_id(1, false).is_err());
     }
 }

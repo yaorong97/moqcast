@@ -1,4 +1,4 @@
-use super::{datagram_type, priority, session_error, wire_limits, StreamPayload};
+use super::{session_error, wire_limits};
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -23,6 +23,7 @@ pub enum Error {
     #[error("MOQT resource limit exceeded: {0}")]
     Limit(&'static str),
 }
+
 impl Error {
     /// Draft-23 session error code; callers supply the control/data parse category.
     pub fn session_error_code(&self, malformed: u32) -> u32 {
@@ -36,6 +37,7 @@ impl Error {
         }
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_payload: usize,
@@ -43,6 +45,7 @@ pub struct Limits {
     pub max_buffer: usize,
     pub max_items: usize,
 }
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -53,6 +56,7 @@ impl Default for Limits {
         }
     }
 }
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
     pub group_id: u64,
@@ -64,17 +68,20 @@ pub enum PropertyValue {
     VarInt(u64),
     Bytes(Vec<u8>),
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Property {
     pub kind: u64,
     pub value: PropertyValue,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectStatus {
     Normal,
     EndOfGroup,
     EndOfTrack,
 }
+
 impl ObjectStatus {
     pub fn value(self) -> u64 {
         match self {
@@ -93,6 +100,7 @@ impl ObjectStatus {
         }
     }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object<P = Bytes> {
     pub group_id: u64,
@@ -103,6 +111,7 @@ pub struct Object<P = Bytes> {
     pub properties: Vec<Property>,
     pub payload: P,
 }
+
 impl<P> Object<P> {
     pub fn location(&self) -> Location {
         Location {
@@ -154,10 +163,12 @@ pub fn decode_varint(input: &[u8]) -> Result<(u64, usize)> {
     }
     Ok((value, len))
 }
+
 pub(crate) struct Cursor<'a> {
     pub input: &'a [u8],
     pub pos: usize,
 }
+
 impl<'a> Cursor<'a> {
     pub fn new(input: &'a [u8]) -> Self {
         Self { input, pos: 0 }
@@ -209,6 +220,7 @@ impl<'a> Cursor<'a> {
         })
     }
 }
+
 /// Opaque parity-encoded key/value pairs (§1.4.3). Equal types are preserved:
 /// duplicate legality is property/setup-option-specific, not generic wire syntax.
 pub fn encode_properties(properties: &[Property]) -> Result<Vec<u8>> {
@@ -296,169 +308,102 @@ pub(crate) fn validate_object_len<P>(object: &Object<P>, len: usize, limits: Lim
     }
     Ok(())
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Datagram<P = Bytes> {
-    pub track_alias: u64,
-    pub object: Object<P>,
-    pub priority: Option<u8>,
-    pub zero_object_id: bool,
-    pub end_of_group: bool,
-    pub status_present: bool,
-}
-impl Datagram {
-    pub fn encode(&self, limits: Limits) -> Result<Vec<u8>> {
-        validate_object(&self.object, limits)?;
-        if self
-            .priority
-            .is_some_and(|priority| priority != self.object.priority)
-        {
-            return Err(Error::Protocol("datagram priority differs from object"));
-        }
-        if self.object.subgroup_id.is_some() {
-            return Err(Error::Protocol("datagram has subgroup"));
-        }
-        if self.zero_object_id && self.object.object_id != 0 {
-            return Err(Error::Protocol("omitted nonzero object id"));
-        }
-        if self.status_present && (self.end_of_group || !self.object.payload.is_empty()) {
-            return Err(Error::Protocol("invalid status datagram"));
-        }
-        if !self.status_present && self.object.status != ObjectStatus::Normal {
-            return Err(Error::Protocol("missing datagram status"));
-        }
-        let kind = if self.object.properties.is_empty() {
-            0
-        } else {
-            datagram_type::PROPERTIES
-        } | if self.end_of_group {
-            datagram_type::END_OF_GROUP
-        } else {
-            0
-        } | if self.zero_object_id {
-            datagram_type::ZERO_OBJECT_ID
-        } else {
-            0
-        } | if self.priority.is_none() {
-            datagram_type::OMIT_PRIORITY
-        } else {
-            0
-        } | if self.status_present {
-            datagram_type::STATUS
-        } else {
-            0
-        };
-        let mut out = Vec::new();
-        encode_varint(kind, &mut out);
-        encode_varint(self.track_alias, &mut out);
-        encode_varint(self.object.group_id, &mut out);
-        if !self.zero_object_id {
-            encode_varint(self.object.object_id, &mut out)
-        }
-        if let Some(p) = self.priority {
-            out.push(p)
-        }
-        if kind & datagram_type::PROPERTIES != 0 {
-            write_properties(&self.object.properties, limits, &mut out)?
-        }
-        if self.status_present {
-            encode_varint(self.object.status.value(), &mut out)
-        } else {
-            out.extend_from_slice(&self.object.payload)
-        }
-        Ok(out)
-    }
 
-    /// Decode with the default publisher priority of 128. Applications that
-    /// established a different priority must use `decode_with_priority`.
-    pub fn decode(input: &[u8], limits: Limits) -> Result<Self> {
-        Self::decode_with_priority(input, limits, priority::DEFAULT_PUBLISHER)
-    }
+#[cfg(test)]
+mod tests {
+    use super::super::test_hex;
+    use super::*;
 
-    pub fn decode_with_priority(
-        input: &[u8],
-        limits: Limits,
-        default_priority: u8,
-    ) -> Result<Self> {
-        Self::decode_payload(input, limits, default_priority, Bytes::copy_from_slice)
-    }
-
-    /// Decode a datagram for caching, with the default publisher priority of 128.
-    pub fn decode_for_storage(input: &[u8], limits: Limits) -> Result<Datagram<StreamPayload>> {
-        Self::decode_payload(
-            input,
-            limits,
-            priority::DEFAULT_PUBLISHER,
-            StreamPayload::copy_from_slice,
-        )
-    }
-
-    fn decode_payload<P>(
-        input: &[u8],
-        limits: Limits,
-        default_priority: u8,
-        copy_payload: impl FnOnce(&[u8]) -> P,
-    ) -> Result<Datagram<P>> {
-        if input.len() > limits.max_buffer {
-            return Err(Error::Limit("datagram"));
-        }
-        let mut c = Cursor::new(input);
-        let kind = c.int()?;
-        if kind & !datagram_type::TYPE_MASK != 0
-            || kind & datagram_type::CONFLICTING_FLAGS == datagram_type::CONFLICTING_FLAGS
-        {
-            return Err(Error::Protocol("invalid datagram type"));
-        }
-        let track_alias = c.int()?;
-        let group_id = c.int()?;
-        let object_id = if kind & datagram_type::ZERO_OBJECT_ID != 0 {
-            0
-        } else {
-            c.int()?
-        };
-        let priority = if kind & datagram_type::OMIT_PRIORITY != 0 {
-            None
-        } else {
-            Some(c.byte()?)
-        };
-        let properties = if kind & datagram_type::PROPERTIES != 0 {
-            let p = c.properties(limits)?;
-            if p.is_empty() {
-                return Err(Error::Protocol("empty datagram properties"));
+    #[test]
+    fn normative_vi64_examples_and_all_boundaries() {
+        // Hand-transcribed from pinned draft-23 §8.1 Table 2, not sibling code.
+        for (bytes, value) in [
+            ("25", 37),
+            ("8025", 37),
+            ("bbbd", 15293),
+            ("ed7f3e7d", 226442877),
+            ("faa1a0e403d8", 2893212287960),
+            ("fc8998abc66bc0", 151288809941952),
+            ("fefa318fa8e3ca11", 70423237261249041),
+            ("ffffffffffffffffff", u64::MAX),
+        ] {
+            let bytes = test_hex(bytes);
+            assert_eq!(decode_varint(&bytes), Ok((value, bytes.len())));
+            for split in 0..bytes.len() {
+                assert_eq!(decode_varint(&bytes[..split]), Err(Error::Incomplete))
             }
+        }
+        for value in [
+            0,
+            1,
+            127,
+            128,
+            16383,
+            16384,
+            (1 << 21) - 1,
+            1 << 21,
+            (1 << 28) - 1,
+            1 << 28,
+            (1 << 35) - 1,
+            1 << 35,
+            (1 << 42) - 1,
+            1 << 42,
+            (1 << 49) - 1,
+            1 << 49,
+            (1 << 56) - 1,
+            1 << 56,
+            u64::MAX,
+        ] {
+            let mut out = vec![];
+            encode_varint(value, &mut out);
+            assert_eq!(decode_varint(&out), Ok((value, out.len())))
+        }
+    }
+
+    #[test]
+    fn opaque_properties_vectors_duplicates_and_overflow() {
+        // Derived directly from §1.4.3 Figure 2: type2=int9,type5=bytes ff00.
+        let p = vec![
+            Property {
+                kind: 2,
+                value: PropertyValue::VarInt(9),
+            },
+            Property {
+                kind: 5,
+                value: PropertyValue::Bytes(vec![255, 0]),
+            },
+        ];
+        assert_eq!(encode_properties(&p).unwrap(), test_hex("02090302ff00"));
+        assert_eq!(
+            decode_properties(&test_hex("02090302ff00"), Limits::default()).unwrap(),
             p
-        } else {
-            Vec::new()
-        };
-        let status = if kind & datagram_type::STATUS != 0 {
-            ObjectStatus::from_value(c.int()?)?
-        } else {
-            ObjectStatus::Normal
-        };
-        let payload: &[u8] = if kind & datagram_type::STATUS != 0 {
-            if !c.rest().is_empty() {
-                return Err(Error::Protocol("trailing status datagram bytes"));
-            }
-            &[]
-        } else {
-            c.rest()
-        };
-        let object = Object {
-            group_id,
-            object_id,
-            subgroup_id: None,
-            priority: priority.unwrap_or(default_priority),
-            status,
-            properties,
-            payload,
-        };
-        validate_object_len(&object, payload.len(), limits)?;
-        Ok(Datagram {
-            track_alias,
-            object: object.map_payload(copy_payload),
-            priority,
-            zero_object_id: kind & datagram_type::ZERO_OBJECT_ID != 0,
-            end_of_group: kind & datagram_type::END_OF_GROUP != 0,
-            status_present: kind & datagram_type::STATUS != 0,
-        })
+        );
+        let p = vec![
+            Property {
+                kind: 1,
+                value: PropertyValue::Bytes(vec![]),
+            },
+            Property {
+                kind: 1,
+                value: PropertyValue::Bytes(vec![0]),
+            },
+        ];
+        assert_eq!(
+            decode_properties(&encode_properties(&p).unwrap(), Limits::default()).unwrap(),
+            p
+        );
+        assert!(encode_properties(&[Property {
+            kind: 2,
+            value: PropertyValue::Bytes(vec![])
+        }])
+        .is_err());
+        let mut b = vec![];
+        encode_varint(u64::MAX, &mut b);
+        b.push(0);
+        b.extend([1, 0]);
+        assert!(decode_properties(&b, Limits::default()).is_err());
+        let mut b = vec![1];
+        encode_varint(65536, &mut b);
+        assert!(decode_properties(&b, Limits::default()).is_err());
     }
 }

@@ -6,6 +6,7 @@ pub struct PublishSkipped {
     pub suffix: Namespace,
     pub track: TrackName,
 }
+
 impl PublishSkipped {
     pub fn encode(&self) -> Result<Vec<u8>> {
         p::validate_name(&self.suffix, &self.track)?;
@@ -28,11 +29,13 @@ impl PublishSkipped {
         Ok(Self { suffix, track })
     }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoAway {
     pub uri: Vec<u8>,
     pub timeout: u64,
 }
+
 impl GoAway {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.uri.len() > wire_limits::MAX_GOAWAY_URI_BYTES {
@@ -55,5 +58,47 @@ impl GoAway {
         let timeout = c.int()?;
         p::done(&c)?;
         Ok(Self { uri, timeout })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_lifecycle_opaque_names() {
+        let blocked = PublishSkipped {
+            suffix: vec![vec![255]],
+            track: vec![0, 255],
+        };
+        assert_eq!(
+            PublishSkipped::decode(&blocked.encode().unwrap()).unwrap(),
+            blocked
+        );
+        let message = GoAway {
+            uri: b"https://example.test/".to_vec(),
+            timeout: u64::MAX,
+        };
+        let bytes = message.encode().unwrap();
+        assert_eq!(GoAway::decode(&bytes).unwrap(), message);
+        assert!(GoAway {
+            uri: vec![0; 8193],
+            timeout: 0,
+        }
+        .encode()
+        .is_err());
+        assert!(PublishSkipped {
+            suffix: vec![vec![1; 4096]],
+            track: vec![0]
+        }
+        .encode()
+        .is_err());
+        assert!(PublishSkipped {
+            suffix: vec![vec![]],
+            track: vec![]
+        }
+        .encode()
+        .is_err());
+        assert!(PublishSkipped::decode(&p::encode_control(0xf, &[1, 0, 0]).unwrap()).is_err());
     }
 }

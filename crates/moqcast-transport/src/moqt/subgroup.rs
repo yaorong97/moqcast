@@ -1,9 +1,11 @@
+//! MOQT draft-23 subgroup stream framing (§11.4.2).
 use super::wire::*;
-use super::{fetch_flags, priority, subgroup_type, StreamPayload, FETCH_STREAM_TYPE};
+use super::{priority, subgroup_type, StreamPayload};
 use bytes::{Buf, Bytes, BytesMut};
 
 // Only framing fields use this cursor. The payload itself never passes through it.
 struct Fields<B>(B);
+
 impl<B: Buf> Fields<B> {
     fn int(&mut self) -> Result<u64> {
         let contiguous = self.0.chunk();
@@ -62,6 +64,7 @@ pub enum SubgroupIdMode {
     FirstObject,
     Explicit(u64),
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubgroupHeader {
     pub track_alias: u64,
@@ -72,6 +75,7 @@ pub struct SubgroupHeader {
     pub end_of_group: bool,
     pub first_object: bool,
 }
+
 impl SubgroupHeader {
     pub fn encode(&self) -> Vec<u8> {
         let mode = match self.subgroup_id {
@@ -154,6 +158,7 @@ struct SubgroupState {
     subgroup: Option<u64>,
     terminal: bool,
 }
+
 impl SubgroupState {
     fn set_header(&mut self, header: SubgroupHeader) {
         self.subgroup = match header.subgroup_id {
@@ -209,6 +214,7 @@ impl SubgroupState {
         self.terminal = object.status != ObjectStatus::Normal;
     }
 }
+
 /// A bounded transactional parser. A partially received object never advances
 /// delta state. Errors poison the reader, so callers cannot resume malformed input.
 pub struct SubgroupReader {
@@ -221,6 +227,7 @@ pub struct SubgroupReader {
     closed: bool,
     failed: bool,
 }
+
 impl SubgroupReader {
     pub fn new(limits: Limits) -> Self {
         Self {
@@ -534,6 +541,7 @@ pub struct SubgroupWriter {
     subgroup: Option<u64>,
     terminal: bool,
 }
+
 impl SubgroupWriter {
     pub fn new(header: SubgroupHeader, limits: Limits) -> Result<Self> {
         let bytes = header.encode();
@@ -617,480 +625,305 @@ impl SubgroupWriter {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupOrder {
-    Ascending,
-    Descending,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeKind {
-    NonExistent,
-    Unknown,
-    TimedOut,
-    Gone,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FetchRecord {
-    Object(Object),
-    EndOfRange { kind: RangeKind, location: Location },
-    EndOfGroup,
-    EndOfTrack,
-}
-#[derive(Default, Clone)]
-struct FetchState {
-    location: Option<Location>,
-    subgroup: Option<u64>,
-    priority: Option<u8>,
-}
-fn fetch_record(
-    c: &mut Cursor<'_>,
-    state: &FetchState,
-    order: GroupOrder,
-    limits: Limits,
-) -> Result<(FetchRecord, FetchState)> {
-    let flags = c.int()?;
-    if matches!(flags, fetch_flags::END_OF_GROUP | fetch_flags::END_OF_TRACK) {
-        let mut next = state.clone();
-        let prior = next
-            .location
-            .as_mut()
-            .ok_or(Error::Protocol("end without prior object"))?;
-        prior.object_id = u64::MAX;
-        return Ok((
-            if flags == fetch_flags::END_OF_GROUP {
-                FetchRecord::EndOfGroup
-            } else {
-                FetchRecord::EndOfTrack
-            },
-            next,
-        ));
-    }
-    if matches!(
-        flags,
-        fetch_flags::RANGE_NON_EXISTENT
-            | fetch_flags::RANGE_UNKNOWN
-            | fetch_flags::RANGE_TIMED_OUT
-            | fetch_flags::RANGE_GONE
-    ) {
-        let group = c.int()?;
-        let object = c.int()?;
-        let location = match state.location {
-            None => Location {
-                group_id: group,
-                object_id: object,
-            },
-            Some(p) => Location {
-                group_id: match order {
-                    GroupOrder::Ascending => p.group_id.checked_add(group),
-                    GroupOrder::Descending => p.group_id.checked_sub(group),
-                }
-                .ok_or(Error::DeltaOverflow("range delta overflow"))?,
-                object_id: if group == 0 {
-                    p.object_id
-                        .checked_add(object)
-                        .and_then(|v| v.checked_add(1))
-                        .ok_or(Error::DeltaOverflow("range delta overflow"))?
-                } else {
-                    object
-                },
-            },
-        };
-        let mut next = state.clone();
-        next.location = Some(location);
-        return Ok((
-            FetchRecord::EndOfRange {
-                kind: match flags {
-                    fetch_flags::RANGE_NON_EXISTENT => RangeKind::NonExistent,
-                    fetch_flags::RANGE_UNKNOWN => RangeKind::Unknown,
-                    fetch_flags::RANGE_TIMED_OUT => RangeKind::TimedOut,
-                    _ => RangeKind::Gone,
-                },
-                location,
-            },
-            next,
-        ));
-    }
-    if flags >= fetch_flags::END_OF_GROUP {
-        return Err(Error::Protocol("invalid fetch flags"));
-    }
-    let prior = state.location;
-    if prior.is_none() && flags & fetch_flags::LOCATION != fetch_flags::LOCATION {
-        return Err(Error::Protocol("first fetch object needs group/object"));
-    }
-    let group_id = if flags & fetch_flags::GROUP_DELTA != 0 {
-        let delta = c.int()?;
-        match prior {
-            None => delta,
-            Some(p) => {
-                let amount = delta
-                    .checked_add(1)
-                    .ok_or(Error::DeltaOverflow("group delta overflow"))?;
-                match order {
-                    GroupOrder::Ascending => p.group_id.checked_add(amount),
-                    GroupOrder::Descending => p.group_id.checked_sub(amount),
-                }
-                .ok_or(Error::DeltaOverflow("group delta overflow"))?
-            }
-        }
-    } else {
-        prior
-            .ok_or(Error::Protocol("missing prior group"))?
-            .group_id
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        test_header, test_hex, test_object, FetchReader, FetchRecord, FetchWriter, GroupOrder,
     };
-    let subgroup_id = if flags & fetch_flags::NO_SUBGROUP != 0 {
-        None
-    } else {
-        Some(match flags & fetch_flags::SUBGROUP_MASK {
-            fetch_flags::SUBGROUP_ZERO => 0,
-            fetch_flags::SUBGROUP_PREVIOUS => state
-                .subgroup
-                .ok_or(Error::Protocol("missing prior subgroup"))?,
-            fetch_flags::SUBGROUP_INCREMENT => state
-                .subgroup
-                .ok_or(Error::Protocol("missing prior subgroup"))?
-                .checked_add(1)
-                .ok_or(Error::DeltaOverflow("subgroup overflow"))?,
-            fetch_flags::SUBGROUP_EXPLICIT => c.int()?,
-            _ => unreachable!(),
-        })
-    };
-    let object_id = if flags & fetch_flags::OBJECT_DELTA != 0 {
-        let delta = c.int()?;
-        if flags & fetch_flags::GROUP_DELTA != 0 {
-            delta
-        } else {
-            prior
-                .ok_or(Error::Protocol("missing prior object"))?
-                .object_id
-                .checked_add(delta)
-                .and_then(|v| v.checked_add(2))
-                .ok_or(Error::DeltaOverflow("object overflow"))?
-        }
-    } else {
-        prior
-            .ok_or(Error::Protocol("missing prior object"))?
-            .object_id
-            .checked_add(1)
-            .ok_or(Error::DeltaOverflow("object overflow"))?
-    };
-    let priority = if flags & fetch_flags::PRIORITY != 0 {
-        c.byte()?
-    } else {
-        state
-            .priority
-            .ok_or(Error::Protocol("missing prior priority"))?
-    };
-    let properties = if flags & fetch_flags::PROPERTIES != 0 {
-        c.properties(limits)?
-    } else {
-        Vec::new()
-    };
-    let n = c.size(limits.max_payload)?;
-    let payload = Bytes::copy_from_slice(c.take(n)?);
-    let object = Object {
-        group_id,
-        object_id,
-        subgroup_id,
-        priority,
-        status: ObjectStatus::Normal,
-        properties,
-        payload,
-    };
-    let next = FetchState {
-        location: Some(object.location()),
-        subgroup: subgroup_id,
-        priority: Some(priority),
-    };
-    Ok((FetchRecord::Object(object), next))
-}
-pub struct FetchReader {
-    limits: Limits,
-    order: GroupOrder,
-    buffer: Vec<u8>,
-    request_id: Option<u64>,
-    state: FetchState,
-    closed: bool,
-    failed: bool,
-}
-impl FetchReader {
-    pub fn new(order: GroupOrder, limits: Limits) -> Self {
-        Self {
-            limits,
-            order,
-            buffer: Vec::new(),
-            request_id: None,
-            state: FetchState::default(),
-            closed: false,
-            failed: false,
-        }
+    use super::*;
+
+    fn copy_stream_payload(payload: Bytes) -> StreamPayload {
+        StreamPayload::copy_from_slice(&payload)
     }
 
-    pub fn request_id(&self) -> Option<u64> {
-        self.request_id
-    }
-
-    pub fn push(&mut self, input: &[u8]) -> Result<Vec<FetchRecord>> {
-        if self.closed || self.failed {
-            return Err(Error::Protocol("reader closed"));
+    #[test]
+    fn subgroup_shared_vector_every_split() {
+        // Derived §11.4.2 Figures 24-25. Shared independently with Web codec.
+        let mut writer = SubgroupWriter::new(test_header(), Limits::default()).unwrap();
+        let mut bytes = writer.header_bytes().to_vec();
+        let first = test_object(4);
+        writer.write_object(&first, &mut bytes).unwrap();
+        let mut second = test_object(5);
+        second.payload.clear();
+        writer.write_object(&second, &mut bytes).unwrap();
+        assert_eq!(bytes, test_hex("1501020380040001aa00000000"));
+        for split in 0..=bytes.len() {
+            let mut reader = SubgroupReader::new(Limits::default());
+            let mut records = reader.push(&bytes[..split]).unwrap();
+            records.extend(reader.push(&bytes[split..]).unwrap());
+            reader.finish().unwrap();
+            assert_eq!(records, vec![first.clone(), second.clone()]);
+            assert_eq!(reader.header(), Some(&test_header()))
         }
-        let result = self.push_inner(input);
-        if result.is_err() {
-            self.failed = true
-        }
-        result
-    }
-
-    fn push_inner(&mut self, input: &[u8]) -> Result<Vec<FetchRecord>> {
-        if self
-            .buffer
-            .len()
-            .checked_add(input.len())
-            .filter(|n| *n <= self.limits.max_buffer)
-            .is_none()
-        {
-            return Err(Error::Limit("stream buffer"));
-        }
-        self.buffer.extend_from_slice(input);
-        let mut used = 0;
-        let mut out = Vec::new();
-        loop {
-            let mut c = Cursor::new(&self.buffer[used..]);
-            if self.request_id.is_none() {
-                let parsed = (|| {
-                    if c.int()? != FETCH_STREAM_TYPE {
-                        return Err(Error::Protocol("invalid fetch header"));
-                    }
-                    c.int()
-                })();
-                match parsed {
-                    Ok(id) => {
-                        self.request_id = Some(id);
-                        used += c.pos;
-                        continue;
-                    }
-                    Err(Error::Incomplete) => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            if c.rest().is_empty() {
-                break;
-            }
-            if out.len() >= self.limits.max_items {
-                return Err(Error::Limit("records per push"));
-            }
-            match fetch_record(&mut c, &self.state, self.order, self.limits) {
-                Ok((record, state)) => {
-                    used += c.pos;
-                    self.state = state;
-                    out.push(record)
-                }
-                Err(Error::Incomplete) => break,
-                Err(e) => return Err(e),
-            }
-        }
-        self.buffer.drain(..used);
-        Ok(out)
-    }
-
-    pub fn finish(&mut self) -> Result<()> {
-        if self.closed || self.failed {
-            return Err(Error::Protocol("reader closed"));
-        }
-        self.closed = true;
-        if self.request_id.is_none() || !self.buffer.is_empty() {
-            return Err(Error::Protocol("FIN in serialized fetch"));
-        }
-        Ok(())
-    }
-}
-pub struct FetchWriter {
-    bytes: Vec<u8>,
-    limits: Limits,
-    order: GroupOrder,
-    state: FetchState,
-}
-impl FetchWriter {
-    pub fn new(request_id: u64, order: GroupOrder, limits: Limits) -> Self {
-        let mut bytes = Vec::new();
-        encode_varint(FETCH_STREAM_TYPE, &mut bytes);
-        encode_varint(request_id, &mut bytes);
-        Self {
-            bytes,
-            limits,
-            order,
-            state: FetchState::default(),
-        }
-    }
-
-    pub fn header_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub fn write_record(&mut self, record: &FetchRecord, out: &mut Vec<u8>) -> Result<()> {
-        if matches!(record, FetchRecord::EndOfGroup | FetchRecord::EndOfTrack) {
-            let mut location = self
-                .state
-                .location
-                .ok_or(Error::Protocol("end without prior object"))?;
-            encode_varint(
-                if matches!(record, FetchRecord::EndOfGroup) {
-                    fetch_flags::END_OF_GROUP
-                } else {
-                    fetch_flags::END_OF_TRACK
-                },
-                out,
+        for split in 0..=bytes.len() {
+            let mut reader = ChunkedSubgroupReader::new(Limits::default());
+            let input = Bytes::copy_from_slice(&bytes);
+            let mut records = reader.push(input.slice(..split)).unwrap();
+            records.extend(reader.push(input.slice(split..)).unwrap());
+            assert_eq!(
+                records,
+                [
+                    first.clone().map_payload(copy_stream_payload),
+                    second.clone().map_payload(copy_stream_payload)
+                ]
             );
-            location.object_id = u64::MAX;
-            self.state.location = Some(location);
-            return Ok(());
+            assert_eq!(reader.header(), Some(&test_header()));
+            reader.finish().unwrap();
         }
-        if let FetchRecord::EndOfRange { kind, location } = record {
-            let mut bytes = Vec::new();
-            encode_varint(
-                match kind {
-                    RangeKind::NonExistent => fetch_flags::RANGE_NON_EXISTENT,
-                    RangeKind::Unknown => fetch_flags::RANGE_UNKNOWN,
-                    RangeKind::TimedOut => fetch_flags::RANGE_TIMED_OUT,
-                    RangeKind::Gone => fetch_flags::RANGE_GONE,
-                },
-                &mut bytes,
-            );
-            let (group, object) = match self.state.location {
-                None => (location.group_id, location.object_id),
-                Some(p) => {
-                    let group = match self.order {
-                        GroupOrder::Ascending => location.group_id.checked_sub(p.group_id),
-                        GroupOrder::Descending => p.group_id.checked_sub(location.group_id),
+        let mut reader = SubgroupReader::new(Limits::default());
+        let mut objects = vec![];
+        for byte in &bytes {
+            objects.extend(reader.push(&[*byte]).unwrap())
+        }
+        reader.finish().unwrap();
+        assert_eq!(objects.len(), 2);
+    }
+
+    #[test]
+    fn chunked_subgroup_releases_input_and_replays_owned_blocks() {
+        let mut first = test_object(66_000);
+        first.properties = vec![Property {
+            kind: 3,
+            value: PropertyValue::Bytes(vec![0xf1; 259]),
+        }];
+        first.payload = (0..40_000)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>()
+            .into();
+        let mut writer = SubgroupWriter::new(test_header(), Limits::default()).unwrap();
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&first, &mut encoded).unwrap();
+        let prefix_len = encoded.len() - first.payload.len();
+        let mut reader = ChunkedSubgroupReader::new(Limits::default());
+        for byte in &encoded[..prefix_len] {
+            assert!(reader
+                .push(Bytes::copy_from_slice(&[*byte]))
+                .unwrap()
+                .is_empty());
+        }
+        let input = Bytes::from(encoded.clone());
+        let mut actual = Vec::new();
+        for start in (prefix_len..encoded.len()).step_by(1200) {
+            let end = (start + 1200).min(encoded.len());
+            actual.extend(reader.push(input.slice(start..end)).unwrap());
+            assert!(input.is_unique(), "no input allocation retained");
+        }
+        reader.finish().unwrap();
+        let [record] = actual.as_slice() else {
+            panic!("expected one complete object")
+        };
+        assert_eq!(*record, first.clone().map_payload(copy_stream_payload));
+        assert_eq!(
+            record.payload.chunks().map(Bytes::len).collect::<Vec<_>>(),
+            [16_384, 16_384, 7_232],
+        );
+        let pointers = record
+            .payload
+            .chunks()
+            .map(|chunk| chunk.as_ptr())
+            .collect::<Vec<_>>();
+
+        let live = SubgroupWriter::new(test_header(), Limits::default())
+            .unwrap()
+            .write_object_chunks(record)
+            .unwrap();
+        assert_eq!(
+            live[1..]
+                .iter()
+                .map(|chunk| chunk.as_ptr())
+                .collect::<Vec<_>>(),
+            pointers
+        );
+        assert_eq!(live.concat(), encoded[test_header().encode().len()..]);
+        let mut writer = FetchWriter::new(9, GroupOrder::Ascending, Limits::default());
+        let mut fetch = writer.header_bytes().to_vec();
+        let chunks = writer.write_object_chunks(record).unwrap();
+        assert_eq!(
+            chunks[1..]
+                .iter()
+                .map(|chunk| chunk.as_ptr())
+                .collect::<Vec<_>>(),
+            pointers
+        );
+        for chunk in chunks {
+            fetch.extend_from_slice(&chunk);
+        }
+        let mut reader = FetchReader::new(GroupOrder::Ascending, Limits::default());
+        assert_eq!(reader.push(&fetch).unwrap(), [FetchRecord::Object(first)]);
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn chunked_subgroup_compacts_tiny_fragments_and_requires_complete_payload() {
+        let mut first = test_object(4);
+        first.payload = vec![0xab; 96].into();
+        let mut writer = SubgroupWriter::new(test_header(), Limits::default()).unwrap();
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&first, &mut encoded).unwrap();
+        let mut reader = ChunkedSubgroupReader::new(Limits::default());
+        let mut truncated = ChunkedSubgroupReader::new(Limits::default());
+        for byte in &encoded[..encoded.len() - 1] {
+            let chunk = Bytes::copy_from_slice(&[*byte]);
+            assert!(reader.push(chunk.clone()).unwrap().is_empty());
+            assert!(truncated.push(chunk).unwrap().is_empty());
+        }
+        assert!(truncated.finish().is_err());
+        let result = reader.push(Bytes::from_static(&[0xab])).unwrap();
+        assert_eq!(result[0].payload.chunks().count(), 1);
+        assert_eq!(result, [first.map_payload(copy_stream_payload)]);
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn shared_subgroup_payload_survives_later_pushes_and_reader_drop() {
+        let mut writer = SubgroupWriter::new(test_header(), Limits::default()).unwrap();
+        let mut first = test_object(4);
+        first.payload = vec![0xa5; 120_000].into();
+        let mut second = test_object(5);
+        second.payload = vec![0x5a; 120_000].into();
+
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&first, &mut encoded).unwrap();
+        let mut reader = SubgroupReader::new_shared(Limits::default());
+        let mut decoded = Vec::new();
+        for chunk in encoded.chunks(16_384) {
+            decoded.extend(reader.push(chunk).unwrap());
+        }
+        assert_eq!(decoded.len(), 1);
+        let cached = decoded.pop().unwrap();
+
+        encoded.clear();
+        writer.write_object(&second, &mut encoded).unwrap();
+        for chunk in encoded.chunks(16_384) {
+            decoded.extend(reader.push(chunk).unwrap());
+        }
+        reader.finish().unwrap();
+        drop(reader);
+        assert_eq!(cached, first);
+        assert_eq!(decoded, vec![second]);
+    }
+
+    #[test]
+    fn subgroup_property_error_preserves_output_and_delta_state() {
+        let mut writer = SubgroupWriter::new(test_header(), Limits::default()).unwrap();
+        let mut encoded = writer.header_bytes().to_vec();
+        writer.write_object(&test_object(4), &mut encoded).unwrap();
+        let valid_prefix = encoded.clone();
+        let mut invalid = test_object(5);
+        invalid.properties.push(Property {
+            kind: 1,
+            value: PropertyValue::VarInt(3),
+        });
+        assert!(writer.write_object(&invalid, &mut encoded).is_err());
+        assert_eq!(encoded, valid_prefix);
+        let retry = test_object(5);
+        writer.write_object(&retry, &mut encoded).unwrap();
+        let mut reader = SubgroupReader::new(Limits::default());
+        assert_eq!(reader.push(&encoded).unwrap(), vec![test_object(4), retry]);
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn every_subgroup_header_variant() {
+        for properties in [false, true] {
+            for end in [false, true] {
+                for first in [false, true] {
+                    for priority in [None, Some(255)] {
+                        for mode in [
+                            SubgroupIdMode::Zero,
+                            SubgroupIdMode::FirstObject,
+                            SubgroupIdMode::Explicit(u64::MAX),
+                        ] {
+                            let h = SubgroupHeader {
+                                track_alias: u64::MAX,
+                                group_id: u64::MAX,
+                                subgroup_id: mode,
+                                priority,
+                                properties,
+                                end_of_group: end,
+                                first_object: first,
+                            };
+                            let mut o = test_object(u64::MAX);
+                            o.group_id = u64::MAX;
+                            o.subgroup_id = Some(match mode {
+                                SubgroupIdMode::Zero => 0,
+                                SubgroupIdMode::FirstObject => o.object_id,
+                                SubgroupIdMode::Explicit(v) => v,
+                            });
+                            o.priority = priority.unwrap_or(128);
+                            let mut w = SubgroupWriter::new(h.clone(), Limits::default()).unwrap();
+                            let mut bytes = w.header_bytes().to_vec();
+                            w.write_object(&o, &mut bytes).unwrap();
+                            for split in 0..=bytes.len() {
+                                let mut r = SubgroupReader::new(Limits::default());
+                                let mut v = r.push(&bytes[..split]).unwrap();
+                                v.extend(r.push(&bytes[split..]).unwrap());
+                                r.finish().unwrap();
+                                assert_eq!(v, vec![o.clone()]);
+                                assert_eq!(r.header(), Some(&h))
+                            }
+                        }
                     }
-                    .ok_or(Error::Protocol("range out of order"))?;
-                    let object = if group == 0 {
-                        location
-                            .object_id
-                            .checked_sub(p.object_id)
-                            .and_then(|v| v.checked_sub(1))
-                            .ok_or(Error::Protocol("range out of order"))?
-                    } else {
-                        location.object_id
-                    };
-                    (group, object)
                 }
-            };
-            encode_varint(group, &mut bytes);
-            encode_varint(object, &mut bytes);
-            out.extend(bytes);
-            self.state.location = Some(*location);
-            return Ok(());
+            }
         }
-        let FetchRecord::Object(object) = record else {
-            unreachable!()
-        };
-        self.write_object_header(object, object.payload.len(), out)?;
-        out.extend_from_slice(&object.payload);
-        Ok(())
+        for kind in [0, 5, 0x16, 0x17, 0x1e, 0x36, 0x56, 0x76, 0x7f, 0x80] {
+            assert!(SubgroupReader::new(Limits::default())
+                .push(&[kind, 0, 0, 0])
+                .is_err())
+        }
     }
 
-    /// Encode a FETCH object's fields and borrow its media bytes by reference.
-    pub fn write_object_chunks(&mut self, object: &Object<StreamPayload>) -> Result<Vec<Bytes>> {
-        let mut header = Vec::new();
-        self.write_object_header(object, object.payload.len(), &mut header)?;
-        Ok(object.payload.with_header(header.into()))
-    }
-
-    fn write_object_header<P>(
-        &mut self,
-        object: &Object<P>,
-        len: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        validate_object_len(object, len, self.limits)?;
-        if object.status != ObjectStatus::Normal {
-            return Err(Error::Protocol("fetch cannot carry status"));
+    #[test]
+    fn subgroup_status_deltas_malformed_and_limits() {
+        let mut w = SubgroupWriter::new(test_header(), Limits::default()).unwrap();
+        let mut bytes = w.header_bytes().to_vec();
+        let mut a = test_object(4);
+        a.properties = vec![Property {
+            kind: 2,
+            value: PropertyValue::VarInt(9),
+        }];
+        w.write_object(&a, &mut bytes).unwrap();
+        let first_boundary = bytes.len();
+        let mut b = test_object(17);
+        b.payload.clear();
+        b.status = ObjectStatus::EndOfGroup;
+        w.write_object(&b, &mut bytes).unwrap();
+        assert!(w.write_object(&test_object(18), &mut bytes).is_err());
+        let mut r = SubgroupReader::new(Limits::default());
+        assert_eq!(r.push(&bytes).unwrap(), vec![a, b]);
+        r.finish().unwrap();
+        for split in 0..bytes.len() {
+            let mut r = SubgroupReader::new(Limits::default());
+            let _ = r.push(&bytes[..split]);
+            assert_eq!(
+                r.finish().is_ok(),
+                split == first_boundary,
+                "FIN offset {split}"
+            );
         }
-        let (group_delta, object_delta) = match self.state.location {
-            None => (Some(object.group_id), Some(object.object_id)),
-            Some(p) if p.group_id == object.group_id => {
-                let delta = if p.object_id.checked_add(1) == Some(object.object_id) {
-                    None
-                } else {
-                    Some(
-                        object
-                            .object_id
-                            .checked_sub(p.object_id)
-                            .and_then(|v| v.checked_sub(2))
-                            .ok_or(Error::Protocol("fetch objects out of order"))?,
-                    )
-                };
-                (None, delta)
-            }
-            Some(p) => {
-                let delta = match self.order {
-                    GroupOrder::Ascending => object.group_id.checked_sub(p.group_id),
-                    GroupOrder::Descending => p.group_id.checked_sub(object.group_id),
-                }
-                .and_then(|n| n.checked_sub(1))
-                .ok_or(Error::Protocol("fetch groups out of order"))?;
-                (Some(delta), Some(object.object_id))
-            }
+        let mut b = test_header().encode();
+        b.extend([0, 0, 0, 1]);
+        assert!(SubgroupReader::new(Limits::default()).push(&b).is_err());
+        let mut b = test_header().encode();
+        b.extend([0, 2, 2, 9, 0, 3]);
+        assert!(SubgroupReader::new(Limits::default()).push(&b).is_err());
+        let mut b = test_header().encode();
+        encode_varint(u64::MAX, &mut b);
+        b.extend([0, 1, 1, 0, 0, 1, 1]);
+        assert!(SubgroupReader::new(Limits::default()).push(&b).is_err());
+        let limits = Limits {
+            max_payload: 1,
+            ..Limits::default()
         };
-        let (mode, subgroup) = match object.subgroup_id {
-            None => (fetch_flags::NO_SUBGROUP, None),
-            Some(0) => (fetch_flags::SUBGROUP_ZERO, None),
-            Some(id) if self.state.subgroup == Some(id) => (fetch_flags::SUBGROUP_PREVIOUS, None),
-            Some(id) if self.state.subgroup.and_then(|p| p.checked_add(1)) == Some(id) => {
-                (fetch_flags::SUBGROUP_INCREMENT, None)
-            }
-            Some(id) => (fetch_flags::SUBGROUP_EXPLICIT, Some(id)),
+        let mut b = test_header().encode();
+        b.extend([0, 0, 2]);
+        assert!(SubgroupReader::new(limits).push(&b).is_err());
+        let limits = Limits {
+            max_buffer: 2,
+            ..Limits::default()
         };
-        let priority = self.state.priority != Some(object.priority);
-        let flags = mode
-            | (u64::from(group_delta.is_some()) * fetch_flags::GROUP_DELTA)
-            | (u64::from(object_delta.is_some()) * fetch_flags::OBJECT_DELTA)
-            | (u64::from(priority) * fetch_flags::PRIORITY)
-            | (u64::from(!object.properties.is_empty()) * fetch_flags::PROPERTIES);
-        let start = out.len();
-        encode_varint(flags, out);
-        if let Some(delta) = group_delta {
-            encode_varint(delta, out);
-        }
-        if let Some(id) = subgroup {
-            encode_varint(id, out);
-        }
-        if let Some(delta) = object_delta {
-            encode_varint(delta, out);
-        }
-        if priority {
-            out.push(object.priority);
-        }
-        if flags & fetch_flags::PROPERTIES != 0 {
-            if let Err(error) = write_properties(&object.properties, self.limits, out) {
-                out.truncate(start);
-                return Err(error);
-            }
-        }
-        encode_varint(len as u64, out);
-        self.state = FetchState {
-            location: Some(object.location()),
-            subgroup: object.subgroup_id,
-            priority: Some(object.priority),
-        };
-        Ok(())
-    }
-
-    /// Append a caller-selected header variant (§11.4.4), validating the
-    /// complete serialized record and returning its decoded fields before
-    /// committing writer state. This supports all noncanonical legal flags.
-    pub fn write_serialized(
-        &mut self,
-        serialized: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<FetchRecord> {
-        let mut c = Cursor::new(serialized);
-        let (record, state) = fetch_record(&mut c, &self.state, self.order, self.limits)?;
-        if !c.rest().is_empty() {
-            return Err(Error::Protocol("trailing fetch record"));
-        }
-        out.extend_from_slice(serialized);
-        self.state = state;
-        Ok(record)
+        assert!(SubgroupReader::new(limits).push(&[0; 3]).is_err());
     }
 }
