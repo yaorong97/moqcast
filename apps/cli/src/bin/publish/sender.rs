@@ -24,7 +24,7 @@ use std::sync::{
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tracing::debug;
 
-use crate::capture::CapturedFrame;
+use crate::capture::{CapturedAudioFrame, CapturedVideoFrame};
 use crate::encoder::normalized_video_codec;
 use crate::video_capture::VideoCapture;
 
@@ -105,24 +105,20 @@ impl<'a> PublishSender<'a> {
 
     pub(crate) async fn handle_video_frame(
         &mut self,
-        frame: Option<CapturedFrame>,
+        frame: Option<CapturedVideoFrame>,
         queued_objects: usize,
         publisher_session: &mut NativePublisherSession,
         video_capture: &mut VideoCapture,
         ctrl_c: &CtrlCSignal,
     ) -> Result<bool> {
         self.update_pending_media(publisher_session, queued_objects);
-        let frame = frame.ok_or_else(|| anyhow!("GStreamer video capture pipeline stopped"))?;
-        let CapturedFrame::Video {
+        let CapturedVideoFrame {
             payload,
             is_keyframe,
             duration_us,
             capture_timestamp_us,
             dependency_lost,
-        } = frame
-        else {
-            return Ok(false);
-        };
+        } = frame.ok_or_else(|| anyhow!("GStreamer video capture pipeline stopped"))?;
 
         let video_track = self.config.video.track.as_str();
         if dependency_lost && !is_keyframe {
@@ -173,22 +169,18 @@ impl<'a> PublishSender<'a> {
 
     pub(crate) async fn handle_audio_frame(
         &mut self,
-        frame: Option<CapturedFrame>,
+        frame: Option<CapturedAudioFrame>,
         queued_objects: usize,
         publisher_session: &mut NativePublisherSession,
         video_capture: &mut VideoCapture,
         ctrl_c: &CtrlCSignal,
     ) -> Result<bool> {
         self.update_pending_media(publisher_session, queued_objects);
-        let frame = frame.ok_or_else(|| anyhow!("GStreamer audio capture pipeline stopped"))?;
-        let CapturedFrame::Audio {
+        let CapturedAudioFrame {
             packet,
             duration_us,
             capture_timestamp_us,
-        } = frame
-        else {
-            return Ok(false);
-        };
+        } = frame.ok_or_else(|| anyhow!("GStreamer audio capture pipeline stopped"))?;
 
         let prepared = self.prepare_audio(&packet, duration_us)?;
         let sequence = prepared.sequence;

@@ -38,6 +38,10 @@ mod encoder;
 mod sender;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "publish/video_adaptation.rs"]
+mod video_adaptation;
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "publish/video_capture.rs"]
 mod video_capture;
 
@@ -63,7 +67,8 @@ mod app {
     use super::audio_capture::AudioCapture;
     use super::camera;
     use super::capture::{
-        CapturedFrame, AUDIO_CAPTURE_QUEUE_CAPACITY, VIDEO_CAPTURE_QUEUE_CAPACITY,
+        CapturedAudioFrame, CapturedVideoFrame, AUDIO_CAPTURE_QUEUE_CAPACITY,
+        VIDEO_CAPTURE_QUEUE_CAPACITY,
     };
     use super::encoder::{normalized_audio_codec, normalized_video_codec};
     use super::sender::PublishSender;
@@ -204,8 +209,8 @@ mod app {
     }
 
     async fn send_capture(
-        video_samples: &mut mpsc::Receiver<CapturedFrame>,
-        audio_samples: &mut mpsc::Receiver<CapturedFrame>,
+        video_samples: &mut mpsc::Receiver<CapturedVideoFrame>,
+        audio_samples: &mut mpsc::Receiver<CapturedAudioFrame>,
         publisher_session: &mut NativePublisherSession,
         video_capture: &mut VideoCapture,
         config: &PublishConfig,
@@ -344,7 +349,7 @@ mod app {
             .expect("start synthetic H.264 capture");
             let deadline = Instant::now() + Duration::from_secs(10);
             let keyframe = loop {
-                if let Ok(CapturedFrame::Video {
+                if let Ok(CapturedVideoFrame {
                     payload,
                     is_keyframe: true,
                     ..

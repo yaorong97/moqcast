@@ -11,7 +11,7 @@ use std::sync::{
 use tokio::sync::mpsc;
 
 use crate::capture::{
-    capture_timestamp_us, spawn_bus_logger, CapturedFrame, AUDIO_CAPTURE_QUEUE_CAPACITY,
+    capture_timestamp_us, spawn_bus_logger, CapturedAudioFrame, AUDIO_CAPTURE_QUEUE_CAPACITY,
 };
 use crate::encoder::build_audio_encoder;
 use moqcast_cli::config::{enabled_audio, PublishConfig};
@@ -24,7 +24,7 @@ pub(crate) struct AudioCapture {
 impl AudioCapture {
     pub(crate) fn start(
         config: &PublishConfig,
-        sender: mpsc::Sender<CapturedFrame>,
+        sender: mpsc::Sender<CapturedAudioFrame>,
         queued_capture_bytes: Arc<AtomicUsize>,
     ) -> Result<Self> {
         let audio = enabled_audio(config)?
@@ -78,7 +78,7 @@ impl AudioCapture {
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let frame_bytes = map.as_slice().len();
-                    let frame = CapturedFrame::Audio {
+                    let frame = CapturedAudioFrame {
                         capture_timestamp_us: capture_timestamp_us(sink, &sample),
                         packet: map.as_slice().to_vec(),
                         duration_us: buffer

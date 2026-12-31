@@ -1,4 +1,4 @@
-//! GStreamer video capture and encoder control for the publisher.
+//! GStreamer video capture pipeline and live encoder property application for the publisher.
 
 use anyhow::{anyhow, Context, Result};
 use gstreamer as gst;
@@ -14,9 +14,10 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::capture::{
-    capture_timestamp_us, spawn_bus_logger, CapturedFrame, VIDEO_CAPTURE_QUEUE_CAPACITY,
+    capture_timestamp_us, spawn_bus_logger, CapturedVideoFrame, VIDEO_CAPTURE_QUEUE_CAPACITY,
 };
 use crate::encoder::build_video_encoder;
+use crate::video_adaptation::{VideoAdaptation, VideoAdaptationChanges, VideoEncoderCapabilities};
 use moqcast_cli::config::VideoEncodingConfig;
 use moqcast_cli::gst_elements::element;
 
@@ -24,27 +25,10 @@ pub(crate) struct VideoCapture {
     pipeline: gst::Pipeline,
     video_rate: gst::Element,
     output_caps: gst::Element,
-    nominal_size: (u32, u32),
-    applied_size: (u32, u32),
-    last_resize: Option<Instant>,
     encoder: gst::Element,
     encoder_factory: String,
-    capabilities: VideoEncoderCapabilities,
-    applied_bitrate_bps: u32,
-    nominal_fps: u32,
-    applied_fps: u32,
-    last_profile_change: Option<Instant>,
-    healthy_since: Option<Instant>,
-    enforced_recovery: bool,
-    remote_decision: Option<(MediaCongestionDecision, Instant)>,
+    adaptation: VideoAdaptation,
     last_keyframe_request: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VideoEncoderCapabilities {
-    bitrate: bool,
-    fps: bool,
-    profile: bool,
 }
 
 impl VideoCapture {
@@ -52,7 +36,7 @@ impl VideoCapture {
     pub(crate) fn start(
         source: gst::Element,
         encoding: &VideoEncodingConfig,
-        sender: mpsc::Sender<CapturedFrame>,
+        sender: mpsc::Sender<CapturedVideoFrame>,
         queued_capture_bytes: Arc<AtomicUsize>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::new();
@@ -107,7 +91,7 @@ impl VideoCapture {
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let frame_bytes = map.as_slice().len();
-                    let frame = CapturedFrame::Video {
+                    let frame = CapturedVideoFrame {
                         capture_timestamp_us: capture_timestamp_us(sink, &sample),
                         dependency_lost: dependency_lost.swap(false, Ordering::Relaxed),
                         payload: map.as_slice().to_vec(),
@@ -134,8 +118,10 @@ impl VideoCapture {
             .factory()
             .map(|factory| factory.name().to_string())
             .unwrap_or_default();
-        let mut capabilities = video_encoder_capabilities(&encoder_factory);
-        capabilities.bitrate |= live_bitrate_property(&encoder, &encoder_factory).is_some();
+        let capabilities = VideoEncoderCapabilities::for_factory(
+            &encoder_factory,
+            live_bitrate_property(&encoder, &encoder_factory).is_some(),
+        );
         debug!(
             "video encoder capabilities factory={} bitrate={} fps={} profile={}",
             encoder_factory, capabilities.bitrate, capabilities.fps, capabilities.profile,
@@ -144,19 +130,14 @@ impl VideoCapture {
             pipeline,
             video_rate,
             output_caps,
-            nominal_size,
-            applied_size: nominal_size,
-            last_resize: None,
             encoder,
             encoder_factory,
-            capabilities,
-            applied_bitrate_bps: encoding.bitrate_bps,
-            nominal_fps: encoding.fps,
-            applied_fps: encoding.fps,
-            last_profile_change: None,
-            healthy_since: None,
-            enforced_recovery: false,
-            remote_decision: None,
+            adaptation: VideoAdaptation::new(
+                nominal_size,
+                encoding.fps,
+                encoding.bitrate_bps,
+                capabilities,
+            ),
             last_keyframe_request: None,
         })
     }
@@ -166,10 +147,8 @@ impl VideoCapture {
         decision: MediaCongestionDecision,
         recovery_hold_ms: u64,
     ) {
-        self.remote_decision = Some((
-            decision,
-            Instant::now() + Duration::from_millis(recovery_hold_ms),
-        ));
+        self.adaptation
+            .set_remote_congestion_decision(decision, recovery_hold_ms, Instant::now());
     }
 
     pub(crate) fn congestion_suggestion_satisfied(
@@ -177,11 +156,8 @@ impl VideoCapture {
         decision: MediaCongestionDecision,
         nominal_bitrate_bps: u32,
     ) -> bool {
-        !congestion_suggestion_reduces_bitrate(
-            decision,
-            nominal_bitrate_bps,
-            self.applied_bitrate_bps,
-        )
+        self.adaptation
+            .congestion_suggestion_satisfied(decision, nominal_bitrate_bps)
     }
 
     pub(crate) fn apply_congestion_decision(
@@ -189,9 +165,12 @@ impl VideoCapture {
         decision: MediaCongestionDecision,
         nominal_bitrate_bps: u32,
     ) -> u32 {
-        let decision = self.effective_congestion_decision(decision);
-        let target_bitrate_bps = self.apply_bitrate_limit(decision, None, nominal_bitrate_bps);
-        self.apply_fps_limit(decision, self.nominal_fps, target_bitrate_bps);
+        let (target_bitrate_bps, changes) = self.adaptation.apply_congestion_decision(
+            decision,
+            nominal_bitrate_bps,
+            Instant::now(),
+        );
+        self.apply_changes(changes, None);
         target_bitrate_bps
     }
 
@@ -202,99 +181,61 @@ impl VideoCapture {
         mode: MediaRateControlMode,
         nominal_bitrate_bps: u32,
     ) -> u32 {
-        if mode != MediaRateControlMode::Enforced {
-            return self.applied_bitrate_bps;
-        }
         let rate_limit_bps = rate.map(|estimate| estimate.target_bitrate_bps);
-        let decision = self.effective_congestion_decision(decision);
-        self.enforced_recovery = true;
-        if decision.state.rank() == 0 && rate.is_some_and(|rate| rate.state.rank() == 0) {
-            self.healthy_since.get_or_insert_with(Instant::now);
-        } else {
-            self.healthy_since = None;
-        }
-        let target_bitrate_bps =
-            self.apply_bitrate_limit(decision, rate_limit_bps, nominal_bitrate_bps);
-        self.apply_fps_limit(decision, self.nominal_fps, target_bitrate_bps);
+        let (target_bitrate_bps, changes) = self.adaptation.apply_rate_control(
+            decision,
+            rate,
+            mode,
+            nominal_bitrate_bps,
+            Instant::now(),
+        );
+        self.apply_changes(changes, rate_limit_bps);
         target_bitrate_bps
     }
 
-    fn effective_congestion_decision(
-        &mut self,
-        mut decision: MediaCongestionDecision,
-    ) -> MediaCongestionDecision {
-        if let Some((remote_decision, expires_at)) = self.remote_decision {
-            if Instant::now() >= expires_at {
-                self.remote_decision = None;
-            } else if remote_decision.state.rank() > decision.state.rank() {
-                decision = remote_decision;
+    fn apply_changes(&mut self, changes: VideoAdaptationChanges, rate_limit_bps: Option<u32>) {
+        if let Some((width, height)) = changes.new_size {
+            self.output_caps
+                .set_property("caps", raw_video_size((width, height)));
+            debug!(
+                width,
+                height,
+                bitrate = self.adaptation.applied_bitrate_bps(),
+                "adapted native encoder resolution"
+            );
+        }
+        if changes.request_keyframe {
+            self.request_keyframe();
+        }
+        if let Some(target_bitrate_bps) = changes.new_bitrate_bps {
+            if self.set_encoder_bitrate(target_bitrate_bps) {
+                if let Some(decision) = changes.effective_decision {
+                    debug!(
+                        "native congestion state={} bitrate={}bps scale={}permille rate_limit_bps={}",
+                        decision.state.as_str(),
+                        target_bitrate_bps,
+                        decision.video_bitrate_scale_per_mille,
+                        rate_limit_bps
+                            .map_or_else(|| "none".to_string(), |value| value.to_string()),
+                    );
+                }
             }
         }
-        decision
+        if let Some(target_fps) = changes.new_fps {
+            self.video_rate.set_property("max-rate", target_fps as i32);
+            if let Some(decision) = changes.effective_decision {
+                debug!(
+                    "native congestion state={} fps={} scale={}permille",
+                    decision.state.as_str(),
+                    target_fps,
+                    decision.video_fps_scale_per_mille,
+                );
+            }
+        }
     }
 
-    fn apply_fps_limit(
-        &mut self,
-        decision: MediaCongestionDecision,
-        nominal_fps: u32,
-        target_bitrate_bps: u32,
-    ) {
-        if !self.capabilities.fps {
-            return;
-        }
-        let congestion_fps = nominal_fps
-            .saturating_mul(decision.video_fps_scale_per_mille as u32)
-            .saturating_div(1_000)
-            .max(1);
-        // Keep the native shell on the same discrete FPS tiers as the Web
-        // publisher. The bitrate controller may produce an arbitrary target,
-        // so map it to the highest supported profile tier below that target.
-        let profile_fps = profile_fps_for_bitrate(nominal_fps, target_bitrate_bps);
-        let mut target_fps = congestion_fps.min(profile_fps).max(1);
-        if target_fps > self.applied_fps && !self.profile_upgrade_allowed() {
-            target_fps = self.applied_fps;
-        }
-        if target_fps == self.applied_fps {
-            return;
-        }
-        self.video_rate.set_property("max-rate", target_fps as i32);
-        if target_fps < self.applied_fps {
-            self.last_profile_change = Some(Instant::now());
-        }
-        self.applied_fps = target_fps;
-        debug!(
-            "native congestion state={} fps={} scale={}permille",
-            decision.state.as_str(),
-            target_fps,
-            decision.video_fps_scale_per_mille,
-        );
-    }
-
-    fn apply_bitrate_limit(
-        &mut self,
-        decision: MediaCongestionDecision,
-        rate_limit_bps: Option<u32>,
-        nominal_bitrate_bps: u32,
-    ) -> u32 {
-        let target_bitrate_bps = nominal_bitrate_bps
-            .saturating_mul(decision.video_bitrate_scale_per_mille as u32)
-            / 1_000;
-        let mut target_bitrate_bps = rate_limit_bps
-            .map(|limit| target_bitrate_bps.min(limit))
-            .unwrap_or(target_bitrate_bps);
-        target_bitrate_bps = profile_bitrate_for_target(
-            nominal_bitrate_bps,
-            target_bitrate_bps,
-            decision.video_profile_downshift_steps,
-        );
-        if target_bitrate_bps > self.applied_bitrate_bps && !self.profile_upgrade_allowed() {
-            target_bitrate_bps = self.applied_bitrate_bps;
-        }
-        self.apply_resolution_limit(target_bitrate_bps);
-        if target_bitrate_bps == self.applied_bitrate_bps {
-            return self.applied_bitrate_bps;
-        }
-        let updated = match self.encoder_factory.as_str() {
+    fn set_encoder_bitrate(&self, target_bitrate_bps: u32) -> bool {
+        match self.encoder_factory.as_str() {
             "x264enc" => {
                 self.encoder
                     .set_property("bitrate", target_bitrate_bps / 1_000);
@@ -320,82 +261,7 @@ impl VideoCapture {
                     }
                 },
             ),
-        };
-        if updated {
-            if target_bitrate_bps < self.applied_bitrate_bps {
-                self.last_profile_change = Some(Instant::now());
-            }
-            self.applied_bitrate_bps = target_bitrate_bps;
-            debug!(
-                "native congestion state={} bitrate={}bps scale={}permille rate_limit_bps={}",
-                decision.state.as_str(),
-                target_bitrate_bps,
-                decision.video_bitrate_scale_per_mille,
-                rate_limit_bps.map_or_else(|| "none".to_string(), |value| value.to_string()),
-            );
         }
-        self.applied_bitrate_bps
-    }
-
-    fn apply_resolution_limit(&mut self, bitrate: u32) {
-        if !self.capabilities.profile {
-            return;
-        }
-        // Match the Web profile ladder: 300kbps is the 180p ceiling,
-        // 350kbps is the 360p profile, and up to 1.2Mbps uses a 720p ceiling.
-        let max_height = if bitrate <= 300_000 {
-            180
-        } else if bitrate <= 350_000 {
-            360
-        } else if bitrate <= 1_200_000 {
-            720
-        } else {
-            self.nominal_size.1
-        };
-        let height = self.nominal_size.1.min(max_height).max(2) / 2 * 2;
-        let width = ((u64::from(self.nominal_size.0) * u64::from(height)
-            / u64::from(self.nominal_size.1)) as u32)
-            .max(2)
-            / 2
-            * 2;
-        let target = (width, height);
-        if target == self.applied_size {
-            return;
-        }
-        if height > self.applied_size.1 && !self.profile_upgrade_allowed() {
-            return;
-        }
-        // Enforced mode also gates recovery on a healthy rate estimate.
-        let hold = if height > self.applied_size.1 {
-            if self.enforced_recovery {
-                5
-            } else {
-                45
-            }
-        } else {
-            1
-        };
-        if self
-            .last_resize
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(hold))
-        {
-            return;
-        }
-        self.output_caps
-            .set_property("caps", raw_video_size(target));
-        self.applied_size = target;
-        self.last_resize = Some(Instant::now());
-        self.last_profile_change = Some(Instant::now());
-        self.request_keyframe();
-        debug!(width, height, bitrate, "adapted native encoder resolution");
-    }
-
-    fn profile_upgrade_allowed(&self) -> bool {
-        let hold = Duration::from_secs(if self.enforced_recovery { 5 } else { 45 });
-        self.last_profile_change
-            .is_none_or(|at| at.elapsed() >= hold)
-            && (!self.enforced_recovery
-                || self.healthy_since.is_some_and(|at| at.elapsed() >= hold))
     }
 
     pub(crate) fn request_keyframe(&mut self) {
@@ -426,81 +292,6 @@ impl VideoCapture {
 
     pub(crate) fn shutdown(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
-    }
-}
-
-fn profile_fps_for_bitrate(nominal_fps: u32, bitrate_bps: u32) -> u32 {
-    let profile_fps = if bitrate_bps <= 120_000 {
-        // Emergency 180p profile: keep motion continuity at 15fps.
-        15
-    } else if bitrate_bps <= 180_000 {
-        12
-    } else if bitrate_bps <= 400_000 {
-        15
-    } else if bitrate_bps < 1_000_000 {
-        24
-    } else {
-        nominal_fps
-    };
-    profile_fps.min(nominal_fps.max(1))
-}
-
-fn congestion_suggestion_reduces_bitrate(
-    decision: MediaCongestionDecision,
-    nominal_bitrate_bps: u32,
-    applied_bitrate_bps: u32,
-) -> bool {
-    let budget = nominal_bitrate_bps
-        .saturating_mul(u32::from(decision.video_bitrate_scale_per_mille))
-        / 1_000;
-    profile_bitrate_for_target(
-        nominal_bitrate_bps,
-        budget,
-        decision.video_profile_downshift_steps,
-    ) < applied_bitrate_bps
-}
-
-fn profile_bitrate_for_target(
-    nominal_bitrate_bps: u32,
-    target_bitrate_bps: u32,
-    downshift_steps: u8,
-) -> u32 {
-    if target_bitrate_bps >= nominal_bitrate_bps {
-        return nominal_bitrate_bps;
-    }
-    let snapped = [
-        1_200_000, 1_000_000, 700_000, 400_000, 350_000, 300_000, 180_000, 100_000,
-    ]
-    .into_iter()
-    .find(|profile| *profile <= target_bitrate_bps)
-    .unwrap_or(100_000);
-    // The shared policy expresses a direct profile downshift for the common
-    // 720p/1Mbps CLI profile. Preserve custom high-resolution ceilings while
-    // still applying the same rate estimate and emergency floor.
-    if nominal_bitrate_bps <= 1_200_000 {
-        let congestion_cap = [
-            nominal_bitrate_bps,
-            700_000,
-            400_000,
-            350_000,
-            300_000,
-            180_000,
-            100_000,
-        ][usize::from(downshift_steps.min(6))];
-        snapped.min(congestion_cap)
-    } else {
-        snapped
-    }
-}
-
-fn video_encoder_capabilities(factory: &str) -> VideoEncoderCapabilities {
-    let is_x264 = factory == "x264enc";
-    VideoEncoderCapabilities {
-        bitrate: is_x264,
-        // videorate limits the frame rate before the encoder.
-        fps: true,
-        // x264 supports resolution changes through videoscale and capsfilter.
-        profile: is_x264,
     }
 }
 
@@ -539,88 +330,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observation_modes_do_not_reconfigure_the_encoder_under_pressure() {
-        gst::init().unwrap();
-        // Core elements need no capture device or encoder plugins. If the
-        // observation modes try to configure them, the property write fails.
-        let pipeline = gst::Pipeline::new();
-        let element = pipeline.clone().upcast::<gst::Element>();
-        let mut capture = VideoCapture {
-            pipeline,
-            video_rate: element.clone(),
-            output_caps: element.clone(),
-            nominal_size: (1280, 720),
-            applied_size: (1280, 720),
-            last_resize: None,
-            encoder: element,
-            encoder_factory: "x264enc".into(),
-            capabilities: VideoEncoderCapabilities {
-                bitrate: true,
-                fps: true,
-                profile: true,
-            },
-            applied_bitrate_bps: 1_000_000,
-            nominal_fps: 30,
-            applied_fps: 30,
-            last_profile_change: None,
-            healthy_since: None,
-            enforced_recovery: false,
-            remote_decision: None,
-            last_keyframe_request: None,
-        };
-        let decision = moqcast_core::MediaCongestionPolicy::default()
-            .decision_for_state(moqcast_core::MediaCongestionState::Severe);
-        capture.set_remote_congestion_decision(decision, 10_000);
-        for mode in [MediaRateControlMode::Off, MediaRateControlMode::Shadow] {
-            assert_eq!(
-                capture.apply_rate_control(decision, None, mode, 1_000_000),
-                1_000_000
-            );
-            assert_eq!(capture.applied_fps, 30);
-            assert_eq!(capture.applied_size, (1280, 720));
-        }
-    }
-
-    #[test]
-    fn satisfied_remote_suggestions_do_not_renew_recovery_holds() {
-        let decision = moqcast_core::MediaCongestionPolicy::default()
-            .decision_for_state(moqcast_core::MediaCongestionState::Congested);
-        assert!(congestion_suggestion_reduces_bitrate(
-            decision, 1_000_000, 1_000_000
-        ));
-        assert!(!congestion_suggestion_reduces_bitrate(
-            decision, 1_000_000, 100_000
-        ));
-        assert!(!congestion_suggestion_reduces_bitrate(
-            decision, 1_000_000, 400_000
-        ));
-    }
-
-    #[test]
-    fn native_profile_fps_tiers_match_web_profiles() {
-        assert_eq!(profile_fps_for_bitrate(30, 100_000), 15);
-        assert_eq!(profile_fps_for_bitrate(30, 180_000), 12);
-        assert_eq!(profile_fps_for_bitrate(30, 300_000), 15);
-        assert_eq!(profile_fps_for_bitrate(30, 400_000), 15);
-        assert_eq!(profile_fps_for_bitrate(30, 700_000), 24);
-        assert_eq!(profile_fps_for_bitrate(30, 1_000_000), 30);
-        assert_eq!(profile_fps_for_bitrate(15, 1_000_000), 15);
-    }
-
-    #[test]
-    fn native_profile_bitrates_use_the_shared_discrete_ladder() {
-        assert_eq!(profile_bitrate_for_target(1_000_000, 900_000, 1), 700_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 900_000, 2), 400_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 400_000, 3), 350_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 200_000, 0), 180_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 99_000, 0), 100_000);
-        assert_eq!(
-            profile_bitrate_for_target(3_000_000, 2_000_000, 1),
-            1_200_000
-        );
-    }
-
-    #[test]
     #[ignore = "requires GStreamer videotestsrc, x264enc, h264parse, videoscale"]
     fn live_capture_reports_queue_gaps_and_renegotiates_resolution() {
         gst::init().unwrap();
@@ -647,28 +356,23 @@ mod tests {
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(400));
-        let first = receiver.try_recv().expect("first captured frame");
-        if let CapturedFrame::Video {
+        let CapturedVideoFrame {
             payload,
             capture_timestamp_us,
             ..
-        } = first
-        {
-            bytes.fetch_sub(payload.len(), Ordering::Relaxed);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_micros() as u64;
-            assert!(
-                now.saturating_sub(capture_timestamp_us) >= 200_000,
-                "timestamp must include queue age"
-            );
-        } else {
-            panic!("expected video");
-        }
+        } = receiver.try_recv().expect("first captured frame");
+        bytes.fetch_sub(payload.len(), Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        assert!(
+            now.saturating_sub(capture_timestamp_us) >= 200_000,
+            "timestamp must include queue age"
+        );
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Ok(CapturedFrame::Video {
+            if let Ok(CapturedVideoFrame {
                 payload,
                 dependency_lost,
                 ..
@@ -685,20 +389,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         for (bitrate, expected) in [(300_000, (320, 180)), (800_000, (640, 360))] {
-            capture.last_resize = None;
+            capture.adaptation.clear_resize_cooldown_for_test();
             if bitrate > 300_000 {
-                capture.apply_resolution_limit(bitrate);
+                let changes = capture
+                    .adaptation
+                    .plan_resolution_limit(bitrate, Instant::now());
+                capture.apply_changes(changes, None);
                 assert_eq!(
-                    capture.applied_size,
+                    capture.adaptation.applied_size(),
                     (320, 180),
                     "upgrade must respect its hold"
                 );
-                capture.last_profile_change = Some(Instant::now() - Duration::from_secs(46));
+                capture
+                    .adaptation
+                    .expire_profile_hold_for_test(Instant::now());
             }
-            capture.apply_resolution_limit(bitrate);
+            let changes = capture
+                .adaptation
+                .plan_resolution_limit(bitrate, Instant::now());
+            capture.apply_changes(changes, None);
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                if let Ok(CapturedFrame::Video {
+                if let Ok(CapturedVideoFrame {
                     payload,
                     is_keyframe,
                     ..
@@ -728,7 +440,7 @@ mod tests {
             }
         }
         capture.shutdown();
-        while let Ok(CapturedFrame::Video { payload, .. }) = receiver.try_recv() {
+        while let Ok(CapturedVideoFrame { payload, .. }) = receiver.try_recv() {
             bytes.fetch_sub(payload.len(), Ordering::Relaxed);
         }
         assert_eq!(bytes.load(Ordering::Relaxed), 0);

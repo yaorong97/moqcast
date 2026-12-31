@@ -13,19 +13,18 @@ pub(crate) const VIDEO_CAPTURE_QUEUE_CAPACITY: usize = 4;
 // even though the transport itself is using the datagram fast path.
 pub(crate) const AUDIO_CAPTURE_QUEUE_CAPACITY: usize = 16;
 
-pub(crate) enum CapturedFrame {
-    Video {
-        payload: Vec<u8>,
-        is_keyframe: bool,
-        dependency_lost: bool,
-        duration_us: Option<u64>,
-        capture_timestamp_us: u64,
-    },
-    Audio {
-        packet: Vec<u8>,
-        duration_us: Option<u64>,
-        capture_timestamp_us: u64,
-    },
+pub(crate) struct CapturedVideoFrame {
+    pub payload: Vec<u8>,
+    pub is_keyframe: bool,
+    pub dependency_lost: bool,
+    pub duration_us: Option<u64>,
+    pub capture_timestamp_us: u64,
+}
+
+pub(crate) struct CapturedAudioFrame {
+    pub packet: Vec<u8>,
+    pub duration_us: Option<u64>,
+    pub capture_timestamp_us: u64,
 }
 
 /// Map the sample's running-time PTS to wall time. The segment mapping handles
