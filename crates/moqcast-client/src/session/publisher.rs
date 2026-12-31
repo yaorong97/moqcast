@@ -154,6 +154,10 @@ impl NativePublisherSession {
         self.publisher.send_with_outcome(object).await
     }
 
+    pub fn recovery_healthy(&self) -> bool {
+        self.publisher.recovery_healthy()
+    }
+
     pub fn congestion_decision(&self) -> MediaCongestionDecision {
         self.publisher.congestion_decision()
     }

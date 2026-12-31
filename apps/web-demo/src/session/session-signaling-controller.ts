@@ -136,6 +136,7 @@ export class SessionSignalingController {
       if (role === "publisher") {
         const configured = configuredVideoProfile(config);
         const initial = selectInitialVideoProfile(configured, selected.allowed_video_profiles);
+        state.adaptation.profile.initial = initial.id;
         state.adaptation.profile.current = initial.id;
         state.adaptation.profile.useConfiguredSettings = initial === configured;
         state.adaptation.profile.negotiatedInitial =

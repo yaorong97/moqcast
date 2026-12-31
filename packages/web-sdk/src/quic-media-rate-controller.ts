@@ -249,6 +249,11 @@ export class WebMediaRateController {
     this.healthySamples = 0;
   }
 
+  /** Resume healthy probes even if only a remote limit lowered the encoder rate. */
+  noteProfileDownshift() {
+    this.recoveringFromCapacity = true;
+  }
+
   observe(observation: WebMediaRateObservation): WebMediaRateEstimate {
     const { state, reasons } = classifyPressure(observation, this.policy);
     const stats = observation.stats;

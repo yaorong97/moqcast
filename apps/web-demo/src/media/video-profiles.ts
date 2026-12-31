@@ -191,10 +191,6 @@ export function videoProfileById(id: VideoProfileId) {
   return VIDEO_PROFILES.find((profile) => profile.id === id) ?? VIDEO_PROFILES[1];
 }
 
-export function videoProfileIndex(id: VideoProfileId) {
-  return VIDEO_PROFILES.findIndex((profile) => profile.id === id);
-}
-
 export function videoEncoderConfig(profile: VideoProfile): VideoEncoderConfig {
   const macroblocksPerFrame = Math.ceil(profile.width / 16) * Math.ceil(profile.height / 16);
   const macroblocksPerSecond = macroblocksPerFrame * profile.fps;

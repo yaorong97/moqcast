@@ -1,0 +1,57 @@
+[
+  {
+    "name": "budget skips tiers, failed probe rolls back and restarts the healthy hold",
+    "nominal": 1000000,
+    "events": [
+      { "ms": 0, "budget": 224000, "expected": 180000 },
+      { "ms": 4999, "expected": 180000 },
+      { "ms": 5000, "expected": 300000 },
+      { "ms": 5100, "drop": true, "expected": 180000 },
+      { "ms": 5200, "expected": 180000 },
+      { "ms": 10199, "expected": 180000 },
+      { "ms": 10200, "expected": 300000 },
+      { "ms": 15200, "expected": 350000 },
+      { "ms": 20200, "expected": 400000 },
+      { "ms": 25200, "expected": 700000 },
+      { "ms": 30200, "expected": 1000000 }
+    ]
+  },
+  {
+    "name": "remote limit survives local recovery, duplicate cannot extend it",
+    "nominal": 1000000,
+    "events": [
+      { "ms": 0, "remote": "congested", "expected": 400000 },
+      { "ms": 1000, "remote": "severe", "expected": 350000 },
+      { "ms": 2000, "local": "severe", "budget": 110000, "expected": 100000 },
+      { "ms": 3000, "expected": 100000 },
+      { "ms": 14000, "remote": "severe", "expected": 100000 },
+      { "ms": 15999, "expected": 100000 },
+      { "ms": 16000, "expected": 180000 }
+    ]
+  },
+  {
+    "name": "custom ceiling, healthy time overlaps the latched recovery state",
+    "nominal": 800000,
+    "events": [
+      { "ms": 0, "local": "congested", "expected": 400000 },
+      { "ms": 1000, "local": "congested", "recovering": true, "expected": 400000 },
+      { "ms": 5999, "local": "congested", "recovering": true, "expected": 400000 },
+      { "ms": 6000, "expected": 700000 },
+      { "ms": 11000, "expected": 800000 }
+    ]
+  },
+  {
+    "name": "low initial tier, rate pressure and insufficient budget block upgrades",
+    "nominal": 400000,
+    "events": [
+      { "ms": 0, "local": "congested", "expected": 300000 },
+      { "ms": 500, "rate": "guarded", "expected": 300000 },
+      { "ms": 5500, "rate": "guarded", "expected": 300000 },
+      { "ms": 5600, "expected": 300000 },
+      { "ms": 10600, "budget": 340000, "expected": 300000 },
+      { "ms": 10700, "expected": 350000 },
+      { "ms": 11000, "rate": "guarded", "expected": 300000 },
+      { "ms": 12000, "budget": 90000, "expected": 100000 }
+    ]
+  }
+]

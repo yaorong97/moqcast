@@ -214,6 +214,12 @@ impl MediaRateController {
         self.healthy_samples = 0;
     }
 
+    /// Allow healthy probes after a profile limit (e.g. remote advice) reduced
+    /// the encoder rate without a local capacity or pressure sample.
+    pub fn note_profile_downshift(&mut self) {
+        self.recovering_from_capacity = true;
+    }
+
     pub fn policy(&self) -> MediaRatePolicy {
         self.policy
     }

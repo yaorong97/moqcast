@@ -1,12 +1,13 @@
 import {
-  videoProfileIndex,
+  videoProfileById,
   videoProfileIsAllowed,
-  VIDEO_PROFILES,
   type VideoProfile,
   type VideoProfileId,
 } from "../video-profiles";
 import {
   calculateCongestionState,
+  congestionAction,
+  profileLadder,
   congestionLabel,
   congestionRank,
   desiredVideoProfile,
@@ -28,6 +29,7 @@ type PublisherAdaptationOptions = Pick<
   | "configureVideoEncoder"
   | "log"
 > & {
+  noteProfileDownshift: () => void;
   shedSevereCongestion: (reason: string) => void;
   requireFreshVideoKeyframe: (track: string, reason: string, restart?: boolean) => void;
   discardQueuedVideoDeltas: (reason: DropReason, requireKeyframe: boolean) => void;
@@ -121,24 +123,62 @@ export class PublisherAdaptationController {
     return congestionRank(value);
   }
 
-  desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
+  private ladder() {
     const state = this.options.state();
-    const useRateController =
-      state.adaptation.rateControl.mode === "enforced" &&
-      state.adaptation.rateControl.estimate !== undefined;
-    const baseline = desiredVideoProfile(
-      congestionState,
-      useRateController ? undefined : state.transport.media.stats,
+    const profile = state.adaptation.profile;
+    const initial = profile.negotiatedInitial ?? videoProfileById(profile.initial);
+    const limits = state.session.response?.selected?.allowed_video_profiles;
+    return profileLadder(initial, limits && ((tier) => videoProfileIsAllowed(tier, limits)));
+  }
+
+  private target(state: CongestionState, ladder: VideoProfile[]) {
+    const { adaptation, transport } = this.options.state();
+    const budget =
+      adaptation.rateControl.mode === "enforced"
+        ? adaptation.rateControl.estimate?.targetBitrateBps
+        : undefined;
+    return desiredVideoProfile(
+      state,
+      transport.media.stats,
       this.options.congestionPolicy(),
+      ladder,
+      budget,
     );
-    if (!useRateController) return baseline;
-    const targetBitrate = state.adaptation.rateControl.estimate!.targetBitrateBps;
-    const capacityIndex = VIDEO_PROFILES.findIndex(
-      (profile) => profile.bitrateBps <= targetBitrate,
+  }
+
+  desiredProfileForCongestion(state: CongestionState): VideoProfileId {
+    return this.target(state, this.ladder()).id;
+  }
+
+  private currentTier(ladder: VideoProfile[]) {
+    const profile = this.options.state().adaptation.profile;
+    // A custom initial profile can share an ID with a lower standard tier.
+    if (profile.useConfiguredSettings && profile.current === ladder[0].id) return 0;
+    return Math.max(
+      0,
+      ladder.findIndex((tier, index) => index > 0 && tier.id === profile.current),
     );
-    const rateIndex = capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex;
-    const baselineIndex = videoProfileIndex(baseline);
-    return VIDEO_PROFILES[Math.max(baselineIndex, rateIndex)]?.id ?? baseline;
+  }
+
+  suggest(target: CongestionState): boolean {
+    const { adaptation, session } = this.options.state();
+    if (
+      adaptation.rateControl.mode !== "enforced" ||
+      session.clientState !== "publishing" ||
+      !this.options.hasVideoEncoder()
+    )
+      return false;
+    const policy = this.options.congestionPolicy();
+    const ladder = this.ladder();
+    const steps = congestionAction(policy, target).profileDownshiftSteps;
+    if (Math.min(steps, ladder.length - 1) <= this.currentTier(ladder)) return false;
+    adaptation.profile.remote = {
+      state: target,
+      expires: performance.now() + policy.recovery_hold_ms,
+    };
+    if (target === "severe") this.options.shedSevereCongestion("remote severe congestion");
+    this.maybeAdaptVideoProfile();
+    return true;
   }
 
   applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
@@ -150,8 +190,10 @@ export class PublisherAdaptationController {
       const previousProfile = this.options.currentVideoProfile();
       const now = performance.now();
       if (!this.options.configureVideoEncoder(profile, reason !== "initial")) return;
+      if (reason === "downgrade") this.options.noteProfileDownshift();
       state.adaptation.profile.current = profile.id;
-      state.adaptation.profile.useConfiguredSettings = false;
+      state.adaptation.profile.useConfiguredSettings =
+        profile === state.adaptation.profile.negotiatedInitial;
       state.adaptation.profile.since = now;
       state.adaptation.video.forceNextKeyframe = true;
       if (reason !== "initial") {
@@ -173,6 +215,7 @@ export class PublisherAdaptationController {
         state.adaptation.profile.lastTransitionDwellMs = now - state.adaptation.congestion.since;
         this.options.log(`Video profile ${reason}: ${previousProfile.label} -> ${profile.label}`);
       }
+      return true;
     } catch (error) {
       this.options.log(`Could not change video profile: ${String(error)}`);
     }
@@ -181,18 +224,16 @@ export class PublisherAdaptationController {
   private updateHealthyRecoveryScore(now = performance.now()) {
     const state = this.options.state();
     const policy = this.options.congestionPolicy();
-    const counters = [
-      state.publisherSend.drops.objects,
-      state.adaptation.video.decodeGapCount,
-      state.telemetry.qoe.adaptationRequestsReceived,
-    ];
+    const counters = [state.publisherSend.drops.objects, state.adaptation.video.decodeGapCount];
     const noNewFailures =
       this.lastHealthCounters === undefined ||
       counters.every((value, index) => value === this.lastHealthCounters![index]);
     this.lastHealthCounters = counters;
     const healthy =
       noNewFailures &&
-      state.adaptation.congestion.current === "normal" &&
+      (state.adaptation.congestion.candidateState ?? state.adaptation.congestion.current) ===
+        "normal" &&
+      state.adaptation.rateControl.estimate?.state === "normal" &&
       (state.transport.media.stats?.queueDelayMs ?? 0) < 50 &&
       (state.transport.media.stats?.packetLossPerMille ?? 0) < policy.guarded_loss_per_mille &&
       (state.transport.media.stats?.ptoCountDelta ?? 0) === 0 &&
@@ -207,7 +248,7 @@ export class PublisherAdaptationController {
     if (!healthy) {
       state.adaptation.recovery.healthySince = undefined;
       state.adaptation.recovery.healthyScore = 0;
-      return;
+      return false;
     }
 
     if (state.adaptation.recovery.healthySince === undefined) {
@@ -217,6 +258,7 @@ export class PublisherAdaptationController {
       100,
       Math.floor((now - state.adaptation.recovery.healthySince) / 1_000),
     );
+    return true;
   }
 
   senderDecision(input: SenderControllerInput): SenderControllerDecision {
@@ -241,7 +283,7 @@ export class PublisherAdaptationController {
       : configured;
   }
 
-  maybeAdaptVideoProfile() {
+  private maybeAdaptVideoProfile() {
     const state = this.options.state();
     if (
       state.adaptation.rateControl.mode !== "enforced" ||
@@ -250,57 +292,39 @@ export class PublisherAdaptationController {
     ) {
       return;
     }
-    if (
-      state.adaptation.profile.useConfiguredSettings &&
-      state.adaptation.congestion.current === "normal" &&
-      state.adaptation.rateControl.mode !== "enforced"
-    ) {
-      return;
-    }
     const now = performance.now();
-    this.updateHealthyRecoveryScore(now);
+    const { profile, congestion, recovery } = state.adaptation;
     const policy = this.options.congestionPolicy();
-    if (now - state.adaptation.profile.since < policy.profile_min_switch_interval_ms) {
-      return;
+    const hold = this.recoveryHoldMs(policy.profile_upgrade_hold_ms);
+    const healthy = this.updateHealthyRecoveryScore(now);
+    if (profile.remote && now >= profile.remote.expires) profile.remote = undefined;
+    const remote = profile.remote?.state ?? "normal";
+    const effective =
+      congestionRank(remote) > congestionRank(congestion.current) ? remote : congestion.current;
+    const ladder = this.ladder();
+    const current = this.currentTier(ladder);
+    let target = ladder.indexOf(this.target(effective, ladder));
+    if (profile.probe) {
+      if (!healthy && now < profile.probe.expires)
+        target = Math.max(target, profile.probe.previousTier);
+      if (!healthy || now >= profile.probe.expires) profile.probe = undefined;
     }
-
-    const currentIndex = videoProfileIndex(state.adaptation.profile.current);
-    const desiredIndex = videoProfileIndex(
-      this.senderDecision({
-        priority: "metadata",
-        payloadKind: "metadata_json",
-        payloadBytes: 0,
-        maxDatagramSize: Number.POSITIVE_INFINITY,
-        objectAgeMs: 0,
-      }).profileTarget,
-    );
-    if (currentIndex < 0 || desiredIndex < 0 || desiredIndex === currentIndex) {
-      return;
+    if (target === current) return;
+    const upgrading = target < current;
+    if (upgrading) {
+      if (
+        effective !== "normal" ||
+        recovery.healthySince === undefined ||
+        now - recovery.healthySince < hold ||
+        now - profile.since < hold
+      )
+        return;
+      target = current - 1;
     }
-
-    const stateAgeMs = now - state.adaptation.congestion.since;
-    const isDowngrade = desiredIndex > currentIndex;
-    const upgradeHoldMs = this.recoveryHoldMs(policy.profile_upgrade_hold_ms);
-    const holdMs = isDowngrade ? policy.profile_downgrade_hold_ms : upgradeHoldMs;
-    if (stateAgeMs < holdMs) {
-      return;
+    const next = ladder[target];
+    if (this.applyVideoProfile(next, upgrading ? "upgrade" : "downgrade")) {
+      profile.probe = upgrading ? { previousTier: current, expires: now + hold } : undefined;
+      recovery.healthySince = healthy ? now : undefined;
     }
-    if (
-      !isDowngrade &&
-      (state.adaptation.recovery.healthySince === undefined ||
-        now - state.adaptation.recovery.healthySince < upgradeHoldMs)
-    ) {
-      return;
-    }
-
-    // A constrained uplink cannot afford several intermediate oversized GOPs.
-    const candidates = isDowngrade
-      ? VIDEO_PROFILES.slice(desiredIndex)
-      : VIDEO_PROFILES.slice(desiredIndex, currentIndex).reverse();
-    const selected = state.session.response?.selected;
-    const nextProfile = candidates.find(
-      (profile) => !selected || videoProfileIsAllowed(profile, selected.allowed_video_profiles),
-    );
-    if (nextProfile) this.applyVideoProfile(nextProfile, isDowngrade ? "downgrade" : "upgrade");
   }
 }

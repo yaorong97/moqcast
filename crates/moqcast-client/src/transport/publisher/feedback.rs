@@ -119,6 +119,7 @@ pub(super) struct Adaptation {
     media_rate_control_mode: MediaRateControlMode,
     current_video_bitrate_bps: u32,
     last_estimate: Option<(Instant, MediaRateEstimate)>,
+    recovery_healthy: bool,
 }
 
 impl Adaptation {
@@ -132,6 +133,7 @@ impl Adaptation {
             media_rate_control_mode: MediaRateControlMode::Shadow,
             current_video_bitrate_bps: policy.max_bitrate_bps,
             last_estimate: None,
+            recovery_healthy: false,
         }
     }
 
@@ -150,12 +152,25 @@ impl Adaptation {
             pending_objects: pending.objects,
             oldest_object_age_ms: pending.oldest_age_ms.max(age_ms),
         };
-        let update = controller.observe_congestion(
-            &mut self.congestion_tracker,
+        let mut policy = controller.policy();
+        if self.media_rate_control_mode == MediaRateControlMode::Enforced {
+            policy.timing.recovery_hold_ms = policy.timing.recovery_hold_ms.min(5_000);
+        }
+        let update = self.congestion_tracker.observe(
+            &policy,
             now_ms,
             congestion,
             transport.congestion_signals(),
         );
+        // Count clean samples while the latched state is still recovering.
+        self.recovery_healthy = update.desired_state == MediaCongestionState::Normal
+            && congestion.pending_objects <= 2
+            && u128::from(congestion.write_p95_ms) * 5
+                < u128::from(policy.thresholds.guarded_write_p95_ms) * 3
+            && u128::from(congestion.oldest_object_age_ms) * 2
+                < u128::from(policy.thresholds.guarded_object_age_ms)
+            && transport.queue_delay_ms.unwrap_or_default() < 50
+            && transport.pto_count.unwrap_or_default() == 0;
         if self.media_rate_control_mode != MediaRateControlMode::Off
             && self
                 .last_estimate
@@ -177,6 +192,7 @@ impl Adaptation {
         &mut self,
         policy: &MediaCongestionPolicy,
     ) -> MediaCongestionUpdate {
+        self.recovery_healthy = false;
         let now_ms = self.congestion_clock.elapsed().as_millis() as u64;
         self.congestion_tracker
             .promote_immediately(policy, now_ms, MediaCongestionState::Severe)
@@ -195,6 +211,13 @@ impl Publisher {
     }
 
     pub fn set_current_video_bitrate_bps(&mut self, bitrate_bps: u32) {
+        if self.adaptation.media_rate_control_mode == MediaRateControlMode::Enforced
+            && bitrate_bps < self.adaptation.current_video_bitrate_bps
+        {
+            self.adaptation
+                .media_rate_controller
+                .note_profile_downshift();
+        }
         self.adaptation.current_video_bitrate_bps = bitrate_bps.max(1);
     }
 
@@ -225,6 +248,11 @@ impl Publisher {
             .last_estimate
             .as_ref()
             .map(|(_, estimate)| estimate)
+    }
+
+    /// Latest unlatched queue and path health, for timing encoder recovery.
+    pub fn recovery_healthy(&self) -> bool {
+        self.adaptation.recovery_healthy
     }
 
     pub fn congestion_state(&self) -> MediaCongestionState {

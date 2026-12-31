@@ -1,4 +1,6 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { VIDEO_PROFILES, videoProfileById } from "../../src/media/video-profiles.ts";
 import { createClientAppState } from "../../src/app/client-state.ts";
 import { PublisherSendController } from "../../src/media/publisher-send-controller.ts";
 import { DEFAULT_CONGESTION_POLICY } from "@moqcast/web-sdk";
@@ -154,7 +156,7 @@ test("congestion policy keeps application-limited profiles and makes datagram de
       "normal",
       { estimatedSendRateKbps: 100, atSendCapacity: false },
       DEFAULT_CONGESTION_POLICY,
-    ),
+    ).id,
     "p720_mid",
   );
   const decision = senderControllerDecision(
@@ -514,6 +516,7 @@ test("historical drops stop blocking recovery after a full healthy hold", (t) =>
   setGlobal(t, "performance", { now: () => now });
   const value = state();
   value.session.clientState = "publishing";
+  value.adaptation.rateControl.estimate = { targetBitrateBps: 1_000_000, state: "normal" };
   value.adaptation.profile.current = "p360_low";
   value.adaptation.profile.useConfiguredSettings = false;
   value.adaptation.profile.since = 0;
@@ -564,6 +567,7 @@ test("healthy recovery can upgrade to the server ceiling but never past it", (t)
       ],
     },
   };
+  value.adaptation.rateControl.estimate = { targetBitrateBps: 1_000_000, state: "normal" };
   value.adaptation.profile.current = "p360_low";
   value.adaptation.profile.useConfiguredSettings = false;
   const changes = [];
@@ -624,4 +628,84 @@ test("enforced recovery keeps its healthy clock across ordinary in-flight frames
   now = 5000;
   controller.updateCongestionState();
   assert.deepEqual(changes, ["p180_low"]);
+});
+
+const adaptationCases = JSON.parse(
+  readFileSync(
+    `${process.env.MOQCAST_WORKSPACE_ROOT}/tests/fixtures/video-adaptation.json`,
+    "utf8",
+  ),
+);
+for (const scenario of adaptationCases) {
+  test(`shared profile decisions: ${scenario.name}`, (t) => {
+    setWindow(t);
+    let now = 0;
+    setGlobal(t, "performance", { now: () => now });
+    const value = state();
+    const { profile, congestion, rateControl } = value.adaptation;
+    const initial = VIDEO_PROFILES.find((item) => item.bitrateBps === scenario.nominal) ?? {
+      ...videoProfileById("p720_mid"),
+      bitrateBps: scenario.nominal,
+    };
+    profile.negotiatedInitial = initial;
+    profile.initial = profile.current = initial.id;
+    value.session.clientState = "publishing";
+    const current = () =>
+      profile.useConfiguredSettings ? initial : videoProfileById(profile.current);
+    const controller = new PublisherSendController({
+      state: () => value,
+      congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
+      currentVideoProfile: current,
+      hasVideoEncoder: () => true,
+      configureVideoEncoder: () => true,
+      resetReliableTrackWriter: noop,
+      scheduleMetricsRender: noop,
+      log: noop,
+    });
+    for (const event of scenario.events) {
+      now = event.ms;
+      congestion.current = event.local ?? "normal";
+      congestion.candidateState = event.recovering ? "normal" : undefined;
+      congestion.candidateSince = now;
+      value.publisherSend.write.p95Ms = event.recovering
+        ? 0
+        : { normal: 0, guarded: 60, congested: 120, severe: 250 }[congestion.current];
+      rateControl.estimate = {
+        state: event.rate ?? "normal",
+        targetBitrateBps: event.budget ?? scenario.nominal,
+      };
+      if (event.drop) value.publisherSend.drops.objects++;
+      if (event.remote) controller.suggest(event.remote);
+      controller.updateCongestionState();
+      assert.equal(current().bitrateBps, event.expected, `at ${now}ms`);
+    }
+  });
+}
+
+test("remote-only pressure recovers with the live estimator and no transport stats", (t) => {
+  setWindow(t);
+  let now = 0;
+  setGlobal(t, "performance", { now: () => now });
+  const value = state();
+  value.session.clientState = "publishing";
+  const profile = value.adaptation.profile;
+  const controller = new PublisherSendController({
+    state: () => value,
+    congestionPolicy: () => DEFAULT_CONGESTION_POLICY,
+    currentVideoProfile: () => videoProfileById(profile.current),
+    hasVideoEncoder: () => true,
+    configureVideoEncoder: () => true,
+    resetReliableTrackWriter: noop,
+    scheduleMetricsRender: noop,
+    log: noop,
+  });
+  controller.observeTransportStats();
+  assert.equal(controller.suggest("congested"), true);
+  for (now = 1000; now <= 20000; now += 1000) {
+    controller.observeTransportStats();
+    assert.equal(
+      profile.current,
+      now < 15000 ? "p720_floor" : now < 20000 ? "p720_low" : "p720_mid",
+    );
+  }
 });

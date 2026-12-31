@@ -7,7 +7,8 @@ import type {
 import {
   defaultVideoProfileId,
   VIDEO_PROFILES,
-  videoProfileIndex,
+  videoProfileById,
+  type VideoProfile,
   type VideoDeltaTransportMode,
   type VideoProfileId,
 } from "./video-profiles";
@@ -151,30 +152,31 @@ export function calculateCongestionState(
   return "normal";
 }
 
+export function profileLadder(initial: VideoProfile, allowed?: (profile: VideoProfile) => boolean) {
+  return [
+    initial,
+    ...VIDEO_PROFILES.filter(
+      (profile) => profile.bitrateBps < initial.bitrateBps && (!allowed || allowed(profile)),
+    ),
+  ];
+}
+
 export function desiredVideoProfile(
   congestionState: CongestionState,
   transport: WebTransportStatsSnapshot | undefined,
   policy: CongestionPolicy,
-): VideoProfileId {
-  const nominalIndex = videoProfileIndex(defaultVideoProfileId());
-  let targetIndex = Math.min(
-    VIDEO_PROFILES.length - 1,
-    nominalIndex + congestionAction(policy, congestionState).profileDownshiftSteps,
-  );
-  // An application-limited send rate is not a measurement of link capacity.
-  const sendRateKbps =
-    transport?.atSendCapacity === false ? undefined : transport?.estimatedSendRateKbps;
-  if (sendRateKbps !== undefined && sendRateKbps > 0) {
-    const capacityKbps = sendRateKbps * (policy.send_rate_safety_margin_per_mille / 1000);
-    const capacityIndex = VIDEO_PROFILES.findIndex(
-      (profile) => profile.bitrateBps / 1000 <= capacityKbps,
-    );
-    targetIndex = Math.max(
-      targetIndex,
-      capacityIndex < 0 ? VIDEO_PROFILES.length - 1 : capacityIndex,
-    );
+  ladder = profileLadder(videoProfileById(defaultVideoProfileId())),
+  budgetBps?: number,
+): VideoProfile {
+  const steps = congestionAction(policy, congestionState).profileDownshiftSteps;
+  if (budgetBps === undefined && transport?.atSendCapacity && transport.estimatedSendRateKbps) {
+    budgetBps = transport.estimatedSendRateKbps * policy.send_rate_safety_margin_per_mille;
   }
-  return VIDEO_PROFILES[targetIndex]?.id ?? defaultVideoProfileId();
+  return (
+    ladder.find(
+      (profile, index) => index >= steps && profile.bitrateBps <= (budgetBps ?? Infinity),
+    ) ?? ladder[ladder.length - 1]
+  );
 }
 
 export function senderControllerDecision(

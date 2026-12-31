@@ -56,6 +56,9 @@ export type ClientAdaptationState = {
   };
   profile: {
     current: VideoProfileId;
+    initial: VideoProfileId;
+    remote?: { state: CongestionState; expires: number };
+    probe?: { previousTier: number; expires: number };
     useConfiguredSettings: boolean;
     negotiatedInitial?: VideoProfile;
     since: number;
@@ -134,6 +137,7 @@ export function createPublisherAdaptationState(
     },
     profile: {
       current: config.videoProfile,
+      initial: config.videoProfile,
       useConfiguredSettings: true,
       since: now,
       transitionCount: 0,

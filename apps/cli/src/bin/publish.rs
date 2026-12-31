@@ -153,6 +153,9 @@ mod app {
                     rate_policy.increase_factor = 1.5;
                     publisher_session.set_media_rate_policy(rate_policy);
                     publisher_session.set_media_rate_control_mode(config.rate_control.mode);
+                    let bitrate =
+                        video_capture.begin_session(publisher_session.congestion_policy());
+                    publisher_session.set_current_video_bitrate_bps(bitrate);
                     debug!(
                         "publisher session connected publisher_id={}; endpoint={}; viewers can subscribe to {}",
                         publisher_session.publisher_id(),

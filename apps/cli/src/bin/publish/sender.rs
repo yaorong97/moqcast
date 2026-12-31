@@ -12,10 +12,7 @@ use moqcast_client::{
     NativePublishOutcome, NativePublisherControlEvent, NativePublisherMetrics,
     NativePublisherSession,
 };
-use moqcast_core::{
-    MediaCongestionDecision, MediaCongestionState, MediaRateControlMode, ObjectPriority,
-    PayloadKind,
-};
+use moqcast_core::{MediaRateControlMode, ObjectPriority, PayloadKind};
 use std::future::Future;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -83,7 +80,7 @@ impl<'a> PublishSender<'a> {
     pub(crate) fn handle_control_event(
         &mut self,
         event: Option<NativePublisherControlEvent>,
-        publisher_session: &NativePublisherSession,
+        publisher_session: &mut NativePublisherSession,
         video_capture: &mut VideoCapture,
     ) -> Result<()> {
         let Some(event) = event else {
@@ -97,7 +94,6 @@ impl<'a> PublishSender<'a> {
             publisher_session,
             video_capture,
             &self.config.video.track,
-            self.config.video.encoding.bitrate_bps,
             self.config.rate_control.mode,
         );
         Ok(())
@@ -364,10 +360,11 @@ impl<'a> PublishSender<'a> {
             write_elapsed_ms,
         );
         let applied_bitrate_bps = video_capture.apply_rate_control(
-            outcome_congestion_decision(outcome),
+            outcome.congestion(),
             publisher_session.media_rate_estimate(),
             self.config.rate_control.mode,
-            self.config.video.encoding.bitrate_bps,
+            publisher_session.recovery_healthy()
+                && matches!(outcome, NativePublishOutcome::Sent { .. }),
         );
         publisher_session.set_current_video_bitrate_bps(applied_bitrate_bps);
     }
@@ -391,10 +388,9 @@ where
 
 fn handle_publisher_control_event(
     event: NativePublisherControlEvent,
-    publisher_session: &NativePublisherSession,
+    publisher_session: &mut NativePublisherSession,
     video_capture: &mut VideoCapture,
     video_track: &str,
-    nominal_bitrate_bps: u32,
     rate_control_mode: MediaRateControlMode,
 ) {
     match event {
@@ -429,23 +425,20 @@ fn handle_publisher_control_event(
                 request.max_score.unwrap_or_default(),
                 request.avg_score.unwrap_or_default()
             );
-            if rate_control_mode == MediaRateControlMode::Enforced {
-                apply_remote_congestion_suggestion(
-                    request.target_state,
-                    publisher_session,
-                    video_capture,
-                    nominal_bitrate_bps,
+            if rate_control_mode == MediaRateControlMode::Enforced
+                && request.track == video_track
+                && video_capture
+                    .suggest(publisher_session.congestion_decision_for_state(request.target_state))
+            {
+                let applied = video_capture.apply_rate_control(
+                    publisher_session.congestion_decision(),
+                    publisher_session.media_rate_estimate(),
+                    rate_control_mode,
+                    publisher_session.recovery_healthy(),
                 );
+                publisher_session.set_current_video_bitrate_bps(applied);
             }
         }
-    }
-}
-
-fn outcome_congestion_decision(outcome: NativePublishOutcome) -> MediaCongestionDecision {
-    match outcome {
-        NativePublishOutcome::Sent { congestion, .. }
-        | NativePublishOutcome::DroppedVideoDelta { congestion, .. }
-        | NativePublishOutcome::DroppedMedia { congestion, .. } => congestion,
     }
 }
 
@@ -480,27 +473,6 @@ fn report_publish_outcome(sequence: u64, outcome: NativePublishOutcome) {
             "media object dropped by shared policy"
         ),
     }
-}
-
-fn apply_remote_congestion_suggestion(
-    target_state: MediaCongestionState,
-    publisher_session: &NativePublisherSession,
-    video_capture: &mut VideoCapture,
-    nominal_bitrate_bps: u32,
-) {
-    if target_state.rank() == 0 {
-        return;
-    }
-    let policy = publisher_session.congestion_policy();
-    let decision = publisher_session.congestion_decision_for_state(target_state);
-    // A low-bitrate receiver report can describe an intentional downshift.
-    // Do not renew a congestion hold if this suggestion is already met.
-    if video_capture.congestion_suggestion_satisfied(decision, nominal_bitrate_bps) {
-        return;
-    }
-    video_capture.set_remote_congestion_decision(decision, policy.timing.recovery_hold_ms);
-    video_capture
-        .apply_congestion_decision(publisher_session.congestion_decision(), nominal_bitrate_bps);
 }
 
 fn audio_default_duration_us(encoding: &AudioEncodingConfig) -> u64 {

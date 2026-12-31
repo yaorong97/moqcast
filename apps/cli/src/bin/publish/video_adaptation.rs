@@ -3,7 +3,9 @@
 //! Kept independent of GStreamer so profile ladder snapping, remote congestion holds,
 //! and recovery cooldowns can be reasoned about and unit-tested deterministically.
 
-use moqcast_core::{MediaCongestionDecision, MediaRateControlMode, MediaRateEstimate};
+use moqcast_core::{
+    MediaCongestionDecision, MediaCongestionPolicy, MediaRateControlMode, MediaRateEstimate,
+};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,9 +61,6 @@ const VIDEO_PROFILE_LADDER: [VideoProfileTier; 8] = [
 ];
 
 const NOMINAL_720P_BITRATE_BPS: u32 = VIDEO_PROFILE_LADDER[1].bitrate_bps;
-const HIGH_720P_CEILING_BPS: u32 = VIDEO_PROFILE_LADDER[0].bitrate_bps;
-const EMERGENCY_FLOOR_BPS: u32 = VIDEO_PROFILE_LADDER[VIDEO_PROFILE_LADDER.len() - 1].bitrate_bps;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VideoEncoderCapabilities {
     pub bitrate: bool,
@@ -101,7 +100,10 @@ pub(crate) struct VideoAdaptation {
     applied_fps: u32,
     last_profile_change: Option<Instant>,
     healthy_since: Option<Instant>,
-    enforced_recovery: bool,
+    ladder: Vec<u32>,
+    tier: usize,
+    timing: moqcast_core::CongestionTiming,
+    probe: Option<(usize, Instant)>,
     remote_decision: Option<(MediaCongestionDecision, Instant)>,
 }
 
@@ -122,7 +124,17 @@ impl VideoAdaptation {
             applied_fps: nominal_fps,
             last_profile_change: None,
             healthy_since: None,
-            enforced_recovery: false,
+            ladder: std::iter::once(nominal_bitrate_bps)
+                .chain(
+                    VIDEO_PROFILE_LADDER
+                        .iter()
+                        .map(|tier| tier.bitrate_bps)
+                        .filter(|&bps| bps < nominal_bitrate_bps),
+                )
+                .collect(),
+            tier: 0,
+            timing: MediaCongestionPolicy::default().timing,
+            probe: None,
             remote_decision: None,
         }
     }
@@ -141,97 +153,92 @@ impl VideoAdaptation {
         self.applied_size
     }
 
-    pub(crate) fn set_remote_congestion_decision(
-        &mut self,
-        decision: MediaCongestionDecision,
-        recovery_hold_ms: u64,
-        now: Instant,
-    ) {
-        self.remote_decision = Some((decision, now + Duration::from_millis(recovery_hold_ms)));
+    pub(crate) fn begin_session(&mut self, policy: MediaCongestionPolicy) -> u32 {
+        self.timing = policy.timing;
+        self.healthy_since = None;
+        self.probe = None;
+        self.remote_decision = None;
+        self.applied_bitrate_bps
     }
 
-    pub(crate) fn congestion_suggestion_satisfied(
-        &self,
-        decision: MediaCongestionDecision,
-        nominal_bitrate_bps: u32,
-    ) -> bool {
-        !congestion_suggestion_reduces_bitrate(
-            decision,
-            nominal_bitrate_bps,
-            self.applied_bitrate_bps,
-        )
+    fn state_tier(&self, decision: MediaCongestionDecision) -> usize {
+        usize::from(decision.video_profile_downshift_steps).min(self.ladder.len() - 1)
     }
 
-    pub(crate) fn apply_congestion_decision(
-        &mut self,
-        decision: MediaCongestionDecision,
-        nominal_bitrate_bps: u32,
-        now: Instant,
-    ) -> (u32, VideoAdaptationChanges) {
-        let decision = self.effective_congestion_decision(decision, now);
-        let upgrade_allowed = self.profile_upgrade_allowed(now);
-        let mut changes = VideoAdaptationChanges {
-            effective_decision: Some(decision),
-            ..Default::default()
-        };
-        let target_bitrate_bps = self.plan_bitrate_and_resolution(
-            decision,
-            None,
-            nominal_bitrate_bps,
-            upgrade_allowed,
-            now,
-            &mut changes,
-        );
-        self.plan_fps_limit(
-            decision,
-            target_bitrate_bps,
-            upgrade_allowed,
-            now,
-            &mut changes,
-        );
-        (target_bitrate_bps, changes)
+    pub(crate) fn suggest(&mut self, decision: MediaCongestionDecision, now: Instant) -> bool {
+        if self.state_tier(decision) <= self.tier {
+            return false;
+        }
+        let expires = now + Duration::from_millis(self.timing.recovery_hold_ms);
+        self.remote_decision = Some((decision, expires));
+        true
     }
 
     pub(crate) fn apply_rate_control(
         &mut self,
-        decision: MediaCongestionDecision,
+        local: MediaCongestionDecision,
         rate: Option<&MediaRateEstimate>,
         mode: MediaRateControlMode,
-        nominal_bitrate_bps: u32,
+        path_healthy: bool,
         now: Instant,
     ) -> (u32, VideoAdaptationChanges) {
         if mode != MediaRateControlMode::Enforced {
             return (self.applied_bitrate_bps, VideoAdaptationChanges::default());
         }
-        let rate_limit_bps = rate.map(|estimate| estimate.target_bitrate_bps);
-        let decision = self.effective_congestion_decision(decision, now);
-        self.enforced_recovery = true;
-        if decision.state.rank() == 0 && rate.is_some_and(|rate| rate.state.rank() == 0) {
+        let decision = self.effective_congestion_decision(local, now);
+        let budget = rate.map_or(self.ladder[0], |r| r.target_bitrate_bps);
+        let budget_tier = self
+            .ladder
+            .iter()
+            .position(|&bps| bps <= budget)
+            .unwrap_or(self.ladder.len() - 1);
+        let mut target = self.state_tier(decision).max(budget_tier);
+        let healthy = path_healthy && rate.is_some_and(|r| r.state.rank() == 0);
+        if healthy {
             self.healthy_since.get_or_insert(now);
         } else {
             self.healthy_since = None;
         }
-        let upgrade_allowed = self.profile_upgrade_allowed(now);
+        let hold = self.recovery_hold();
+        if let Some((previous, expires)) = self.probe {
+            if !healthy && now < expires {
+                target = target.max(previous);
+            }
+            if !healthy || now >= expires {
+                self.probe = None;
+            }
+        }
+        let upgrade_allowed = decision.state.rank() == 0 && self.profile_upgrade_allowed(now);
+        if target < self.tier {
+            target = if upgrade_allowed {
+                self.tier - 1
+            } else {
+                self.tier
+            };
+        }
+        if target != self.tier {
+            self.probe = (target < self.tier).then_some((self.tier, now + hold));
+            self.tier = target;
+            self.healthy_since = healthy.then_some(now);
+            self.last_profile_change = Some(now);
+        }
+
         let mut changes = VideoAdaptationChanges {
             effective_decision: Some(decision),
             ..Default::default()
         };
-        let target_bitrate_bps = self.plan_bitrate_and_resolution(
-            decision,
-            rate_limit_bps,
-            nominal_bitrate_bps,
-            upgrade_allowed,
-            now,
-            &mut changes,
-        );
-        self.plan_fps_limit(
-            decision,
-            target_bitrate_bps,
-            upgrade_allowed,
-            now,
-            &mut changes,
-        );
-        (target_bitrate_bps, changes)
+        let bitrate = self.ladder[self.tier];
+        self.update_resolution(bitrate, upgrade_allowed, now, &mut changes);
+        if bitrate != self.applied_bitrate_bps && self.capabilities.bitrate {
+            self.applied_bitrate_bps = bitrate;
+            changes.new_bitrate_bps = Some(bitrate);
+        }
+        let fps = profile_fps_for_bitrate(self.nominal_fps, bitrate);
+        if self.capabilities.fps && fps != self.applied_fps {
+            self.applied_fps = fps;
+            changes.new_fps = Some(fps);
+        }
+        (self.applied_bitrate_bps, changes)
     }
 
     #[cfg(test)]
@@ -253,7 +260,8 @@ impl VideoAdaptation {
 
     #[cfg(test)]
     pub(crate) fn expire_profile_hold_for_test(&mut self, now: Instant) {
-        self.last_profile_change = Some(now - Duration::from_secs(46));
+        self.last_profile_change = Some(now - self.recovery_hold());
+        self.healthy_since = self.last_profile_change;
     }
 
     fn effective_congestion_decision(
@@ -269,38 +277,6 @@ impl VideoAdaptation {
             }
         }
         decision
-    }
-
-    fn plan_bitrate_and_resolution(
-        &mut self,
-        decision: MediaCongestionDecision,
-        rate_limit_bps: Option<u32>,
-        nominal_bitrate_bps: u32,
-        upgrade_allowed: bool,
-        now: Instant,
-        changes: &mut VideoAdaptationChanges,
-    ) -> u32 {
-        let scaled_bps = nominal_bitrate_bps
-            .saturating_mul(u32::from(decision.video_bitrate_scale_per_mille))
-            / 1_000;
-        let mut target_bitrate_bps = rate_limit_bps
-            .map(|limit| scaled_bps.min(limit))
-            .unwrap_or(scaled_bps);
-        target_bitrate_bps = profile_bitrate_for_target(
-            nominal_bitrate_bps,
-            target_bitrate_bps,
-            decision.video_profile_downshift_steps,
-        );
-        if target_bitrate_bps > self.applied_bitrate_bps && !upgrade_allowed {
-            target_bitrate_bps = self.applied_bitrate_bps;
-        }
-        self.update_resolution(target_bitrate_bps, upgrade_allowed, now, changes);
-        if target_bitrate_bps != self.applied_bitrate_bps && self.capabilities.bitrate {
-            self.last_profile_change = Some(now);
-            self.applied_bitrate_bps = target_bitrate_bps;
-            changes.new_bitrate_bps = Some(target_bitrate_bps);
-        }
-        self.applied_bitrate_bps
     }
 
     fn update_resolution(
@@ -328,14 +304,14 @@ impl VideoAdaptation {
             return;
         }
         // Enforced mode also gates recovery on a healthy rate estimate.
-        let hold_secs = if height > self.applied_size.1 {
-            self.recovery_hold_secs()
+        let hold = if height > self.applied_size.1 {
+            self.recovery_hold()
         } else {
-            1
+            Duration::from_secs(1)
         };
         if self
             .last_resize
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(hold_secs))
+            .is_some_and(|at| now.saturating_duration_since(at) < hold)
         {
             return;
         }
@@ -346,54 +322,17 @@ impl VideoAdaptation {
         changes.request_keyframe = true;
     }
 
-    fn plan_fps_limit(
-        &mut self,
-        decision: MediaCongestionDecision,
-        target_bitrate_bps: u32,
-        upgrade_allowed: bool,
-        now: Instant,
-        changes: &mut VideoAdaptationChanges,
-    ) {
-        if !self.capabilities.fps {
-            return;
-        }
-        let congestion_fps = self
-            .nominal_fps
-            .saturating_mul(u32::from(decision.video_fps_scale_per_mille))
-            .saturating_div(1_000)
-            .max(1);
-        // Keep the native shell on the same discrete FPS tiers as the Web
-        // publisher. The bitrate controller may produce an arbitrary target,
-        // so map it to the highest supported profile tier below that target.
-        let profile_fps = profile_fps_for_bitrate(self.nominal_fps, target_bitrate_bps);
-        let mut target_fps = congestion_fps.min(profile_fps).max(1);
-        if target_fps > self.applied_fps && !upgrade_allowed {
-            target_fps = self.applied_fps;
-        }
-        if target_fps == self.applied_fps {
-            return;
-        }
-        self.last_profile_change = Some(now);
-        self.applied_fps = target_fps;
-        changes.new_fps = Some(target_fps);
-    }
-
-    fn recovery_hold_secs(&self) -> u64 {
-        if self.enforced_recovery {
-            5
-        } else {
-            45
-        }
+    fn recovery_hold(&self) -> Duration {
+        Duration::from_millis(self.timing.profile_upgrade_hold_ms.min(5_000))
     }
 
     fn profile_upgrade_allowed(&self, now: Instant) -> bool {
-        let hold = Duration::from_secs(self.recovery_hold_secs());
+        let hold = self.recovery_hold();
         self.last_profile_change
             .is_none_or(|at| now.saturating_duration_since(at) >= hold)
-            && (!self.enforced_recovery
-                || self
-                    .healthy_since
-                    .is_some_and(|at| now.saturating_duration_since(at) >= hold))
+            && self
+                .healthy_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= hold)
     }
 }
 
@@ -420,50 +359,6 @@ pub(crate) fn profile_fps_for_bitrate(nominal_fps: u32, bitrate_bps: u32) -> u32
     profile_fps.min(nominal_fps.max(1))
 }
 
-pub(crate) fn congestion_suggestion_reduces_bitrate(
-    decision: MediaCongestionDecision,
-    nominal_bitrate_bps: u32,
-    applied_bitrate_bps: u32,
-) -> bool {
-    let budget = nominal_bitrate_bps
-        .saturating_mul(u32::from(decision.video_bitrate_scale_per_mille))
-        / 1_000;
-    profile_bitrate_for_target(
-        nominal_bitrate_bps,
-        budget,
-        decision.video_profile_downshift_steps,
-    ) < applied_bitrate_bps
-}
-
-pub(crate) fn profile_bitrate_for_target(
-    nominal_bitrate_bps: u32,
-    target_bitrate_bps: u32,
-    downshift_steps: u8,
-) -> u32 {
-    if target_bitrate_bps >= nominal_bitrate_bps {
-        return nominal_bitrate_bps;
-    }
-    let snapped = VIDEO_PROFILE_LADDER
-        .iter()
-        .map(|tier| tier.bitrate_bps)
-        .find(|&profile_bps| profile_bps <= target_bitrate_bps)
-        .unwrap_or(EMERGENCY_FLOOR_BPS);
-    // The shared policy expresses a direct profile downshift for the common
-    // 720p/1Mbps CLI profile. Preserve custom high-resolution ceilings while
-    // still applying the same rate estimate and emergency floor.
-    if nominal_bitrate_bps <= HIGH_720P_CEILING_BPS {
-        let step = usize::from(downshift_steps.min(6));
-        let congestion_cap = if step == 0 {
-            nominal_bitrate_bps
-        } else {
-            VIDEO_PROFILE_LADDER[step + 1].bitrate_bps
-        };
-        snapped.min(congestion_cap)
-    } else {
-        snapped
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,30 +378,15 @@ mod tests {
         let mut adaptation = VideoAdaptation::new((1280, 720), 30, 1_000_000, full_capabilities());
         let decision =
             MediaCongestionPolicy::default().decision_for_state(MediaCongestionState::Severe);
-        adaptation.set_remote_congestion_decision(decision, 10_000, now);
+        adaptation.suggest(decision, now);
         for mode in [MediaRateControlMode::Off, MediaRateControlMode::Shadow] {
             let (bitrate, changes) =
-                adaptation.apply_rate_control(decision, None, mode, 1_000_000, now);
+                adaptation.apply_rate_control(decision, None, mode, false, now);
             assert_eq!(bitrate, 1_000_000);
             assert_eq!(changes, VideoAdaptationChanges::default());
             assert_eq!(adaptation.applied_fps(), 30);
             assert_eq!(adaptation.applied_size(), (1280, 720));
         }
-    }
-
-    #[test]
-    fn satisfied_remote_suggestions_do_not_renew_recovery_holds() {
-        let decision =
-            MediaCongestionPolicy::default().decision_for_state(MediaCongestionState::Congested);
-        assert!(congestion_suggestion_reduces_bitrate(
-            decision, 1_000_000, 1_000_000
-        ));
-        assert!(!congestion_suggestion_reduces_bitrate(
-            decision, 1_000_000, 100_000
-        ));
-        assert!(!congestion_suggestion_reduces_bitrate(
-            decision, 1_000_000, 400_000
-        ));
     }
 
     #[test]
@@ -521,46 +401,138 @@ mod tests {
     }
 
     #[test]
-    fn native_profile_bitrates_use_the_shared_discrete_ladder() {
-        assert_eq!(profile_bitrate_for_target(1_000_000, 900_000, 1), 700_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 900_000, 2), 400_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 400_000, 3), 350_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 200_000, 0), 180_000);
-        assert_eq!(profile_bitrate_for_target(1_000_000, 99_000, 0), 100_000);
-        assert_eq!(
-            profile_bitrate_for_target(3_000_000, 2_000_000, 1),
-            1_200_000
-        );
-    }
-
-    #[test]
-    fn downshift_and_recovery_respect_cooldown_and_remote_hold_expiry() {
-        let t0 = Instant::now();
+    fn remote_severe_updates_encoder_together_and_does_not_renew() {
+        let now = Instant::now();
         let mut adaptation = VideoAdaptation::new((1280, 720), 30, 1_000_000, full_capabilities());
         let policy = MediaCongestionPolicy::default();
         let severe = policy.decision_for_state(MediaCongestionState::Severe);
         let normal = policy.decision_for_state(MediaCongestionState::Normal);
+        assert!(adaptation.suggest(severe, now));
+        let (bps, changes) =
+            adaptation.apply_rate_control(normal, None, MediaRateControlMode::Enforced, true, now);
+        assert_eq!(bps, 350_000);
+        assert_eq!(changes.new_size, Some((640, 360)));
+        assert_eq!(changes.new_fps, Some(15));
+        assert!(changes.request_keyframe);
+        assert!(!adaptation.suggest(severe, now + Duration::from_secs(10)));
+        assert_eq!(
+            adaptation.effective_congestion_decision(normal, now + Duration::from_secs(15)),
+            normal
+        );
+    }
 
-        adaptation.set_remote_congestion_decision(severe, 2_000, t0);
-        let (applied, downshift) = adaptation.apply_congestion_decision(normal, 1_000_000, t0);
-        assert_eq!(applied, 350_000);
-        assert_eq!(downshift.new_size, Some((640, 360)));
-        assert_eq!(downshift.new_fps, Some(15));
-        assert!(downshift.request_keyframe);
+    #[test]
+    fn remote_only_pressure_recovers_without_transport_stats() {
+        use moqcast_core::{
+            MediaCongestionSignals, MediaRateController, MediaRateObservation, MediaRatePolicy,
+        };
 
-        // Remote hold expired at +3s, but 45s non-enforced upgrade hold still blocks recovery.
-        let (_, blocked) =
-            adaptation.apply_congestion_decision(normal, 1_000_000, t0 + Duration::from_secs(3));
-        assert_eq!(blocked.new_bitrate_bps, None);
-        assert_eq!(blocked.new_size, None);
+        let policy = MediaCongestionPolicy::default();
+        let mut estimator = MediaRateController::new(
+            MediaRatePolicy {
+                healthy_samples_before_increase: 3,
+                increase_factor: 1.5,
+                ..MediaRatePolicy::for_nominal_bitrate(1_000_000)
+            },
+            policy,
+        );
+        let mut video = VideoAdaptation::new((1280, 720), 30, 1_000_000, full_capabilities());
+        let start = Instant::now();
+        assert!(video.suggest(
+            policy.decision_for_state(MediaCongestionState::Congested),
+            start
+        ));
+        for second in 0..=20 {
+            let current = video.applied_bitrate_bps();
+            let rate = estimator.observe(MediaRateObservation {
+                now_ms: second * 1_000,
+                current_bitrate_bps: current,
+                congestion: MediaCongestionSignals {
+                    pending_objects: 0,
+                    oldest_object_age_ms: 0,
+                    write_p95_ms: 0,
+                },
+                transport: Default::default(),
+            });
+            let (bps, _) = video.apply_rate_control(
+                policy.decision_for_state(MediaCongestionState::Normal),
+                Some(&rate),
+                MediaRateControlMode::Enforced,
+                true,
+                start + Duration::from_secs(second),
+            );
+            if bps < current {
+                estimator.note_profile_downshift();
+            }
+            assert_eq!(
+                bps,
+                match second {
+                    0..=14 => 400_000,
+                    15..=19 => 700_000,
+                    _ => 1_000_000,
+                }
+            );
+        }
+    }
 
-        // After 46s, full recovery back to 720p30 @ 1Mbps is permitted.
-        let (recovered_bps, upgrade) =
-            adaptation.apply_congestion_decision(normal, 1_000_000, t0 + Duration::from_secs(46));
-        assert_eq!(recovered_bps, 1_000_000);
-        assert_eq!(upgrade.new_bitrate_bps, Some(1_000_000));
-        assert_eq!(upgrade.new_size, Some((1280, 720)));
-        assert_eq!(upgrade.new_fps, Some(30));
-        assert!(upgrade.request_keyframe);
+    #[test]
+    fn shared_profile_decisions() {
+        use moqcast_core::{MediaRateConfidence, MediaRateSource};
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            nominal: u32,
+            events: Vec<Event>,
+        }
+        #[derive(Deserialize)]
+        struct Event {
+            ms: u64,
+            local: Option<MediaCongestionState>,
+            remote: Option<MediaCongestionState>,
+            rate: Option<MediaCongestionState>,
+            budget: Option<u32>,
+            recovering: Option<bool>,
+            drop: Option<bool>,
+            expected: u32,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/video-adaptation.json"
+        ))
+        .expect("shared adaptation cases");
+        let policy = MediaCongestionPolicy::default();
+        let start = Instant::now();
+        for case in cases {
+            let mut video =
+                VideoAdaptation::new((1280, 720), 30, case.nominal, full_capabilities());
+            for event in case.events {
+                let now = start + Duration::from_millis(event.ms);
+                if let Some(remote) = event.remote {
+                    video.suggest(policy.decision_for_state(remote), now);
+                }
+                let local = event.local.unwrap_or(MediaCongestionState::Normal);
+                let rate = MediaRateEstimate {
+                    observed_at_ms: event.ms,
+                    target_bitrate_bps: event.budget.unwrap_or(case.nominal),
+                    capacity_bps: None,
+                    state: event.rate.unwrap_or(MediaCongestionState::Normal),
+                    confidence: MediaRateConfidence::Low,
+                    source: MediaRateSource::CurrentBitrate,
+                    reasons: Vec::new(),
+                };
+                let healthy = (local == MediaCongestionState::Normal
+                    || event.recovering.unwrap_or(false))
+                    && !event.drop.unwrap_or(false);
+                let (bps, _) = video.apply_rate_control(
+                    policy.decision_for_state(local),
+                    Some(&rate),
+                    MediaRateControlMode::Enforced,
+                    healthy,
+                    now,
+                );
+                assert_eq!(bps, event.expected, "{} at {}ms", case.name, event.ms);
+            }
+        }
     }
 }

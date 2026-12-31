@@ -11,13 +11,6 @@ import type { ClientAudioPlaybackState } from "../media/playback-state";
 import type { CongestionState } from "../media/publisher-congestion-policy";
 import type { ClientAdaptationState, ClientPublisherSendState } from "../media/publisher/state";
 import type { ClientTransportState } from "../media/transport/state";
-import {
-  videoProfileIndex,
-  videoProfileIsAllowed,
-  VIDEO_PROFILES,
-  type VideoProfile,
-  type VideoProfileId,
-} from "../media/video-profiles";
 import type { ClientSessionState } from "../session/state";
 import type { ClientTrackCatalogState } from "../session/track-catalog";
 import type { ClientRelayStatsState } from "./relay-stats";
@@ -44,14 +37,9 @@ type QoeTelemetryOptions = {
   isSignalingOpen: () => boolean;
   updateDerivedMetrics: () => void;
   scheduleMetricsRender: () => void;
-  desiredProfileForCongestion: (state: CongestionState) => VideoProfileId;
-  applyVideoProfile: (profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") => void;
-  shedSevereCongestion: (reason: string) => void;
-  hasVideoEncoder: () => boolean;
-  congestionLabel: (state: CongestionState) => string;
+  suggest: (target: CongestionState) => boolean;
   log: (message: string, level?: ClientLogLevel, source?: ClientLogSource) => void;
   qoeReportIntervalMs: number;
-  adaptationMinIntervalMs: number;
   publisherTelemetryIntervalMs: number;
 };
 
@@ -276,32 +264,16 @@ export class QoeTelemetryController {
     if (event.track !== "camera/main/video") {
       return;
     }
-    // A suggestion already satisfied by the active profile is not a new
-    // failure. Repeated reports must not restart the local recovery hold.
-    const desiredIndex = videoProfileIndex(
-      this.options.desiredProfileForCongestion(event.target_state),
-    );
     if (
       state.adaptation.rateControl.mode === "enforced" &&
-      desiredIndex <= videoProfileIndex(state.adaptation.profile.current)
+      !this.options.suggest(event.target_state)
     )
       return;
-    const now = performance.now();
-    if (
-      state.telemetry.remote.lastAdaptationAt &&
-      now - state.telemetry.remote.lastAdaptationAt < this.options.adaptationMinIntervalMs
-    ) {
-      this.options.scheduleMetricsRender();
-      return;
-    }
-    state.telemetry.remote.lastAdaptationAt = now;
+    state.telemetry.remote.lastAdaptationAt = performance.now();
     state.telemetry.qoe.adaptationRequestsReceived += 1;
     state.telemetry.remote.congestionState = event.target_state;
     state.telemetry.remote.congestionReason = event.reason;
     state.telemetry.remote.congestionSource = event.source;
-    if (state.adaptation.rateControl.mode === "enforced") {
-      this.applyRemoteCongestionSuggestion(event.target_state, event.reason, event.source);
-    }
     this.options.scheduleMetricsRender();
   }
 
@@ -358,37 +330,5 @@ export class QoeTelemetryController {
   private selectedTrackEntry() {
     const state = this.options.state();
     return state.catalog.videoTracks.find((track) => track.track === state.catalog.selectedTrack);
-  }
-
-  private applyRemoteCongestionSuggestion(
-    targetState: CongestionState,
-    reason: string,
-    source = "subscriber_qoe",
-  ) {
-    const state = this.options.state();
-    if (!this.options.hasVideoEncoder()) {
-      return;
-    }
-    state.adaptation.congestion.candidateState = targetState;
-    state.adaptation.congestion.candidateSince = performance.now();
-    if (targetState === "severe") {
-      this.options.shedSevereCongestion(`remote severe congestion: ${reason}`);
-    }
-    const currentIndex = videoProfileIndex(state.adaptation.profile.current);
-    const desiredIndex = videoProfileIndex(this.options.desiredProfileForCongestion(targetState));
-    if (currentIndex < 0 || desiredIndex <= currentIndex) {
-      return;
-    }
-    const allowlist = state.session.response?.selected.allowed_video_profiles ?? [];
-    const nextProfile = VIDEO_PROFILES.slice(currentIndex + 1).find((profile) =>
-      videoProfileIsAllowed(profile, allowlist),
-    );
-    if (!nextProfile) {
-      return;
-    }
-    this.options.applyVideoProfile(nextProfile, "downgrade");
-    this.options.log(
-      `Reducing quality on server advice: ${this.options.congestionLabel(targetState)} source=${source} reason=${reason}.`,
-    );
   }
 }

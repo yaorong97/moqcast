@@ -142,36 +142,12 @@ impl VideoCapture {
         })
     }
 
-    pub(crate) fn set_remote_congestion_decision(
-        &mut self,
-        decision: MediaCongestionDecision,
-        recovery_hold_ms: u64,
-    ) {
-        self.adaptation
-            .set_remote_congestion_decision(decision, recovery_hold_ms, Instant::now());
+    pub(crate) fn begin_session(&mut self, policy: moqcast_core::MediaCongestionPolicy) -> u32 {
+        self.adaptation.begin_session(policy)
     }
 
-    pub(crate) fn congestion_suggestion_satisfied(
-        &self,
-        decision: MediaCongestionDecision,
-        nominal_bitrate_bps: u32,
-    ) -> bool {
-        self.adaptation
-            .congestion_suggestion_satisfied(decision, nominal_bitrate_bps)
-    }
-
-    pub(crate) fn apply_congestion_decision(
-        &mut self,
-        decision: MediaCongestionDecision,
-        nominal_bitrate_bps: u32,
-    ) -> u32 {
-        let (target_bitrate_bps, changes) = self.adaptation.apply_congestion_decision(
-            decision,
-            nominal_bitrate_bps,
-            Instant::now(),
-        );
-        self.apply_changes(changes, None);
-        target_bitrate_bps
+    pub(crate) fn suggest(&mut self, decision: MediaCongestionDecision) -> bool {
+        self.adaptation.suggest(decision, Instant::now())
     }
 
     pub(crate) fn apply_rate_control(
@@ -179,16 +155,12 @@ impl VideoCapture {
         decision: MediaCongestionDecision,
         rate: Option<&MediaRateEstimate>,
         mode: MediaRateControlMode,
-        nominal_bitrate_bps: u32,
+        path_healthy: bool,
     ) -> u32 {
         let rate_limit_bps = rate.map(|estimate| estimate.target_bitrate_bps);
-        let (target_bitrate_bps, changes) = self.adaptation.apply_rate_control(
-            decision,
-            rate,
-            mode,
-            nominal_bitrate_bps,
-            Instant::now(),
-        );
+        let (target_bitrate_bps, changes) =
+            self.adaptation
+                .apply_rate_control(decision, rate, mode, path_healthy, Instant::now());
         self.apply_changes(changes, rate_limit_bps);
         target_bitrate_bps
     }
@@ -211,10 +183,9 @@ impl VideoCapture {
             if self.set_encoder_bitrate(target_bitrate_bps) {
                 if let Some(decision) = changes.effective_decision {
                     debug!(
-                        "native congestion state={} bitrate={}bps scale={}permille rate_limit_bps={}",
+                        "native congestion state={} bitrate={}bps rate_limit_bps={}",
                         decision.state.as_str(),
                         target_bitrate_bps,
-                        decision.video_bitrate_scale_per_mille,
                         rate_limit_bps
                             .map_or_else(|| "none".to_string(), |value| value.to_string()),
                     );
@@ -225,10 +196,9 @@ impl VideoCapture {
             self.video_rate.set_property("max-rate", target_fps as i32);
             if let Some(decision) = changes.effective_decision {
                 debug!(
-                    "native congestion state={} fps={} scale={}permille",
+                    "native congestion state={} fps={}",
                     decision.state.as_str(),
                     target_fps,
-                    decision.video_fps_scale_per_mille,
                 );
             }
         }

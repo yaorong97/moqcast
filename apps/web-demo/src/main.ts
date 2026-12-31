@@ -13,8 +13,6 @@ import {
   transportModeLabel,
   videoProfileById,
   type VideoDeltaTransportMode,
-  type VideoProfile,
-  type VideoProfileId,
 } from "./media/video-profiles";
 import { UiRenderer } from "./ui/ui-renderer";
 import { createClientAppState, type ClientAppState } from "./app/client-state";
@@ -65,7 +63,6 @@ const QOE_REPORT_INTERVAL_MS = 2_000;
 const AV_SYNC_CORRECTION_MIN_INTERVAL_MS = 1_000;
 const AV_SYNC_MAX_SKEW_MS = 120;
 const AV_SYNC_AUDIO_TRIM_MS = 10;
-const QOE_ADAPTATION_MIN_INTERVAL_MS = 5_000;
 const STALE_VIDEO_RECEIVE_LATENCY_MS = 3_000;
 const VIDEO_DEBUG_LOG_INTERVAL = 30;
 // Reliable stream delivery can tolerate a little more decoder queueing before
@@ -178,14 +175,9 @@ const qoeTelemetry = new QoeTelemetryController({
   isSignalingOpen: () => sessionSignaling.isSignalingOpen,
   updateDerivedMetrics,
   scheduleMetricsRender,
-  desiredProfileForCongestion,
-  applyVideoProfile,
-  shedSevereCongestion,
-  hasVideoEncoder: () => mediaCodecs.hasVideoEncoder(),
-  congestionLabel,
+  suggest: (target) => publisherSendController.suggest(target),
   log,
   qoeReportIntervalMs: QOE_REPORT_INTERVAL_MS,
-  adaptationMinIntervalMs: QOE_ADAPTATION_MIN_INTERVAL_MS,
   publisherTelemetryIntervalMs: 10_000,
 });
 
@@ -329,18 +321,6 @@ function promoteCongestionImmediately(target: CongestionState, reason: string) {
   publisherSendController.promoteCongestionImmediately(target, reason);
 }
 
-function desiredProfileForCongestion(congestionState: CongestionState): VideoProfileId {
-  return publisherSendController.desiredProfileForCongestion(congestionState);
-}
-
-function applyVideoProfile(profile: VideoProfile, reason: "downgrade" | "upgrade" | "initial") {
-  publisherSendController.applyVideoProfile(profile, reason);
-}
-
-function shedSevereCongestion(reason: string) {
-  publisherSendController.shedSevereCongestion(reason);
-}
-
 async function sendObject(
   header: EncodedObjectHeader,
   payload: Uint8Array,
@@ -383,6 +363,7 @@ function saveConnectionConfig(options: { silent?: boolean; forceStateSync?: bool
       state.session.clientState === "closed" ||
       state.session.clientState === "failed"
     ) {
+      state.adaptation.profile.initial = config.videoProfile;
       state.adaptation.profile.current = config.videoProfile;
       state.adaptation.profile.useConfiguredSettings = true;
       state.adaptation.profile.negotiatedInitial = undefined;

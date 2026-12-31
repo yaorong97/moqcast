@@ -14,7 +14,6 @@ type PublisherRateControlOptions = Pick<
   "state" | "congestionPolicy" | "currentVideoProfile" | "scheduleMetricsRender"
 > & {
   updateCongestionState: () => void;
-  maybeAdaptVideoProfile: () => void;
 };
 
 /** Samples browser/Relay capacity and owns the rate estimator's history. */
@@ -40,6 +39,10 @@ export class PublisherRateControl {
   private relayCapacitySamples = 0;
   private lastRateControlObservationAt?: number;
   constructor(private readonly options: PublisherRateControlOptions) {}
+
+  noteProfileDownshift() {
+    this.rateController.noteProfileDownshift();
+  }
 
   reset() {
     this.options.state().adaptation.rateControl.estimate = undefined;
@@ -154,7 +157,6 @@ export class PublisherRateControl {
       objectAgeMs: state.adaptation.congestion.lastObjectAgeMs,
     });
     this.options.updateCongestionState();
-    if (state.adaptation.rateControl.mode === "enforced") this.options.maybeAdaptVideoProfile();
     this.options.scheduleMetricsRender();
   }
 }

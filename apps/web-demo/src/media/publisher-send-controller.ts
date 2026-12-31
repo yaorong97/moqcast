@@ -52,6 +52,7 @@ export class PublisherSendController {
   constructor(private readonly options: PublisherSendControllerOptions) {
     this.adaptation = new PublisherAdaptationController({
       ...options,
+      noteProfileDownshift: () => this.rateControl.noteProfileDownshift(),
       shedSevereCongestion: (reason) => this.shedSevereCongestion(reason),
       requireFreshVideoKeyframe: (track, reason, restart) =>
         this.requireFreshVideoKeyframe(track, reason, restart),
@@ -61,7 +62,6 @@ export class PublisherSendController {
     this.rateControl = new PublisherRateControl({
       ...options,
       updateCongestionState: () => this.updateCongestionState(),
-      maybeAdaptVideoProfile: () => this.adaptation.maybeAdaptVideoProfile(),
     });
   }
 
@@ -94,6 +94,9 @@ export class PublisherSendController {
   }
   congestionRank(value: CongestionState): CongestionRank {
     return this.adaptation.congestionRank(value);
+  }
+  suggest(target: CongestionState) {
+    return this.adaptation.suggest(target);
   }
   desiredProfileForCongestion(state: CongestionState): VideoProfileId {
     return this.adaptation.desiredProfileForCongestion(state);

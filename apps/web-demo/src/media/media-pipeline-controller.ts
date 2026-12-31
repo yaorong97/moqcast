@@ -212,6 +212,9 @@ export class MediaPipelineController {
     state.adaptation.congestion.lastObjectAgeMs = undefined;
     state.adaptation.congestion.maxObjectAgeMs = 0;
     state.adaptation.profile.current = config.videoProfile;
+    state.adaptation.profile.initial = config.videoProfile;
+    state.adaptation.profile.remote = undefined;
+    state.adaptation.profile.probe = undefined;
     state.adaptation.profile.useConfiguredSettings = true;
     state.adaptation.profile.negotiatedInitial = undefined;
     state.adaptation.video.deltaTransportMode = config.videoDeltaTransportMode;
