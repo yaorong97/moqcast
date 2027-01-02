@@ -92,7 +92,7 @@ pub(crate) fn build_video_encoder(encoding: &VideoEncodingConfig) -> Result<gst:
     }
 
     apply_element_properties(&encoder, &encoding.encoder_properties)
-        .with_context(|| format!("apply properties to video encoder {}", factory))?;
+        .with_context(|| format!("apply properties to video encoder {factory}"))?;
 
     if factory == "v4l2h264enc" && encoder.find_property("extra-controls").is_some() {
         // Keep the caller's controls and default the B-frame count when omitted.
@@ -127,7 +127,7 @@ pub(crate) fn build_audio_encoder(encoding: &AudioEncodingConfig) -> Result<gst:
     }
 
     apply_element_properties(&encoder, &encoding.encoder_properties)
-        .with_context(|| format!("apply properties to audio encoder {}", factory))?;
+        .with_context(|| format!("apply properties to audio encoder {factory}"))?;
     Ok(encoder)
 }
 
